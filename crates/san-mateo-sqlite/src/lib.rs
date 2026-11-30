@@ -18,17 +18,27 @@
 //! # }
 //! ```
 //!
+//! # Connections
+//!
+//! [`SqliteStore::open`] keeps one connection for the life of the store.
+//! Each operation runs on the blocking thread pool of tokio and holds the
+//! connection from start to end. So the operations of one store run one
+//! after the other.
+//!
+//! [`SqliteStore::with_connector`] gets a new connection from a factory of
+//! the app for each operation, and drops it at the end. Use it when the app
+//! owns the file and its pragmas, for example a replicated fleet file with
+//! `wal_autocheckpoint = 0`. The operations of one store then can run at
+//! the same time.
+//!
 //! # Concurrency
 //!
-//! A store holds one connection. Each operation runs on the blocking thread
-//! pool of tokio and holds the connection from start to end. So the
-//! operations of one store are atomic and run one after the other.
-//!
-//! Each write that has more than one statement runs in `BEGIN IMMEDIATE`.
-//! That takes the write lock of the file at the start. Two stores on one
-//! file, in one process or in two, then also see atomic operations. A store
-//! waits up to [`BUSY_TIMEOUT`] for the lock. The file uses WAL mode, so a
-//! read does not wait for a write.
+//! Each read is one statement, so it sees one snapshot. Each write that has
+//! more than one statement runs in `BEGIN IMMEDIATE`. That takes the write
+//! lock of the file at the start. So each operation is atomic, also when
+//! operations run at the same time on different connections. A store waits
+//! up to [`BUSY_TIMEOUT`] for the lock. [`SqliteStore::open`] puts the file
+//! in WAL mode, so a read does not wait for a write.
 //!
 //! # Format
 //!
@@ -57,6 +67,10 @@ use uuid::Uuid;
 
 mod rows;
 
+/// The `rusqlite` of this crate. Use it to make the connections of
+/// [`SqliteStore::with_connector`].
+pub use rusqlite;
+
 use rows::{ConnectionDb, SessionData, SyncData};
 
 /// The embedded migrations: (version, SQL), in order.
@@ -80,15 +94,33 @@ pub fn full_migrations_sql() -> String {
 
 /// A San Mateo store in SQLite.
 ///
-/// A clone shares the connection of the original.
+/// A clone shares the connection, or the factory, of the original.
 #[derive(Clone)]
 pub struct SqliteStore {
-    conn: Arc<Mutex<Connection>>,
+    source: Source,
+}
+
+/// A factory of connections. See [`SqliteStore::with_connector`].
+type Connector = Arc<dyn Fn() -> rusqlite::Result<Connection> + Send + Sync>;
+
+/// Where an operation gets its connection.
+#[derive(Clone)]
+enum Source {
+    /// One connection for the life of the store.
+    Shared(Arc<Mutex<Connection>>),
+    /// A new connection for each operation.
+    Connector(Connector),
 }
 
 impl std::fmt::Debug for SqliteStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SqliteStore").finish_non_exhaustive()
+        let source = match self.source {
+            Source::Shared(_) => "shared",
+            Source::Connector(_) => "connector",
+        };
+        f.debug_struct("SqliteStore")
+            .field("source", &source)
+            .finish()
     }
 }
 
@@ -266,6 +298,17 @@ fn read_record(r: &Row<'_>) -> rusqlite::Result<RecordRow> {
     })
 }
 
+/// Sets the busy timeout and turns on foreign keys. SQLite keeps both for
+/// one connection only, so the store calls this on each connection.
+fn prepare(c: &Connection) -> Result<()> {
+    // `PRAGMA foreign_keys` has no effect in a transaction.
+    if !c.is_autocommit() {
+        return Err(db("the connection is in a transaction"));
+    }
+    c.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
+    c.pragma_update(None, "foreign_keys", true).map_err(db)
+}
+
 /// Opens a transaction that takes the write lock at the start.
 fn write_tx(c: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
     c.transaction_with_behavior(TransactionBehavior::Immediate)
@@ -295,10 +338,49 @@ impl SqliteStore {
         Self::setup(conn, false)
     }
 
+    /// Makes a store that gets a new connection from `connect` for each
+    /// operation, [`SqliteStore::migrate`] too. It drops the connection at
+    /// the end of the operation. This call opens no connection.
+    ///
+    /// Use it when the app owns the database file, for example a replicated
+    /// fleet file. The app sets the pragmas in `connect`, for example
+    /// `wal_autocheckpoint = 0`. The store then sets only the busy timeout
+    /// ([`BUSY_TIMEOUT`]) and `foreign_keys = ON`. It does not change the
+    /// journal mode and does not checkpoint.
+    ///
+    /// `connect` runs on the blocking thread pool of tokio. It can refuse a
+    /// connection with an error, for example when the app has no lease.
+    /// Each connection must open the same file, not `:memory:`.
+    ///
+    /// The operations of the store can run at the same time, on different
+    /// connections. A dropped future does not stop an operation that has
+    /// started.
+    ///
+    /// ```no_run
+    /// use san_mateo_sqlite::SqliteStore;
+    /// use san_mateo_sqlite::rusqlite::Connection;
+    ///
+    /// # async fn demo() -> san_mateo::Result<()> {
+    /// let store = SqliteStore::with_connector(|| {
+    ///     let c = Connection::open("fleet.db")?;
+    ///     c.pragma_update(None, "wal_autocheckpoint", 0)?;
+    ///     Ok(c)
+    /// });
+    /// store.migrate().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_connector(
+        connect: impl Fn() -> rusqlite::Result<Connection> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            source: Source::Connector(Arc::new(connect)),
+        }
+    }
+
     fn setup(conn: Connection, wal: bool) -> Result<Self> {
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
-        // SQLite checks foreign keys only when a connection turns them on.
-        conn.pragma_update(None, "foreign_keys", true).map_err(db)?;
+        prepare(&conn)?;
         if wal {
             let mode: String = conn
                 .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
@@ -308,26 +390,33 @@ impl SqliteStore {
             }
         }
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            source: Source::Shared(Arc::new(Mutex::new(conn))),
         })
     }
 
-    /// Runs `f` with the connection, on the blocking thread pool.
+    /// Runs `f` with a connection, on the blocking thread pool.
     async fn run<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     {
-        let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            // A panic in `f` drops its transaction, which rolls back. So the
-            // connection is still good after a poison.
-            let mut c = conn.lock().unwrap_or_else(PoisonError::into_inner);
-            f(&mut c)
+        let source = self.source.clone();
+        tokio::task::spawn_blocking(move || match source {
+            Source::Shared(conn) => {
+                // A panic in `f` drops its transaction, which rolls back. So
+                // the connection is still good after a poison.
+                let mut c = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                f(&mut c).map_err(db)
+            }
+            Source::Connector(connect) => {
+                let mut c = connect().map_err(db)?;
+                prepare(&c)?;
+                f(&mut c).map_err(db)
+                // `c` drops here, before the operation returns.
+            }
         })
         .await
         .map_err(db)?
-        .map_err(db)
     }
 
     /// Applies the migrations that are not applied yet. Returns the versions
@@ -1208,5 +1297,29 @@ mod tests {
     fn a_time_out_of_range_is_an_error() {
         assert!(time_of(0, i64::MAX).is_err());
         assert!(time_of(0, 0).is_ok());
+    }
+
+    #[test]
+    fn prepare_sets_the_busy_timeout_and_foreign_keys() {
+        let c = Connection::open_in_memory().unwrap();
+        c.busy_timeout(Duration::ZERO).unwrap();
+        c.pragma_update(None, "foreign_keys", false).unwrap();
+        prepare(&c).unwrap();
+        let ms: i64 = c
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(u128::try_from(ms).unwrap(), BUSY_TIMEOUT.as_millis());
+        let on: bool = c
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap();
+        assert!(on);
+    }
+
+    #[test]
+    fn prepare_refuses_a_connection_in_a_transaction() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("BEGIN").unwrap();
+        let err = prepare(&c).unwrap_err();
+        assert!(matches!(err, Error::Store(m) if m.contains("in a transaction")));
     }
 }

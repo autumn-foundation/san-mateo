@@ -24,7 +24,7 @@ workflows, or from rust-camel routes.
 |---|---|
 | [`san-mateo`](crates/san-mateo) | Embed the core: service, REST API (axum), memory store. |
 | [`san-mateo-postgres`](crates/san-mateo-postgres) | Keep data in Postgres (diesel-async). |
-| [`san-mateo-sqlite`](crates/san-mateo-sqlite) | Keep data in one SQLite file, with no database server. |
+| [`san-mateo-sqlite`](crates/san-mateo-sqlite) | Keep data in one SQLite file, with no database server. The file can be one that your app owns. |
 | [`san-mateo-server`](crates/san-mateo-server) | Run the `san-mateo` binary. |
 | [`autumn-plugin-san-mateo`](crates/autumn-plugin-san-mateo) | Mount San Mateo in an autumn-web app. |
 | [`san-mateo-harvest`](crates/san-mateo-harvest) | Call San Mateo from durable harvest workflows. |
@@ -381,9 +381,17 @@ items are different:
   output of `Secret` and of the server settings hides the values.
 - **Postgres TLS.** `PgStore::connect` makes a pool with no TLS. For TLS,
   make a pool with a TLS setup and use `PgStore::new`.
-- **SQLite.** `SqliteStore` holds one connection. Each write takes the
-  write lock of the file. That suits one app or a small server. Use Postgres
-  for many workers. See [ADR 0007](docs/adr/0007-sqlite-store.md).
+- **SQLite.** `SqliteStore::open` holds one connection. Each write takes
+  the write lock of the file. That suits one app or a small server. Use
+  Postgres for many workers. See [ADR 0007](docs/adr/0007-sqlite-store.md).
+- **SQLite in a replicated file.** `SqliteStore::with_connector` gets a new
+  connection from your factory for each operation and drops it after. Set
+  the pragmas in the factory, for example `wal_autocheckpoint = 0`. The
+  store sets only the busy timeout and `foreign_keys`, and never
+  checkpoints. Open connections only while your replicator holds the file
+  open, so a store connection never closes last. A connection holds the WAL
+  open only after its first read. See
+  [ADR 0008](docs/adr/0008-sqlite-connector.md).
 - **Crypto backends.** The core uses `ring` through rustls. The autumn
   plugin and the camel crate also use `aws-lc-rs` through `jsonwebtoken`.
 

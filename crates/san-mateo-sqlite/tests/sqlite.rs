@@ -1,7 +1,8 @@
-//! `SqliteStore` on a real SQLite file (issue #8).
+//! `SqliteStore` on a real SQLite file.
 //!
 //! These tests need no database server, so they run in every CI run. Each
-//! test opens its own file in a temporary directory.
+//! test opens its own file in a temporary directory. Most tests run on each
+//! [`Kind`] of store.
 
 #![expect(clippy::unwrap_used, reason = "a test fails loudly on a bad result")]
 
@@ -10,105 +11,23 @@ use std::sync::Arc;
 
 use chrono::{DateTime, TimeZone, Utc};
 use san_mateo::clock::ManualClock;
-use san_mateo::records::{Change, RecordQuery};
-use san_mateo::store::{ConnectionRow, RecordWrite, Store, SyncCounts, SyncStateRow, SyncStatus};
+use san_mateo::records::Change;
+use san_mateo::store::Store;
 use san_mateo::transport::HttpResponse;
 use san_mateo::{
     Catalog, ConnectOptions, ConnectSessionInput, EnvironmentConfig, GetOptions, KeyRing,
     MemoryTransport, NewIntegration, SanMateo, Secret,
 };
 use san_mateo_sqlite::{MIGRATIONS, SqliteStore};
+
+#[macro_use]
+mod common;
+
+use common::{
+    Kind, all_records, db_path, new_connection, new_env, open, row, store, sync_state, t, writes,
+};
 use serde_json::json;
-use tempfile::TempDir;
 use uuid::Uuid;
-
-/// Returns a migrated store on a new file, and the directory that holds it.
-/// The file is deleted when the directory drops.
-async fn store() -> (SqliteStore, TempDir) {
-    let dir = tempfile::tempdir().unwrap();
-    let s = SqliteStore::open(dir.path().join("sm.db")).unwrap();
-    s.migrate().await.unwrap();
-    (s, dir)
-}
-
-fn t(secs: i64) -> DateTime<Utc> {
-    Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap()
-}
-
-fn row(env: &str, cid: &str) -> ConnectionRow {
-    ConnectionRow {
-        id: Uuid::new_v4(),
-        environment: env.to_owned(),
-        provider_config_key: "gh".to_owned(),
-        connection_id: cid.to_owned(),
-        provider: "github".to_owned(),
-        credentials: "sm1.k.x".to_owned(),
-        credentials_expires_at: None,
-        connection_config: json!({}),
-        metadata: json!({}),
-        tags: BTreeMap::new(),
-        end_user: None,
-        webhook_url_override: None,
-        created_at: t(0),
-        updated_at: t(0),
-        last_fetched_at: None,
-        last_refresh_success: None,
-        last_refresh_failure: None,
-        refresh_attempts: 0,
-        refresh_exhausted: false,
-        version: 0,
-    }
-}
-
-fn new_env() -> String {
-    format!("env-{}", Uuid::new_v4().simple())
-}
-
-/// Adds a connection in a new environment and returns its id.
-async fn new_connection(s: &SqliteStore) -> Uuid {
-    s.upsert_connection(row(&new_env(), "c1"))
-        .await
-        .unwrap()
-        .row
-        .id
-}
-
-fn writes(conn: Uuid, prefix: &str, n: usize, hash: &str) -> Vec<RecordWrite> {
-    (0..n)
-        .map(|i| {
-            let ext = format!("{prefix}{i}");
-            RecordWrite {
-                id: san_mateo::records::record_id(conn, "m", &ext),
-                external_id: ext.clone(),
-                data: format!("sm1.k.{ext}.{hash}"),
-                data_hash: hash.to_owned(),
-            }
-        })
-        .collect()
-}
-
-fn all_records(limit: u32) -> RecordQuery {
-    RecordQuery {
-        model: "m".into(),
-        limit,
-        ..RecordQuery::default()
-    }
-}
-
-fn sync_state(conn: Uuid) -> SyncStateRow {
-    SyncStateRow {
-        connection: conn,
-        sync_name: "s".into(),
-        status: SyncStatus::Success,
-        frequency_ms: 60_000,
-        paused: false,
-        last_started_at: None,
-        last_finished_at: None,
-        last_success_at: None,
-        last_error: None,
-        last_counts: SyncCounts::default(),
-    }
-}
 
 #[test]
 fn the_store_is_send_and_sync() {
@@ -116,9 +35,8 @@ fn the_store_is_send_and_sync() {
     check::<SqliteStore>();
 }
 
-#[tokio::test]
-async fn a_file_store_passes_the_conformance_suite() {
-    let (s, _dir) = store().await;
+async fn a_file_store_passes_the_conformance_suite(kind: Kind) {
+    let (s, _dir) = store(kind).await;
     san_mateo::store::conformance::run_all(|| {
         let s = s.clone();
         async move { Arc::new(s) as Arc<dyn Store> }
@@ -137,12 +55,10 @@ async fn a_memory_store_passes_the_conformance_suite() {
     .await;
 }
 
-#[tokio::test]
-async fn migrations_apply_once_and_are_idempotent() {
+async fn migrations_apply_once_and_are_idempotent(kind: Kind) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("sm.db");
-    let a = SqliteStore::open(&path).unwrap();
-    let b = SqliteStore::open(&path).unwrap();
+    let path = db_path(&dir);
+    let (a, b) = (open(kind, &path), open(kind, &path));
     // Two handles on one file migrate at the same time. One applies all
     // migrations, the other applies none.
     let (x, y) = tokio::join!(a.migrate(), b.migrate());
@@ -155,9 +71,9 @@ async fn migrations_apply_once_and_are_idempotent() {
     assert!(a.migrate().await.unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn a_store_without_migrations_gives_a_store_error() {
-    let s = SqliteStore::open_in_memory().unwrap();
+async fn a_store_without_migrations_gives_a_store_error(kind: Kind) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(kind, &db_path(&dir));
     let err = s.get_integration("dev", "gh").await.unwrap_err();
     assert!(matches!(err, san_mateo::Error::Store(_)), "{err:?}");
 }
@@ -170,13 +86,12 @@ async fn open_fails_for_a_path_in_a_missing_directory() {
     assert!(matches!(err, san_mateo::Error::Store(_)), "{err:?}");
 }
 
-#[tokio::test]
-async fn data_survives_a_close_and_a_reopen() {
+async fn data_survives_a_close_and_a_reopen(kind: Kind) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("sm.db");
+    let path = db_path(&dir);
     let env = new_env();
     let stored = {
-        let s = SqliteStore::open(&path).unwrap();
+        let s = open(kind, &path);
         s.migrate().await.unwrap();
         let mut r = row(&env, "c1");
         r.credentials_expires_at = Some(Utc.timestamp_opt(1_700_000_000, 123_456_000).unwrap());
@@ -194,7 +109,7 @@ async fn data_survives_a_close_and_a_reopen() {
         s.put_sync_state(sync_state(stored.id)).await.unwrap();
         stored
     };
-    let s = SqliteStore::open(&path).unwrap();
+    let s = open(kind, &path);
     assert!(s.migrate().await.unwrap().is_empty());
     let got = s.get_connection(&env, "gh", "c1").await.unwrap().unwrap();
     // Microseconds and JSON columns come back exactly.
@@ -212,9 +127,8 @@ async fn data_survives_a_close_and_a_reopen() {
     );
 }
 
-#[tokio::test]
-async fn far_times_round_trip() {
-    let (s, _dir) = store().await;
+async fn far_times_round_trip(kind: Kind) {
+    let (s, _dir) = store(kind).await;
     let env = new_env();
     let mut r = row(&env, "c1");
     // The store keeps microseconds, as Postgres does. So the test uses the
@@ -227,9 +141,8 @@ async fn far_times_round_trip() {
     assert_eq!(stored.last_fetched_at, r.last_fetched_at);
 }
 
-#[tokio::test]
-async fn only_one_concurrent_writer_wins_a_version() {
-    let (s, _dir) = store().await;
+async fn only_one_concurrent_writer_wins_a_version(kind: Kind) {
+    let (s, _dir) = store(kind).await;
     let env = new_env();
     let stored = s.upsert_connection(row(&env, "c1")).await.unwrap().row;
     let writes = (0..8).map(|i| {
@@ -244,10 +157,9 @@ async fn only_one_concurrent_writer_wins_a_version() {
     assert_eq!(now.version, stored.version + 1);
 }
 
-#[tokio::test]
-async fn two_handles_on_one_file_share_a_version_and_a_lease() {
-    let (a, dir) = store().await;
-    let b = SqliteStore::open(dir.path().join("sm.db")).unwrap();
+async fn two_handles_on_one_file_share_a_version_and_a_lease(kind: Kind) {
+    let (a, dir) = store(kind).await;
+    let b = open(kind, &db_path(&dir));
     let env = new_env();
     let stored = a.upsert_connection(row(&env, "c1")).await.unwrap().row;
     let mut wa = stored.clone();
@@ -265,9 +177,8 @@ async fn two_handles_on_one_file_share_a_version_and_a_lease() {
     assert_ne!(la.unwrap(), lb.unwrap());
 }
 
-#[tokio::test]
-async fn only_one_concurrent_owner_gets_a_lease() {
-    let (s, _dir) = store().await;
+async fn only_one_concurrent_owner_gets_a_lease(kind: Kind) {
+    let (s, _dir) = store(kind).await;
     let name = format!("lease-{}", Uuid::new_v4());
     let now = t(0);
     let tries = (0..8).map(|i| {
@@ -283,9 +194,8 @@ async fn only_one_concurrent_owner_gets_a_lease() {
     assert_eq!(got.iter().filter(|g| **g).count(), 1);
 }
 
-#[tokio::test]
-async fn concurrent_upserts_of_one_key_make_one_row() {
-    let (s, _dir) = store().await;
+async fn concurrent_upserts_of_one_key_make_one_row(kind: Kind) {
+    let (s, _dir) = store(kind).await;
     let env = new_env();
     let ups = (0..8).map(|_| {
         let s = s.clone();
@@ -300,9 +210,8 @@ async fn concurrent_upserts_of_one_key_make_one_row() {
     assert_eq!(versions, (0..8).collect());
 }
 
-#[tokio::test]
-async fn concurrent_record_batches_count_each_record_once() {
-    let (s, _dir) = store().await;
+async fn concurrent_record_batches_count_each_record_once(kind: Kind) {
+    let (s, _dir) = store(kind).await;
     let conn = new_connection(&s).await;
     let batches = (0..4).map(|_| {
         let s = s.clone();
@@ -321,9 +230,8 @@ async fn concurrent_record_batches_count_each_record_once() {
     );
 }
 
-#[tokio::test]
-async fn concurrent_batches_get_distinct_times() {
-    let (s, _dir) = store().await;
+async fn concurrent_batches_get_distinct_times(kind: Kind) {
+    let (s, _dir) = store(kind).await;
     let conn = new_connection(&s).await;
     let batches = (0..8).map(|b| {
         let s = s.clone();
@@ -349,9 +257,8 @@ async fn concurrent_batches_get_distinct_times() {
     assert_eq!(all.len(), 8, "{times:?}");
 }
 
-#[tokio::test]
-async fn results_come_back_in_input_order() {
-    let (s, _dir) = store().await;
+async fn results_come_back_in_input_order(kind: Kind) {
+    let (s, _dir) = store(kind).await;
     let conn = new_connection(&s).await;
     let mut rows = writes(conn, "r", 10, "h");
     rows.reverse();
@@ -361,9 +268,8 @@ async fn results_come_back_in_input_order() {
     assert_eq!(got, expected);
 }
 
-#[tokio::test]
-async fn the_schema_cascades_connection_deletes() {
-    let (s, dir) = store().await;
+async fn the_schema_cascades_connection_deletes(kind: Kind) {
+    let (s, dir) = store(kind).await;
     let conn = new_connection(&s).await;
     s.upsert_records(conn, "m", writes(conn, "r", 2, "h"), t(0))
         .await
@@ -371,7 +277,7 @@ async fn the_schema_cascades_connection_deletes() {
     s.put_sync_state(sync_state(conn)).await.unwrap();
     // A plain SQL delete, with no help from `SqliteStore`. SQLite checks
     // foreign keys only when the connection turns them on.
-    let raw = rusqlite::Connection::open(dir.path().join("sm.db")).unwrap();
+    let raw = rusqlite::Connection::open(db_path(&dir)).unwrap();
     raw.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
         .unwrap();
     raw.execute(
@@ -390,8 +296,8 @@ async fn the_schema_cascades_connection_deletes() {
 
 #[tokio::test]
 async fn a_record_for_a_missing_connection_is_refused_by_the_schema() {
-    let (_s, dir) = store().await;
-    let raw = rusqlite::Connection::open(dir.path().join("sm.db")).unwrap();
+    let (_s, dir) = store(Kind::Open).await;
+    let raw = rusqlite::Connection::open(db_path(&dir)).unwrap();
     raw.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
     let err = raw.execute(
         "INSERT INTO sm_records (connection, model, id, external_id, data, data_hash, created_at, updated_at) \
@@ -419,9 +325,8 @@ fn crm_service(s: &SqliteStore, http: &MemoryTransport, env: &str) -> SanMateo {
         .unwrap()
 }
 
-#[tokio::test]
-async fn the_service_runs_on_sqlite() {
-    let (s, _dir) = store().await;
+async fn the_service_runs_on_sqlite(kind: Kind) {
+    let (s, _dir) = store(kind).await;
     let http = MemoryTransport::new();
     let env = new_env();
     let san = crm_service(&s, &http, &env);
@@ -516,3 +421,20 @@ async fn the_service_runs_on_sqlite() {
             .is_none()
     );
 }
+
+on_each_kind!(
+    a_file_store_passes_the_conformance_suite,
+    migrations_apply_once_and_are_idempotent,
+    a_store_without_migrations_gives_a_store_error,
+    data_survives_a_close_and_a_reopen,
+    far_times_round_trip,
+    only_one_concurrent_writer_wins_a_version,
+    two_handles_on_one_file_share_a_version_and_a_lease,
+    only_one_concurrent_owner_gets_a_lease,
+    concurrent_upserts_of_one_key_make_one_row,
+    concurrent_record_batches_count_each_record_once,
+    concurrent_batches_get_distinct_times,
+    results_come_back_in_input_order,
+    the_schema_cascades_connection_deletes,
+    the_service_runs_on_sqlite,
+);
