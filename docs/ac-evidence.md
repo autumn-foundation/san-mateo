@@ -20,6 +20,7 @@ an example file.
 | Tests | 466 pass, 0 fail in the main workspace: the 453 tests of the first PR, 8 example tests, 4 guard tests and the README doc test. 12 ignored: one child-process entry point, and 11 doc snippets marked `ignore`. The `hc/` workspace: 5 pass. |
 | Line coverage | 96.69% of library lines (`cargo llvm-cov --workspace --all-targets`, with Postgres and the Nango catalog). `cargo llvm-cov` leaves example files out. CI fails under 85%. |
 | Verus | `verus/policy.rs`: 29 verified, 0 errors |
+| SQLite connector | 11 of 11 (see "SQLite connector: acceptance criteria"). The main workspace: 541 pass, 0 fail, without Postgres. `sq/`: 20 connector tests, 32 tests on both kinds of store, 9 unit tests. 15 of 15 mutations caught. MSRV 1.89 check passes. |
 | CI | fmt, clippy `-D warnings`, docs `-D warnings` (with the examples), tests with Postgres 16, coverage ≥ 85%, MSRV 1.89, Verus, `examples`, `example-harvest-camel`. A weekly and a manual run use the newest compatible dependencies. Green on the PR head. |
 
 ## Acceptance criteria
