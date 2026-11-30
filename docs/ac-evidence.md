@@ -20,6 +20,7 @@ an example file.
 | Tests | 466 pass, 0 fail in the main workspace: the 453 tests of the first PR, 8 example tests, 4 guard tests and the README doc test. 12 ignored: one child-process entry point, and 11 doc snippets marked `ignore`. The `hc/` workspace: 5 pass. |
 | Line coverage | 96.69% of library lines (`cargo llvm-cov --workspace --all-targets`, with Postgres and the Nango catalog). `cargo llvm-cov` leaves example files out. CI fails under 85%. |
 | Verus | `verus/policy.rs`: 29 verified, 0 errors |
+| SQLite connector | 11 of 11 (see "SQLite connector: acceptance criteria"). The main workspace: 541 pass, 0 fail, without Postgres. `sq/`: 20 connector tests, 32 tests on both kinds of store, 9 unit tests. 15 of 15 mutations caught. MSRV 1.89 check passes. |
 | CI | fmt, clippy `-D warnings`, docs `-D warnings` (with the examples), tests with Postgres 16, coverage ≥ 85%, MSRV 1.89, Verus, `examples`, `example-harvest-camel`. A weekly and a manual run use the newest compatible dependencies. Green on the PR head. |
 
 ## Acceptance criteria
@@ -71,6 +72,78 @@ an example file.
 | EX12 Docs | Done | README "Examples" and the ecosystem notes, CLAUDE.md, `docs/examples-plan.md`, ADR 0006, crate docs. The README `rust` and `rust,no_run` blocks compile as doc tests of `server/src/lib.rs` (mutation M12). No doc says that a harvest-camel context cannot hold the component. The research row of the plan records the start state (camel 0.55). The queue limit of the library workflows is in the README, the `san-mateo-harvest` docs and "Known limits". |
 | EX13 TDD | Done | RED `9c9ce53`: each example test failed ("not yet"), the guard failed ("CI does not run …"), the smoke script failed ("the app stopped at boot"). GREEN `c584992`. REFACTOR `499353c`. Review fixes `d33131e`: the key guard test of `hc/` failed first (the route sent the POST and got a retryable 503), then passed. |
 | EX14 harvest-camel pin | Done | harvest-camel PRs 5 and 6 merged: camel 0.57 on `main`. The example pins `29a4783` of `main` (`09d716f`). harvest-camel 0.2.0 (PR 7) moved to autumn-harvest 0.8 and is on crates.io. The example now uses `harvest-camel = "0.2.0"` from crates.io. CI step "One version each of camel and autumn-harvest" is green. |
+
+## SQLite connector: acceptance criteria
+
+The plan is [sqlite-connector-plan.md](sqlite-connector-plan.md). The
+decision is [ADR 0008](adr/0008-sqlite-connector.md). `sq/` is
+`crates/san-mateo-sqlite`. `c:` is a test in `sq/t/connector.rs`. `k:` is a
+test in `sq/t/sqlite.rs` that runs on both kinds of store (`::open` and
+`::connector`).
+
+| AC | Status | Evidence |
+|---|---|---|
+| Ask: a constructor that takes a factory | Done | `SqliteStore::with_connector(impl Fn() -> rusqlite::Result<Connection>)`. It returns `Self`: it opens no connection, so it cannot fail. An `Arc<dyn Fn ..>` goes in as `move \|\| f()`. `pub use rusqlite`. c: `the_constructor_opens_no_connection`. |
+| Ask: a connection for each operation, on the blocking pool, dropped after | Done | c: `each_operation_and_migrate_open_one_connection`, `the_factory_runs_on_the_blocking_pool`, `the_store_holds_no_connection_between_operations` (the replicator closes last and the WAL goes), control `an_open_store_holds_its_connection`. |
+| Ask: the app sets the pragmas | Done | The store sets no journal mode and starts no checkpoint. c: `the_factory_sees_the_pragmas_of_the_app_and_foreign_keys_on` (a temporary trigger reads `synchronous` at each insert), `the_store_keeps_the_journal_mode_of_the_app`. |
+| Ask: a store connection is never the last one open | Done | The factory can refuse: c: `a_factory_can_refuse_a_connection`. `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` on each connection: c: `a_store_connection_that_closes_last_does_not_checkpoint`. `wait_idle` for operations whose future was dropped: c: `wait_idle_waits_for_an_operation_whose_future_was_dropped`, `wait_idle_returns_at_once_when_no_operation_runs`. |
+| Ask: `migrate` runs through the factory | Done | c: `each_operation_and_migrate_open_one_connection` (1 call for `migrate`). k: `migrations_apply_once_and_are_idempotent::connector`. |
+| Ask: `foreign_keys` and the busy timeout on each connection | Done | u: `prepare_sets_the_busy_timeout_and_foreign_keys`, `prepare_refuses_a_connection_in_a_transaction`. c: `the_factory_sees_the_pragmas_of_the_app_and_foreign_keys_on`, `the_store_sets_the_busy_timeout_on_each_connection` (the factory sets 0, the store waits for the lock), `a_connection_in_a_transaction_is_refused`, `an_in_memory_connection_is_refused`. |
+| Done when: `run_all` passes on a factory store | Done | k: `a_file_store_passes_the_conformance_suite::connector`. c: the two checkpoint tests also run `run_all`. |
+| Done when: no checkpoint with `wal_autocheckpoint = 0` | Done | c: `the_store_never_checkpoints_a_wal_with_autocheckpoint_off`: `migrate`, `run_all` and 800 records of 3 KB with a replicator open. The main file stays the same byte for byte, and the WAL has more than 1000 frames. Control: `a_store_with_the_default_autocheckpoint_does_checkpoint`. |
+| Concurrency (from the plan) | Done | k: the 14 tests on both kinds, for example `only_one_concurrent_writer_wins_a_version::connector`, `concurrent_batches_get_distinct_times::connector`. c: `operations_of_one_store_run_at_the_same_time`, `writes_of_one_store_wait_for_each_other`, `many_concurrent_writes_do_not_time_out`. |
+| Errors (from the plan) | Done | c: `a_factory_can_refuse_a_connection`, `a_factory_panic_is_a_store_error`. |
+| Docs | Done | Crate docs and the rustdoc of `with_connector` and `wait_idle` (a `no_run` doc test), README "Security", CLAUDE.md, ADR 0008, the plan. |
+
+TDD:
+
+- RED 1: the tests did not compile (no `with_connector`, no
+  `san_mateo_sqlite::rusqlite`).
+- RED 2: a naive `with_connector` that kept one factory connection failed 7
+  of 11 connector tests. The control test passed, so the checkpoint test
+  can see a checkpoint.
+- GREEN: `Source::Connector` in `run`, and `prepare` on each connection.
+  The first green run found a SQLite fact: a connection holds the WAL open
+  only after its first read. The docs now tell the app.
+- RED 3, after the review: 5 new tests failed (`wait_idle`, no checkpoint
+  on the last close, the in-memory refusal, 200 concurrent writes, the
+  pragma probe). GREEN: the `busy` guard, the writer mutex and
+  `prepare_connected`.
+
+Review: four agents, one for each angle (SQLite correctness, tests and
+mutations, docs and ASD-STE100, API and semver). Findings and fixes:
+
+| Finding | Fix |
+|---|---|
+| A store connection that closes last still checkpoints, for example at startup. | `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` and a test. |
+| 29 of 200 concurrent writes timed out in SQLite. | Writes wait on an async mutex of the store. Two tests. |
+| A dropped future leaves an operation that runs. The app cannot see its end. | `wait_idle` and a test. |
+| A factory can give `:memory:`. | Refused, and a test. |
+| A checkpoint in `migrate` or in a read was not caught. | The checkpoint test snapshots before `migrate` and runs `run_all`. |
+| `foreign_keys`, `journal_mode` and `synchronous` were not tested on factory connections. | The trigger probe and the journal mode test. |
+| The transaction test passed for the wrong reason. | It checks the exact error text. |
+| The docs said "never checkpoints". | The docs say what the store does and what SQLite does. |
+| `Debug` used `finish()`. | `finish_non_exhaustive()`. |
+
+Mutations (a `git clone` in the scratchpad): all 15 are caught.
+
+| Mutation | Caught by |
+|---|---|
+| Keep the connection (`mem::forget`) | `the_store_holds_no_connection_between_operations`, `wait_idle_waits_…` |
+| No `prepare_connected` | 5 tests |
+| No `foreign_keys` | `prepare_sets_…`, `the_factory_sees_the_pragmas_…` |
+| No busy timeout | `prepare_sets_…`, `the_store_sets_the_busy_timeout_…` |
+| No autocommit check | `prepare_refuses_…`, `a_connection_in_a_transaction_is_refused` |
+| No file check | `an_in_memory_connection_is_refused` |
+| No `NO_CKPT_ON_CLOSE` | `a_store_connection_that_closes_last_does_not_checkpoint` |
+| `wal_autocheckpoint = 1000` in the store | `the_store_never_checkpoints_…` |
+| A checkpoint in `migrate` | `the_store_never_checkpoints_…`, `a_store_connection_that_closes_last_…` |
+| A checkpoint in each read | `the_store_never_checkpoints_…` |
+| `journal_mode = WAL` in the store | `the_store_keeps_the_journal_mode_of_the_app` |
+| `synchronous = OFF` in the store | `the_factory_sees_the_pragmas_…` |
+| Reads wait on the writer mutex | `operations_of_one_store_run_at_the_same_time` |
+| No writer mutex | `writes_of_one_store_wait_for_each_other` |
+| No `busy` guard | `wait_idle_waits_…` |
 
 ## TDD record
 

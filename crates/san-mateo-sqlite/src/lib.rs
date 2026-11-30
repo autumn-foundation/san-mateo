@@ -18,17 +18,28 @@
 //! # }
 //! ```
 //!
+//! # Connections
+//!
+//! [`SqliteStore::open`] keeps one connection for the life of the store.
+//! Each operation runs on the blocking thread pool of tokio and holds the
+//! connection from start to end. So the operations of one store run one
+//! after the other.
+//!
+//! [`SqliteStore::with_connector`] gets a new connection from a factory of
+//! the app for each operation, and drops it at the end. Use it when the app
+//! owns the file and its pragmas, for example a replicated fleet file with
+//! `wal_autocheckpoint = 0`. The reads of one store can then run at the
+//! same time. The writes wait for each other in the store, not in SQLite.
+//!
 //! # Concurrency
 //!
-//! A store holds one connection. Each operation runs on the blocking thread
-//! pool of tokio and holds the connection from start to end. So the
-//! operations of one store are atomic and run one after the other.
-//!
-//! Each write that has more than one statement runs in `BEGIN IMMEDIATE`.
-//! That takes the write lock of the file at the start. Two stores on one
-//! file, in one process or in two, then also see atomic operations. A store
-//! waits up to [`BUSY_TIMEOUT`] for the lock. The file uses WAL mode, so a
-//! read does not wait for a write.
+//! Each read is one statement, so it sees one snapshot. Each write that has
+//! more than one statement runs in `BEGIN IMMEDIATE`. That takes the write
+//! lock of the file at the start. So each operation is atomic, also when
+//! operations run at the same time on different connections. A store waits
+//! up to [`BUSY_TIMEOUT`] for the lock. [`SqliteStore::open`] puts the file
+//! in WAL mode, so a read does not wait for a write. With
+//! [`SqliteStore::with_connector`], the app sets the journal mode.
 //!
 //! # Format
 //!
@@ -43,6 +54,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use rusqlite::config::DbConfig;
 use rusqlite::types::{ToSql, Type};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use san_mateo::records::{
@@ -56,6 +68,11 @@ use san_mateo::{Error, Result};
 use uuid::Uuid;
 
 mod rows;
+
+/// The `rusqlite` crate that this crate uses. Make the connections for
+/// [`SqliteStore::with_connector`] with it. A new major version of
+/// `rusqlite` is a breaking change of this crate.
+pub use rusqlite;
 
 use rows::{ConnectionDb, SessionData, SyncData};
 
@@ -80,15 +97,51 @@ pub fn full_migrations_sql() -> String {
 
 /// A San Mateo store in SQLite.
 ///
-/// A clone shares the connection of the original.
+/// A clone shares the connection, or the factory, of the original.
 #[derive(Clone)]
 pub struct SqliteStore {
-    conn: Arc<Mutex<Connection>>,
+    source: Source,
+    /// Each operation holds a read guard until its connection is free. See
+    /// [`SqliteStore::wait_idle`].
+    busy: Arc<tokio::sync::RwLock<()>>,
+}
+
+/// A factory of connections. See [`SqliteStore::with_connector`].
+type Connector = Arc<dyn Fn() -> rusqlite::Result<Connection> + Send + Sync>;
+
+/// Where an operation gets its connection.
+#[derive(Clone)]
+enum Source {
+    /// One connection for the life of the store.
+    Shared(Arc<Mutex<Connection>>),
+    /// A new connection for each operation.
+    Connector {
+        connect: Connector,
+        /// Lets one write at a time wait for the file lock. Without it, many
+        /// writers wait in SQLite, which does not queue them, and some time
+        /// out.
+        writer: Arc<tokio::sync::Mutex<()>>,
+    },
+}
+
+/// What an operation does to the file.
+#[derive(Clone, Copy)]
+enum Access {
+    /// One `SELECT` statement.
+    Read,
+    /// Any other operation.
+    Write,
 }
 
 impl std::fmt::Debug for SqliteStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SqliteStore").finish_non_exhaustive()
+        let source = match self.source {
+            Source::Shared(_) => "shared",
+            Source::Connector { .. } => "connector",
+        };
+        f.debug_struct("SqliteStore")
+            .field("source", &source)
+            .finish_non_exhaustive()
     }
 }
 
@@ -266,6 +319,33 @@ fn read_record(r: &Row<'_>) -> rusqlite::Result<RecordRow> {
     })
 }
 
+/// Sets the busy timeout and turns on foreign keys. SQLite keeps both for
+/// one connection only, so the store calls this on each connection. It
+/// refuses a connection that is in a transaction.
+fn prepare(c: &Connection) -> Result<()> {
+    // `PRAGMA foreign_keys` has no effect in a transaction.
+    if !c.is_autocommit() {
+        return Err(db("the connection is in a transaction"));
+    }
+    c.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
+    c.pragma_update(None, "foreign_keys", true).map_err(db)
+}
+
+/// Runs [`prepare`] on a connection from the factory of the app. Also stops
+/// the checkpoint that SQLite runs when the last connection closes. So a
+/// store connection never folds the WAL into the file.
+fn prepare_connected(c: &Connection) -> Result<()> {
+    // Each connection to `:memory:` or to a temporary file is a new, empty
+    // database.
+    if c.path().is_none_or(str::is_empty) {
+        return Err(db("the connection has no database file"));
+    }
+    prepare(c)?;
+    c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .map_err(db)?;
+    Ok(())
+}
+
 /// Opens a transaction that takes the write lock at the start.
 fn write_tx(c: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
     c.transaction_with_behavior(TransactionBehavior::Immediate)
@@ -295,10 +375,82 @@ impl SqliteStore {
         Self::setup(conn, false)
     }
 
+    /// Makes a store that gets a new connection from `connect` for each
+    /// operation, [`SqliteStore::migrate`] too. It drops the connection at
+    /// the end of the operation. This call opens no connection.
+    ///
+    /// Use it when the app owns the database file, for example a replicated
+    /// fleet file. The app sets the pragmas in `connect`, for example
+    /// `wal_autocheckpoint = 0`. After `connect`, the store does these steps
+    /// on each connection:
+    ///
+    /// - It refuses a connection that is in a transaction or that has no
+    ///   database file, for example `:memory:`.
+    /// - It sets the busy timeout to [`BUSY_TIMEOUT`]. This replaces the
+    ///   busy timeout or busy handler from `connect`.
+    /// - It turns on `foreign_keys`.
+    /// - It sets `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`. So the close of a store
+    ///   connection never checkpoints, also when it is the last connection.
+    ///
+    /// The store does not change the journal mode and does not start a
+    /// checkpoint. With the default `wal_autocheckpoint`, SQLite still
+    /// checkpoints after a commit.
+    ///
+    /// `connect` runs on the blocking thread pool of tokio. It can refuse a
+    /// connection with an error, for example when the app has no lease. The
+    /// operation then gives [`san_mateo::Error::Store`] with the text of
+    /// that error, so do not put a secret in it. The caller can retry a
+    /// store error.
+    ///
+    /// Reads run at the same time, on different connections. Writes wait
+    /// for each other in the store. A dropped future does not stop an
+    /// operation that has started. Use [`SqliteStore::wait_idle`] before the
+    /// app gives up its lease.
+    ///
+    /// To use a factory `f` of type `Arc<dyn Fn() -> ..>`, give
+    /// `move || f()`.
+    ///
+    /// ```no_run
+    /// use san_mateo_sqlite::SqliteStore;
+    /// use san_mateo_sqlite::rusqlite::Connection;
+    ///
+    /// # async fn demo() -> san_mateo::Result<()> {
+    /// let store = SqliteStore::with_connector(|| {
+    ///     let c = Connection::open("fleet.db")?;
+    ///     c.pragma_update(None, "wal_autocheckpoint", 0)?;
+    ///     Ok(c)
+    /// });
+    /// store.migrate().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_connector(
+        connect: impl Fn() -> rusqlite::Result<Connection> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            source: Source::Connector {
+                connect: Arc::new(connect),
+                writer: Arc::default(),
+            },
+            busy: Arc::default(),
+        }
+    }
+
+    /// Waits until no operation of this store, or of a clone, runs. This
+    /// includes an operation whose future was dropped: it still runs to its
+    /// end on the blocking pool. When this returns, the store holds no
+    /// connection from [`SqliteStore::with_connector`].
+    ///
+    /// Call it before the app gives up its fleet lease. It does not stop new
+    /// operations, so stop them first, for example with a factory that
+    /// refuses.
+    pub async fn wait_idle(&self) {
+        drop(self.busy.write().await);
+    }
+
     fn setup(conn: Connection, wal: bool) -> Result<Self> {
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
-        // SQLite checks foreign keys only when a connection turns them on.
-        conn.pragma_update(None, "foreign_keys", true).map_err(db)?;
+        prepare(&conn)?;
         if wal {
             let mode: String = conn
                 .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
@@ -308,26 +460,63 @@ impl SqliteStore {
             }
         }
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            source: Source::Shared(Arc::new(Mutex::new(conn))),
+            busy: Arc::default(),
         })
     }
 
-    /// Runs `f` with the connection, on the blocking thread pool.
-    async fn run<T, F>(&self, f: F) -> Result<T>
+    /// Runs `f`, one `SELECT` statement, with a connection.
+    async fn read<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     {
-        let conn = Arc::clone(&self.conn);
+        self.run(Access::Read, f).await
+    }
+
+    /// Runs `f`, which can write, with a connection.
+    async fn write<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        self.run(Access::Write, f).await
+    }
+
+    /// Runs `f` with a connection, on the blocking thread pool.
+    async fn run<T, F>(&self, access: Access, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let busy = Arc::clone(&self.busy).read_owned().await;
+        let writer = match (&self.source, access) {
+            (Source::Connector { writer, .. }, Access::Write) => {
+                Some(Arc::clone(writer).lock_owned().await)
+            }
+            _ => None,
+        };
+        let source = self.source.clone();
         tokio::task::spawn_blocking(move || {
-            // A panic in `f` drops its transaction, which rolls back. So the
-            // connection is still good after a poison.
-            let mut c = conn.lock().unwrap_or_else(PoisonError::into_inner);
-            f(&mut c)
+            // The guards drop last, after the connection.
+            let _guards = (busy, writer);
+            match source {
+                Source::Shared(conn) => {
+                    // A panic in `f` drops its transaction, which rolls back.
+                    // So the connection is still good after a poison.
+                    let mut c = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                    f(&mut c).map_err(db)
+                }
+                Source::Connector { connect, .. } => {
+                    let mut c = connect().map_err(db)?;
+                    prepare_connected(&c)?;
+                    f(&mut c).map_err(db)
+                    // `c` drops here, before the guards.
+                }
+            }
         })
         .await
         .map_err(db)?
-        .map_err(db)
     }
 
     /// Applies the migrations that are not applied yet. Returns the versions
@@ -338,7 +527,7 @@ impl SqliteStore {
     ///
     /// [`san_mateo::Error::Store`] when a migration fails.
     pub async fn migrate(&self) -> Result<Vec<&'static str>> {
-        self.run(|c| {
+        self.write(|c| {
             let tx = write_tx(c)?;
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS sm_schema_migrations \
@@ -528,7 +717,7 @@ impl Store for SqliteStore {
         let (scopes, custom) = (rows::json(&row.scopes)?, rows::json(&row.custom)?);
         let key = row.unique_key.clone();
         let n = self
-            .run(move |c| {
+            .write(move |c| {
                 c.execute(
                     &format!(
                         "INSERT INTO sm_integrations ({INTEGRATION_COLUMNS}) \
@@ -558,7 +747,7 @@ impl Store for SqliteStore {
     async fn update_integration(&self, row: IntegrationRow) -> Result<bool> {
         let (scopes, custom) = (rows::json(&row.scopes)?, rows::json(&row.custom)?);
         let n = self
-            .run(move |c| {
+            .write(move |c| {
                 c.execute(
                     "UPDATE sm_integrations SET provider = ?3, display_name = ?4, client_id = ?5, \
                      client_secret = ?6, scopes = ?7, custom = ?8, created_at = ?9, updated_at = ?10 \
@@ -583,7 +772,7 @@ impl Store for SqliteStore {
 
     async fn get_integration(&self, env: &str, key: &str) -> Result<Option<IntegrationRow>> {
         let (env, key) = (env.to_owned(), key.to_owned());
-        self.run(move |c| {
+        self.read(move |c| {
             c.query_row(
                 &format!(
                     "SELECT {INTEGRATION_COLUMNS} FROM sm_integrations \
@@ -599,7 +788,7 @@ impl Store for SqliteStore {
 
     async fn list_integrations(&self, env: &str) -> Result<Vec<IntegrationRow>> {
         let env = env.to_owned();
-        self.run(move |c| {
+        self.read(move |c| {
             c.prepare(&format!(
                 "SELECT {INTEGRATION_COLUMNS} FROM sm_integrations \
                  WHERE environment = ?1 ORDER BY unique_key"
@@ -612,7 +801,7 @@ impl Store for SqliteStore {
 
     async fn delete_integration(&self, env: &str, key: &str) -> Result<bool> {
         let (env, key) = (env.to_owned(), key.to_owned());
-        self.run(move |c| {
+        self.write(move |c| {
             let tx = write_tx(c)?;
             let n = tx.execute(
                 "DELETE FROM sm_integrations WHERE environment = ?1 AND unique_key = ?2",
@@ -637,7 +826,7 @@ impl Store for SqliteStore {
 
     async fn upsert_connection(&self, row: ConnectionRow) -> Result<Upserted> {
         let new = ConnectionDb::from_row(&row)?;
-        self.run(move |c| {
+        self.write(move |c| {
             let tx = write_tx(c)?;
             // The write lock holds from here to the commit, so this check
             // and the write see the same row.
@@ -679,7 +868,7 @@ impl Store for SqliteStore {
         connection_id: &str,
     ) -> Result<Option<ConnectionRow>> {
         let (env, key, cid) = (env.to_owned(), key.to_owned(), connection_id.to_owned());
-        self.run(move |c| select_connection_by_key(c, &env, &key, &cid))
+        self.read(move |c| select_connection_by_key(c, &env, &key, &cid))
             .await
     }
 
@@ -705,7 +894,7 @@ impl Store for SqliteStore {
             }
         }
         sql.push_str(" ORDER BY created_at, id");
-        self.run(move |c| {
+        self.read(move |c| {
             c.prepare(&sql)?
                 .query_map(rusqlite::params_from_iter(args), read_connection)?
                 .collect()
@@ -715,7 +904,7 @@ impl Store for SqliteStore {
 
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>> {
         let new = ConnectionDb::from_row(row)?;
-        self.run(move |c| {
+        self.write(move |c| {
             // `?21` is the version that the caller read. Parameter `?14`
             // (`created_at`) is not used: a write keeps it.
             c.query_row(
@@ -733,7 +922,7 @@ impl Store for SqliteStore {
     }
 
     async fn touch_connection(&self, id: Uuid, at: DateTime<Utc>) -> Result<()> {
-        self.run(move |c| {
+        self.write(move |c| {
             c.execute(
                 "UPDATE sm_connections SET last_fetched_at = ?2 WHERE id = ?1",
                 params![id.to_string(), us(at)],
@@ -750,7 +939,7 @@ impl Store for SqliteStore {
         connection_id: &str,
     ) -> Result<Option<ConnectionRow>> {
         let (env, key, cid) = (env.to_owned(), key.to_owned(), connection_id.to_owned());
-        self.run(move |c| {
+        self.write(move |c| {
             let tx = write_tx(c)?;
             let found = select_connection_by_key(&tx, &env, &key, &cid)?;
             if let Some(r) = &found {
@@ -769,7 +958,7 @@ impl Store for SqliteStore {
         limit: usize,
     ) -> Result<Vec<ConnectionRow>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.run(move |c| {
+        self.read(move |c| {
             let base = format!(
                 "SELECT {CONNECTION_COLUMNS} FROM sm_connections \
                  WHERE refresh_exhausted = 0 AND credentials_expires_at < ?1"
@@ -806,7 +995,7 @@ impl Store for SqliteStore {
             .checked_add_signed(ttl)
             .unwrap_or(DateTime::<Utc>::MAX_UTC);
         let (name, owner) = (name.to_owned(), owner.to_owned());
-        self.run(move |c| {
+        self.write(move |c| {
             c.query_row(
                 "INSERT INTO sm_leases (name, owner, until) VALUES (?1, ?2, ?3) \
                  ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, until = excluded.until \
@@ -823,7 +1012,7 @@ impl Store for SqliteStore {
 
     async fn release_lease(&self, name: &str, owner: &str) -> Result<()> {
         let (name, owner) = (name.to_owned(), owner.to_owned());
-        self.run(move |c| {
+        self.write(move |c| {
             c.execute(
                 "DELETE FROM sm_leases WHERE name = ?1 AND owner = ?2",
                 params![name, owner],
@@ -835,7 +1024,7 @@ impl Store for SqliteStore {
 
     async fn insert_connect_session(&self, row: ConnectSessionRow) -> Result<()> {
         let data = rows::json(&SessionData::of(&row))?;
-        self.run(move |c| {
+        self.write(move |c| {
             c.execute(
                 &format!(
                     "INSERT INTO sm_connect_sessions ({SESSION_COLUMNS}) \
@@ -857,7 +1046,7 @@ impl Store for SqliteStore {
 
     async fn get_connect_session(&self, token_hash: &str) -> Result<Option<ConnectSessionRow>> {
         let token_hash = token_hash.to_owned();
-        self.run(move |c| {
+        self.read(move |c| {
             c.query_row(
                 &format!("SELECT {SESSION_COLUMNS} FROM sm_connect_sessions WHERE token_hash = ?1"),
                 [token_hash],
@@ -869,7 +1058,7 @@ impl Store for SqliteStore {
     }
 
     async fn get_connect_session_by_id(&self, id: Uuid) -> Result<Option<ConnectSessionRow>> {
-        self.run(move |c| {
+        self.read(move |c| {
             c.query_row(
                 &format!("SELECT {SESSION_COLUMNS} FROM sm_connect_sessions WHERE id = ?1"),
                 [id.to_string()],
@@ -882,7 +1071,7 @@ impl Store for SqliteStore {
 
     async fn delete_connect_session(&self, id: Uuid) -> Result<bool> {
         let n = self
-            .run(move |c| {
+            .write(move |c| {
                 c.execute(
                     "DELETE FROM sm_connect_sessions WHERE id = ?1",
                     [id.to_string()],
@@ -894,7 +1083,7 @@ impl Store for SqliteStore {
 
     async fn insert_oauth_session(&self, row: OAuthSessionRow) -> Result<()> {
         let config = rows::json(&row.connection_config)?;
-        self.run(move |c| {
+        self.write(move |c| {
             c.execute(
                 &format!(
                     "INSERT INTO sm_oauth_sessions ({OAUTH_COLUMNS}) \
@@ -920,7 +1109,7 @@ impl Store for SqliteStore {
 
     async fn take_oauth_session(&self, state_hash: &str) -> Result<Option<OAuthSessionRow>> {
         let state_hash = state_hash.to_owned();
-        self.run(move |c| {
+        self.write(move |c| {
             c.query_row(
                 &format!(
                     "DELETE FROM sm_oauth_sessions WHERE state_hash = ?1 RETURNING {OAUTH_COLUMNS}"
@@ -935,7 +1124,7 @@ impl Store for SqliteStore {
 
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64> {
         let n = self
-            .run(move |c| {
+            .write(move |c| {
                 let tx = write_tx(c)?;
                 let now = us(now);
                 let a = tx.execute(
@@ -962,7 +1151,7 @@ impl Store for SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<Vec<(String, Change)>> {
         let model = model.to_owned();
-        self.run(move |c| {
+        self.write(move |c| {
             let tx = write_tx(c)?;
             if !connection_exists(&tx, connection)? {
                 return Ok(None);
@@ -989,7 +1178,7 @@ impl Store for SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<Vec<(String, Change)>> {
         let model = model.to_owned();
-        self.run(move |c| {
+        self.write(move |c| {
             let tx = write_tx(c)?;
             if !connection_exists(&tx, connection)? {
                 return Ok(None);
@@ -1059,7 +1248,7 @@ impl Store for SqliteStore {
         }
         sql.push_str(" ORDER BY updated_at, id LIMIT ?");
         args.push(Box::new(i64::from(query.limit) + 1));
-        self.run(move |c| {
+        self.read(move |c| {
             c.prepare(&sql)?
                 .query_map(
                     rusqlite::params_from_iter(args.iter().map(|a| a.as_ref() as &dyn ToSql)),
@@ -1073,7 +1262,7 @@ impl Store for SqliteStore {
     async fn put_sync_state(&self, row: SyncStateRow) -> Result<()> {
         let id = row.connection;
         let written = self
-            .run(move |c| {
+            .write(move |c| {
                 // `paused` belongs to `set_sync_paused`: keep the stored value.
                 write_sync_state(c, &row, |old| SyncData {
                     paused: old.paused,
@@ -1091,7 +1280,7 @@ impl Store for SqliteStore {
     async fn set_sync_paused(&self, row: SyncStateRow) -> Result<()> {
         let id = row.connection;
         let written = self
-            .run(move |c| {
+            .write(move |c| {
                 let paused = row.paused;
                 write_sync_state(c, &row, |old| SyncData { paused, ..old })
             })
@@ -1109,7 +1298,7 @@ impl Store for SqliteStore {
         sync_name: &str,
     ) -> Result<Option<SyncStateRow>> {
         let name = sync_name.to_owned();
-        self.run(move |c| {
+        self.read(move |c| {
             c.query_row(
                 "SELECT data FROM sm_sync_states WHERE connection = ?1 AND sync_name = ?2",
                 params![connection.to_string(), name],
@@ -1122,7 +1311,7 @@ impl Store for SqliteStore {
     }
 
     async fn list_sync_states(&self, connection: Uuid) -> Result<Vec<SyncStateRow>> {
-        self.run(move |c| {
+        self.read(move |c| {
             c.prepare(
                 "SELECT sync_name, data FROM sm_sync_states \
                  WHERE connection = ?1 ORDER BY sync_name",
@@ -1208,5 +1397,29 @@ mod tests {
     fn a_time_out_of_range_is_an_error() {
         assert!(time_of(0, i64::MAX).is_err());
         assert!(time_of(0, 0).is_ok());
+    }
+
+    #[test]
+    fn prepare_sets_the_busy_timeout_and_foreign_keys() {
+        let c = Connection::open_in_memory().unwrap();
+        c.busy_timeout(Duration::ZERO).unwrap();
+        c.pragma_update(None, "foreign_keys", false).unwrap();
+        prepare(&c).unwrap();
+        let ms: i64 = c
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(u128::try_from(ms).unwrap(), BUSY_TIMEOUT.as_millis());
+        let on: bool = c
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap();
+        assert!(on);
+    }
+
+    #[test]
+    fn prepare_refuses_a_connection_in_a_transaction() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("BEGIN").unwrap();
+        let err = prepare(&c).unwrap_err();
+        assert!(matches!(err, Error::Store(m) if m.contains("in a transaction")));
     }
 }

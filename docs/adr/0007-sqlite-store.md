@@ -1,6 +1,6 @@
 # ADR 0007: A SQLite store for embedded apps
 
-- Status: Accepted
+- Status: Accepted. ADR 0008 adds a second way to get connections.
 - Date: 2026-11-06
 - Issue: #8
 
