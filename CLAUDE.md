@@ -17,7 +17,7 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo/src/service/` | `SanMateo` facade: connect, integrations, connections and refresh, proxy, records, functions. |
 | `crates/san-mateo/src/api/` | axum router, connect page, OAuth result page. |
 | `crates/san-mateo-postgres` | `PgStore` (diesel-async) and SQL migrations. |
-| `crates/san-mateo-sqlite` | `SqliteStore` (rusqlite, bundled) and SQL migrations. ADR 0007. `with_connector`: one app connection for each operation. ADR 0008. |
+| `crates/san-mateo-sqlite` | `SqliteStore` (rusqlite, bundled) and SQL migrations. ADR 0007. `with_connector`: a new connection from the app for each operation. ADR 0008. |
 | `crates/san-mateo-server` | The `san-mateo` binary. Env config. Feature `sqlite`. |
 | `crates/autumn-plugin-san-mateo` | autumn-web 0.11 plugin. |
 | `crates/san-mateo-harvest` | autumn-harvest 0.10 activities and workflows. |
@@ -62,10 +62,11 @@ SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo test --lock
 - Never follow a redirect in the proxy or the OAuth client.
 - Never retry a non-idempotent call after a 5xx or a network error, unless
   the caller opts in.
-- In `SqliteStore`, each operation goes through `run`. Each read is one
-  statement. Each write with more than one statement uses `write_tx`. A
-  store from `with_connector` has no mutex, and sets no pragma other than
-  the busy timeout and `foreign_keys`.
+- In `SqliteStore`, send each operation through `read` (one `SELECT`
+  statement) or `write`. Put each write with more than one statement in
+  `write_tx`. A `with_connector` store has no connection mutex. In it, set
+  no pragma other than the busy timeout and `foreign_keys`. Keep
+  `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` on each of its connections.
 - A new `Store` method needs a case in `store/conformance.rs`. It runs on
   `MemoryStore`, `PgStore` and `SqliteStore`. Change the SQL of both
   database stores, and give each a migration.

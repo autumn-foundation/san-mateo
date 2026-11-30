@@ -34,7 +34,7 @@ OAuth tokens in a separate file, and a host takeover loses them.
 | Idea | Decision |
 |---|---|
 | A constructor that takes a closure `Fn() -> rusqlite::Result<Connection>` | Yes. `SqliteStore::with_connector`. |
-| Take `Arc<dyn Fn ..>`, as in the request | No. A generic `impl Fn` is easier to call. The store keeps it in an `Arc`. |
+| Take `Arc<dyn Fn ..>` | No. A generic `impl Fn` is easier to call. The store keeps it in an `Arc`. |
 | Return `Result<Self>` | No. The constructor opens no connection, so it cannot fail. The first error comes from `migrate`. |
 | A pool (r2d2, deadpool) | No. A pool keeps connections open between operations. |
 | The store sets `wal_autocheckpoint = 0` | No. The app owns all pragmas of the file. |
@@ -52,13 +52,16 @@ OAuth tokens in a separate file, and a host takeover loses them.
 | The store runs a checkpoint, or sets a checkpoint pragma. | The store sets only `foreign_keys` and the busy timeout. A test writes more than 1000 pages and sees the main file stay the same. A control test with the default pragma sees it change. |
 | The factory gives a connection in an open transaction, so `foreign_keys = ON` has no effect. | The store refuses a connection that is not in autocommit mode. |
 | The replicator has opened the file but has not read it. It does not hold the WAL open, so a store close is the last close. | Found by a test. The docs tell the app. |
-| The factory sets a busy timeout of 0. | The store sets [`BUSY_TIMEOUT`] after the factory. A test holds the write lock and sees the store wait. |
+| The factory sets a busy timeout of 0. | The store sets `BUSY_TIMEOUT` after the factory. A test holds the write lock and sees the store wait. |
 | The factory fails or panics. | The operation gives `Error::Store`. Tests for both. |
 | The factory blocks, for example to wait for a lease. | The factory runs on the blocking pool, not on an async worker. A test checks the thread. |
-| No mutex, so operations of one store run at the same time. | The concurrency tests run on both kinds of store. |
-| The factory opens `:memory:`. Each operation sees a new, empty database. | The docs tell the app to open a file. |
+| No mutex, so operations of one store run at the same time. | The concurrency tests run on both kinds of store. A test sees two reads run at the same time. |
+| Many writers wait in SQLite, which does not queue them. Some time out. | Found by review: 29 of 200 writes failed. Writes wait on an async mutex of the store. A test sends 200 writes at once. |
+| No replicator is open, for example at startup. A store connection closes last and checkpoints. | Found by review. The store sets `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`. A test writes with no replicator. |
+| The factory opens `:memory:`. Each operation sees a new, empty database. | The store refuses a connection with no database file. A test. |
 | The app links a second rusqlite. | `pub use rusqlite`. |
-| A dropped future does not stop a started operation. | The docs say so. The app must keep its lease until the operation ends. |
+| A dropped future does not stop a started operation. The app gives up its lease too early. | Found by review. `wait_idle` waits for all operations. A test drops a future in the middle of an operation. |
+| The store changes a pragma of the app, or the journal mode. | A temporary trigger in a test reads the pragmas at each insert. A test keeps a file in `delete` mode. |
 
 ## 5. Six thinking hats
 
@@ -66,8 +69,8 @@ OAuth tokens in a separate file, and a host takeover loses them.
 - Red: a host takeover that loses a Google connection feels like data loss
   to the user. The fix must be safe by default.
 - Black: each operation opens a file and parses the schema. That costs
-  less than 1 ms on a local disk, but more than one shared connection. The
-  public API now names a `rusqlite` type.
+  more than one shared connection. The public API now names a `rusqlite`
+  type.
 - Yellow: the tokens join the replicated file. A takeover keeps them. `open`
   and `open_in_memory` do not change.
 - Green: the factory can check the fleet lease and refuse a connection
@@ -81,8 +84,10 @@ OAuth tokens in a separate file, and a host takeover loses them.
 flowchart LR
     op[Store method] --> run
     run -->|open, open_in_memory| shared[One connection behind a mutex]
-    run -->|with_connector| f[connect on the blocking pool]
-    f --> prep[busy timeout, foreign_keys ON, check]
+    shared --> sql
+    run -->|with_connector| w[writes: wait on the store mutex]
+    w --> f[connect on the blocking pool]
+    f --> prep[check autocommit and file, busy timeout, foreign_keys ON, no checkpoint on close]
     prep --> sql[SQL of the operation]
     sql --> drop[drop the connection]
 ```
@@ -102,3 +107,11 @@ See [ADR 0008](adr/0008-sqlite-connector.md).
 | SC7 | A factory error or panic gives `Error::Store`. |
 | SC8 | The concurrency tests pass on a factory store. |
 | SC9 | Docs: crate docs, README, ADR 0008, CLAUDE.md. |
+| SC10 | `wait_idle` waits for each operation, also one whose future was dropped. |
+
+Evidence: [ac-evidence.md](ac-evidence.md), section "SQLite connector".
+
+## 8. Out of scope
+
+- A connection pool.
+- The journal mode and other pragmas of the app.

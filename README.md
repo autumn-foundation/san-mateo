@@ -385,12 +385,14 @@ items are different:
   the write lock of the file. That suits one app or a small server. Use
   Postgres for many workers. See [ADR 0007](docs/adr/0007-sqlite-store.md).
 - **SQLite in a replicated file.** `SqliteStore::with_connector` gets a new
-  connection from your factory for each operation and drops it after. Set
-  the pragmas in the factory, for example `wal_autocheckpoint = 0`. The
-  store sets only the busy timeout and `foreign_keys`, and never
-  checkpoints. Open connections only while your replicator holds the file
-  open, so a store connection never closes last. A connection holds the WAL
-  open only after its first read. See
+  connection from your factory for each operation. It drops the connection
+  after the operation. Set the pragmas in the factory, for example
+  `wal_autocheckpoint = 0`. The store sets only the busy timeout and
+  `foreign_keys`. It does not start a checkpoint, and the close of a store
+  connection does not checkpoint. Let the factory refuse a connection when
+  you have no fleet lease. Call `wait_idle` before you give up the lease.
+  The replicator must read the file once, because a connection holds the
+  WAL open only after its first read. See
   [ADR 0008](docs/adr/0008-sqlite-connector.md).
 - **Crypto backends.** The core uses `ring` through rustls. The autumn
   plugin and the camel crate also use `aws-lc-rs` through `jsonwebtoken`.
