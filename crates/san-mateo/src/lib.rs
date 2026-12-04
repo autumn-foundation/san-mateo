@@ -61,5 +61,5 @@ pub use service::{
     RecordsRequest, RefreshReport, SanMateo, SanMateoBuilder, SyncRunReport, SyncStatusEntry,
 };
 pub use store::{MemoryStore, Store};
-pub use transport::{HttpTransport, MemoryTransport, ReqwestTransport};
+pub use transport::{HttpTransport, KeyExchange, MemoryTransport, ReqwestTransport};
 pub use webhook::WebhookSettings;

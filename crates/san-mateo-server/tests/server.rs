@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use san_mateo::Secret;
+use san_mateo::{KeyExchange, Secret};
 use san_mateo_server::{ServerConfig, StoreUrl, app, build, parse_store_url, serve};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tower::ServiceExt as _;
@@ -46,6 +46,7 @@ fn defaults() {
     assert!(c.background);
     assert_eq!(c.tick_secs, 30);
     assert!(!c.service.proxy.allow_private_hosts);
+    assert_eq!(c.tls_key_exchange, KeyExchange::PreferPostQuantum);
 }
 
 #[test]
@@ -86,6 +87,7 @@ fn full_settings() {
         ("SAN_MATEO_BACKGROUND", "false"),
         ("SAN_MATEO_TICK_SECS", "5"),
         ("SAN_MATEO_CONNECT_URL", "https://connect.example.com"),
+        ("SAN_MATEO_TLS_KEY_EXCHANGE", "post-quantum-only"),
     ]);
     let c = ServerConfig::from_env(env(&e)).unwrap();
     assert_eq!(c.service.server_url, "https://sm.example.com");
@@ -133,6 +135,23 @@ fn full_settings() {
         c.service.connect_url.as_deref(),
         Some("https://connect.example.com")
     );
+    assert_eq!(c.tls_key_exchange, KeyExchange::PostQuantumOnly);
+}
+
+#[tokio::test]
+async fn build_uses_the_tls_key_exchange() {
+    for (text, want) in [
+        ("prefer-post-quantum", KeyExchange::PreferPostQuantum),
+        ("post-quantum-only", KeyExchange::PostQuantumOnly),
+        ("CNSA2", KeyExchange::Cnsa2),
+    ] {
+        let mut e = base();
+        e.push(("SAN_MATEO_TLS_KEY_EXCHANGE", text));
+        let san = build(&ServerConfig::from_env(env(&e)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(san.tls_key_exchange(), Some(want), "{text}");
+    }
 }
 
 #[test]
@@ -164,6 +183,10 @@ fn errors_name_the_variable() {
         (
             [base(), vec![("SAN_MATEO_BACKGROUND", "maybe")]].concat(),
             "SAN_MATEO_BACKGROUND",
+        ),
+        (
+            [base(), vec![("SAN_MATEO_TLS_KEY_EXCHANGE", "classical")]].concat(),
+            "SAN_MATEO_TLS_KEY_EXCHANGE",
         ),
         (
             [base(), vec![("SAN_MATEO_OLD_ENCRYPTION_KEYS", "no-colon")]].concat(),

@@ -298,7 +298,8 @@ impl SanMateoPlugin {
         let mut builder = SanMateo::builder()
             .config(core)
             .key_ring(config.key_ring(&secrets)?)
-            .catalog(config.catalog(self.catalog)?);
+            .catalog(config.catalog(self.catalog)?)
+            .tls_key_exchange(config.tls_key_exchange);
         if let Some(store) = self.store {
             builder = builder.store(store);
         } else {
@@ -582,6 +583,8 @@ mod tests {
     use super::*;
     use crate::test_support::service;
 
+    const KEY_B64: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
     fn ex(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
     }
@@ -759,6 +762,29 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("catalog") && e.contains("registry"), "{e}");
+    }
+
+    #[test]
+    fn the_config_sets_the_tls_key_exchange() {
+        let build = |config: SanMateoConfig| {
+            SanMateoPlugin::with_config(config.clone())
+                .secret_env("SAN_MATEO_ENCRYPTION_KEY", KEY_B64)
+                .secret_env("SAN_MATEO_SECRET_KEY", "sk_plugin_0123456789")
+                .into_service(&config)
+                .unwrap()
+        };
+        assert_eq!(
+            build(SanMateoConfig::default()).tls_key_exchange(),
+            Some(san_mateo::KeyExchange::PreferPostQuantum)
+        );
+        let strict = SanMateoConfig {
+            tls_key_exchange: san_mateo::KeyExchange::PostQuantumOnly,
+            ..SanMateoConfig::default()
+        };
+        assert_eq!(
+            build(strict).tls_key_exchange(),
+            Some(san_mateo::KeyExchange::PostQuantumOnly)
+        );
     }
 
     #[tokio::test]

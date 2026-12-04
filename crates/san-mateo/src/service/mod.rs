@@ -21,7 +21,7 @@ use crate::provider::Catalog;
 use crate::proxy::ProxySettings;
 use crate::secret::Secret;
 use crate::store::{MemoryStore, Store, SyncCounts, SyncStatus};
-use crate::transport::{HttpTransport, ReqwestTransport, TransportConfig};
+use crate::transport::{HttpTransport, KeyExchange, ReqwestTransport, TransportConfig};
 use crate::webhook::{WebhookEvent, WebhookSender, WebhookSettings};
 
 mod connect;
@@ -414,6 +414,7 @@ pub struct SanMateoBuilder {
     store: Option<Arc<dyn Store>>,
     keys: Option<KeyRing>,
     transport: Option<Arc<dyn HttpTransport>>,
+    key_exchange: KeyExchange,
     clock: Arc<dyn Clock>,
     entropy: Arc<dyn Entropy>,
     registry: Registry,
@@ -435,6 +436,7 @@ impl Default for SanMateoBuilder {
             store: None,
             keys: None,
             transport: None,
+            key_exchange: KeyExchange::default(),
             clock: Arc::new(SystemClock),
             entropy: Arc::new(OsEntropy),
             registry: Registry::default(),
@@ -496,6 +498,15 @@ impl SanMateoBuilder {
     #[must_use]
     pub fn transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
         self.transport = Some(transport);
+        self
+    }
+
+    /// Sets the TLS key exchange of the default transport. Default:
+    /// [`KeyExchange::PreferPostQuantum`]. It has no effect when you set a
+    /// transport with [`Self::transport`]. See ADR 0009.
+    #[must_use]
+    pub const fn tls_key_exchange(mut self, key_exchange: KeyExchange) -> Self {
+        self.key_exchange = key_exchange;
         self
     }
 
@@ -570,11 +581,17 @@ impl SanMateoBuilder {
             Some(c) => c,
             None => Catalog::builtin()?,
         };
-        let transport: Arc<dyn HttpTransport> = match self.transport {
-            Some(t) => t,
-            None => Arc::new(
-                ReqwestTransport::new(TransportConfig::default())
+        let (transport, key_exchange): (Arc<dyn HttpTransport>, _) = match self.transport {
+            Some(t) => (t, None),
+            None => (
+                Arc::new(
+                    ReqwestTransport::with_key_exchange(
+                        TransportConfig::default(),
+                        self.key_exchange,
+                    )
                     .map_err(|e| Error::Internal(format!("transport: {e}")))?,
+                ),
+                Some(self.key_exchange),
             ),
         };
         let owner = self.entropy.uuid().to_string();
@@ -586,6 +603,7 @@ impl SanMateoBuilder {
                 keys,
                 webhooks: WebhookSender::new(transport.clone()),
                 transport,
+                key_exchange,
                 clock: self.clock,
                 entropy: self.entropy,
                 registry: self.registry,
@@ -606,6 +624,9 @@ pub(crate) struct Inner {
     pub(crate) store: Arc<dyn Store>,
     pub(crate) keys: KeyRing,
     pub(crate) transport: Arc<dyn HttpTransport>,
+    /// The TLS key exchange of the default transport. `None` for a custom
+    /// transport.
+    pub(crate) key_exchange: Option<KeyExchange>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) entropy: Arc<dyn Entropy>,
     pub(crate) registry: Registry,
@@ -666,6 +687,13 @@ impl SanMateo {
     #[must_use]
     pub fn config(&self) -> &Config {
         &self.inner.config
+    }
+
+    /// Returns the TLS key exchange of the default transport, or `None` when
+    /// the builder got a custom transport.
+    #[must_use]
+    pub fn tls_key_exchange(&self) -> Option<KeyExchange> {
+        self.inner.key_exchange
     }
 
     /// Returns the functions.

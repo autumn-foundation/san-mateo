@@ -11,7 +11,7 @@ Style for all docs and comments: ASD-STE100.
 | `verus/policy.rs` | Verus spec and proofs for `policy.rs`. Make the same change in both files. |
 | `crates/san-mateo/src/crypto.rs` | `KeyRing`: AES-256-GCM with row AAD, lookup HMAC. |
 | `crates/san-mateo/src/provider.rs`, `providers/` | Nango-format catalog and the built-in providers. |
-| `crates/san-mateo/src/transport.rs` | `HttpTransport`, `ReqwestTransport`, `MemoryTransport` (fake). |
+| `crates/san-mateo/src/transport.rs`, `transport/tls.rs` | `HttpTransport`, `ReqwestTransport`, `MemoryTransport` (fake). `KeyExchange`: ML-KEM TLS with `aws-lc-rs`. ADR 0009. |
 | `crates/san-mateo/src/proxy.rs` | Upstream URL, auth headers, header rules, SSRF checks. |
 | `crates/san-mateo/src/store/` | `Store` trait, `MemoryStore`, `conformance` suite. |
 | `crates/san-mateo/src/service/` | `SanMateo` facade: connect, integrations, connections and refresh, proxy, records, functions. |
@@ -60,6 +60,9 @@ SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo test --lock
 - Seal each secret with the AAD of its row. Never store a plaintext secret.
 - Store tokens, secret keys and OAuth state only as lookup hashes.
 - Never follow a redirect in the proxy or the OAuth client.
+- `ReqwestTransport` uses only its own rustls config (`transport/tls.rs`)
+  with `aws-lc-rs`. Do not let it fall back to the `ring` provider: `ring`
+  has no ML-KEM.
 - Never retry a non-idempotent call after a 5xx or a network error, unless
   the caller opts in.
 - In `SqliteStore`, send each operation through `read` (one `SELECT`

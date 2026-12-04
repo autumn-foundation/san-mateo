@@ -1,6 +1,7 @@
 //! HTTP transport. Only this module does network I/O.
 //!
-//! - [`ReqwestTransport`]: real HTTPS. It never follows redirects.
+//! - [`ReqwestTransport`]: real HTTPS. It never follows redirects. Its TLS
+//!   key exchange uses ML-KEM. See [`KeyExchange`].
 //! - [`MemoryTransport`]: a fake for tests. It records requests and replies
 //!   with set responses.
 
@@ -12,6 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+
+mod tls;
+
+pub use tls::KeyExchange;
 
 /// Header names that hold secrets. `Debug` output hides their values.
 pub const SECRET_HEADERS: &[&str] = &[
@@ -224,29 +229,64 @@ impl Default for TransportConfig {
 }
 
 /// Real HTTPS with `reqwest` and rustls. It never follows redirects.
+///
+/// TLS uses the aws-lc-rs provider and the Mozilla roots of `webpki-roots`.
+/// The [`KeyExchange`] sets the key exchange groups. The default offers
+/// `X25519MLKEM768` first. See ADR 0009.
 #[derive(Debug, Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
     max_body_bytes: usize,
+    key_exchange: KeyExchange,
 }
 
 impl ReqwestTransport {
-    /// Makes a transport.
+    /// Makes a transport with the default [`KeyExchange`]: hybrid ML-KEM
+    /// first, then classical groups.
     ///
     /// # Errors
     ///
     /// Fails when the TLS setup fails.
     pub fn new(config: TransportConfig) -> Result<Self, TransportError> {
+        Self::with_key_exchange(config, KeyExchange::default())
+    }
+
+    /// Makes a transport that offers the key exchange groups of
+    /// `key_exchange`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the TLS setup fails.
+    pub fn with_key_exchange(
+        config: TransportConfig,
+        key_exchange: KeyExchange,
+    ) -> Result<Self, TransportError> {
+        Self::build(config, key_exchange, tls::webpki_roots())
+    }
+
+    /// Returns the key exchange policy of the transport.
+    #[must_use]
+    pub const fn key_exchange(&self) -> KeyExchange {
+        self.key_exchange
+    }
+
+    fn build(
+        config: TransportConfig,
+        key_exchange: KeyExchange,
+        roots: rustls::RootCertStore,
+    ) -> Result<Self, TransportError> {
+        let tls = tls::client_config(key_exchange, roots)?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(config.timeout)
             .connect_timeout(config.connect_timeout)
-            .use_rustls_tls()
+            .use_preconfigured_tls(tls)
             .build()
             .map_err(|e| TransportError::Invalid(e.without_url().to_string()))?;
         Ok(Self {
             client,
             max_body_bytes: config.max_body_bytes,
+            key_exchange,
         })
     }
 
