@@ -23,6 +23,7 @@
 //! | `SAN_MATEO_ALLOW_PRIVATE_HOSTS`, `SAN_MATEO_ALLOW_PLAIN_HTTP` | Development only. Default `false`. |
 //! | `SAN_MATEO_BACKGROUND` | Run the refresh sweep, the sync scheduler and the session purge. Default `true`. |
 //! | `SAN_MATEO_TICK_SECS` | Seconds between background ticks. Default `30`. |
+//! | `SAN_MATEO_TLS_KEY_EXCHANGE` | Outbound TLS key exchange: `prefer-post-quantum` (default), `post-quantum-only` or `cnsa2`. See ADR 0009. |
 //! | `RUST_LOG` | Log level. Default `info`. |
 //!
 //! `<ENV>` is the environment id in upper case, with `-` as `_`.
@@ -34,8 +35,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use san_mateo::{
-    BackgroundSettings, Catalog, EnvironmentConfig, Error, KeyRing, MemoryStore, ProxySettings,
-    Result, SanMateo, Secret, Store, WebhookSettings,
+    BackgroundSettings, Catalog, EnvironmentConfig, Error, KeyExchange, KeyRing, MemoryStore,
+    ProxySettings, Result, SanMateo, Secret, Store, WebhookSettings,
 };
 use san_mateo_postgres::PgStore;
 
@@ -70,6 +71,8 @@ pub struct ServerConfig {
     pub background: bool,
     /// Seconds between background ticks.
     pub tick_secs: u64,
+    /// The key exchange of outbound TLS.
+    pub tls_key_exchange: KeyExchange,
 }
 
 /// Reads and checks variables. Errors name the variable, never the value.
@@ -199,6 +202,17 @@ impl ServerConfig {
             providers_file: v.get("SAN_MATEO_PROVIDERS_FILE"),
             background: v.flag("SAN_MATEO_BACKGROUND", true)?,
             tick_secs,
+            tls_key_exchange: v
+                .get("SAN_MATEO_TLS_KEY_EXCHANGE")
+                .map(|t| t.parse::<KeyExchange>())
+                .transpose()
+                .map_err(|_| {
+                    bad(
+                        "SAN_MATEO_TLS_KEY_EXCHANGE",
+                        "must be prefer-post-quantum, post-quantum-only or cnsa2",
+                    )
+                })?
+                .unwrap_or_default(),
         };
         config.check_keys()?;
         Ok(config)
@@ -328,11 +342,13 @@ pub async fn build(config: &ServerConfig) -> Result<SanMateo> {
             Arc::new(MemoryStore::new())
         }
     };
+    tracing::info!(key_exchange = %config.tls_key_exchange, "outbound TLS key exchange");
     SanMateo::builder()
         .config(config.service.clone())
         .catalog(catalog)
         .store(store)
         .key_ring(config.key_ring()?)
+        .tls_key_exchange(config.tls_key_exchange)
         .build()
 }
 

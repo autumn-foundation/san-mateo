@@ -155,6 +155,7 @@ The server reads these variables:
 | `SAN_MATEO_ALLOW_PRIVATE_HOSTS`, `SAN_MATEO_ALLOW_PLAIN_HTTP` | Development only. Default `false`. |
 | `SAN_MATEO_BACKGROUND` | Run the refresh sweep, the sync scheduler and the session purge. Default `true`. |
 | `SAN_MATEO_TICK_SECS` | Seconds between background ticks. Default `30`. |
+| `SAN_MATEO_TLS_KEY_EXCHANGE` | Outbound TLS key exchange: `prefer-post-quantum` (default), `post-quantum-only` or `cnsa2`. See [ADR 0009](docs/adr/0009-post-quantum-tls.md). |
 | `RUST_LOG` | Log level. Default `info`. |
 
 `<ENV>` is the environment id in upper case, with `-` as `_`. For example,
@@ -351,6 +352,15 @@ items are different:
   and records with AES-256-GCM. The AAD binds each value to its row, so a
   value copied to a different row does not open. See
   [ADR 0003](docs/adr/0003-row-bound-encryption.md).
+- **In transit.** Outbound TLS uses rustls with `aws-lc-rs`. The default
+  offers the hybrid post-quantum group `X25519MLKEM768` first, then
+  classical groups for upstreams without ML-KEM. `post-quantum-only`
+  offers only ML-KEM groups on TLS 1.3. `cnsa2` offers only `MLKEM1024`
+  with `TLS13_AES_256_GCM_SHA384`. With a strict value, an upstream
+  without ML-KEM fails the handshake and gets no request. Set it with
+  `SAN_MATEO_TLS_KEY_EXCHANGE`, the plugin key `tls_key_exchange`, or
+  `SanMateoBuilder::tls_key_exchange`. See
+  [ADR 0009](docs/adr/0009-post-quantum-tls.md).
 - **Keys.** Keep `SAN_MATEO_ENCRYPTION_KEY` in a secret store. To rotate,
   set a new key and move the old one to `SAN_MATEO_OLD_ENCRYPTION_KEYS`.
   Set `SAN_MATEO_LOOKUP_KEY_ID` to the first key id: the lookup hashes of
@@ -380,7 +390,8 @@ items are different:
 - **Logs.** San Mateo does not log tokens, secrets or bodies. `Debug`
   output of `Secret` and of the server settings hides the values.
 - **Postgres TLS.** `PgStore::connect` makes a pool with no TLS. For TLS,
-  make a pool with a TLS setup and use `PgStore::new`.
+  make a pool with a TLS setup and use `PgStore::new`. Use a TLS setup
+  with ML-KEM, for example rustls with `aws-lc-rs`.
 - **SQLite.** `SqliteStore::open` holds one connection. Each write takes
   the write lock of the file. That suits one app or a small server. Use
   Postgres for many workers. See [ADR 0007](docs/adr/0007-sqlite-store.md).
@@ -394,8 +405,10 @@ items are different:
   The replicator must read the file once, because a connection holds the
   WAL open only after its first read. See
   [ADR 0008](docs/adr/0008-sqlite-connector.md).
-- **Crypto backends.** The core uses `ring` through rustls. The autumn
-  plugin and the camel crate also use `aws-lc-rs` through `jsonwebtoken`.
+- **Crypto backends.** The transport of the core uses `aws-lc-rs` through
+  rustls. `ring` stays in the build as the default provider of reqwest, for
+  other reqwest clients of the app. The autumn plugin and the camel crate
+  also use `aws-lc-rs` through `jsonwebtoken`.
 
 ## Development
 

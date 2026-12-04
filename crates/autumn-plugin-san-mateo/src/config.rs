@@ -30,7 +30,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use san_mateo::{
-    BackgroundSettings, Catalog, EnvironmentConfig, KeyRing, ProxySettings, Secret, WebhookSettings,
+    BackgroundSettings, Catalog, EnvironmentConfig, KeyExchange, KeyRing, ProxySettings, Secret,
+    WebhookSettings,
 };
 use serde::{Deserialize, Serialize};
 
@@ -81,6 +82,10 @@ pub struct SanMateoConfig {
     pub background: BackgroundConfig,
     /// The longest wait at shutdown for webhooks and syncs that run.
     pub drain_timeout_secs: u64,
+    /// The key exchange of outbound TLS: `prefer-post-quantum` (default),
+    /// `post-quantum-only` or `cnsa2`. It has no effect with a custom
+    /// transport. See ADR 0009.
+    pub tls_key_exchange: KeyExchange,
 }
 
 /// One environment.
@@ -168,6 +173,7 @@ impl Default for SanMateoConfig {
             proxy: ProxyConfig::default(),
             background: BackgroundConfig::default(),
             drain_timeout_secs: 10,
+            tls_key_exchange: KeyExchange::default(),
         }
     }
 }
@@ -812,6 +818,7 @@ mod tests {
         assert!(c.background.enabled);
         assert_eq!(c.background.tick_secs, 30);
         assert_eq!(c.drain_timeout_secs, 10);
+        assert_eq!(c.tls_key_exchange, KeyExchange::PreferPostQuantum);
         assert_eq!(
             SanMateoConfig::from_toml_str("").unwrap(),
             SanMateoConfig::default()
@@ -864,6 +871,22 @@ enabled = false
     }
 
     #[test]
+    fn reads_the_tls_key_exchange() {
+        let c = SanMateoConfig::from_toml_str(
+            "[san_mateo]\ntls_key_exchange = \"post-quantum-only\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.tls_key_exchange, KeyExchange::PostQuantumOnly);
+        let e = SanMateoConfig::from_toml_str("[san_mateo]\ntls_key_exchange = \"classical\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("tls_key_exchange") || e.contains("variant"),
+            "{e}"
+        );
+    }
+
+    #[test]
     fn env_overlay_types_values() {
         let c = SanMateoConfig::load_from_dir(
             &scratch_dir("overlay"),
@@ -898,6 +921,7 @@ enabled = false
                     "AUTUMN_SAN_MATEO__PROXY__ALLOWED_HOSTS",
                     "a.example.com,b.example.com",
                 ),
+                ("AUTUMN_SAN_MATEO__TLS_KEY_EXCHANGE", "cnsa2"),
                 ("AUTUMN_OTHER__X", "ignored"),
             ]),
         )
@@ -919,6 +943,7 @@ enabled = false
         assert!(!c.background.enabled);
         assert_eq!(c.background.refresh_batch, 7);
         assert_eq!(c.proxy.allowed_hosts, ["a.example.com", "b.example.com"]);
+        assert_eq!(c.tls_key_exchange, KeyExchange::Cnsa2);
         // The error names the variable, never the value.
         let e = SanMateoConfig::load_from_dir(
             &scratch_dir("overlay-bad"),

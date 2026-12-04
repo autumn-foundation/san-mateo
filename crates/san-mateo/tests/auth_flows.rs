@@ -21,6 +21,36 @@ use san_mateo::{
 use serde_json::{Map, json};
 
 #[test]
+fn builder_sets_the_tls_key_exchange() {
+    let base = || {
+        SanMateo::builder()
+            .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
+            .key_ring(keys())
+            .environment(EnvironmentConfig::new("dev", "sk_one_0123456789"))
+    };
+    let default = base().build().unwrap();
+    assert_eq!(
+        default.tls_key_exchange(),
+        Some(san_mateo::KeyExchange::PreferPostQuantum)
+    );
+    let strict = base()
+        .tls_key_exchange(san_mateo::KeyExchange::Cnsa2)
+        .build()
+        .unwrap();
+    assert_eq!(
+        strict.tls_key_exchange(),
+        Some(san_mateo::KeyExchange::Cnsa2)
+    );
+    // A custom transport owns its TLS settings.
+    let custom = base()
+        .tls_key_exchange(san_mateo::KeyExchange::PostQuantumOnly)
+        .transport(Arc::new(san_mateo::MemoryTransport::new()))
+        .build()
+        .unwrap();
+    assert_eq!(custom.tls_key_exchange(), None);
+}
+
+#[test]
 fn builder_checks_its_input() {
     let base = || SanMateo::builder().catalog(Catalog::from_yaml_str(CATALOG).unwrap());
     let env = || EnvironmentConfig::new("dev", "sk_one_0123456789");
