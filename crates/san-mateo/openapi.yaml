@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: San Mateo API
-  version: 0.1.0
+  version: 0.2.0
   summary: Integration auth, proxy, records, syncs and tools.
   description: |
     The public REST API of San Mateo. The paths and JSON shapes follow the

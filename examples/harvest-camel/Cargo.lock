@@ -4700,7 +4700,7 @@ dependencies = [
 
 [[package]]
 name = "san-mateo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -4734,7 +4734,7 @@ dependencies = [
 
 [[package]]
 name = "san-mateo-camel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "camel-api",
