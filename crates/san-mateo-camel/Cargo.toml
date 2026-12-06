@@ -3,7 +3,9 @@ name = "san-mateo-camel"
 description = "A rust-camel component for San Mateo: call provider APIs with stored auth from camel routes"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# camel 0.65 and later need Rust 1.96. Older camel pulls zip 8, which has
+# RustSec advisories (RUSTSEC-2026-0369).
+rust-version = "1.96"
 license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
