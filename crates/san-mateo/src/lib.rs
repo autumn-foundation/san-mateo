@@ -45,6 +45,7 @@ pub mod records;
 pub mod scopes;
 pub mod secret;
 pub mod service;
+pub mod settings;
 pub mod store;
 pub mod template;
 pub mod tokens;
@@ -72,6 +73,7 @@ pub use service::{
     RecordPage, RecordsRequest, RefreshReport, SanMateo, SanMateoBuilder, SyncRunReport,
     SyncStatusEntry, TriggerOptions,
 };
+pub use settings::{Applied, IntegrationSettings, RemoteSettings, Settings};
 pub use store::{MemoryStore, Store};
 pub use transport::{HttpTransport, KeyExchange, MemoryTransport, ReqwestTransport};
 pub use webhook::WebhookSettings;

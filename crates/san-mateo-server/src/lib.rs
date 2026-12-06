@@ -23,11 +23,37 @@
 //! | `SAN_MATEO_ALLOW_PRIVATE_HOSTS`, `SAN_MATEO_ALLOW_PLAIN_HTTP` | Development only. Default `false`. |
 //! | `SAN_MATEO_BACKGROUND` | Run the refresh sweep, the sync scheduler and the session purge. Default `true`. |
 //! | `SAN_MATEO_TICK_SECS` | Seconds between background ticks. Default `30`. |
+//! | `SAN_MATEO_CONFIG` | A TOML file with a `[san_mateo]` table: integrations, `bind` and `catalog`. See below. |
 //! | `SAN_MATEO_TLS_KEY_EXCHANGE` | Outbound TLS key exchange: `prefer-post-quantum` (default), `post-quantum-only` or `cnsa2`. See ADR 0009. |
+//!
+//! ## The config file
+//!
+//! `SAN_MATEO_CONFIG` names a file in the format of
+//! [`san_mateo::settings`]. At each start, the server adds the integrations
+//! of the file and updates the existing ones. It never deletes one. A
+//! `client_secret_env` key names a variable, and the server reads it at
+//! start. `SAN_MATEO_BIND` wins over `bind`. A relative `catalog` path starts
+//! at the directory of the file. The `catalog` adds to
+//! `SAN_MATEO_PROVIDERS_FILE`. A server is not a client of another server,
+//! so the file cannot have `remote`.
+//!
+//! ```toml
+//! [san_mateo]
+//! environment = "dev"
+//! catalog = "providers.yaml"
+//!
+//! [[san_mateo.integration]]
+//! key = "github"
+//! provider = "github"
+//! client_id = "Iv1.0123456789abcdef"
+//! client_secret_env = "GITHUB_CLIENT_SECRET"
+//! scopes = ["repo"]
+//! ```
 //! | `RUST_LOG` | Log level. Default `info`. |
 //!
 //! `<ENV>` is the environment id in upper case, with `-` as `_`.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -36,7 +62,7 @@ use std::time::Duration;
 
 use san_mateo::{
     BackgroundSettings, Catalog, EnvironmentConfig, Error, KeyExchange, KeyRing, MemoryStore,
-    ProxySettings, Result, SanMateo, Secret, Store, WebhookSettings,
+    ProxySettings, Result, SanMateo, Secret, Settings, Store, WebhookSettings,
 };
 use san_mateo_postgres::PgStore;
 
@@ -73,6 +99,11 @@ pub struct ServerConfig {
     pub tick_secs: u64,
     /// The key exchange of outbound TLS.
     pub tls_key_exchange: KeyExchange,
+    /// The `[san_mateo]` table of `SAN_MATEO_CONFIG`. Its `catalog` path
+    /// is absolute or starts at the working directory.
+    pub settings: Option<Settings>,
+    /// The values of the `client_secret_env` variables of `settings`.
+    pub integration_secrets: BTreeMap<String, Secret>,
 }
 
 /// Reads and checks variables. Errors name the variable, never the value.
@@ -129,6 +160,29 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
         Ok(((id, Secret::new(key)), old))
     }
 
+    /// Reads the file of `SAN_MATEO_CONFIG`, if any.
+    fn settings(&self) -> Result<Option<Settings>> {
+        const VAR: &str = "SAN_MATEO_CONFIG";
+        let Some(path) = self.get(VAR).map(PathBuf::from) else {
+            return Ok(None);
+        };
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| bad(VAR, &format!("cannot read the file: {}", e.kind())))?;
+        let mut settings =
+            Settings::from_document_str(&text).map_err(|e| bad(VAR, &e.to_string()))?;
+        if settings.remote.is_some() {
+            return Err(bad(
+                VAR,
+                "san_mateo.remote is for a client of a server, not for the server",
+            ));
+        }
+        if let Some(catalog) = settings.catalog.take() {
+            let base = path.parent().unwrap_or_else(|| std::path::Path::new(""));
+            settings.catalog = Some(base.join(catalog));
+        }
+        Ok(Some(settings))
+    }
+
     fn environments(&self) -> Result<Vec<EnvironmentConfig>> {
         let ids = self
             .list("SAN_MATEO_ENVIRONMENTS")
@@ -167,11 +221,24 @@ impl ServerConfig {
     pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let v = Vars(get);
         let (encryption_key, old_keys) = v.keys()?;
-        let bind = v
-            .get("SAN_MATEO_BIND")
-            .unwrap_or_else(|| "0.0.0.0:3003".to_owned())
-            .parse()
-            .map_err(|_| bad("SAN_MATEO_BIND", "must be an address such as 0.0.0.0:3003"))?;
+        let settings = v.settings()?;
+        let bind = match v.get("SAN_MATEO_BIND") {
+            Some(b) => b
+                .parse()
+                .map_err(|_| bad("SAN_MATEO_BIND", "must be an address such as 0.0.0.0:3003"))?,
+            None => settings
+                .as_ref()
+                .and_then(|s| s.bind)
+                .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 3003))),
+        };
+        let mut integration_secrets = BTreeMap::new();
+        for var in settings
+            .iter()
+            .flat_map(|s| &s.integrations)
+            .filter_map(|i| i.client_secret_env.as_deref())
+        {
+            integration_secrets.insert(var.to_owned(), Secret::new(v.required(var)?));
+        }
         let tick_secs = v.get("SAN_MATEO_TICK_SECS").map_or(Ok(30), |t| {
             t.parse::<u64>()
                 .ok()
@@ -213,8 +280,22 @@ impl ServerConfig {
                     )
                 })?
                 .unwrap_or_default(),
+            settings,
+            integration_secrets,
         };
         config.check_keys()?;
+        if let Some(s) = &config.settings
+            && !config
+                .service
+                .environments
+                .iter()
+                .any(|e| e.id == s.environment())
+        {
+            return Err(bad(
+                "SAN_MATEO_CONFIG",
+                "san_mateo.environment must be in SAN_MATEO_ENVIRONMENTS",
+            ));
+        }
         Ok(config)
     }
 
@@ -299,11 +380,15 @@ pub fn parse_store_url(url: &str) -> Result<StoreUrl> {
 ///
 /// # Errors
 ///
-/// Fails when the key, the catalog file or the database is not valid. Fails
+/// Fails when the key, the catalog file, the database or an integration of
+/// `SAN_MATEO_CONFIG` is not valid. Fails
 /// for a SQLite URL when the build has no `sqlite` feature.
 pub async fn build(config: &ServerConfig) -> Result<SanMateo> {
     let mut catalog = Catalog::builtin()?;
     if let Some(path) = &config.providers_file {
+        catalog = catalog.merge(Catalog::from_yaml_file(path)?);
+    }
+    if let Some(path) = config.settings.as_ref().and_then(|s| s.catalog.as_ref()) {
         catalog = catalog.merge(Catalog::from_yaml_file(path)?);
     }
     let url = config
@@ -343,13 +428,28 @@ pub async fn build(config: &ServerConfig) -> Result<SanMateo> {
         }
     };
     tracing::info!(key_exchange = %config.tls_key_exchange, "outbound TLS key exchange");
-    SanMateo::builder()
+    let san = SanMateo::builder()
         .config(config.service.clone())
         .catalog(catalog)
         .store(store)
         .key_ring(config.key_ring()?)
         .tls_key_exchange(config.tls_key_exchange)
-        .build()
+        .build()?;
+    if let Some(settings) = &config.settings {
+        let applied = san
+            .apply_integrations(settings.environment(), &settings.integrations, |var| {
+                config
+                    .integration_secrets
+                    .get(var)
+                    .map(|s| s.expose().to_owned())
+            })
+            .await?;
+        tracing::info!(
+            count = applied.len(),
+            "integrations from SAN_MATEO_CONFIG applied"
+        );
+    }
+    Ok(san)
 }
 
 /// Returns the HTTP app: the API with a body limit.
