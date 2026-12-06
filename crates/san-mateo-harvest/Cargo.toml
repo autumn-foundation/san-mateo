@@ -2,7 +2,7 @@
 name = "san-mateo-harvest"
 description = "autumn-harvest activities and workflows for San Mateo: proxy calls, token refresh and durable syncs"
 # Ahead of the workspace: 0.4 moves to autumn-harvest 0.11.
-version = "0.4.0"
+version = "0.5.0"
 edition.workspace = true
 # autumn-harvest 0.11 needs Rust 1.97.
 rust-version = "1.97"

@@ -29,6 +29,7 @@ Style for all docs and comments: ASD-STE100.
 | `crates/*/examples/` | Runnable examples: `embedded`, `autumn_app`, `harvest_workflow`. |
 | `examples/harvest-camel` | The `harvest_camel` example. A separate workspace (ADR 0006). |
 | `scripts/smoke-autumn-example.sh` | Boots the `autumn_app` binary and checks it. CI runs it. |
+| `CHANGELOG.md` | Release notes: versions, breaking changes, upgrade steps. |
 | `docs/` | `plan.md`, `examples-plan.md`, `sqlite-connector-plan.md`, `ac-evidence.md`, ADRs. |
 
 ## Commands

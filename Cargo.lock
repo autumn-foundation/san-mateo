@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "autumn-plugin-san-mateo"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "autumn-web",
@@ -4288,7 +4288,7 @@ dependencies = [
 
 [[package]]
 name = "san-mateo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -4326,7 +4326,7 @@ dependencies = [
 
 [[package]]
 name = "san-mateo-camel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -4343,7 +4343,7 @@ dependencies = [
 
 [[package]]
 name = "san-mateo-harvest"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "autumn-harvest",
  "chrono",
@@ -4356,7 +4356,7 @@ dependencies = [
 
 [[package]]
 name = "san-mateo-postgres"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4374,7 +4374,7 @@ dependencies = [
 
 [[package]]
 name = "san-mateo-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "san-mateo",
@@ -4389,7 +4389,7 @@ dependencies = [
 
 [[package]]
 name = "san-mateo-sqlite"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",

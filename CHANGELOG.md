@@ -1,0 +1,94 @@
+# Changelog
+
+All notable changes to the San Mateo crates are in this file. The crates
+use [Semantic Versioning](https://semver.org/). Before 1.0, a minor
+version change can break the API.
+
+## 2026-12 release
+
+| Crate | Version |
+|---|---|
+| `san-mateo` | 0.2.0 |
+| `san-mateo-postgres` | 0.3.0 |
+| `san-mateo-sqlite` | 0.3.0 |
+| `san-mateo-server` | 0.2.0 |
+| `san-mateo-camel` | 0.2.0 |
+| `san-mateo-harvest` | 0.5.0 |
+| `autumn-plugin-san-mateo` | 0.5.0 |
+
+All crates need the same release of `san-mateo`, so all of them get a new
+minor version.
+
+### Breaking changes
+
+- **`Store` trait.** New methods for sync checkpoints, per-connection sync
+  frequency, record prune, API keys, the webhook signing key and inbound
+  webhook data. A custom `Store` must add them. Use
+  `store::conformance` to test it. (#19, #20, #21)
+- **Database migrations.** `san-mateo-postgres` and `san-mateo-sqlite` have
+  new migrations. `san-mateo-server` runs them at start. An app that makes
+  its own store must call `migrate()` before it uses the new version.
+- **`san-mateo-camel`: no retry of a non-idempotent call.** After a 5xx, a
+  408, a 425 or a network error, a `POST` or `PATCH` call with no
+  `SanMateoProxy-Idempotency-Key` gives a non-retryable `CamelError::Config`.
+  So a camel redelivery does not send it again. To get the old behaviour,
+  set `retryNonIdempotent=true` on the endpoint. (#17)
+- **`san-mateo-harvest`: activity queue type.** `SyncLoopInput::activity_queue`
+  and the new `RefreshSweepInput` take an `ActivityQueue` (`"default"`,
+  `"workflow"` or `{"named": "<queue>"}`). The JSON of existing inputs is
+  still valid. Rust code that set a `String` must use the enum. (#17)
+- **Route scopes.** Each route has a scope. An environment secret key has
+  all scopes, as before. A scoped API key gets 403 `forbidden` on a route
+  outside its scopes. (#21)
+
+### Added
+
+- **Tools route.** `POST /connections/{id}/tools/{name}/calls` runs an action
+  as a tool, with the shape of the Nango tools API. `POST /action/trigger`
+  still works. (#18)
+- **OpenAPI 3.1 document** at `GET /openapi.yaml` (no key). A test compares it
+  with the route list. (#18)
+- **Refresh recovery webhook.** After failed refreshes, the first success
+  sends an `auth` webhook with `operation: refresh` and `success: true`.
+  (#18)
+- **Syncs.** Sync checkpoints, `POST /sync/trigger` with `opts.reset`,
+  `PUT /sync/update-connection-frequency` and `PATCH /records/prune`. (#19)
+- **Inbound provider webhooks.** `POST /webhook/{env}/{key}` checks the
+  provider signature, routes the event to its connections and sends a
+  `forward` webhook. The accept decision is proved in Verus. Webhooks are at
+  least once. ADR 0010. (#20)
+- **Scoped API keys.** `smk_` keys with Nango scopes, stored only as lookup
+  hashes, at `/environments/{env}/api-keys`.
+  `POST /environment/webhook-signing-key/rotate` rotates the webhook signing
+  key. ADR 0011. (#21)
+- **Auth modes.** `TWO_STEP`, `JWT` (HS256, RS256), `APP` (GitHub App, with a
+  built-in `github-app` provider) and `OAUTH1` (HMAC-SHA1, PLAINTEXT).
+  ADR 0012. (#22)
+- **Management MCP server** at `POST /mcp` (scope `environment:mcp`). Each of
+  the 15 tools calls one REST route as the caller. ADR 0013. (#23)
+
+### Changed
+
+- New Verus proofs: the refresh lease and version fence, the SSRF IP
+  classes, the inbound webhook decision and the scope relation. Verus: 82
+  verified, 0 errors. `verus_bodies_match` compares 19 function bodies.
+  (#17, #20, #21)
+- `serde_yaml` is replaced by `serde_norway`. (#17)
+- Docs: new ADRs 0010 to 0013, and the README, `docs/plan.md`, `CLAUDE.md`
+  and `docs/ac-evidence.md` describe the new features. (#25)
+
+### Known differences from Nango
+
+- When refresh attempts are used up, the error code is
+  `connection_refresh_exhausted`. Nango gives 424 `invalid_credentials`.
+- San Mateo does not revoke the upstream token when a connection is deleted.
+  Nango does not do it either.
+
+### Upgrade
+
+1. Change all San Mateo crates to the versions in the table at the same time.
+2. If your app makes its own `PgStore` or `SqliteStore`, call `migrate()`.
+3. If you have your own `Store`, add the new methods and run
+   `store::conformance` on it.
+4. If a camel route sends `POST` calls that are safe to send again, add an
+   idempotency key or set `retryNonIdempotent=true`.
