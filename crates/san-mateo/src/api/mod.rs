@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequestParts, Path, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
@@ -203,13 +204,19 @@ fn body_json<T: serde::de::DeserializeOwned>(bytes: &Bytes) -> ApiResult<T> {
             "the body is larger than {MAX_JSON_BODY} bytes"
         )));
     }
-    let v: Value = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(bytes)
-            .map_err(|e| invalid(format!("the body is not valid JSON: {e}")))?
-    };
-    serde_json::from_value(v).map_err(|e| invalid(format!("the body is not valid: {e}")))
+    // An empty body is JSON `null`, so a body of all-optional fields can be
+    // left out.
+    let bytes: &[u8] = if bytes.is_empty() { b"null" } else { bytes };
+    // The parse goes into fixed plain-data types, through the axum JSON
+    // reader with the size limit above. No type comes from the input.
+    axum::Json::<T>::from_bytes(bytes)
+        .map(|axum::Json(v)| v)
+        .map_err(|e| match e {
+            JsonRejection::JsonSyntaxError(e) => {
+                invalid(format!("the body is not valid JSON: {}", e.body_text()))
+            }
+            other => invalid(format!("the body is not valid: {}", other.body_text())),
+        })
 }
 
 // ------------------------------------------------------------- extractors

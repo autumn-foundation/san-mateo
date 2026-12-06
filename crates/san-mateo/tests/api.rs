@@ -1060,3 +1060,46 @@ async fn a_json_body_above_the_limit_is_refused_before_the_parse() {
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
+
+#[tokio::test]
+async fn bad_json_bodies_give_400_and_an_empty_body_is_null() {
+    let h = ready().await;
+    let send = |body: &'static str| {
+        let app = san_mateo::api::router(h.san.clone());
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/sync/trigger")
+                .header(AUTH.0, AUTH.1)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        }
+    };
+    let (status, v) = send("{not json").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], "invalid_body");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not valid JSON"),
+        "{v}"
+    );
+    let (status, v) = send(r#"{"provider_config_key": 5}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("the body is not valid: ") && msg.contains("invalid type"),
+        "{v}"
+    );
+    // An empty body is `null`: the handler reports the missing field.
+    let (status, v) = send("").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+}
