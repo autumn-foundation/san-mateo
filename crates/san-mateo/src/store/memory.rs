@@ -651,8 +651,7 @@ impl Store for MemoryStore {
             return Err(Error::Conflict(format!("grant {} exists", row.id)));
         }
         if let Some(parent) = row.parent_id
-            && g
-                .grants
+            && g.grants
                 .get(&parent)
                 .is_none_or(|p| p.environment != row.environment)
         {
