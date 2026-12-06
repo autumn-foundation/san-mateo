@@ -288,7 +288,7 @@ san-mateo:hubspot?connectionId=acme&path=/crm/v3/objects/contacts&retries=2
   reply headers.
 - Errors map to camel errors with the retry rules of harvest-camel. The
   `harvest_camel` example calls this component from harvest activities with
-  harvest-camel on camel 0.57.
+  harvest-camel on camel 0.72.
 - harvest-camel retries a failed activity after a 5xx or a network error,
   also for a `POST`. So a `POST` or `PATCH` with no
   `SanMateoProxy-Idempotency-Key` gives a non-retryable `Config` error after

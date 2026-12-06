@@ -225,8 +225,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The core crates keep Rust 1.89. autumn-web 0.11 and autumn-harvest
       # 0.11 need Rust 1.97, so the plugin and the harvest crate need it too.
+      # camel 0.72 needs Rust 1.96, so san-mateo-camel is checked by the
+      # 1.97 step only.
       - name: MSRV 1.89 (core crates)
-        run: cargo +1.89.0 check --locked --all-targets -p san-mateo -p san-mateo-postgres -p san-mateo-sqlite -p san-mateo-server -p san-mateo-camel --features san-mateo-server/sqlite
+        run: cargo +1.89.0 check --locked --all-targets -p san-mateo -p san-mateo-postgres -p san-mateo-sqlite -p san-mateo-server --features san-mateo-server/sqlite
       - name: MSRV 1.97 (workspace)
         run: cargo +1.97.0 check --workspace --all-targets --locked
 
