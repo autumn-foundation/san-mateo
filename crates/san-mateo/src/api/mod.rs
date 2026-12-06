@@ -56,6 +56,7 @@ const fn r(method: &'static str, path: &'static str, secret_key: bool) -> RouteS
 /// All routes of the API.
 pub const ROUTES: &[RouteSpec] = &[
     r("GET", "/health", false),
+    r("GET", "/openapi.yaml", false),
     r("GET", "/providers", true),
     r("GET", "/providers/{name}", true),
     r("GET", "/integrations", true),
@@ -98,6 +99,7 @@ pub const ROUTES: &[RouteSpec] = &[
 pub fn router(san: SanMateo) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/openapi.yaml", get(openapi))
         .route("/providers", get(list_providers))
         .route("/providers/{name}", get(get_provider))
         .route(
@@ -394,6 +396,18 @@ fn auth_result(c: &Connection) -> axum::Json<Value> {
 }
 
 // --------------------------------------------------------------- handlers
+
+/// The `OpenAPI` 3.1 document of this API. The test `tests/openapi.rs` keeps
+/// it the same as [`ROUTES`].
+pub const OPENAPI_YAML: &str = include_str!("../../openapi.yaml");
+
+async fn openapi() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/yaml; charset=utf-8")],
+        OPENAPI_YAML,
+    )
+        .into_response()
+}
 
 async fn health() -> axum::Json<Value> {
     axum::Json(json!({"status": "ok"}))

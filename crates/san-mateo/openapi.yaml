@@ -1,0 +1,1043 @@
+openapi: 3.1.0
+info:
+  title: San Mateo API
+  version: 0.1.0
+  summary: Integration auth, proxy, records, syncs and tools.
+  description: |
+    The public REST API of San Mateo. The paths and JSON shapes follow the
+    Nango public API for the core endpoints. The test `tests/openapi.rs`
+    keeps this document and the router the same.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+security:
+  - bearerAuth: []
+tags:
+  - name: Health
+  - name: Providers
+  - name: Integrations
+  - name: Connect
+  - name: Connections
+  - name: Proxy
+  - name: Records
+  - name: Syncs
+  - name: Tools
+paths:
+  /health:
+    get:
+      tags: [Health]
+      operationId: health
+      summary: Returns the health of the server.
+      security: []
+      responses:
+        "200":
+          description: The server is up.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, examples: [ok] }
+  /openapi.yaml:
+    get:
+      tags: [Health]
+      operationId: getOpenApi
+      summary: Returns this document.
+      security: []
+      responses:
+        "200":
+          description: The OpenAPI document.
+          content:
+            application/yaml:
+              schema: { type: string }
+  /providers:
+    get:
+      tags: [Providers]
+      operationId: listProviders
+      summary: Lists the providers in the catalog.
+      responses:
+        "200":
+          description: The providers.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Provider" } }
+        "401": { $ref: "#/components/responses/Error" }
+  /providers/{name}:
+    get:
+      tags: [Providers]
+      operationId: getProvider
+      summary: Returns one provider.
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The provider.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Provider" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /integrations:
+    get:
+      tags: [Integrations]
+      operationId: listIntegrations
+      summary: Lists the integrations of the environment.
+      responses:
+        "200":
+          description: The integrations.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Integration" } }
+        "401": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Integrations]
+      operationId: createIntegration
+      summary: Creates an integration. The client secret is sealed and never returned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [unique_key, provider]
+              properties:
+                unique_key: { type: string }
+                provider: { type: string }
+                display_name: { type: string }
+                credentials: { $ref: "#/components/schemas/IntegrationCredentials" }
+                custom: { type: object, additionalProperties: { type: string } }
+      responses:
+        "200":
+          description: The new integration.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Integration" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /integrations/{key}:
+    parameters:
+      - $ref: "#/components/parameters/IntegrationKey"
+    get:
+      tags: [Integrations]
+      operationId: getIntegration
+      summary: Returns one integration.
+      parameters:
+        - name: include
+          in: query
+          description: "`credentials` adds the client id and scopes."
+          schema: { type: string }
+      responses:
+        "200":
+          description: The integration.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Integration" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [Integrations]
+      operationId: updateIntegration
+      summary: Changes an integration.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                display_name: { type: string }
+                credentials: { $ref: "#/components/schemas/IntegrationCredentials" }
+                custom: { type: object, additionalProperties: { type: string } }
+      responses:
+        "200":
+          description: The changed integration.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Integration" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Integrations]
+      operationId: deleteIntegration
+      summary: Deletes an integration.
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /connect/sessions:
+    post:
+      tags: [Connect]
+      operationId: createConnectSession
+      summary: Creates a connect session for an end user. The token lives 30 minutes.
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ConnectSessionInput" }
+      responses:
+        "201": { $ref: "#/components/responses/ConnectSessionCreated" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+  /connect/sessions/reconnect:
+    post:
+      tags: [Connect]
+      operationId: createReconnectSession
+      summary: Creates a connect session that replaces the credentials of a connection.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/ConnectSessionInput"
+                - type: object
+                  required: [connection_id, integration_id]
+                  properties:
+                    connection_id: { type: string }
+                    integration_id: { type: string }
+      responses:
+        "201": { $ref: "#/components/responses/ConnectSessionCreated" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /connect/session:
+    get:
+      tags: [Connect]
+      operationId: getConnectSession
+      summary: Returns the connect session of the session token.
+      security: [{ connectSession: [] }]
+      responses:
+        "200":
+          description: The session.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/ConnectSession" }
+        "401": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Connect]
+      operationId: deleteConnectSession
+      summary: Deletes the connect session of the session token.
+      security: [{ connectSession: [] }]
+      responses:
+        "204": { description: Deleted. }
+        "401": { $ref: "#/components/responses/Error" }
+  /connect:
+    get:
+      tags: [Connect]
+      operationId: connectPage
+      summary: Shows the connect page for the end user.
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/SessionTokenQuery" }
+      responses:
+        "200":
+          description: The HTML page.
+          content:
+            text/html:
+              schema: { type: string }
+        "401": { description: The session token is not valid. }
+  /oauth/connect/{key}:
+    get:
+      tags: [Connect]
+      operationId: oauthConnect
+      summary: Starts an OAuth flow. Replies 302 to the provider.
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/IntegrationKey"
+        - $ref: "#/components/parameters/SessionTokenQuery"
+        - name: params
+          in: query
+          style: deepObject
+          description: Connection config values, as `params[name]=value`.
+          schema: { type: object, additionalProperties: { type: string } }
+        - name: authorization_params
+          in: query
+          style: deepObject
+          description: Extra authorization parameters. Reserved OAuth parameters are refused.
+          schema: { type: object, additionalProperties: { type: string } }
+        - { name: user_scope, in: query, schema: { type: string } }
+      responses:
+        "302": { description: Redirect to the provider. }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+  /oauth/callback:
+    get:
+      tags: [Connect]
+      operationId: oauthCallback
+      summary: Receives the OAuth redirect from the provider and shows a result page.
+      security: []
+      parameters:
+        - { name: code, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+        - { name: error, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: The result page.
+          content:
+            text/html:
+              schema: { type: string }
+        "400":
+          description: The result page with an error.
+          content:
+            text/html:
+              schema: { type: string }
+  /oauth2/auth/{key}:
+    post:
+      tags: [Connect]
+      operationId: connectClientCredentials
+      summary: Makes an OAUTH2_CC connection.
+      security: [{ connectSession: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IntegrationKey"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                client_id: { type: string }
+                client_secret: { type: string }
+                connection_config: { type: object }
+      responses:
+        "200": { $ref: "#/components/responses/AuthResult" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+  /api-auth/api-key/{key}:
+    post:
+      tags: [Connect]
+      operationId: connectApiKey
+      summary: Makes an API_KEY connection.
+      security: [{ connectSession: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IntegrationKey"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                apiKey: { type: string }
+                connection_config: { type: object }
+      responses:
+        "200": { $ref: "#/components/responses/AuthResult" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+  /api-auth/basic/{key}:
+    post:
+      tags: [Connect]
+      operationId: connectBasic
+      summary: Makes a BASIC connection.
+      security: [{ connectSession: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IntegrationKey"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                username: { type: string }
+                password: { type: string }
+                connection_config: { type: object }
+      responses:
+        "200": { $ref: "#/components/responses/AuthResult" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+  /auth/unauthenticated/{key}:
+    post:
+      tags: [Connect]
+      operationId: connectUnauthenticated
+      summary: Makes a NONE connection.
+      security: [{ connectSession: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IntegrationKey"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                connection_config: { type: object }
+      responses:
+        "200": { $ref: "#/components/responses/AuthResult" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+  /connections:
+    get:
+      tags: [Connections]
+      operationId: listConnections
+      summary: Lists connections.
+      parameters:
+        - { name: integrationId, in: query, schema: { type: string } }
+        - { name: connectionId, in: query, schema: { type: string } }
+        - { name: endUserId, in: query, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/ConnectionList" }
+        "401": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Connections]
+      operationId: importConnection
+      summary: Imports a connection with existing credentials.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [provider_config_key, credentials]
+              properties:
+                connection_id: { type: string }
+                provider_config_key: { type: string }
+                credentials: { $ref: "#/components/schemas/Credentials" }
+                connection_config: { type: object }
+                metadata: { type: object }
+                tags: { $ref: "#/components/schemas/Tags" }
+                end_user: { $ref: "#/components/schemas/EndUser" }
+                webhook_url_override: { type: string, format: uri }
+      responses:
+        "200":
+          description: The new connection.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Connection" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /connections/metadata:
+    post:
+      tags: [Connections]
+      operationId: setMetadata
+      summary: Replaces the metadata of one or more connections.
+      requestBody: { $ref: "#/components/requestBodies/Metadata" }
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [Connections]
+      operationId: updateMetadata
+      summary: Merges keys into the metadata of one or more connections.
+      requestBody: { $ref: "#/components/requestBodies/Metadata" }
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /connections/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ConnectionIdPath"
+    get:
+      tags: [Connections]
+      operationId: getConnection
+      summary: Returns a connection with fresh credentials.
+      parameters:
+        - $ref: "#/components/parameters/ProviderConfigKeyQuery"
+        - { name: force_refresh, in: query, schema: { type: boolean } }
+        - name: refresh_token
+          in: query
+          description: Include refresh tokens in the reply.
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: The connection.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Connection" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "424": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [Connections]
+      operationId: patchConnection
+      summary: Changes the end user, tags or webhook override of a connection.
+      parameters:
+        - $ref: "#/components/parameters/ProviderConfigKeyQuery"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                end_user: { $ref: "#/components/schemas/EndUser" }
+                tags: { $ref: "#/components/schemas/Tags" }
+                webhook_url_override: { type: [string, "null"], format: uri }
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Connections]
+      operationId: deleteConnection
+      summary: Deletes a connection and sends a deletion webhook.
+      parameters:
+        - $ref: "#/components/parameters/ProviderConfigKeyQuery"
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /connection:
+    get:
+      tags: [Connections]
+      operationId: listConnectionsLegacy
+      summary: Lists connections (older path).
+      deprecated: true
+      parameters:
+        - { name: integrationId, in: query, schema: { type: string } }
+        - { name: connectionId, in: query, schema: { type: string } }
+        - { name: endUserId, in: query, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/ConnectionList" }
+        "401": { $ref: "#/components/responses/Error" }
+  /connection/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ConnectionIdPath"
+    get:
+      tags: [Connections]
+      operationId: getConnectionLegacy
+      summary: Returns a connection (older path).
+      deprecated: true
+      parameters:
+        - $ref: "#/components/parameters/ProviderConfigKeyQuery"
+        - { name: force_refresh, in: query, schema: { type: boolean } }
+        - { name: refresh_token, in: query, schema: { type: boolean } }
+      responses:
+        "200":
+          description: The connection.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Connection" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Connections]
+      operationId: deleteConnectionLegacy
+      summary: Deletes a connection (older path).
+      deprecated: true
+      parameters:
+        - $ref: "#/components/parameters/ProviderConfigKeyQuery"
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /proxy/{path}:
+    parameters:
+      - name: path
+        in: path
+        required: true
+        description: The upstream path. San Mateo adds the provider base URL.
+        schema: { type: string }
+      - $ref: "#/components/parameters/ConnectionIdHeader"
+      - $ref: "#/components/parameters/ProviderConfigKeyHeader"
+      - { name: Retries, in: header, schema: { type: integer, minimum: 0, maximum: 10 } }
+      - name: Retry-On
+        in: header
+        description: Comma-separated status codes to retry, also for non-idempotent methods.
+        schema: { type: string }
+      - name: Base-Url-Override
+        in: header
+        description: HTTPS only, and the provider host or an allowed host.
+        schema: { type: string }
+    get:
+      tags: [Proxy]
+      operationId: proxyGet
+      summary: Sends an authorized GET call to the provider API.
+      description: |
+        San Mateo adds the auth, retries by the retry policy and never follows a
+        redirect. `San-Mateo-Proxy-*` and `Nango-Proxy-*` headers go upstream
+        without the prefix.
+      responses:
+        default:
+          description: The upstream reply, with the hop-by-hop headers removed.
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Proxy]
+      operationId: proxyPost
+      summary: Sends an authorized POST call to the provider API.
+      description: |
+        San Mateo adds the auth, retries by the retry policy and never follows a
+        redirect. `San-Mateo-Proxy-*` and `Nango-Proxy-*` headers go upstream
+        without the prefix.
+      responses:
+        default:
+          description: The upstream reply, with the hop-by-hop headers removed.
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+    put:
+      tags: [Proxy]
+      operationId: proxyPut
+      summary: Sends an authorized PUT call to the provider API.
+      description: |
+        San Mateo adds the auth, retries by the retry policy and never follows a
+        redirect. `San-Mateo-Proxy-*` and `Nango-Proxy-*` headers go upstream
+        without the prefix.
+      responses:
+        default:
+          description: The upstream reply, with the hop-by-hop headers removed.
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [Proxy]
+      operationId: proxyPatch
+      summary: Sends an authorized PATCH call to the provider API.
+      description: |
+        San Mateo adds the auth, retries by the retry policy and never follows a
+        redirect. `San-Mateo-Proxy-*` and `Nango-Proxy-*` headers go upstream
+        without the prefix.
+      responses:
+        default:
+          description: The upstream reply, with the hop-by-hop headers removed.
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Proxy]
+      operationId: proxyDelete
+      summary: Sends an authorized DELETE call to the provider API.
+      description: |
+        San Mateo adds the auth, retries by the retry policy and never follows a
+        redirect. `San-Mateo-Proxy-*` and `Nango-Proxy-*` headers go upstream
+        without the prefix.
+      responses:
+        default:
+          description: The upstream reply, with the hop-by-hop headers removed.
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+  /records:
+    get:
+      tags: [Records]
+      operationId: listRecords
+      summary: Lists the records of a model, with a cursor.
+      parameters:
+        - $ref: "#/components/parameters/ConnectionIdHeader"
+        - $ref: "#/components/parameters/ProviderConfigKeyHeader"
+        - { name: model, in: query, required: true, schema: { type: string } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: modified_after, in: query, schema: { type: string, format: date-time } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 10000 } }
+        - { name: filter, in: query, schema: { type: string, enum: [added, updated, deleted] } }
+        - { name: ids, in: query, explode: true, schema: { type: array, items: { type: string } } }
+      responses:
+        "200":
+          description: A page of records.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  records: { type: array, items: { $ref: "#/components/schemas/Record" } }
+                  next_cursor: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /sync/trigger:
+    post:
+      tags: [Syncs]
+      operationId: triggerSyncs
+      summary: Runs syncs now.
+      requestBody: { $ref: "#/components/requestBodies/Syncs" }
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /sync/pause:
+    post:
+      tags: [Syncs]
+      operationId: pauseSyncs
+      summary: Pauses the schedule of syncs.
+      requestBody: { $ref: "#/components/requestBodies/Syncs" }
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+  /sync/start:
+    post:
+      tags: [Syncs]
+      operationId: startSyncs
+      summary: Starts the schedule of syncs.
+      requestBody: { $ref: "#/components/requestBodies/Syncs" }
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+  /sync/status:
+    get:
+      tags: [Syncs]
+      operationId: syncStatus
+      summary: Returns the status of syncs.
+      parameters:
+        - $ref: "#/components/parameters/ProviderConfigKeyQuery"
+        - name: syncs
+          in: query
+          required: true
+          description: Comma-separated sync names, or `*`.
+          schema: { type: string }
+        - { name: connection_id, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: The status of each sync.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  syncs: { type: array, items: { $ref: "#/components/schemas/SyncStatus" } }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+  /action/trigger:
+    post:
+      tags: [Tools]
+      operationId: triggerAction
+      summary: Runs an action. Use the tools route for new code.
+      deprecated: true
+      parameters:
+        - $ref: "#/components/parameters/ConnectionIdHeader"
+        - $ref: "#/components/parameters/ProviderConfigKeyHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action_name]
+              properties:
+                action_name: { type: string }
+                input: {}
+      responses:
+        "200":
+          description: The action output.
+          content:
+            application/json:
+              schema: {}
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+  /connections/{id}/tools/{name}/calls:
+    post:
+      tags: [Tools]
+      operationId: callTool
+      summary: Calls a tool (an action) for a connection.
+      parameters:
+        - $ref: "#/components/parameters/ConnectionIdPath"
+        - { name: name, in: path, required: true, schema: { type: string } }
+        - name: Provider-Config-Key
+          in: header
+          description: Required when the connection id is in more than one integration.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                input: {}
+      responses:
+        "200":
+          description: The tool output, with no wrapper.
+          content:
+            application/json:
+              schema: {}
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: The secret key of an environment.
+    connectSession:
+      type: apiKey
+      in: query
+      name: connect_session_token
+      description: The connect session token. The `Authorization` header with `Bearer smcs_...` also works.
+  parameters:
+    IntegrationKey:
+      { name: key, in: path, required: true, description: The integration unique key., schema: { type: string } }
+    ConnectionIdPath:
+      { name: id, in: path, required: true, description: The connection id., schema: { type: string } }
+    ProviderConfigKeyQuery:
+      { name: provider_config_key, in: query, required: true, schema: { type: string } }
+    ConnectionIdHeader:
+      { name: Connection-Id, in: header, required: true, schema: { type: string } }
+    ProviderConfigKeyHeader:
+      { name: Provider-Config-Key, in: header, required: true, schema: { type: string } }
+    SessionTokenQuery:
+      { name: connect_session_token, in: query, required: true, schema: { type: string } }
+  requestBodies:
+    Metadata:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [connection_id, provider_config_key, metadata]
+            properties:
+              connection_id:
+                oneOf:
+                  - { type: string }
+                  - { type: array, items: { type: string } }
+              provider_config_key: { type: string }
+              metadata: { type: object }
+    Syncs:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [provider_config_key]
+            properties:
+              provider_config_key: { type: string }
+              connection_id: { type: string }
+              syncs:
+                type: array
+                items:
+                  oneOf:
+                    - { type: string }
+                    - { type: object, properties: { name: { type: string }, variant: { type: string } } }
+  responses:
+    Error:
+      description: An error.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Success:
+      description: Done.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              success: { type: boolean }
+    AuthResult:
+      description: The new connection.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              connectionId: { type: string }
+              providerConfigKey: { type: string }
+    ConnectSessionCreated:
+      description: The new session.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: object
+                properties:
+                  token: { type: string, pattern: "^smcs_[0-9a-f]{64}$" }
+                  connect_link: { type: string, format: uri }
+                  expires_at: { type: string, format: date-time }
+    ConnectionList:
+      description: The connections.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              connections: { type: array, items: { $ref: "#/components/schemas/ConnectionSummary" } }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, examples: [unknown_connection, ambiguous_connection] }
+            message: { type: string }
+    Tags:
+      type: object
+      additionalProperties: { type: string }
+    EndUser:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string }
+        email: { type: [string, "null"] }
+        display_name: { type: [string, "null"] }
+        tags: { $ref: "#/components/schemas/Tags" }
+        organization:
+          type: [object, "null"]
+          properties:
+            id: { type: string }
+            display_name: { type: [string, "null"] }
+    Provider:
+      type: object
+      description: A provider in the Nango `providers.yaml` format.
+      properties:
+        name: { type: string }
+        display_name: { type: string }
+        auth_mode: { type: string }
+      additionalProperties: true
+    IntegrationCredentials:
+      type: object
+      properties:
+        type: { type: string }
+        client_id: { type: string }
+        client_secret: { type: string, writeOnly: true }
+        scopes: { type: string, description: Comma-separated. }
+    Integration:
+      type: object
+      properties:
+        unique_key: { type: string }
+        provider: { type: string }
+        display_name: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        credentials:
+          type: object
+          properties:
+            type: { type: [string, "null"] }
+            client_id: { type: [string, "null"] }
+            scopes: { type: string }
+    ConnectSessionInput:
+      type: object
+      properties:
+        end_user: { $ref: "#/components/schemas/EndUser" }
+        organization:
+          type: object
+          required: [id]
+          properties:
+            id: { type: string }
+            display_name: { type: string }
+        allowed_integrations: { type: array, items: { type: string } }
+        integrations_config_defaults:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              connection_config: { type: object }
+              user_scopes: { type: string }
+        tags: { $ref: "#/components/schemas/Tags" }
+        webhook_url_override:
+          type: string
+          format: uri
+          description: HTTPS and a public host only.
+    ConnectSession:
+      type: object
+      properties:
+        allowed_integrations: { type: array, items: { type: string } }
+        integrations_config_defaults: { type: object }
+        endUser: { oneOf: [{ $ref: "#/components/schemas/EndUser" }, { type: "null" }] }
+        isReconnecting: { type: boolean }
+        tags: { $ref: "#/components/schemas/Tags" }
+        webhook_url_override: { type: [string, "null"] }
+        expires_at: { type: string, format: date-time }
+    Credentials:
+      type: object
+      required: [type]
+      description: Nango-compatible credentials. The fields depend on `type`.
+      properties:
+        type: { type: string, enum: [OAUTH2, OAUTH2_CC, API_KEY, BASIC, NONE] }
+      additionalProperties: true
+    ConnectionSummary:
+      type: object
+      properties:
+        id: { type: integer }
+        connection_id: { type: string }
+        provider_config_key: { type: string }
+        provider: { type: string }
+        created: { type: string, format: date-time }
+        metadata: { type: object }
+        end_user: { oneOf: [{ $ref: "#/components/schemas/EndUser" }, { type: "null" }] }
+        tags: { $ref: "#/components/schemas/Tags" }
+        errors: { type: array, items: { type: object } }
+    Connection:
+      type: object
+      properties:
+        id: { type: integer }
+        connection_id: { type: string }
+        provider_config_key: { type: string }
+        provider: { type: string }
+        connection_config: { type: object }
+        metadata: { type: object }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        last_fetched_at: { type: [string, "null"], format: date-time }
+        credentials: { $ref: "#/components/schemas/Credentials" }
+        end_user: { oneOf: [{ $ref: "#/components/schemas/EndUser" }, { type: "null" }] }
+        tags: { $ref: "#/components/schemas/Tags" }
+        errors: { type: array, items: { type: object } }
+        webhook_url_override: { type: [string, "null"] }
+    Record:
+      type: object
+      required: [id, _nango_metadata]
+      properties:
+        id: { type: string }
+        _nango_metadata:
+          type: object
+          properties:
+            first_seen_at: { type: string, format: date-time }
+            last_modified_at: { type: string, format: date-time }
+            last_action: { type: string, enum: [ADDED, UPDATED, DELETED] }
+            deleted_at: { type: [string, "null"], format: date-time }
+            cursor: { type: string }
+      additionalProperties: true
+    SyncStatus:
+      type: object
+      properties:
+        id: { type: string }
+        connection_id: { type: string }
+        name: { type: string }
+        status: { type: string, enum: [RUNNING, SUCCESS, ERROR, PAUSED, STOPPED] }
+        type: { type: string }
+        finishedAt: { type: [string, "null"], format: date-time }
+        nextScheduledSyncAt: { type: [string, "null"], format: date-time }
+        frequency: { type: string }
+        latestResult: { type: object }

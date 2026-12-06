@@ -215,7 +215,7 @@ San Mateo uses the same paths and JSON shapes as the Nango public API for:
 `/integrations`, `/integrations/:key`, `/providers`, `/providers/:name`,
 `/proxy/*`, `/records`, `/sync/trigger`, `/sync/pause`, `/sync/start`,
 `/sync/status`, `/action/trigger`, `/connections/:id/tools/:name/calls`.
-San Mateo also has `/health` and the
+San Mateo also has `/health`, `/openapi.yaml` (the OpenAPI 3.1 document; `tests/openapi.rs` checks it against `api::ROUTES`) and the
 connect page `/connect`. `api::ROUTES` lists all routes. Differences are in
 `README.md`.
 

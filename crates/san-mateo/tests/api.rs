@@ -1014,3 +1014,17 @@ async fn the_route_list_matches_the_router() {
         }
     }
 }
+
+#[tokio::test]
+async fn the_server_serves_the_document_without_a_key() {
+    let h = ready().await;
+    let r = call(&h, "GET", "/openapi.yaml", &[], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(
+        r.header("content-type")
+            .is_some_and(|c| c.starts_with("application/yaml")),
+        "{:?}",
+        r.header("content-type")
+    );
+    assert_eq!(r.text(), include_str!("../openapi.yaml"));
+}

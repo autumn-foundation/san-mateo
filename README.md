@@ -190,6 +190,7 @@ let background = san.start_background(Default::default());
 
 Write syncs and actions as Rust types that implement `SyncFunction` and
 `ActionFunction`. Put them in a `Registry` and give it to the builder.
+The server gives its OpenAPI 3.1 document at `GET /openapi.yaml` (no key).
 An action is also a tool: `POST /connections/{id}/tools/{name}/calls` with
 `{"input": ...}` runs it, as in the Nango tools API. The older
 `POST /action/trigger` also works.
