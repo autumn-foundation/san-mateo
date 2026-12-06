@@ -1,6 +1,6 @@
 [package]
 name = "san-mateo"
-description = "Integration auth platform: OAuth and API key connections, token refresh, an auth proxy, syncs and actions"
+description = "Integration auth platform: OAuth 2.0, OAuth 1.0a, GitHub App, JWT and API key connections, token refresh, an auth proxy, provider webhooks, syncs, actions and an MCP server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

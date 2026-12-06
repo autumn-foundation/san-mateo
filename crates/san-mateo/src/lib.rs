@@ -1,9 +1,13 @@
 //! San Mateo: an integration auth platform in Rust.
 //!
 //! San Mateo keeps OAuth tokens and API keys for the users of a product. It
-//! refreshes tokens. It sends authorized calls to provider APIs through a
-//! proxy. It runs Rust syncs and actions, and it keeps the records that syncs
-//! make. The API follows the Nango public API.
+//! connects users with OAuth 2.0, OAuth 1.0a, GitHub Apps, JWTs, two-step
+//! token requests, API keys and Basic auth, and it refreshes tokens. It
+//! sends authorized calls to provider APIs through a proxy. It runs Rust
+//! syncs and actions, and it keeps the records that syncs make. It checks
+//! webhooks from providers and forwards them. Scoped API keys and a
+//! management MCP server (`POST /mcp`) give limited access. The API follows
+//! the Nango public API.
 //!
 //! ```no_run
 //! use san_mateo::{EnvironmentConfig, KeyRing, SanMateo};
