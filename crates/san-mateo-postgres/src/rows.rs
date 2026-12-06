@@ -6,8 +6,8 @@ use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use san_mateo::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization, Tags};
 use san_mateo::store::{
-    ApiKeyRow, ConnectSessionRow, ConnectionRow, EnvironmentStateRow, IntegrationRow,
-    OAuthSessionRow, RecordRow, SyncCounts, SyncStateRow, SyncStatus,
+    ApiKeyRow, ConnectSessionRow, ConnectionRow, EnvironmentStateRow, GrantCallRow, GrantRow,
+    IntegrationRow, OAuthSessionRow, RecordRow, SyncCounts, SyncStateRow, SyncStatus,
 };
 use san_mateo::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -15,8 +15,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::schema::{
-    sm_api_keys, sm_connect_sessions, sm_connections, sm_environment_states, sm_integrations,
-    sm_oauth_sessions, sm_records,
+    sm_api_keys, sm_connect_sessions, sm_connections, sm_environment_states, sm_grant_calls,
+    sm_grants, sm_integrations, sm_oauth_sessions, sm_records,
 };
 
 fn to_json<T: Serialize>(v: &T) -> Result<Value> {
@@ -457,6 +457,119 @@ impl EnvironmentStateDb {
             environment: self.environment,
             webhook_signing_key: self.webhook_signing_key,
             updated_at: self.updated_at,
+        }
+    }
+}
+
+/// A count as Postgres stores it. A count past `i64::MAX` saturates.
+fn count(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// A stored count. A negative value reads as zero.
+fn uncount(n: i64) -> u64 {
+    u64::try_from(n).unwrap_or(0)
+}
+
+#[derive(Queryable, Selectable, Insertable)]
+#[diesel(table_name = sm_grants, check_for_backend(diesel::pg::Pg))]
+pub struct GrantDb {
+    pub id: Uuid,
+    pub environment: String,
+    pub parent_id: Option<Uuid>,
+    pub display_name: String,
+    pub end_user_id: String,
+    pub token_hash: String,
+    pub integrations: Value,
+    pub expires_at: DateTime<Utc>,
+    pub max_uses: Option<i64>,
+    pub uses: i64,
+    pub created_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+impl GrantDb {
+    pub fn from_row(r: &GrantRow) -> Result<Self> {
+        Ok(Self {
+            id: r.id,
+            environment: r.environment.clone(),
+            parent_id: r.parent_id,
+            display_name: r.display_name.clone(),
+            end_user_id: r.end_user_id.clone(),
+            token_hash: r.token_hash.clone(),
+            integrations: to_json(&r.integrations)?,
+            expires_at: r.expires_at,
+            max_uses: r.max_uses.map(count),
+            uses: count(r.uses),
+            created_at: r.created_at,
+            revoked_at: r.revoked_at,
+            last_used_at: r.last_used_at,
+        })
+    }
+
+    pub fn into_row(self) -> Result<GrantRow> {
+        Ok(GrantRow {
+            id: self.id,
+            environment: self.environment,
+            parent_id: self.parent_id,
+            display_name: self.display_name,
+            end_user_id: self.end_user_id,
+            token_hash: self.token_hash,
+            integrations: from_json(self.integrations)?,
+            expires_at: self.expires_at,
+            max_uses: self.max_uses.map(uncount),
+            uses: uncount(self.uses),
+            created_at: self.created_at,
+            revoked_at: self.revoked_at,
+            last_used_at: self.last_used_at,
+        })
+    }
+}
+
+#[derive(Queryable, Selectable, Insertable)]
+#[diesel(table_name = sm_grant_calls, check_for_backend(diesel::pg::Pg))]
+pub struct GrantCallDb {
+    pub id: Uuid,
+    pub environment: String,
+    pub grant_id: Uuid,
+    pub integration: String,
+    pub connection_id: Option<String>,
+    pub method: String,
+    pub path: String,
+    pub status: Option<i32>,
+    pub verdict: i16,
+    pub at: DateTime<Utc>,
+}
+
+impl GrantCallDb {
+    pub fn from_row(r: &GrantCallRow) -> Self {
+        Self {
+            id: r.id,
+            environment: r.environment.clone(),
+            grant_id: r.grant_id,
+            integration: r.integration.clone(),
+            connection_id: r.connection_id.clone(),
+            method: r.method.clone(),
+            path: r.path.clone(),
+            status: r.status.map(i32::from),
+            verdict: i16::from(r.verdict),
+            at: r.at,
+        }
+    }
+
+    pub fn into_row(self) -> GrantCallRow {
+        GrantCallRow {
+            id: self.id,
+            environment: self.environment,
+            grant_id: self.grant_id,
+            integration: self.integration,
+            connection_id: self.connection_id,
+            method: self.method,
+            path: self.path,
+            status: self.status.and_then(|s| u16::try_from(s).ok()),
+            verdict: u8::try_from(self.verdict).unwrap_or(u8::MAX),
+            at: self.at,
         }
     }
 }

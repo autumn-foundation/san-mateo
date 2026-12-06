@@ -403,6 +403,94 @@ pub const fn scope_grants(g_res: u8, g_act: u8, r_res: u8, r_act: u8) -> bool {
             || (g_act == ACT_LIST_CREDENTIALS && r_act == ACT_LIST))
 }
 
+// --------------------------------------------------------------------- grants
+
+/// The verdict of a grant check: the call goes through.
+pub const GRANT_ALLOW: u8 = 0;
+/// The grant, or a grant that it was narrowed from, is revoked.
+pub const GRANT_REVOKED: u8 = 1;
+/// The grant is past its expiry.
+pub const GRANT_EXPIRED: u8 = 2;
+/// The connection belongs to another end user.
+pub const GRANT_OTHER_END_USER: u8 = 3;
+/// The grant does not list the integration.
+pub const GRANT_NO_INTEGRATION: u8 = 4;
+/// The grant allows reads only, and the call can change something.
+pub const GRANT_READ_ONLY: u8 = 5;
+/// The grant has used all of its calls.
+pub const GRANT_EXHAUSTED: u8 = 6;
+
+/// Checks one call against one grant and returns a `GRANT_*` verdict.
+///
+/// `same_end_user` compares the end user of the connection with the end
+/// user of the grant. `needs_write` is true for each method other than
+/// `GET`, `HEAD` and `OPTIONS`. A `max_uses` of `u64::MAX` is no limit in
+/// practice. The Verus spec proves that a grant never reaches a connection
+/// of another end user, that a grant with no integration gives no access,
+/// that a read grant never writes, and that expiry, exhaustion and
+/// revocation are final.
+#[must_use]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments,
+    reason = "the Verus spec states the check over plain values; the body must match it"
+)]
+pub const fn grant_check(
+    revoked: bool,
+    now_ms: u64,
+    expires_at_ms: u64,
+    uses: u64,
+    max_uses: u64,
+    same_end_user: bool,
+    has_integration: bool,
+    may_write: bool,
+    needs_write: bool,
+) -> u8 {
+    if revoked {
+        GRANT_REVOKED
+    } else if now_ms >= expires_at_ms {
+        GRANT_EXPIRED
+    } else if !same_end_user {
+        GRANT_OTHER_END_USER
+    } else if !has_integration {
+        GRANT_NO_INTEGRATION
+    } else if needs_write && !may_write {
+        GRANT_READ_ONLY
+    } else if uses >= max_uses {
+        GRANT_EXHAUSTED
+    } else {
+        GRANT_ALLOW
+    }
+}
+
+/// Returns the narrowed limits of a child grant as (expiry, calls).
+///
+/// The child gets the earlier expiry, and no more calls than the parent
+/// has left. A narrowed grant lists only the integrations that both grants list, with write
+/// access only when both have it.
+///
+/// The Verus spec proves that each call that a narrowed grant allows, its
+/// parent allows too.
+#[must_use]
+pub const fn grant_narrow_limits(
+    parent_expires_at_ms: u64,
+    parent_left: u64,
+    asked_expires_at_ms: u64,
+    asked_uses: u64,
+) -> (u64, u64) {
+    let expires_at_ms = if asked_expires_at_ms < parent_expires_at_ms {
+        asked_expires_at_ms
+    } else {
+        parent_expires_at_ms
+    };
+    let uses = if asked_uses < parent_left {
+        asked_uses
+    } else {
+        parent_left
+    };
+    (expires_at_ms, uses)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,6 +666,72 @@ mod tests {
     }
 
     #[test]
+    fn grant_check_refuses_each_case_in_order() {
+        let now = 1_700_000_000_000_u64;
+        let exp = now + 60_000;
+        let ok = |w: bool, nw: bool| grant_check(false, now, exp, 0, 10, true, true, w, nw);
+        assert_eq!(ok(false, false), GRANT_ALLOW);
+        assert_eq!(ok(true, true), GRANT_ALLOW);
+        assert_eq!(ok(false, true), GRANT_READ_ONLY);
+        assert_eq!(
+            grant_check(true, now, exp, 0, 10, false, false, false, true),
+            GRANT_REVOKED
+        );
+        assert_eq!(
+            grant_check(false, exp, exp, 0, 10, true, true, true, false),
+            GRANT_EXPIRED
+        );
+        assert_eq!(
+            grant_check(false, now, exp, 0, 10, false, true, true, false),
+            GRANT_OTHER_END_USER
+        );
+        assert_eq!(
+            grant_check(false, now, exp, 0, 10, true, false, true, false),
+            GRANT_NO_INTEGRATION
+        );
+        assert_eq!(
+            grant_check(false, now, exp, 10, 10, true, true, true, false),
+            GRANT_EXHAUSTED
+        );
+        assert_eq!(
+            grant_check(false, now, exp, 9, 10, true, true, true, false),
+            GRANT_ALLOW
+        );
+    }
+
+    #[test]
+    fn grant_narrowing_takes_the_smaller_limits() {
+        assert_eq!(grant_narrow_limits(100, 5, 50, 9), (50, 5));
+        assert_eq!(grant_narrow_limits(100, 5, 500, 2), (100, 2));
+        assert_eq!(grant_narrow_limits(100, 5, 100, 5), (100, 5));
+    }
+
+    proptest! {
+        #[test]
+        fn grant_allows_only_when_every_condition_holds(
+            revoked: bool, now: u64, exp: u64, uses: u64, max: u64,
+            same: bool, has: bool, w: bool, nw: bool,
+        ) {
+            let allowed = grant_check(revoked, now, exp, uses, max, same, has, w, nw) == GRANT_ALLOW;
+            let expected = !revoked && now < exp && same && has && (w || !nw) && uses < max;
+            prop_assert_eq!(allowed, expected);
+        }
+
+        #[test]
+        fn a_narrowed_grant_allows_only_what_its_parent_allows(
+            now: u64, p_exp: u64, p_w: bool, p_left: u64,
+            a_exp: u64, a_w: bool, a_uses: u64, nw: bool, used: u64,
+        ) {
+            let (c_exp, c_max) = grant_narrow_limits(p_exp, p_left, a_exp, a_uses);
+            let c_w = p_w && a_w;
+            let child = grant_check(false, now, c_exp, used, c_max, true, true, c_w, nw);
+            if child == GRANT_ALLOW {
+                prop_assert_eq!(grant_check(false, now, p_exp, used, p_left, true, true, p_w, nw), GRANT_ALLOW);
+            }
+        }
+    }
+
+    #[test]
     fn verus_bodies_match() {
         let spec = include_str!("../../../verus/policy.rs");
         let code = include_str!("policy.rs");
@@ -602,6 +756,8 @@ mod tests {
             "webhook_check",
             "webhook_fresh",
             "scope_grants",
+            "grant_check",
+            "grant_narrow_limits",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }

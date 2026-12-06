@@ -25,6 +25,7 @@ tags:
   - name: Webhooks
   - name: Environments
   - name: MCP
+  - name: Grants
 paths:
   /health:
     get:
@@ -1175,6 +1176,282 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /grants:
+    get:
+      tags: [Grants]
+      operationId: listGrants
+      x-scope: "environment:grants:list"
+      summary: Lists the grants of the environment. There are no tokens in the list.
+      responses:
+        "200":
+          description: The grants, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Grant" } }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Grants]
+      operationId: createGrant
+      x-scope: "environment:grants:create"
+      summary: Creates a root grant for one end user. The token shows only in this reply.
+      description: |
+        A grant lets an agent call the connections of one end user through
+        `/grant/proxy`. It lists integrations, each read only or with write
+        access. It expires, it can have a call budget, and it can be revoked.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [display_name, end_user_id, integrations, expires_in_ms]
+              properties:
+                display_name: { type: string, minLength: 1, maxLength: 255 }
+                end_user_id: { type: string, minLength: 1 }
+                integrations:
+                  type: array
+                  minItems: 1
+                  items: { $ref: "#/components/schemas/GrantIntegration" }
+                expires_in_ms: { type: integer, minimum: 1, maximum: 31622400000 }
+                max_uses: { type: [integer, "null"], minimum: 0 }
+      responses:
+        "200":
+          description: The new grant with its token.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/GrantWithToken" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /grants/narrow:
+    post:
+      tags: [Grants]
+      operationId: narrowGrant
+      security: [{ grantToken: [] }]
+      summary: Narrows the grant of the caller into a child grant. The token shows only in this reply.
+      description: |
+        The caller sends its grant token. The child keeps the end user of the
+        parent. It gets only integrations that the parent lists, write access
+        only where the parent has it, an expiry no later than the parent, and
+        no more calls than the parent has left. Each call with the child
+        token is checked against the whole chain.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                display_name: { type: string, maxLength: 255 }
+                integrations:
+                  type: array
+                  items: { $ref: "#/components/schemas/GrantIntegration" }
+                expires_in_ms: { type: integer, minimum: 1 }
+                max_uses: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: The child grant with its token.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/GrantWithToken" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /grants/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Grants]
+      operationId: getGrant
+      x-scope: "environment:grants:read"
+      summary: Returns one grant, with no token.
+      responses:
+        "200":
+          description: The grant.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Grant" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Grants]
+      operationId: revokeGrant
+      x-scope: "environment:grants:delete"
+      summary: Revokes a grant. Its children stop too, because each call checks the whole chain.
+      responses:
+        "200":
+          description: The grant is revoked.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /grants/{id}/calls:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: limit
+        in: query
+        schema: { type: integer, minimum: 0, maximum: 1000, default: 100 }
+    get:
+      tags: [Grants]
+      operationId: listGrantCalls
+      x-scope: "environment:grants:read"
+      summary: Lists the call log of a grant, newest first.
+      description: Each call, allowed or refused, has an entry. An entry never holds a body, a header or a query string.
+      responses:
+        "200":
+          description: The calls.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/GrantCall" } }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /grant/proxy/{key}/{path}:
+    parameters:
+      - $ref: "#/components/parameters/IntegrationKey"
+      - name: path
+        in: path
+        required: true
+        description: The upstream path. San Mateo adds the provider base URL.
+        schema: { type: string }
+      - { name: Retries, in: header, schema: { type: integer, minimum: 0, maximum: 10 } }
+      - name: Retry-On
+        in: header
+        description: Comma-separated status codes to retry, also for non-idempotent methods.
+        schema: { type: string }
+    get:
+      tags: [Grants]
+      operationId: grantProxyGet
+      security: [{ grantToken: [] }]
+      summary: Sends an authorized GET call for the end user of the grant.
+      description: |
+        San Mateo picks the newest working connection of the end user of the
+        grant for the integration. Each grant of the chain must allow the call,
+        and each is charged one call. `Base-Url-Override` is ignored. A missing
+        connection and another end user give the same 404, so a caller cannot
+        learn which connections exist.
+      responses:
+        default:
+          description: The upstream reply, with the hop-by-hop headers removed.
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Grants]
+      operationId: grantProxyPost
+      security: [{ grantToken: [] }]
+      summary: Sends an authorized POST call for the end user of the grant.
+      description: |
+        San Mateo picks the newest working connection of the end user of the
+        grant for the integration. Each grant of the chain must allow the call,
+        and each is charged one call. `Base-Url-Override` is ignored. A missing
+        connection and another end user give the same 404, so a caller cannot
+        learn which connections exist.
+      responses:
+        default:
+          description: The upstream reply, with the hop-by-hop headers removed.
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+    put:
+      tags: [Grants]
+      operationId: grantProxyPut
+      security: [{ grantToken: [] }]
+      summary: Sends an authorized PUT call for the end user of the grant.
+      description: |
+        San Mateo picks the newest working connection of the end user of the
+        grant for the integration. Each grant of the chain must allow the call,
+        and each is charged one call. `Base-Url-Override` is ignored. A missing
+        connection and another end user give the same 404, so a caller cannot
+        learn which connections exist.
+      responses:
+        default:
+          description: The upstream reply, with the hop-by-hop headers removed.
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [Grants]
+      operationId: grantProxyPatch
+      security: [{ grantToken: [] }]
+      summary: Sends an authorized PATCH call for the end user of the grant.
+      description: |
+        San Mateo picks the newest working connection of the end user of the
+        grant for the integration. Each grant of the chain must allow the call,
+        and each is charged one call. `Base-Url-Override` is ignored. A missing
+        connection and another end user give the same 404, so a caller cannot
+        learn which connections exist.
+      responses:
+        default:
+          description: The upstream reply, with the hop-by-hop headers removed.
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Grants]
+      operationId: grantProxyDelete
+      security: [{ grantToken: [] }]
+      summary: Sends an authorized DELETE call for the end user of the grant.
+      description: |
+        San Mateo picks the newest working connection of the end user of the
+        grant for the integration. Each grant of the chain must allow the call,
+        and each is charged one call. `Base-Url-Override` is ignored. A missing
+        connection and another end user give the same 404, so a caller cannot
+        learn which connections exist.
+      responses:
+        default:
+          description: The upstream reply, with the hop-by-hop headers removed.
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
     bearerAuth:
@@ -1184,6 +1461,10 @@ components:
         The secret key of an environment (full access), or an environment
         API key (`smk_...`). An API key needs the scope in the `x-scope` of
         the operation, else the reply is 403 `forbidden`.
+    grantToken:
+      type: http
+      scheme: bearer
+      description: A grant token (`smg_...`). It reaches only `/grants/narrow` and `/grant/proxy`.
     connectSession:
       type: apiKey
       in: query
@@ -1318,6 +1599,46 @@ components:
         display_name: { type: string }
         auth_mode: { type: string }
       additionalProperties: true
+    GrantIntegration:
+      type: object
+      additionalProperties: false
+      required: [key, write]
+      properties:
+        key: { type: string, description: The integration key. }
+        write: { type: boolean, description: "true: every method. false: GET, HEAD and OPTIONS only." }
+    Grant:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        parent_id: { type: [string, "null"], format: uuid }
+        display_name: { type: string }
+        end_user_id: { type: string }
+        integrations: { type: array, items: { $ref: "#/components/schemas/GrantIntegration" } }
+        expires_at: { type: string, format: date-time }
+        max_uses: { type: [integer, "null"] }
+        uses: { type: integer }
+        created_at: { type: string, format: date-time }
+        revoked_at: { type: [string, "null"], format: date-time }
+        last_used_at: { type: [string, "null"], format: date-time }
+    GrantWithToken:
+      allOf:
+        - $ref: "#/components/schemas/Grant"
+        - type: object
+          properties:
+            token: { type: string, description: "The grant token (smg_...). Send it as Authorization: Bearer." }
+    GrantCall:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        integration: { type: string }
+        connection_id: { type: [string, "null"] }
+        method: { type: string }
+        path: { type: string }
+        status: { type: [integer, "null"] }
+        verdict:
+          type: string
+          enum: [allow, revoked, expired, other_end_user, no_integration, read_only, exhausted]
+        at: { type: string, format: date-time }
     ApiKey:
       type: object
       properties:
