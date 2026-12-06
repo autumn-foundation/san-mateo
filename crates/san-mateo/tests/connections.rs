@@ -502,11 +502,42 @@ async fn refresh_failures_cool_down_and_exhaust() {
         .into_iter()
         .filter(|w| w["operation"] == "refresh")
         .collect();
-    assert!(!refresh_hooks.is_empty());
+    // The failures, then one recovery webhook (as in Nango).
+    let (last, failures) = refresh_hooks.split_last().unwrap();
+    assert!(!failures.is_empty());
     assert!(
-        refresh_hooks
+        failures
             .iter()
             .all(|w| w["success"] == false && w["error"]["type"] == "refresh_failed")
+    );
+    assert_eq!(last["success"], true, "{last}");
+    assert_eq!(last["type"], "auth");
+    assert_eq!(last["connectionId"], conn.connection_id);
+    assert!(last.get("error").is_none_or(Value::is_null), "{last}");
+}
+
+#[tokio::test]
+async fn a_refresh_with_no_earlier_failure_sends_no_refresh_webhook() {
+    let h = ready().await;
+    let conn = connect_crm(&h, "at-1", Some("rt-1"), Some(60)).await;
+    h.http.reply(
+        "POST",
+        TOKEN_URL,
+        token_reply("at-2", Some("rt-2"), Some(3_600)),
+    );
+    let got = h
+        .san
+        .get_connection("dev", &conn.key(), GetOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(got.credentials.bearer_token(), Some("at-2"));
+    h.san.flush().await;
+    assert!(
+        webhooks_sent(&h)
+            .iter()
+            .all(|w| w["operation"] != "refresh"),
+        "{:?}",
+        webhooks_sent(&h)
     );
 }
 

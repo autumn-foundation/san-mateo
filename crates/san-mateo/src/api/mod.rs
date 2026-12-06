@@ -91,6 +91,7 @@ pub const ROUTES: &[RouteSpec] = &[
     r("POST", "/sync/start", true),
     r("GET", "/sync/status", true),
     r("POST", "/action/trigger", true),
+    r("POST", "/connections/{id}/tools/{name}/calls", true),
 ];
 
 /// Returns the API router.
@@ -148,6 +149,7 @@ pub fn router(san: SanMateo) -> Router {
         .route("/sync/start", post(start_syncs))
         .route("/sync/status", get(sync_status))
         .route("/action/trigger", post(trigger_action))
+        .route("/connections/{id}/tools/{name}/calls", post(call_tool))
         .with_state(san)
 }
 
@@ -1277,6 +1279,28 @@ struct ActionBody {
     action_name: String,
     #[serde(default)]
     input: Value,
+}
+
+/// The body of a tool call. As in Nango, it allows no other properties.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolCallBody {
+    #[serde(default)]
+    input: Value,
+}
+
+async fn call_tool(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path((id, name)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let b: ToolCallBody = body_json(&body)?;
+    let key = header_str(&headers, "provider-config-key");
+    Ok(axum::Json(
+        san.call_tool(&env, &id, key, &name, b.input).await?,
+    ))
 }
 
 async fn trigger_action(

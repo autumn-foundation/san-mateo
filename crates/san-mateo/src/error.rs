@@ -27,6 +27,10 @@ pub enum Error {
     /// The connection does not exist.
     #[error("unknown connection: {0}")]
     UnknownConnection(String),
+    /// The connection id matches connections in more than one integration.
+    /// The caller must give the integration.
+    #[error("the connection id {0} is in more than one integration; send Provider-Config-Key")]
+    AmbiguousConnection(String),
     /// The input is not valid.
     #[error("invalid input: {0}")]
     Invalid(String),
@@ -98,6 +102,7 @@ impl Error {
             Self::UnknownProvider(_) => "unknown_provider",
             Self::UnknownIntegration(_) => "unknown_provider_config",
             Self::UnknownConnection(_) => "unknown_connection",
+            Self::AmbiguousConnection(_) => "ambiguous_connection",
             Self::Invalid(_) => "invalid_body",
             Self::MissingField(_) => "missing_field",
             Self::UnsupportedAuthMode(_) => "unsupported_auth_mode",
@@ -125,6 +130,7 @@ impl Error {
             Self::Unauthorized(_) | Self::InvalidConnectSession => 401,
             Self::InvalidOAuthState
             | Self::Invalid(_)
+            | Self::AmbiguousConnection(_)
             | Self::MissingField(_)
             | Self::UnsupportedAuthMode(_)
             | Self::Template(_) => 400,
@@ -190,6 +196,11 @@ mod tests {
                 404,
             ),
             (Error::Invalid("x".into()), "invalid_body", 400),
+            (
+                Error::AmbiguousConnection("x".into()),
+                "ambiguous_connection",
+                400,
+            ),
             (Error::MissingField("x".into()), "missing_field", 400),
             (
                 Error::UnsupportedAuthMode("x".into()),

@@ -423,6 +423,36 @@ impl SanMateo {
         Ok((row, creds))
     }
 
+    /// Sends an `auth` webhook with `operation: refresh`. With an error it
+    /// reports a failure. Without one it reports a recovery.
+    fn send_refresh_webhook(
+        &self,
+        env: &str,
+        stored: &ConnectionRow,
+        creds: &Credentials,
+        error: Option<&Error>,
+    ) {
+        self.spawn_webhook(
+            env,
+            stored.webhook_url_override.clone(),
+            WebhookEvent::Auth(AuthEvent {
+                connection_id: stored.connection_id.clone(),
+                provider_config_key: stored.provider_config_key.clone(),
+                provider: stored.provider.clone(),
+                auth_mode: creds.auth_mode().as_str().to_owned(),
+                environment: env.to_owned(),
+                operation: AuthOperation::Refresh,
+                success: error.is_none(),
+                error: error.map(|e| ErrorPayload {
+                    kind: e.code().to_owned(),
+                    description: e.to_string(),
+                }),
+                tags: stored.tags.clone(),
+                end_user: stored.end_user.clone(),
+            }),
+        );
+    }
+
     async fn refresh_locked(
         &self,
         env: &str,
@@ -469,7 +499,14 @@ impl SanMateo {
                     })
                     .await?;
                 match stored {
-                    Some(stored) => Ok((stored, fresh)),
+                    Some(stored) => {
+                        // As in Nango: after a failed refresh, a success
+                        // sends one `refresh` webhook with `success: true`.
+                        if row.last_refresh_failure.is_some() || row.refresh_attempts > 0 {
+                            self.send_refresh_webhook(env, &stored, &fresh, None);
+                        }
+                        Ok((stored, fresh))
+                    }
                     None => self.current(env, key).await,
                 }
             }
@@ -501,25 +538,7 @@ impl SanMateo {
                         return Err(e);
                     }
                 };
-                self.spawn_webhook(
-                    env,
-                    stored.webhook_url_override.clone(),
-                    WebhookEvent::Auth(AuthEvent {
-                        connection_id: stored.connection_id.clone(),
-                        provider_config_key: stored.provider_config_key.clone(),
-                        provider: stored.provider.clone(),
-                        auth_mode: creds.auth_mode().as_str().to_owned(),
-                        environment: env.to_owned(),
-                        operation: AuthOperation::Refresh,
-                        success: false,
-                        error: Some(ErrorPayload {
-                            kind: e.code().to_owned(),
-                            description: e.to_string(),
-                        }),
-                        tags: stored.tags.clone(),
-                        end_user: stored.end_user,
-                    }),
-                );
+                self.send_refresh_webhook(env, &stored, &creds, Some(&e));
                 Err(e)
             }
         }

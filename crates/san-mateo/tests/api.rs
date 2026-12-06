@@ -862,6 +862,90 @@ async fn syncs_and_actions_over_http() {
 }
 
 #[tokio::test]
+async fn tools_are_called_over_http() {
+    let h = ready_with(Registry::new().action(Echo)).await;
+    let conn = connect_crm(&h, "at-1", None, None).await;
+    let id = conn.connection_id.clone();
+    let path = format!("/connections/{id}/tools/echo/calls");
+
+    // With the integration header.
+    let r = call(
+        &h,
+        "POST",
+        &path,
+        &[AUTH, ("provider-config-key", "crm")],
+        Some(json!({"input": {"a": 1}})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json(), json!({"echo": {"a": 1}}));
+
+    // Without the header: the connection id is unique, so it resolves.
+    let r = call(&h, "POST", &path, &[AUTH], Some(json!({"input": 2}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json(), json!({"echo": 2}));
+
+    // No input: the tool gets null.
+    let r = call(&h, "POST", &path, &[AUTH], Some(json!({}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json(), json!({"echo": null}));
+
+    // The body allows no other properties.
+    let r = call(
+        &h,
+        "POST",
+        &path,
+        &[AUTH],
+        Some(json!({"input": 1, "x": 2})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+
+    // An unknown tool gives 404.
+    let r = call(
+        &h,
+        "POST",
+        &format!("/connections/{id}/tools/nope/calls"),
+        &[AUTH],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.json()["error"]["code"], "unknown_function");
+
+    // An unknown connection gives 404.
+    let r = call(
+        &h,
+        "POST",
+        "/connections/missing/tools/echo/calls",
+        &[AUTH],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+
+    // The same connection id on two integrations needs the header.
+    let r = call(&h, "POST", "/connections", &[AUTH], Some(json!({"connection_id": id, "provider_config_key": "keyed", "credentials": {"type": "API_KEY", "apiKey": "zz"}}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = call(&h, "POST", &path, &[AUTH], Some(json!({}))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert_eq!(r.json()["error"]["code"], "ambiguous_connection");
+    let r = call(
+        &h,
+        "POST",
+        &path,
+        &[AUTH, ("provider-config-key", "crm")],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    // The route needs the secret key.
+    let r = call(&h, "POST", &path, &[], Some(json!({}))).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn the_connect_page_lists_integrations_and_escapes_text() {
     let h = ready().await;
     let token = session_token(&h, json!({"end_user": {"id": "u1"}, "allowed_integrations": ["crm", "keyed", "basic", "open"]})).await;
