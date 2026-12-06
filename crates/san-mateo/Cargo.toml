@@ -32,6 +32,8 @@ serde_json.workspace = true
 serde_norway.workspace = true
 sha1.workspace = true
 sha2.workspace = true
+# The MCP server sends tool calls to the router (`Router::oneshot`).
+tower.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -54,7 +56,6 @@ test = true
 proptest.workspace = true
 rcgen.workspace = true
 tokio-rustls.workspace = true
-tower.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 

@@ -370,6 +370,13 @@ items are different:
   names its scope in `x-scope` in the OpenAPI document.
   `POST /environment/webhook-signing-key/rotate` sets a new webhook signing
   key.
+- **Management MCP.** `POST /mcp` is an MCP server (Streamable HTTP, JSON
+  replies, no SSE). Use an API key with the `environment:mcp` scope. The
+  tools have the Nango Management MCP names for an API key, for example
+  `connections_get`, `tools_call` and `proxy_request`. Each tool needs the
+  scope of its REST route, and `tools/list` shows only the tools that the
+  key can call. There is no MCP OAuth, no `environments_list` and no docs,
+  logs or deploy tools.
 - **Connect UI.** A small server-side HTML page replaces the React Connect
   UI. Connect session tokens start with `smcs_`.
 - **Proxy headers.** San Mateo accepts `San-Mateo-Proxy-*` and
