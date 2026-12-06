@@ -47,6 +47,7 @@
 //! | `throwExceptionOnFailure` | `true` | Fail the exchange on a non-2xx reply. |
 //! | `maxBodySize` | 2 MiB | The largest request body in bytes. |
 //! | `allowHeaderOverrides` | `false` | Let the headers below replace `connectionId`, `method` and `path`. |
+//! | `retryNonIdempotent` | `false` | Let harvest retry a non-idempotent call with no idempotency key after a 5xx, 408, 425 or a network error. See "Retries". |
 //!
 //! Percent-encode `?` and `&` in a `path` value, for example
 //! `path=/v3/contacts%3Flimit%3D10`.
@@ -87,15 +88,27 @@
 //! from harvest activities, and its test checks this rule with the real
 //! harvest-camel.
 //!
+//! # Retries
+//!
 //! harvest-camel retries a failed activity after a 5xx or a network error,
-//! also for a `POST`. This component cannot see that retry. So a route that
-//! sends a `POST` must copy `HarvestIdempotencyKey` to
-//! `SanMateoProxy-Idempotency-Key`, and the provider must support
-//! `Idempotency-Key`.
+//! also for a `POST`. After such an error the provider possibly did the
+//! call. So for a non-idempotent method (`POST`, `PATCH`) the component
+//! gives a [`CamelError::Config`] in place of the retryable error, and
+//! harvest does not send the call again. The message has the status or the
+//! San Mateo code. The error stays retryable when:
+//!
+//! - the call sends `SanMateoProxy-Idempotency-Key` (copy
+//!   `HarvestIdempotencyKey` to it; the provider must support
+//!   `Idempotency-Key`), or
+//! - `retryOn` lists the status, or the status is 429, or
+//! - the endpoint sets `retryNonIdempotent=true`.
+//!
+//! `san_mateo_harvest::proxy_with` uses the same rule.
 //!
 //! [`SanMateo`]: san_mateo::SanMateo
 //! [`CamelError::StreamLimitExceeded`]: camel_api::CamelError::StreamLimitExceeded
 //! [`CamelError::HttpOperationFailed`]: camel_api::CamelError::HttpOperationFailed
+//! [`CamelError::Config`]: camel_api::CamelError::Config
 
 // The camel traits take and return `CamelError` by value. It is large, but a
 // box does not match the trait signatures.

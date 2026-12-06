@@ -16,8 +16,9 @@ use common::*;
 use san_mateo::transport::HttpResponse;
 use san_mateo::{RecordsRequest, SanMateo};
 use san_mateo_harvest::{
-    RefreshDueInput, RefreshDueOutput, RunSyncInput, SyncLoopInput, SyncLoopOutput, SyncRunOutput,
-    san_mateo_refresh_sweep_info, san_mateo_sync_loop_info,
+    ActivityQueue, RefreshDueInput, RefreshDueOutput, RefreshSweepInput, RunSyncInput,
+    SyncLoopInput, SyncLoopOutput, SyncRunOutput, san_mateo_refresh_sweep_info,
+    san_mateo_sync_loop_info,
 };
 use serde_json::{Value, json};
 
@@ -54,6 +55,18 @@ fn scheduled(outcome: &TestRunOutcome, name: &str) -> usize {
         .iter()
         .filter(|e| matches!(e, WorkflowEvent::ActivityScheduled { name: n, .. } if n == name))
         .count()
+}
+
+/// Returns the queue of each scheduled activity.
+fn queues(outcome: &TestRunOutcome) -> Vec<String> {
+    outcome
+        .events()
+        .iter()
+        .filter_map(|e| match e {
+            WorkflowEvent::ActivityScheduled { queue, .. } => Some(queue.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn timers(outcome: &TestRunOutcome) -> Vec<u64> {
@@ -293,6 +306,127 @@ async fn an_input_with_an_empty_id_fails_with_no_run() {
             "{field}"
         );
     }
+}
+
+// ---------------------------------------------------------- activity queue
+
+#[tokio::test]
+async fn the_sync_loop_keeps_the_default_queue_when_no_queue_is_set() {
+    // The JSON of an older start has no `activity_queue`.
+    let input = serde_json::to_value(loop_input(60, 2)).unwrap();
+    assert!(input.get("activity_queue").is_none(), "{input}");
+    let outcome = WorkflowTestEnv::new()
+        .with_queue_name("tenant-a")
+        .mock_activity(RUN_SYNC, |_| Ok(ok_run(0)))
+        .run(san_mateo_sync_loop_info().handler, input)
+        .await;
+    assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    assert_eq!(queues(&outcome), vec!["default", "default"]);
+    assert_eq!(
+        continued(&outcome).unwrap().activity_queue,
+        ActivityQueue::Default
+    );
+}
+
+#[tokio::test]
+async fn the_sync_loop_can_send_activities_to_its_own_queue() {
+    let handler = san_mateo_sync_loop_info().handler;
+    let input = loop_input(60, 2).activity_queue(ActivityQueue::Workflow);
+    let outcome = WorkflowTestEnv::new()
+        .with_queue_name("tenant-a")
+        .mock_activity(RUN_SYNC, |_| Ok(ok_run(0)))
+        .run(handler, serde_json::to_value(&input).unwrap())
+        .await;
+    assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    assert_eq!(queues(&outcome), vec!["tenant-a", "tenant-a"]);
+    // The next execution keeps the choice.
+    assert_eq!(
+        continued(&outcome).unwrap().activity_queue,
+        ActivityQueue::Workflow
+    );
+}
+
+#[tokio::test]
+async fn the_sync_loop_can_send_activities_to_a_named_queue() {
+    let handler = san_mateo_sync_loop_info().handler;
+    let input = loop_input(60, 1).activity_queue(ActivityQueue::Named("sm-io".into()));
+    let outcome = WorkflowTestEnv::new()
+        .with_queue_name("tenant-a")
+        .mock_activity(RUN_SYNC, |_| Ok(ok_run(0)))
+        .run(handler, serde_json::to_value(&input).unwrap())
+        .await;
+    assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    assert_eq!(queues(&outcome), vec!["sm-io"]);
+    assert_eq!(
+        continued(&outcome).unwrap().activity_queue,
+        ActivityQueue::Named("sm-io".into())
+    );
+    assert_replays(&outcome, handler).await;
+}
+
+#[tokio::test]
+async fn an_empty_queue_name_fails_with_no_run() {
+    let input = loop_input(60, 1).activity_queue(ActivityQueue::Named(String::new()));
+    let outcome = WorkflowTestEnv::new()
+        .mock_activity(RUN_SYNC, |_| Ok(ok_run(0)))
+        .run(
+            san_mateo_sync_loop_info().handler,
+            serde_json::to_value(&input).unwrap(),
+        )
+        .await;
+    assert!(outcome.result.is_err());
+    assert_eq!(scheduled(&outcome, RUN_SYNC), 0);
+    let outcome = WorkflowTestEnv::new()
+        .mock_activity(REFRESH_DUE, |_| {
+            Ok(json!({"refreshed": 0, "failed": 0, "skipped": 0}))
+        })
+        .run(
+            san_mateo_refresh_sweep_info().handler,
+            json!({"activity_queue": {"named": ""}}),
+        )
+        .await;
+    assert!(outcome.result.is_err());
+    assert_eq!(scheduled(&outcome, REFRESH_DUE), 0);
+    let error_type = outcome.events().iter().find_map(|e| match e {
+        WorkflowEvent::WorkflowFailed { error_type, .. } => error_type.clone(),
+        _ => None,
+    });
+    assert_eq!(
+        error_type.as_deref(),
+        Some(san_mateo_harvest::INVALID_INPUT_ERROR)
+    );
+}
+
+#[tokio::test]
+async fn the_refresh_sweep_queue_is_configurable() {
+    let handler = san_mateo_refresh_sweep_info().handler;
+    let reply = |_| Ok(json!({"refreshed": 0, "failed": 0, "skipped": 0}));
+    for (input, queue) in [
+        (Value::Null, "default"),
+        (json!({}), "default"),
+        (json!({"activity_queue": "default"}), "default"),
+        (json!({"activity_queue": "workflow"}), "tenant-a"),
+        (json!({"activity_queue": {"named": "sm-io"}}), "sm-io"),
+    ] {
+        let outcome = WorkflowTestEnv::new()
+            .with_queue_name("tenant-a")
+            .mock_activity(REFRESH_DUE, move |input| {
+                // The activity gets its own input only.
+                assert_eq!(input, json!({"within_secs": 1800, "limit": 100}));
+                reply(input)
+            })
+            .run(handler, input.clone())
+            .await;
+        assert!(outcome.result.is_ok(), "{input}: {:?}", outcome.result);
+        assert_eq!(queues(&outcome), vec![queue], "{input}");
+    }
+    // A typed input from older code still works.
+    let typed: RefreshSweepInput = RefreshDueInput::default().into();
+    assert_eq!(typed.activity_queue, ActivityQueue::Default);
+    assert_eq!(
+        serde_json::to_value(&typed).unwrap(),
+        serde_json::to_value(RefreshDueInput::default()).unwrap()
+    );
 }
 
 #[tokio::test]

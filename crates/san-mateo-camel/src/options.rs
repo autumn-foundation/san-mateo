@@ -41,6 +41,10 @@ pub struct EndpointOptions {
     /// Default `false`: a header from an outside caller must not pick the
     /// tenant or the path.
     pub allow_header_overrides: bool,
+    /// Let harvest retry a non-idempotent call with no idempotency key after
+    /// a 5xx, 408, 425 or a network error. Default `false`: the provider
+    /// possibly did the call, so the error is not retryable.
+    pub retry_non_idempotent: bool,
 }
 
 impl EndpointOptions {
@@ -84,6 +88,7 @@ impl EndpointOptions {
             throw_exception_on_failure: true,
             max_body_size: default_max_body_size,
             allow_header_overrides: false,
+            retry_non_idempotent: false,
         };
         let mut environment = None;
         // Sort the keys, so that the first error is the same on each run.
@@ -117,6 +122,10 @@ impl EndpointOptions {
                 "maxBodySize" => options.max_body_size = parse_max_body_size(value)?,
                 "allowHeaderOverrides" => {
                     options.allow_header_overrides =
+                        parse_bool_param(value).map_err(|e| bad_uri(format!("{key}: {e}")))?;
+                }
+                "retryNonIdempotent" => {
+                    options.retry_non_idempotent =
                         parse_bool_param(value).map_err(|e| bad_uri(format!("{key}: {e}")))?;
                 }
                 other => {
@@ -276,6 +285,12 @@ pub fn uri_options() -> Vec<UriOption> {
         UriOption::new(
             "allowHeaderOverrides",
             "Let the SanMateoConnectionId, SanMateoMethod and SanMateoPath headers replace the options. Use it only when no outside caller can set headers.",
+            OptionKind::Bool,
+        )
+        .with_default("false"),
+        UriOption::new(
+            "retryNonIdempotent",
+            "Let harvest retry a non-idempotent call with no idempotency key after a 5xx, 408, 425 or a network error. The provider possibly did the call.",
             OptionKind::Bool,
         )
         .with_default("false"),
@@ -440,6 +455,7 @@ mod tests {
                 "throwExceptionOnFailure",
                 "maxBodySize",
                 "allowHeaderOverrides",
+                "retryNonIdempotent",
             ]
         );
         for o in &opts {
@@ -466,7 +482,11 @@ mod tests {
         // Each listed option parses.
         let uri = "san-mateo:crm?connectionId=c&environment=e&method=GET&path=/x&retries=1\
                    &retryOn=500&baseUrlOverride=https://a.example.com\
-                   &throwExceptionOnFailure=true&maxBodySize=5";
-        assert!(parse(uri).is_ok());
+                   &throwExceptionOnFailure=true&maxBodySize=5&retryNonIdempotent=true";
+        assert!(parse(uri).unwrap().retry_non_idempotent);
+        assert!(!parse("san-mateo:crm").unwrap().retry_non_idempotent);
+        assert!(
+            invalid_uri("san-mateo:crm?retryNonIdempotent=maybe").contains("retryNonIdempotent")
+        );
     }
 }

@@ -7,7 +7,7 @@ use camel_api::{Body, CamelError, Exchange, Message, Value};
 use san_mateo::transport::is_secret_like_header;
 use san_mateo::{ConnectionKey, ProxyRequest, ProxyResponse, SanMateo};
 
-use crate::error::{status_error, to_camel_error};
+use crate::error::{reason, status_error, to_camel_error};
 use crate::options::{EndpointOptions, METHODS, check_path, normalize_method};
 use crate::{
     HEADER_CONNECTION_ID, HEADER_METHOD, HEADER_PATH, HEADER_PROXY_PREFIX, HEADER_RESPONSE_CODE,
@@ -57,11 +57,19 @@ impl Producer {
 
         let url = error_url(&options.integration, &target.path);
         let key = ConnectionKey::new(&options.integration, &target.connection_id);
+        let guard = SendAgain::new(&target.method, &request, options);
         let reply = self
             .san
             .proxy(&options.environment, &key, request)
             .await
-            .map_err(|e| to_camel_error(&e, &target.method, &url))?;
+            .map_err(|e| {
+                let err = to_camel_error(&e, &target.method, &url);
+                if matches!(e, san_mateo::Error::Upstream(_)) && !guard.safe(None) {
+                    not_sent_again(&target.method, &url, &format!("san-mateo {}", e.code()))
+                } else {
+                    err
+                }
+            })?;
         tracing::debug!(
             integration = %options.integration,
             method = %target.method,
@@ -69,11 +77,68 @@ impl Producer {
             "san-mateo proxy call done"
         );
         if options.throw_exception_on_failure && !reply.is_success() {
-            return Err(status_error(&target.method, &url, reply.status));
+            let status = reply.status;
+            if outer_retry_status(status) && !guard.safe(Some(status)) {
+                return Err(not_sent_again(
+                    &target.method,
+                    &url,
+                    &format!("HTTP {status} {}", reason(status)),
+                ));
+            }
+            return Err(status_error(&target.method, &url, status));
         }
         apply_reply(&mut exchange, reply);
         Ok(exchange)
     }
+}
+
+/// The rule for a second send of a failed call. After a 5xx or a network
+/// error the provider possibly did the call. harvest-camel retries such an
+/// error, so a non-idempotent call with no idempotency key must not give a
+/// retryable error. `san_mateo_harvest::proxy_with` has the same rule.
+struct SendAgain {
+    /// The method is idempotent, the call has a key, or the route opts out.
+    always: bool,
+    retry_on: Vec<u16>,
+}
+
+impl SendAgain {
+    fn new(method: &str, request: &ProxyRequest, options: &EndpointOptions) -> Self {
+        let has_key = request
+            .headers
+            .iter()
+            .any(|(name, value)| name == IDEMPOTENCY_KEY && !value.trim().is_empty());
+        Self {
+            always: options.retry_non_idempotent
+                || san_mateo::proxy::is_idempotent(method)
+                || has_key,
+            retry_on: request.retry_on.clone(),
+        }
+    }
+
+    /// Returns `true` when a second send is safe after this status, or
+    /// after a network error (`None`). A 429 means the provider did not do
+    /// the call.
+    fn safe(&self, status: Option<u16>) -> bool {
+        self.always || status.is_some_and(|s| s == 429 || self.retry_on.contains(&s))
+    }
+}
+
+/// The upstream header of the idempotency key, in lower case.
+const IDEMPOTENCY_KEY: &str = "idempotency-key";
+
+/// Returns `true` for a status that harvest-camel retries.
+const fn outer_retry_status(status: u16) -> bool {
+    !(status >= 400 && status < 500) || matches!(status, 408 | 425 | 429)
+}
+
+/// The non-retryable error for a call that must not be sent again.
+fn not_sent_again(method: &str, url: &str, what: &str) -> CamelError {
+    CamelError::Config(format!(
+        "san-mateo: {method} {url} failed ({what}). The provider possibly did the call, so it \
+         is not sent again. To allow a retry, send {HEADER_PROXY_PREFIX}Idempotency-Key, \
+         list the status in retryOn, or set retryNonIdempotent=true"
+    ))
 }
 
 /// Returns a header value, matched first by exact name and then with no

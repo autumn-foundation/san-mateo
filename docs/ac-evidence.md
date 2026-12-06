@@ -19,7 +19,7 @@ an example file.
 | ACs done | 26 of 26 (AC25 with the limits in its row). Examples: 14 of 14 (EX1 to EX14). |
 | Tests | 466 pass, 0 fail in the main workspace: the 453 tests of the first PR, 8 example tests, 4 guard tests and the README doc test. 12 ignored: one child-process entry point, and 11 doc snippets marked `ignore`. The `hc/` workspace: 5 pass. |
 | Line coverage | 96.69% of library lines (`cargo llvm-cov --workspace --all-targets`, with Postgres and the Nango catalog). `cargo llvm-cov` leaves example files out. CI fails under 85%. |
-| Verus | `verus/policy.rs`: 29 verified, 0 errors |
+| Verus | `verus/policy.rs`: 64 verified, 0 errors |
 | SQLite connector | 11 of 11 (see "SQLite connector: acceptance criteria"). The main workspace: 541 pass, 0 fail, without Postgres. `sq/`: 20 connector tests, 32 tests on both kinds of store, 9 unit tests. 15 of 15 mutations caught. MSRV 1.89 check passes. |
 | CI | fmt, clippy `-D warnings`, docs `-D warnings` (with the examples), tests with Postgres 16, coverage ≥ 85%, MSRV 1.89, Verus, `examples`, `example-harvest-camel`. A weekly and a manual run use the newest compatible dependencies. Green on the PR head. |
 
@@ -51,7 +51,7 @@ an example file.
 | AC22 camel | Done | `camel/t/route.rs` (18, real `CamelContext` route): `a_get_adds_the_auth_and_returns_json, headers_cannot_change_the_tenant_unless_the_route_allows_it, a_non_2xx_reply_fails_the_exchange_with_the_http_error, a_401_refreshes_the_token_and_sends_again`. u: the error map equals the harvest-camel retry rule for each code. |
 | AC23 Connect page | Done | `core/t/api.rs::the_connect_page_lists_integrations_and_escapes_text`, u: `api::html::escapes_markup`, `core/t/hardening.rs::{the_connect_page_never_puts_secrets_in_a_url, the_error_page_hides_internal_details}`. |
 | AC24 Quality | Done | CI jobs `fmt`, `clippy` (pedantic and nursery, `-D warnings`, also `cargo doc -D warnings`), `test` (Postgres, `cargo llvm-cov --fail-under-lines 85`), `msrv`. Workspace lints: `unsafe_code = "forbid"`, `unwrap_used` and `expect_used` (tests allowed by `clippy.toml`). Proptests: `policy::{decide_invariants, backoff_matches_closed_form, expired_is_monotonic_in_time}`. |
-| AC25 Verus | Done, with limits | CI job `verus`. `policy::verus_bodies_match` compares 9 function bodies and all shared constants. `policy::the_drift_check_sees_changes`. Limits: `backoff_ms` has proof code in its loop, so a proptest links it to the spec. The service code that calls the policy (for example the refresh order) is tested, not proved. |
+| AC25 Verus | Done, with limits | CI job `verus`. `policy::verus_bodies_match` compares 16 function bodies (with `backoff_ms`: the test removes `proof` blocks, `assert` statements and loop clauses) and all shared constants. `policy::the_drift_check_sees_changes`. Proved: the retry rules, the backoff, the refresh gate and the failure count; the refresh lease (mutual exclusion, only the holder releases, a crashed holder blocks for at most the lease life, the token call ends inside the lease); the refresh fence (a failed write changes nothing, a refresh never writes over newer credentials, of two writes from the same read only one is stored, the version counts the stored writes); the SSRF IP classes (each mask is its CIDR network, each IPv6 form of an internal IPv4 address is internal, global unicast is public). `MemoryStore` uses `lease_free` and `lease_until_ms`; `PgStore` and `SqliteStore` have the same rule in SQL, and the conformance suite tests the three. u: `policy::{lease_rules, token_call_limit_is_three_quarters, ip_classes, ipv4_class_matches_the_std_rule, ipv6_class_matches_the_std_rule}`. Limits: the lease and fence model is a ghost model of the store rows; the service code that calls the policy (for example the refresh order) is tested, not proved. |
 | AC26 Docs | Done | `README.md` (Mermaid flow and sequence diagrams), `CLAUDE.md`, `docs/plan.md`, `docs/examples-plan.md`, `docs/adr/0001`–`0006`, crate docs. A review pass checked ASD-STE100 wording and accuracy (commit `0d9ef52`, and the docs angle of the examples review). |
 
 ## Runnable examples: acceptance criteria
@@ -258,12 +258,27 @@ or a CI step fail.
   autumn-harvest 0.11) from crates.io. To move it, change the version and run
   `cargo update --manifest-path examples/harvest-camel/Cargo.toml -p
   harvest-camel`.
-- The workflows `san_mateo_sync_loop` and `san_mateo_refresh_sweep` send
-  their activities to the queue `default`. A worker on a different queue
-  does not get them. A fix changes behaviour, so it needs approval.
 - A crashed process holds the refresh lease of its connections for up to
   120 s. Reads with a valid token do not wait for it.
-- `san-mateo-camel` has no method rule for the harvest-camel retry: a
-  `POST` route must copy `HarvestIdempotencyKey`, as the `harvest_camel`
-  example does. A rule in the component (no retry after a 5xx for a
-  non-idempotent call with no key) changes behaviour, so it needs approval.
+- `san-mateo-camel` cannot stop a camel redelivery policy of the route. The
+  rule for a non-idempotent call applies only to the harvest-camel retry.
+
+Closed limits (approved 2026-12-06):
+
+- The harvest workflows had the queue `default` for their activities. Now
+  `SyncLoopInput::activity_queue` and `RefreshSweepInput::activity_queue`
+  select `default` (the default, as before), the workflow queue or a named
+  queue. `harvest/t/workflows.rs`:
+  `the_sync_loop_keeps_the_default_queue_when_no_queue_is_set`,
+  `the_sync_loop_can_send_activities_to_its_own_queue`,
+  `the_sync_loop_can_send_activities_to_a_named_queue`,
+  `the_refresh_sweep_queue_is_configurable`,
+  `an_empty_queue_name_fails_with_no_run`.
+- `san-mateo-camel` had no method rule for the harvest-camel retry. Now a
+  non-idempotent call with no idempotency key gives a non-retryable `Config`
+  error after a 5xx, 408, 425 or a network error. A key, `retryOn` with the
+  status, or `retryNonIdempotent=true` keeps the error retryable. This is a
+  change: a route that relied on the retry with no key must opt in.
+  `camel/t/route.rs`:
+  `a_failed_post_with_no_idempotency_key_is_not_retried_by_harvest`,
+  `a_failed_post_stays_retryable_with_a_key_or_an_opt_in`.

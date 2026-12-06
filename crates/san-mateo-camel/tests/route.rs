@@ -287,8 +287,119 @@ async fn retries_and_retry_on_reach_the_proxy() {
     .await;
     let err = send(&camel, Message::default()).await.unwrap_err();
     stop(camel).await;
-    assert_eq!(http_status(&err), 503);
+    // The provider possibly did the POST, so harvest must not send it again.
+    assert!(matches!(err, CamelError::Config(_)), "{err:?}");
+    assert!(err.to_string().contains("HTTP 503"), "{err}");
+    assert!(!harvest_retryable(&err));
     assert_eq!(h.http.requests_to(&url).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_post_with_no_idempotency_key_is_not_retried_by_harvest() {
+    let h = harness().await;
+    for (n, (status, harvest_retries)) in [
+        (500, false),
+        (503, false),
+        (408, false),
+        (425, false),
+        // The provider did not do the call.
+        (429, true),
+        // Harvest does not retry these. The status stays.
+        (404, false),
+        (422, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let url = format!("{CRM_API}/v3/post-{n}");
+        h.http.reply("POST", &url, HttpResponse::new(status, ""));
+        let camel = start(
+            &h,
+            &format!("san-mateo:crm?connectionId=c1&method=POST&path=/v3/post-{n}"),
+        )
+        .await;
+        let err = send(&camel, Message::default()).await.unwrap_err();
+        stop(camel).await;
+        assert_eq!(
+            harvest_retryable(&err),
+            harvest_retries,
+            "{status}: {err:?}"
+        );
+        if (500..600).contains(&status) || status == 408 || status == 425 {
+            assert!(matches!(err, CamelError::Config(_)), "{status}: {err:?}");
+            let text = err.to_string();
+            assert!(text.contains(&format!("HTTP {status}")), "{text}");
+            assert!(text.contains("SanMateoProxy-Idempotency-Key"), "{text}");
+            assert!(text.contains("san-mateo:crm/v3/post-"), "{text}");
+        } else {
+            assert_eq!(http_status(&err), status);
+        }
+    }
+
+    // A network error after the POST went out: the same rule.
+    let url = format!("{CRM_API}/v3/net");
+    h.http
+        .fail("POST", &url, TransportError::Connect("refused".to_owned()));
+    let camel = start(&h, "san-mateo:crm?connectionId=c1&method=POST&path=/v3/net").await;
+    let err = send(&camel, Message::default()).await.unwrap_err();
+    stop(camel).await;
+    assert!(matches!(err, CamelError::Config(_)), "{err:?}");
+    assert!(err.to_string().contains("upstream_error"), "{err}");
+    assert!(!harvest_retryable(&err));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_post_stays_retryable_with_a_key_or_an_opt_in() {
+    let h = harness().await;
+    let with_key = |n: usize| {
+        let mut msg = Message::default();
+        msg.set_header("SanMateoProxy-Idempotency-Key", format!("key-{n}"));
+        msg
+    };
+    for (n, (uri_extra, message)) in [
+        // The provider gets the key, so a second send is safe.
+        ("", with_key(0)),
+        // The route opts in to the status.
+        ("&retryOn=503", Message::default()),
+        // The route opts out of the rule.
+        ("&retryNonIdempotent=true", Message::default()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let url = format!("{CRM_API}/v3/safe-{n}");
+        h.http.reply("POST", &url, HttpResponse::new(503, ""));
+        let camel = start(
+            &h,
+            &format!("san-mateo:crm?connectionId=c1&method=POST&path=/v3/safe-{n}{uri_extra}"),
+        )
+        .await;
+        let err = send(&camel, message).await.unwrap_err();
+        stop(camel).await;
+        assert_eq!(http_status(&err), 503, "{uri_extra}");
+        assert!(harvest_retryable(&err), "{uri_extra}");
+    }
+    // A key also keeps a network error retryable.
+    let url = format!("{CRM_API}/v3/safe-net");
+    h.http
+        .fail("POST", &url, TransportError::Connect("refused".to_owned()));
+    let camel = start(
+        &h,
+        "san-mateo:crm?connectionId=c1&method=POST&path=/v3/safe-net",
+    )
+    .await;
+    let err = send(&camel, with_key(9)).await.unwrap_err();
+    stop(camel).await;
+    assert!(matches!(err, CamelError::Io(_)), "{err:?}");
+    assert!(harvest_retryable(&err));
+    // An idempotent method keeps the old rule.
+    let url = format!("{CRM_API}/v3/put");
+    h.http.reply("PUT", &url, HttpResponse::new(503, ""));
+    let camel = start(&h, "san-mateo:crm?connectionId=c1&method=PUT&path=/v3/put").await;
+    let err = send(&camel, Message::default()).await.unwrap_err();
+    stop(camel).await;
+    assert_eq!(http_status(&err), 503);
+    assert!(harvest_retryable(&err));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
