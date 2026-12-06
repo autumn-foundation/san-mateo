@@ -316,14 +316,17 @@ pub fn auth_headers(credentials: &Credentials, provider: &Provider) -> Vec<(Stri
         return Vec::new();
     }
     let value = match credentials {
-        Credentials::OAuth2(_) | Credentials::OAuth2ClientCredentials(_) => {
-            credentials.bearer_token().map(|t| format!("Bearer {t}"))
-        }
+        Credentials::OAuth2(_)
+        | Credentials::OAuth2ClientCredentials(_)
+        | Credentials::TwoStep(_)
+        | Credentials::Jwt(_)
+        | Credentials::App(_) => credentials.bearer_token().map(|t| format!("Bearer {t}")),
         Credentials::Basic { username, password } => Some(format!(
             "Basic {}",
             STANDARD.encode(format!("{username}:{}", password.expose()))
         )),
-        Credentials::ApiKey { .. } | Credentials::Unauthenticated => None,
+        // OAuth 1.0a signs each request: see [`crate::oauth1`].
+        Credentials::ApiKey { .. } | Credentials::Unauthenticated | Credentials::OAuth1(_) => None,
     };
     value
         .map(|v| ("authorization".to_owned(), v))

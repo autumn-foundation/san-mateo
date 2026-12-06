@@ -276,7 +276,7 @@ paths:
     get:
       tags: [Connect]
       operationId: oauthConnect
-      summary: Starts an OAuth flow. Replies 302 to the provider.
+      summary: Starts an OAUTH2, OAUTH1 or APP (GitHub App install) flow. Replies 302 to the provider.
       security: []
       parameters:
         - $ref: "#/components/parameters/IntegrationKey"
@@ -377,6 +377,51 @@ paths:
               properties:
                 username: { type: string }
                 password: { type: string }
+                connection_config: { type: object }
+      responses:
+        "200": { $ref: "#/components/responses/AuthResult" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+  /auth/two-step/{key}:
+    post:
+      tags: [Connect]
+      operationId: connectTwoStep
+      summary: Makes a TWO_STEP connection. San Mateo keeps the fields (sealed) to get the next token.
+      security: [{ connectSession: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IntegrationKey"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              description: The credential fields of the provider, and connection_config.
+              additionalProperties: true
+              properties:
+                connection_config: { type: object }
+      responses:
+        "200": { $ref: "#/components/responses/AuthResult" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+  /auth/jwt/{key}:
+    post:
+      tags: [Connect]
+      operationId: connectJwt
+      summary: Makes a JWT connection. San Mateo keeps the fields (sealed) to sign the next token.
+      security: [{ connectSession: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IntegrationKey"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              description: The credential fields of the provider (for example privateKey), and connection_config.
+              additionalProperties: true
+              properties:
                 connection_config: { type: object }
       responses:
         "200": { $ref: "#/components/responses/AuthResult" }
@@ -1252,6 +1297,12 @@ components:
           type: string
           writeOnly: true
           description: The secret that the provider signs its webhooks with. An empty string removes it.
+        app_id: { type: string, description: "APP: the same as client_id (the GitHub App id)." }
+        private_key:
+          type: string
+          writeOnly: true
+          description: "APP: the same as client_secret (the PEM private key of the app)."
+        app_link: { type: string, description: "APP: the public link of the app. It goes into custom.app_link." }
     Integration:
       type: object
       properties:

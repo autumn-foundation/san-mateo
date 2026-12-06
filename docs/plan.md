@@ -56,7 +56,7 @@ No GitHub issue exists for this work. Section 9 gives the acceptance criteria.
 9. **Use it in camel.** A route sends `to("san-mateo:hubspot?connectionId=c1&path=/crm/v3/contacts")`.
 10. **Run it alone.** One binary runs the API with Postgres or in memory.
 11. **Move from Nango.** A Nango SDK client points to San Mateo and works for the core endpoints.
-12. **Later (not in scope):** OAuth 1.0a, JWT, GitHub App, TWO_STEP and the other modes. A React Connect UI. A dashboard. Deploy of TypeScript functions. Provider webhook routing scripts. MCP server. Multi-account billing.
+12. **Later (not in scope):** TBA, CUSTOM, SIGNATURE, AWS_SIGV4 and the other modes. (OAuth 1.0a, JWT, GitHub App and TWO_STEP are in AC6a.) A React Connect UI. A dashboard. Deploy of TypeScript functions. Provider webhook routing scripts. MCP server. Multi-account billing.
 
 Selected scope: items 1 to 11.
 
@@ -228,6 +228,7 @@ connect page `/connect`. `api::ROUTES` lists all routes. Differences are in
 - **AC4 Connect sessions.** `POST /connect/sessions` takes end user, organization, allowed integrations, config defaults, tags and webhook override. The webhook override must use HTTPS and a public host. The token is `smcs_` plus 64 hex chars. The store keeps only its keyed hash. The TTL is 30 min. `GET` and `DELETE /connect/session` work. An expired or unknown token gives 401.
 - **AC5 OAuth2 authorization code.** `/oauth/connect/:key` gives 302 with `state` (256 bits, single use, 15 min) and PKCE S256 (unless disabled). It sends interpolated authorization params. It rejects reserved params (`client_id`, `client_secret`, `redirect_uri`, `state`, `scope`, `response_type`, PKCE) from the end user. `scope` holds the integration scopes, or the provider `default_scopes` when the integration has none, joined with the provider separator. Session `user_scopes` go in `connection_config.user_scope`, and for Slack also in `user_scope`. They never replace `scope`. `/oauth/callback` exchanges the code (form or JSON body, Basic or body client auth). It parses the reply (alternate path, `expires_in` or `expires_at`, milliseconds unit, metadata). It stores the connection, sends the `auth` webhook, and shows a result page.
 - **AC6 Other auth modes.** `OAUTH2_CC`, `API_KEY`, `BASIC` and `NONE` make connections. When the provider has `proxy.verification`, San Mateo checks the credentials first. A failed check gives 400 `connection_test_failed` and no connection.
+- **AC6a Token-making auth modes.** `TWO_STEP`: `POST /auth/two-step/:key` sends the provider token request (`token_headers` and `token_params` templates over `credentials` and `connectionConfig`, JSON or form body) and reads `token_response` (`expireIn` or `expireAt`). `JWT`: `POST /auth/jwt/:key` signs HS256 or RS256 (`signature.protocol`) with the `token` block claims, `iat` and `exp`. Both keep the end-user fields sealed and make the next token at refresh. `APP`: `/oauth/connect/:key` sends the end user to `<app_link>/installations/new` with `state`; the callback takes `installation_id` (digits only) and gets an installation token with an RS256 app JWT (`iss` = app id, `iat` 60 s back, `exp` 9 min); refresh gets a new one. `OAUTH1`: request token, authorize with `oauth_token`, access token with `oauth_verifier` (RFC 5849, `HMAC-SHA1` or `PLAINTEXT`); the temporary secret is sealed in the flow row; each proxy call is signed. The built-in `github-app` provider uses `APP`.
 - **AC7 Encryption.** AES-256-GCM, random 96-bit nonce, AAD bound to the row identity. Key ring with key ids. Rotation keeps old data readable. No plaintext secret goes to the store, logs or `Debug` output.
 - **AC8 Connections API.** List connections (filter by integration and end user). Get one with credentials: San Mateo refreshes when needed or with `force_refresh`. The reply hides refresh tokens unless `refresh_token=true`. Delete gives 200 `{"success":true}` and sends a `deletion` webhook. Set and update metadata. Patch tags, end user and webhook override. `POST /connections` imports a connection.
 - **AC9 Refresh.** Expired when `expires_at - now < buffer` (default 15 min, provider `token_expiration_buffer`). Single flight in the process. A store lease across processes. The old refresh token stays when the reply has none. 30 s cooldown after a failure. Exhausted after 4 days with failures. A refresh failure sends an `auth` webhook with `operation: refresh` and `success: false`. The first success after a failure sends one with `success: true`. A background sweep refreshes tokens that expire soon.
@@ -268,9 +269,8 @@ and spec, or docs and STE. `docs/ac-evidence.md` lists the findings and the fixe
 
 ## 12. Out of scope
 
-OAuth 1.0a, TBA, JWT, GitHub App, CUSTOM, TWO_STEP, BILL, SIGNATURE,
-AWS_SIGV4 and MCP auth modes (the catalog parses them and the service rejects
-them with `unsupported_auth_mode`). A React Connect UI. A dashboard. TypeScript
+TBA, CUSTOM, BILL, SIGNATURE, AWS_SIGV4 and MCP auth modes (the catalog
+parses them and the service rejects them with `unsupported_auth_mode`). A React Connect UI. A dashboard. TypeScript
 function deploy. Provider webhook routing scripts (San Mateo uses routing rules
 in the provider file). Multi-account billing.
 KMS-wrapped keys.

@@ -171,6 +171,37 @@ async fn integrations_over_http() {
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(r.json()["error"]["code"], "invalid_body");
+
+    // The Nango `APP` credential form.
+    let r = call(&h, "POST", "/integrations", &[AUTH], Some(json!({"unique_key": "app", "provider": "crm", "custom": {"x": "1"}, "credentials": {"type": "APP", "app_id": "42", "private_key": "pem", "app_link": "https://github.com/apps/a"}}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let i = h.san.get_integration("dev", "app").await.unwrap();
+    assert_eq!(i.client_id.as_deref(), Some("42"));
+    assert_eq!(i.custom["app_link"], "https://github.com/apps/a");
+    assert_eq!(i.custom["x"], "1");
+    let r = call(
+        &h,
+        "PATCH",
+        "/integrations/app",
+        &[AUTH],
+        Some(json!({"credentials": {"type": "APP", "app_link": "https://github.com/apps/b"}})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let i = h.san.get_integration("dev", "app").await.unwrap();
+    assert_eq!(i.custom["app_link"], "https://github.com/apps/b");
+    assert_eq!(i.custom["x"], "1");
+    let r = call(
+        &h,
+        "PATCH",
+        "/integrations/app",
+        &[AUTH],
+        Some(json!({"custom": {}, "credentials": {"app_link": "https://github.com/apps/c"}})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let i = h.san.get_integration("dev", "app").await.unwrap();
+    assert_eq!(i.custom.len(), 1);
 }
 
 async fn session_token(h: &Harness, body: Value) -> String {
@@ -372,6 +403,51 @@ async fn other_auth_modes_over_http() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    h.http.reply(
+        "POST",
+        "https://auth.twostep.example.com/token",
+        HttpResponse::json(200, &json!({"token": "t2", "expires_in": 60})),
+    );
+    let r = call(
+        &h,
+        "POST",
+        &format!("/auth/two-step/twostep?connect_session_token={token}"),
+        &[],
+        Some(json!({"username": "u", "password": "p", "connection_config": {}})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let sent = &h.http.requests_to("https://auth.twostep.example.com/token")[0];
+    assert_eq!(sent.body, b"{}");
+    // The fields can also come in a `credentials` object.
+    let r = call(
+        &h,
+        "POST",
+        &format!("/auth/two-step/twostep?connect_session_token={token}"),
+        &[],
+        Some(json!({"credentials": {"username": "u", "password": "p"}})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = call(
+        &h,
+        "POST",
+        &format!("/auth/two-step/twostep?connect_session_token={token}"),
+        &[],
+        Some(json!({"username": "u"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    let r = call(
+        &h,
+        "POST",
+        &format!("/auth/jwt/twostep?connect_session_token={token}"),
+        &[],
+        Some(json!({"privateKey": "k"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert_eq!(r.json()["error"]["code"], "unsupported_auth_mode");
     let r = call(
         &h,
         "POST",
@@ -382,7 +458,7 @@ async fn other_auth_modes_over_http() {
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     let r = call(&h, "GET", "/connections", &[AUTH], None).await;
-    assert_eq!(r.json()["connections"].as_array().unwrap().len(), 4);
+    assert_eq!(r.json()["connections"].as_array().unwrap().len(), 6);
 }
 
 #[tokio::test]

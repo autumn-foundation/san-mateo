@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::provider::AuthMode;
 use crate::secret::Secret;
@@ -40,6 +40,49 @@ pub struct ClientCredentials {
     pub raw: Value,
 }
 
+/// A token that San Mateo makes or gets again from stored inputs:
+/// `TWO_STEP` and `JWT` credentials.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenCredentials {
+    /// The token.
+    pub token: Secret,
+    /// The expiry instant, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    /// The token reply as it came from the provider. `null` for a JWT.
+    #[serde(default)]
+    pub raw: Value,
+    /// The inputs of the end user, for example `username` and `password`
+    /// or `privateKey`. San Mateo uses them to make the next token.
+    #[serde(flatten)]
+    pub fields: Map<String, Value>,
+}
+
+/// GitHub App installation credentials (`APP`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppCredentials {
+    /// The installation access token.
+    pub access_token: Secret,
+    /// The expiry instant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    /// The token reply as it came from the provider.
+    #[serde(default)]
+    pub raw: Value,
+}
+
+/// OAuth 1.0a credentials.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuth1Credentials {
+    /// The access token.
+    pub oauth_token: Secret,
+    /// The token secret.
+    pub oauth_token_secret: Secret,
+    /// The token reply as it came from the provider.
+    #[serde(default)]
+    pub raw: Value,
+}
+
 /// The credentials of one connection.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -68,6 +111,18 @@ pub enum Credentials {
     /// No auth.
     #[serde(rename = "NONE")]
     Unauthenticated,
+    /// A token from a token request with the inputs of the end user.
+    #[serde(rename = "TWO_STEP")]
+    TwoStep(TokenCredentials),
+    /// A JSON Web Token that San Mateo signs.
+    #[serde(rename = "JWT")]
+    Jwt(TokenCredentials),
+    /// A GitHub App installation token.
+    #[serde(rename = "APP")]
+    App(AppCredentials),
+    /// OAuth 1.0a.
+    #[serde(rename = "OAUTH1")]
+    OAuth1(OAuth1Credentials),
 }
 
 impl std::fmt::Debug for Credentials {
@@ -82,6 +137,9 @@ impl std::fmt::Debug for Credentials {
             Self::OAuth2(c) => d.field("has_refresh_token", &c.refresh_token.is_some()),
             Self::OAuth2ClientCredentials(c) => d.field("client_id", &c.client_id),
             Self::Basic { username, .. } => d.field("username", username),
+            Self::TwoStep(_) | Self::Jwt(_) | Self::App(_) | Self::OAuth1(_) => {
+                d.field("mode", &self.auth_mode().as_str().to_owned())
+            }
             Self::ApiKey { .. } | Self::Unauthenticated => &mut d,
         };
         d.finish_non_exhaustive()
@@ -98,6 +156,10 @@ impl Credentials {
             Self::ApiKey { .. } => AuthMode::ApiKey,
             Self::Basic { .. } => AuthMode::Basic,
             Self::Unauthenticated => AuthMode::None,
+            Self::TwoStep(_) => AuthMode::TwoStep,
+            Self::Jwt(_) => AuthMode::Jwt,
+            Self::App(_) => AuthMode::App,
+            Self::OAuth1(_) => AuthMode::OAuth1,
         }
     }
 
@@ -107,16 +169,21 @@ impl Credentials {
         match self {
             Self::OAuth2(c) => c.expires_at,
             Self::OAuth2ClientCredentials(c) => c.expires_at,
+            Self::TwoStep(c) | Self::Jwt(c) => c.expires_at,
+            Self::App(c) => c.expires_at,
             _ => None,
         }
     }
 
-    /// Returns the bearer token for `OAuth2` modes.
+    /// Returns the bearer token for the token modes: `OAuth2`, client
+    /// credentials, `TWO_STEP`, `JWT` and `APP`.
     #[must_use]
     pub fn bearer_token(&self) -> Option<&str> {
         match self {
             Self::OAuth2(c) => Some(c.access_token.expose()),
             Self::OAuth2ClientCredentials(c) => Some(c.token.expose()),
+            Self::TwoStep(c) | Self::Jwt(c) => Some(c.token.expose()),
+            Self::App(c) => Some(c.access_token.expose()),
             _ => None,
         }
     }
@@ -154,6 +221,18 @@ impl Credentials {
                 "credentials": {"username": username, "password": password.expose()},
             }),
             Self::Unauthenticated => json!({"credentials": {}}),
+            Self::TwoStep(c) | Self::Jwt(c) => {
+                let mut creds = c.fields.clone();
+                creds.insert("token".to_owned(), json!(c.token.expose()));
+                json!({"accessToken": c.token.expose(), "credentials": creds})
+            }
+            Self::App(c) => json!({
+                "accessToken": c.access_token.expose(),
+                "credentials": {"access_token": c.access_token.expose(), "raw": c.raw},
+            }),
+            Self::OAuth1(c) => json!({
+                "credentials": {"oauth_token": c.oauth_token.expose(), "raw": c.raw},
+            }),
         }
     }
 }
@@ -221,6 +300,60 @@ mod tests {
         let back: Credentials =
             serde_json::from_value(serde_json::to_value(oauth()).unwrap()).unwrap();
         assert_eq!(back, oauth());
+    }
+
+    fn two_step() -> Credentials {
+        let mut fields = Map::new();
+        fields.insert("username".into(), json!("u"));
+        fields.insert("password".into(), json!("pw-secret"));
+        Credentials::TwoStep(TokenCredentials {
+            token: "tok-2".into(),
+            expires_at: Some(Utc.timestamp_opt(1_700_000_000, 0).unwrap()),
+            raw: json!({"token": "tok-2"}),
+            fields,
+        })
+    }
+
+    #[test]
+    fn new_mode_json_shapes() {
+        assert_eq!(
+            serde_json::to_value(two_step()).unwrap(),
+            json!({"type": "TWO_STEP", "token": "tok-2", "expires_at": "2023-11-14T22:13:20Z",
+                   "raw": {"token": "tok-2"}, "username": "u", "password": "pw-secret"})
+        );
+        let back: Credentials =
+            serde_json::from_value(serde_json::to_value(two_step()).unwrap()).unwrap();
+        assert_eq!(back, two_step());
+        let jwt: Credentials = serde_json::from_value(
+            json!({"type": "JWT", "token": "j", "privateKey": {"id": "k", "secret": "s"}}),
+        )
+        .unwrap();
+        assert_eq!(jwt.auth_mode(), AuthMode::Jwt);
+        assert_eq!(jwt.bearer_token(), Some("j"));
+        assert_eq!(jwt.template_vars()["credentials"]["privateKey"]["id"], "k");
+        let app: Credentials = serde_json::from_value(
+            json!({"type": "APP", "access_token": "ghs", "expires_at": "2023-11-14T22:13:20Z"}),
+        )
+        .unwrap();
+        assert_eq!(app.auth_mode(), AuthMode::App);
+        assert_eq!(app.bearer_token(), Some("ghs"));
+        assert!(app.expires_at().is_some());
+        let o1: Credentials = serde_json::from_value(
+            json!({"type": "OAUTH1", "oauth_token": "t", "oauth_token_secret": "ts"}),
+        )
+        .unwrap();
+        assert_eq!(o1.auth_mode(), AuthMode::OAuth1);
+        assert_eq!(o1.bearer_token(), None);
+        assert_eq!(o1.template_vars()["credentials"]["oauth_token"], "t");
+        let v = two_step().template_vars();
+        assert_eq!(v["accessToken"], "tok-2");
+        assert_eq!(v["credentials"]["username"], "u");
+        for c in [two_step(), jwt, app, o1] {
+            let d = format!("{c:?}");
+            for s in ["tok-2", "pw-secret", "ghs", "\"ts\""] {
+                assert!(!d.contains(s), "{d}");
+            }
+        }
     }
 
     #[test]

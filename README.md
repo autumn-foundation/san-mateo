@@ -349,8 +349,16 @@ items are different:
 - **Functions.** Syncs and actions are Rust types, not TypeScript scripts.
   In-process syncs are not durable. Use `san-mateo-harvest` for durable syncs.
 - **Auth modes.** San Mateo supports `OAUTH2`, `OAUTH2_CC`, `API_KEY`,
-  `BASIC` and `NONE`. The catalog reads all other modes. The service rejects
-  them with `unsupported_auth_mode`.
+  `BASIC`, `NONE`, `TWO_STEP`, `JWT` (HS256 and RS256), `APP` (GitHub App
+  installations) and `OAUTH1` (OAuth 1.0a, `HMAC-SHA1` or `PLAINTEXT`).
+  The catalog reads all other modes. The service rejects them with
+  `unsupported_auth_mode`. `TWO_STEP` and `JWT` keep the fields of the end
+  user (sealed) to get or sign the next token. For `APP`, the integration
+  client id is the app id, the client secret is the PEM private key, and
+  `custom.app_link` is the public link of the app (Nango names:
+  `app_id`, `private_key`, `app_link`). Set the Setup URL of the app to
+  `/oauth/callback`. The built-in `github-app` provider uses `APP`.
+  `OAUTH1` connections sign each proxy call.
 - **Environments** come from the configuration, not from a database. There
   is no dashboard and no account key. The secret key of an environment in
   the configuration has full access.
@@ -380,8 +388,9 @@ items are different:
   webhook goes through only with `allow_unverified_webhooks`, and then has
   `unverified: true`. Syncs take webhooks with `webhook_subscriptions` and
   `on_webhook`.
-- **Not included:** OAuth 1.0a and the other auth modes above, TypeScript
-  deploy, billing and KMS-wrapped keys.
+- **Not included:** the other auth modes above (for example `TBA`,
+  `CUSTOM`, `SIGNATURE`, `AWS_SIGV4`), TypeScript deploy, billing and
+  KMS-wrapped keys.
 
 ## Security
 

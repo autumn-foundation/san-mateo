@@ -32,6 +32,9 @@ mod inbound;
 pub use api_keys::{API_KEY_PREFIX, ApiKey, ApiKeyCreated, Principal};
 pub use inbound::{CONNECTION_QUERY, InboundReply, InboundReport};
 mod integrations;
+mod modes;
+
+pub use modes::APP_LINK;
 mod proxying;
 mod records;
 

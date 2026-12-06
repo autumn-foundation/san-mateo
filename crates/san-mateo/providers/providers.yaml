@@ -129,6 +129,44 @@ github:
         event_type:
             header: x-github-event
 
+github-app:
+    display_name: GitHub App
+    auth_mode: APP
+    categories: [dev-tools, ticketing]
+    # The integration custom `app_link` is the public link of the app, for
+    # example https://github.com/apps/my-app. The client id is the app id.
+    # The client secret is the PEM private key of the app.
+    authorization_url: ${connectionConfig.appPublicLink}/installations/new
+    token_url: https://api.github.com/app/installations/${connectionConfig.installation_id}/access_tokens
+    connection_config:
+        installation_id:
+            type: string
+            title: Installation ID
+            pattern: '^[0-9]+$'
+            automated: true
+    proxy:
+        base_url: https://api.github.com
+        headers:
+            accept: application/vnd.github+json
+        retry:
+            at: [x-ratelimit-reset]
+            remaining: x-ratelimit-remaining
+            error_code: ['403', '429']
+        paginate:
+            type: link
+            link_rel_in_response_header: next
+            limit_name_in_request: per_page
+    docs: https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation
+    inbound_webhook:
+        signature:
+            header: x-hub-signature-256
+            prefix: sha256=
+        routing:
+            - pointer: /installation/id
+              connection_config: installation_id
+        event_type:
+            header: x-github-event
+
 gitlab:
     display_name: GitLab
     auth_mode: OAUTH2

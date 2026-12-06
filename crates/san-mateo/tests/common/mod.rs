@@ -101,6 +101,10 @@ open:
 twostep:
     display_name: Two Step
     auth_mode: TWO_STEP
+    token_url: https://auth.twostep.example.com/token
+    credentials:
+        username: {type: string}
+        password: {type: string, secret: true}
 ";
 
 pub struct Harness {

@@ -31,6 +31,7 @@ pub mod error;
 pub mod functions;
 pub mod inbound;
 pub mod model;
+pub mod oauth1;
 pub mod oauth2;
 pub mod paginate;
 pub mod policy;
@@ -42,6 +43,7 @@ pub mod secret;
 pub mod service;
 pub mod store;
 pub mod template;
+pub mod tokens;
 pub mod transport;
 pub mod webhook;
 
