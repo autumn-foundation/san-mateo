@@ -1,0 +1,4 @@
+[alias]
+# Repository automation. Each CI gate and each local tool runs through it,
+# for example `cargo xtask pre-commit`. See `docs/xtask.md`.
+xtask = ["run", "--quiet", "--locked", "--package", "xtask", "--"]

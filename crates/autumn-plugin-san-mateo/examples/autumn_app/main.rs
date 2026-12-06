@@ -27,7 +27,7 @@
 //! A release build starts in the prod profile, a debug build in the dev
 //! profile. `AUTUMN_ENV` selects a different profile.
 //!
-//! `scripts/smoke-autumn-example.sh` boots this app in the dev and prod
+//! `cargo xtask smoke-autumn-app` boots this app in the dev and prod
 //! profiles and checks it. The test below runs the same routes and the
 //! `[san_mateo]` section of the same `autumn.toml` in `TestApp`, with a fake
 //! provider.

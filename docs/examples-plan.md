@@ -91,7 +91,7 @@ Ideas for each example. The chosen ideas are in bold.
 | Example | Target | Fake provider | Postgres | CI |
 |---|---|---|---|---|
 | `embedded` | `crates/san-mateo/examples/embedded.rs` | `MemoryTransport` | No | `examples` job: `cargo run -p san-mateo --example embedded` |
-| `autumn_app` | `crates/autumn-plugin-san-mateo/examples/autumn_app/` (`main.rs`, `autumn.toml`) | `MemoryTransport` in the test | No | `examples` job: `scripts/smoke-autumn-example.sh` |
+| `autumn_app` | `crates/autumn-plugin-san-mateo/examples/autumn_app/` (`main.rs`, `autumn.toml`) | `MemoryTransport` in the test | No | `examples` job: `cargo xtask smoke-autumn-app` |
 | `harvest_workflow` | `crates/san-mateo-harvest/examples/harvest_workflow.rs` | `MemoryTransport` | Yes | `examples` job: `cargo run`, and two runs at the same time |
 | `harvest_camel` | `examples/harvest-camel/` (own workspace) | `MemoryTransport` | Yes | `example-harvest-camel` job: lock, fmt, clippy, test, run, MSRV, one camel version |
 

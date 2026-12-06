@@ -330,7 +330,7 @@ The examples use a fake provider (`MemoryTransport`), so you need no
 provider account. `embedded`, `harvest_workflow` and `harvest_camel` check
 their result and fail when it is wrong. `autumn_app` is a server with the
 real transport: its test (in `TestApp`, with the fake) and
-`scripts/smoke-autumn-example.sh` do the checks. CI runs each example on
+`cargo xtask smoke-autumn-app` do the checks. CI runs each example on
 each PR and each week.
 
 | Example | It shows | Postgres |
@@ -357,7 +357,7 @@ cargo run --locked -p san-mateo-harvest --example harvest_workflow
 cargo run --locked --manifest-path examples/harvest-camel/Cargo.toml
 ```
 
-- `autumn_app` serves until Ctrl-C. `scripts/smoke-autumn-example.sh`
+- `autumn_app` serves until Ctrl-C. `cargo xtask smoke-autumn-app`
   boots it in the dev and prod profiles and checks it.
 - `harvest_camel` is a separate cargo workspace, because harvest-camel turns
   on the autumn-web default features. See

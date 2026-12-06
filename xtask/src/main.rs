@@ -1,0 +1,139 @@
+//! `cargo xtask`: the automation entry point of San Mateo.
+//!
+//! Each step that CI runs and each repeatable local task runs through this
+//! binary. The alias in `.cargo/config.toml` maps `cargo xtask <command>` to
+//! `cargo run -p xtask -- <command>`. `docs/xtask.md` lists each command.
+//! Do not add a shell or Python script for a repeatable task: add a command
+//! here (ADR 0015).
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use smop::prelude::*;
+
+mod camel;
+mod http1;
+mod nango;
+mod release;
+mod repo;
+mod smoke;
+mod verus;
+mod workflow;
+
+/// Repository automation for San Mateo.
+#[derive(Debug, Parser)]
+#[command(name = "xtask", about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+/// The commands of `cargo xtask`.
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Check the format of every crate.
+    Fmt,
+    /// Run clippy on every target with all features and warnings denied.
+    Clippy,
+    /// Run every test of the workspace.
+    Test,
+    /// Run fmt, clippy and test, in that order. The pre-commit hook runs
+    /// this command.
+    PreCommit,
+    /// Build the `autumn_app` example, boot it in the dev and prod
+    /// profiles and check it over HTTP. Then stop it with SIGTERM.
+    SmokeAutumnApp,
+    /// Run two `harvest_workflow` examples at the same time on one
+    /// database. Both must pass. Needs `DATABASE_URL`.
+    HarvestWorkflowTwice,
+    /// Check the lock file and the crate versions of the harvest-camel
+    /// example workspace.
+    #[command(subcommand)]
+    Camel(camel::Check),
+    /// Download the full Nango catalog at the pinned commit for the AC1
+    /// parse test.
+    NangoCatalog(nango::Args),
+    /// Build Verus at the pinned commit and verify `verus/policy.rs`.
+    Verus(verus::Args),
+    /// Tag a release commit, draft its GitHub release and publish the
+    /// crates. A manual local command: it refuses to run in CI.
+    Release(release::Args),
+}
+
+/// The repository root: the parent of this crate's manifest directory.
+pub fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
+fn cargo(args: &[&str]) -> Result<()> {
+    sh::cargo().args(args).dir(repo_root()).echo().run()
+}
+
+/// The arguments of the format check.
+const FMT: &[&str] = &["fmt", "--all", "--check"];
+
+/// The arguments of the clippy run.
+const CLIPPY: &[&str] = &[
+    "clippy",
+    "--workspace",
+    "--all-targets",
+    "--all-features",
+    "--",
+    "-D",
+    "warnings",
+];
+
+/// The arguments of the test run.
+const TEST: &[&str] = &["test", "--workspace"];
+
+fn run(command: Command) -> Result<()> {
+    let root = repo_root();
+    match command {
+        Command::Fmt => cargo(FMT),
+        Command::Clippy => cargo(CLIPPY),
+        Command::Test => cargo(TEST),
+        Command::PreCommit => {
+            cargo(FMT)?;
+            cargo(CLIPPY)?;
+            cargo(TEST)
+        }
+        Command::SmokeAutumnApp => smoke::run(&root),
+        Command::HarvestWorkflowTwice => workflow::run_twice(&root),
+        Command::Camel(check) => camel::run(&root, check),
+        Command::NangoCatalog(args) => nango::run(&args),
+        Command::Verus(args) => verus::run(&root, &args),
+        Command::Release(args) => release::run(&root, &args),
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli.command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cli_is_valid() {
+        use smop::cli::clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn the_pre_commit_gate_matches_ci() {
+        let ci = fs::read_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+        assert!(ci.contains("cargo xtask fmt"));
+        assert!(ci.contains("cargo xtask clippy"));
+        assert_eq!(CLIPPY.join(" ").matches("-D warnings").count(), 1);
+    }
+}

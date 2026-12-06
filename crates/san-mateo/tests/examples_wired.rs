@@ -36,7 +36,7 @@ const EXAMPLES: &[Example] = &[
         manifest: "crates/autumn-plugin-san-mateo/Cargo.toml",
         target: "[[example]]",
         source: "crates/autumn-plugin-san-mateo/examples/autumn_app/main.rs",
-        ci: &["bash scripts/smoke-autumn-example.sh"],
+        ci: &["cargo xtask smoke-autumn-app"],
         readme: "cargo run --locked -p autumn-plugin-san-mateo --example autumn_app",
     },
     Example {
@@ -64,7 +64,7 @@ const EXAMPLES: &[Example] = &[
 /// Files that users copy. They must not turn on the dev-only proxy flags.
 const COPIED_FILES: &[&str] = &[
     "crates/autumn-plugin-san-mateo/examples/autumn_app/autumn.toml",
-    "scripts/smoke-autumn-example.sh",
+    "xtask/src/smoke.rs",
 ];
 
 fn root() -> PathBuf {
