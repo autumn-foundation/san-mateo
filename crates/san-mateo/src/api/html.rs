@@ -158,6 +158,25 @@ fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provid
         crate::oauth2::encode_component(token)
     );
     let (path, fields): (&str, Vec<(&str, &str)>) = match provider.auth_mode {
+        // A redirect flow with no input: a link to the start.
+        AuthMode::App | AuthMode::OAuth1 => {
+            return format!(
+                "<section>{title}<a class=\"button\" href=\"{server}/oauth/connect/{}?{token_q}\">Connect</a></section>",
+                escape(key)
+            );
+        }
+        AuthMode::TwoStep | AuthMode::Jwt => (
+            if provider.auth_mode == AuthMode::Jwt {
+                "auth/jwt"
+            } else {
+                "auth/two-step"
+            },
+            provider
+                .credentials
+                .iter()
+                .map(|(k, f)| (k.as_str(), f.title.as_deref().unwrap_or(k.as_str())))
+                .collect(),
+        ),
         AuthMode::OAuth2 => {
             if provider
                 .connection_config

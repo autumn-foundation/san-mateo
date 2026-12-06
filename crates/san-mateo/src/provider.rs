@@ -28,6 +28,14 @@ pub enum AuthMode {
     Basic,
     /// No auth.
     None,
+    /// A token request with the inputs of the end user.
+    TwoStep,
+    /// A JSON Web Token that San Mateo signs.
+    Jwt,
+    /// A GitHub App installation.
+    App,
+    /// OAuth 1.0a.
+    OAuth1,
     /// A mode that San Mateo reads but does not support.
     Other(String),
 }
@@ -48,6 +56,10 @@ impl AuthMode {
             Self::ApiKey => "API_KEY",
             Self::Basic => "BASIC",
             Self::None => "NONE",
+            Self::TwoStep => "TWO_STEP",
+            Self::Jwt => "JWT",
+            Self::App => "APP",
+            Self::OAuth1 => "OAUTH1",
             Self::Other(s) => s,
         }
     }
@@ -67,6 +79,10 @@ impl AuthMode {
             "API_KEY" => Self::ApiKey,
             "BASIC" => Self::Basic,
             "NONE" => Self::None,
+            "TWO_STEP" => Self::TwoStep,
+            "JWT" => Self::Jwt,
+            "APP" => Self::App,
+            "OAUTH1" => Self::OAuth1,
             other => Self::Other(other.to_owned()),
         }
     }
@@ -370,6 +386,60 @@ pub struct InboundWebhook {
     pub event_type: Option<WebhookEventType>,
 }
 
+/// Where a `TWO_STEP` token reply has the token and its expiry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenResponse {
+    /// The dotted path of the token. Default `token`, then `access_token`.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// The dotted path of the expiry.
+    #[serde(default)]
+    pub token_expiration: Option<String>,
+    /// `expireAt` (an instant) or `expireIn` (seconds from now, the
+    /// default).
+    #[serde(default)]
+    pub token_expiration_strategy: Option<String>,
+}
+
+/// The signature of a `JWT` provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JwtSignature {
+    /// `RSA` (RS256) or `HMAC` (HS256).
+    #[serde(default)]
+    pub protocol: String,
+}
+
+/// The token block of a `JWT` provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JwtToken {
+    /// The template of the signing key. Default
+    /// `${credentials.privateKey}`.
+    #[serde(default)]
+    pub signing_key: Option<String>,
+    /// The life of a token in ms. Default 5 minutes.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub expires_in_ms: Option<u64>,
+    /// Header claims. Values can be templates.
+    #[serde(default, deserialize_with = "de_string_map")]
+    pub header: BTreeMap<String, String>,
+    /// Payload claims. Values can be templates. San Mateo adds `iat` and
+    /// `exp`.
+    #[serde(default, deserialize_with = "de_string_map")]
+    pub payload: BTreeMap<String, String>,
+}
+
+/// The `OAuth1` signature method.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OAuth1SignatureMethod {
+    /// `HMAC-SHA1`.
+    #[default]
+    #[serde(rename = "HMAC-SHA1")]
+    HmacSha1,
+    /// `PLAINTEXT`.
+    #[serde(rename = "PLAINTEXT")]
+    Plaintext,
+}
+
 /// One provider from the catalog.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provider {
@@ -458,6 +528,27 @@ pub struct Provider {
     /// How San Mateo checks and routes webhooks from the provider.
     #[serde(default, deserialize_with = "de_lenient")]
     pub inbound_webhook: Option<InboundWebhook>,
+    /// `TWO_STEP`: headers of the token request. Values can be templates.
+    #[serde(default, deserialize_with = "de_string_map")]
+    pub token_headers: BTreeMap<String, String>,
+    /// `TWO_STEP`: where the reply has the token.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub token_response: Option<TokenResponse>,
+    /// `JWT`: the signature.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub signature: Option<JwtSignature>,
+    /// `JWT`: the token claims and key.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub token: Option<JwtToken>,
+    /// `OAUTH1`: the temporary credentials (request token) URL.
+    #[serde(default)]
+    pub request_url: Option<String>,
+    /// `OAUTH1`: extra parameters of the request token request.
+    #[serde(default, deserialize_with = "de_string_map")]
+    pub request_params: BTreeMap<String, String>,
+    /// `OAUTH1`: the signature method. Default `HMAC-SHA1`.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub signature_method: Option<OAuth1SignatureMethod>,
 }
 
 impl Provider {
@@ -759,6 +850,12 @@ mod tests {
                 pointer: None
             })
         );
+        let app = cat.get("github-app").unwrap();
+        assert_eq!(app.auth_mode, AuthMode::App);
+        assert_eq!(
+            app.inbound_webhook.as_ref().unwrap().routing[0].connection_config,
+            "installation_id"
+        );
         let slack = cat.get("slack").unwrap().inbound_webhook.clone().unwrap();
         let sig = slack.signature.unwrap();
         assert_eq!(
@@ -948,14 +1045,18 @@ two-step:
             ("API_KEY", AuthMode::ApiKey, true),
             ("BASIC", AuthMode::Basic, true),
             ("NONE", AuthMode::None, true),
-            ("TWO_STEP", AuthMode::Other("TWO_STEP".into()), false),
+            ("TWO_STEP", AuthMode::TwoStep, true),
+            ("JWT", AuthMode::Jwt, true),
+            ("APP", AuthMode::App, true),
+            ("OAUTH1", AuthMode::OAuth1, true),
+            ("TBA", AuthMode::Other("TBA".into()), false),
         ] {
             assert_eq!(AuthMode::parse(s), m);
             assert_eq!(m.as_str(), s);
             assert_eq!(m.is_supported(), ok);
         }
         let c = Catalog::from_yaml_str(SAMPLE).unwrap();
-        assert!(!c.get("two-step").unwrap().auth_mode.is_supported());
+        assert!(c.get("two-step").unwrap().auth_mode.is_supported());
     }
 
     #[test]

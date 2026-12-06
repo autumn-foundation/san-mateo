@@ -72,7 +72,10 @@ impl SanMateo {
     const fn can_refresh(conn: &Connection) -> bool {
         match &conn.credentials {
             crate::Credentials::OAuth2(o) => o.refresh_token.is_some(),
-            crate::Credentials::OAuth2ClientCredentials(_) => true,
+            crate::Credentials::OAuth2ClientCredentials(_)
+            | crate::Credentials::TwoStep(_)
+            | crate::Credentials::Jwt(_)
+            | crate::Credentials::App(_) => true,
             _ => false,
         }
     }
@@ -93,15 +96,18 @@ impl SanMateo {
         let provider = self.catalog().require(&conn.provider)?;
         let retry = provider.proxy.as_ref().and_then(|p| p.retry.as_ref());
         // OAuth2 templates can use the integration client, as in Nango. Client
-        // credentials connections hold their own client.
-        let (client_id, client_secret) =
-            if matches!(conn.credentials, crate::Credentials::OAuth2(_)) {
-                let integration = self.integration_row(env, &key.provider_config_key).await?;
-                let secret = self.client_secret(&integration)?;
-                (integration.client_id, secret)
-            } else {
-                (None, None)
-            };
+        // credentials connections hold their own client. OAuth1 signs with
+        // the integration client.
+        let (client_id, client_secret) = if matches!(
+            conn.credentials,
+            crate::Credentials::OAuth2(_) | crate::Credentials::OAuth1(_)
+        ) {
+            let integration = self.integration_row(env, &key.provider_config_key).await?;
+            let secret = self.client_secret(&integration)?;
+            (integration.client_id, secret)
+        } else {
+            (None, None)
+        };
         let client = (
             client_id.as_deref(),
             client_secret.as_ref().map(crate::secret::Secret::expose),
@@ -119,6 +125,7 @@ impl SanMateo {
             let mut send =
                 HttpRequest::new(&request.method, prepared.url.clone()).body(request.body.clone());
             send.headers.clone_from(&prepared.headers);
+            let send = self.oauth1_sign(&provider, &conn.credentials, client, send)?;
             let result = self.inner.transport.send(send).await;
             let step = match &result {
                 Ok(reply) => {

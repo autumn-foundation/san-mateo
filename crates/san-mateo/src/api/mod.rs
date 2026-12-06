@@ -27,7 +27,7 @@ use crate::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization, Ta
 use crate::proxy::ProxyRequest;
 use crate::secret::Secret;
 use crate::service::{
-    ApiKey, CONNECT_TOKEN_PREFIX, ConnectOptions, ConnectSession, ConnectSessionCreated,
+    APP_LINK, ApiKey, CONNECT_TOKEN_PREFIX, ConnectOptions, ConnectSession, ConnectSessionCreated,
     ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary, GetOptions,
     ImportConnection, InboundReply, Integration, IntegrationPatch, NewIntegration, Principal,
     RecordsRequest, SanMateo, SyncStatusEntry, TriggerOptions,
@@ -111,6 +111,8 @@ pub const ROUTES: &[RouteSpec] = &[
     open("POST", "/api-auth/api-key/{key}"),
     open("POST", "/api-auth/basic/{key}"),
     open("POST", "/auth/unauthenticated/{key}"),
+    open("POST", "/auth/two-step/{key}"),
+    open("POST", "/auth/jwt/{key}"),
     r("GET", "/connections", CONNECTIONS_LIST),
     r("POST", "/connections", "environment:connections:create"),
     r("POST", "/connections/metadata", CONNECTIONS_UPDATE),
@@ -185,6 +187,8 @@ pub fn router(san: SanMateo) -> Router {
         .route("/api-auth/api-key/{key}", post(connect_api_key))
         .route("/api-auth/basic/{key}", post(connect_basic))
         .route("/auth/unauthenticated/{key}", post(connect_unauthenticated))
+        .route("/auth/two-step/{key}", post(connect_two_step))
+        .route("/auth/jwt/{key}", post(connect_jwt))
         .route(
             "/connections",
             get(list_connections).post(import_connection),
@@ -709,14 +713,19 @@ async fn get_provider(
 struct IntegrationCredentials {
     #[serde(rename = "type", default)]
     _kind: Option<String>,
-    #[serde(default)]
+    /// `app_id` for `APP` (Nango form).
+    #[serde(default, alias = "app_id")]
     client_id: Option<String>,
-    #[serde(default)]
+    /// `private_key` for `APP` (Nango form).
+    #[serde(default, alias = "private_key")]
     client_secret: Option<Secret>,
     #[serde(default)]
     scopes: Option<String>,
     #[serde(default)]
     webhook_secret: Option<Secret>,
+    /// `APP`: the public link of the GitHub App. It goes into `custom`.
+    #[serde(default)]
+    app_link: Option<String>,
 }
 
 fn split_scopes(s: &str) -> Vec<String> {
@@ -772,7 +781,12 @@ async fn create_integration(
         client_secret: None,
         scopes: None,
         webhook_secret: None,
+        app_link: None,
     });
+    let mut custom = b.custom;
+    if let Some(link) = creds.app_link {
+        custom.insert(APP_LINK.to_owned(), link);
+    }
     let i = san
         .create_integration(
             &env,
@@ -787,7 +801,7 @@ async fn create_integration(
                     .as_deref()
                     .map(split_scopes)
                     .unwrap_or_default(),
-                custom: b.custom,
+                custom,
                 webhook_secret: creds.webhook_secret,
                 allow_unverified_webhooks: b.allow_unverified_webhooks,
             },
@@ -839,15 +853,25 @@ async fn update_integration(
     body: Bytes,
 ) -> ApiResult<axum::Json<Value>> {
     let b: UpdateIntegrationBody = body_json(&body)?;
-    let (client_id, client_secret, scopes, webhook_secret) = match b.credentials {
+    let (client_id, client_secret, scopes, webhook_secret, app_link) = match b.credentials {
         Some(c) => (
             c.client_id,
             c.client_secret,
             c.scopes.as_deref().map(split_scopes),
             c.webhook_secret,
+            c.app_link,
         ),
-        None => (None, None, None, None),
+        None => (None, None, None, None, None),
     };
+    let mut custom = b.custom;
+    if let Some(link) = app_link {
+        let mut map = match custom {
+            Some(m) => m,
+            None => san.get_integration(&env, &key).await?.custom,
+        };
+        map.insert(APP_LINK.to_owned(), link);
+        custom = Some(map);
+    }
     let i = san
         .update_integration(
             &env,
@@ -857,7 +881,7 @@ async fn update_integration(
                 client_id,
                 client_secret,
                 scopes,
-                custom: b.custom,
+                custom,
                 webhook_secret,
                 allow_unverified_webhooks: b.allow_unverified_webhooks,
             },
@@ -1046,6 +1070,57 @@ async fn connect_api_key(
             &token,
             &key,
             Secret::new(api_key),
+            body_options(q.as_deref(), &b),
+        )
+        .await?;
+    Ok(auth_result(&c))
+}
+
+/// The credential fields of a `TWO_STEP` or `JWT` body: all keys but the
+/// connection config.
+fn body_fields(b: &Map<String, Value>) -> Map<String, Value> {
+    let src = match b.get("credentials") {
+        Some(Value::Object(c)) => c,
+        _ => b,
+    };
+    src.iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "connection_config" | "params" | "credentials"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+async fn connect_two_step(
+    State(san): State<SanMateo>,
+    SessionToken(token): SessionToken,
+    Path(key): Path<String>,
+    RawQuery(q): RawQuery,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let b: Map<String, Value> = body_json::<Option<Map<String, Value>>>(&body)?.unwrap_or_default();
+    let c = san
+        .connect_two_step(
+            &token,
+            &key,
+            body_fields(&b),
+            body_options(q.as_deref(), &b),
+        )
+        .await?;
+    Ok(auth_result(&c))
+}
+
+async fn connect_jwt(
+    State(san): State<SanMateo>,
+    SessionToken(token): SessionToken,
+    Path(key): Path<String>,
+    RawQuery(q): RawQuery,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let b: Map<String, Value> = body_json::<Option<Map<String, Value>>>(&body)?.unwrap_or_default();
+    let c = san
+        .connect_jwt(
+            &token,
+            &key,
+            body_fields(&b),
             body_options(q.as_deref(), &b),
         )
         .await?;
