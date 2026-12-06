@@ -23,13 +23,15 @@ path = "src/main.rs"
 [dependencies]
 san-mateo = { path = "../../crates/san-mateo" }
 san-mateo-camel = { path = "../../crates/san-mateo-camel" }
-# harvest-camel 0.5 uses camel 0.57 and autumn-harvest 0.11.
-harvest-camel = "0.5.0"
+# harvest-camel 0.6 uses camel 0.72 and autumn-harvest 0.11. The rev is the
+# 0.6.0 commit (harvest-camel PR 14). Use `harvest-camel = "0.6.0"` from
+# crates.io when 0.6.0 is published.
+harvest-camel = { git = "https://github.com/autumn-foundation/harvest-camel", rev = "740fe924e9a720db534057953ffec5784e255074" }
 autumn-harvest = "0.11.0"
-camel-api = "0.57"
-camel-builder = "0.57"
-camel-component-direct = "0.57"
-camel-core = "0.57"
+camel-api = "0.72"
+camel-builder = "0.72"
+camel-component-direct = "0.72"
+camel-core = "0.72"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
