@@ -7,15 +7,19 @@ Style for all docs and comments: ASD-STE100.
 
 | Path | Contents |
 |---|---|
-| `crates/san-mateo/src/policy.rs` | Verified core: token expiry, refresh gate, failure count, retry decision, backoff, refresh lease, SSRF IP classes. Pure. |
+| `crates/san-mateo/src/policy.rs` | Verified core: token expiry, refresh gate, failure count, retry decision, backoff, refresh lease, SSRF IP classes, inbound webhook decision, scope relation. Pure. |
 | `verus/policy.rs` | Verus spec and proofs for `policy.rs`. Make the same change in both files. |
 | `crates/san-mateo/src/crypto.rs` | `KeyRing`: AES-256-GCM with row AAD, lookup HMAC. |
 | `crates/san-mateo/src/provider.rs`, `providers/` | Nango-format catalog and the built-in providers. |
+| `crates/san-mateo/src/tokens.rs`, `oauth1.rs` | Pure token code: TWO_STEP, JWT (HS256, RS256), GitHub App JWT; OAuth 1.0a signatures. ADR 0012. |
+| `crates/san-mateo/src/scopes.rs` | Nango scope parse and `ScopeSet` over `policy::scope_grants`. ADR 0011. |
+| `crates/san-mateo/src/inbound.rs` | Provider webhook signature facts, shared secrets, challenge, event type. ADR 0010. |
 | `crates/san-mateo/src/transport.rs`, `transport/tls.rs` | `HttpTransport`, `ReqwestTransport`, `MemoryTransport` (fake). `KeyExchange`: ML-KEM TLS with `aws-lc-rs`. ADR 0009. |
 | `crates/san-mateo/src/proxy.rs` | Upstream URL, auth headers, header rules, SSRF checks. |
 | `crates/san-mateo/src/store/` | `Store` trait, `MemoryStore`, `conformance` suite. |
-| `crates/san-mateo/src/service/` | `SanMateo` facade: connect, integrations, connections and refresh, proxy, records, functions. |
-| `crates/san-mateo/src/api/` | axum router, connect page, OAuth result page. |
+| `crates/san-mateo/src/service/` | `SanMateo` facade: connect, auth modes (`modes.rs`), integrations, connections and refresh, proxy, records, functions, inbound webhooks, API keys. |
+| `crates/san-mateo/src/api/` | axum router (`ROUTES` with a scope for each route), connect page, OAuth result page, MCP server (`mcp.rs`, ADR 0013). |
+| `crates/san-mateo/openapi.yaml` | OpenAPI 3.1 document. `tests/openapi.rs` checks it against `ROUTES`. |
 | `crates/san-mateo-postgres` | `PgStore` (diesel-async) and SQL migrations. |
 | `crates/san-mateo-sqlite` | `SqliteStore` (rusqlite, bundled) and SQL migrations. ADR 0007. `with_connector`: a new connection from the app for each operation. ADR 0008. |
 | `crates/san-mateo-server` | The `san-mateo` binary. Env config. Feature `sqlite`. |
@@ -80,6 +84,14 @@ SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo test --lock
 - No `unwrap` or `expect` in `src/` outside tests.
 - No `unsafe`.
 - Do not log bodies, tokens or secrets. Use `Secret` for secret values.
+  Test failure messages must not print credentials either (CodeQL
+  `rust/cleartext-logging`).
+- A new route goes in `api::ROUTES` with its scope, and in `openapi.yaml`
+  with the same `x-scope`.
+- Parse request bodies with `axum::Json::from_bytes`, not
+  `serde_json::from_slice` (CodeQL `rust/unsafe-deserialization`).
+- An MCP tool calls one REST route as the caller. Do not give a tool its
+  own access path.
 - Do not copy Nango code or data. Read only the Nango file format.
 - Do mutation tests on a `git clone` in the scratchpad. Never in the repo.
 - Webhooks are at least once. Do not claim exactly once.

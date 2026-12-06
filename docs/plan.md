@@ -108,12 +108,15 @@ Selected scope: items 1 to 11.
 ```mermaid
 flowchart LR
   subgraph Product
-    BE[Backend] -->|Bearer secret| API
+    BE[Backend] -->|Bearer secret or API key| API
+    AG[Agent] -->|MCP, scoped API key| MCP
     FE[End user browser] -->|connect session| CONNECT
   end
   subgraph SanMateo[san-mateo core]
-    API[REST API: axum Router] --> SVC[SanMateo service]
-    CONNECT[connect page, OAuth, API key, basic] --> SVC
+    API[REST API: axum Router, scope for each route] --> SVC[SanMateo service]
+    MCP[MCP server] -->|one REST call for each tool| API
+    IN[Provider webhooks] --> SVC
+    CONNECT[connect page, OAuth2, OAuth1, GitHub App, JWT, two-step, API key, basic] --> SVC
     SVC --> CAT[Catalog: Nango-format YAML]
     SVC --> POL{{policy: Verus-proven}}
     SVC --> KR[KeyRing: AES-256-GCM]
@@ -124,7 +127,9 @@ flowchart LR
   end
   ST --> MEM[MemoryStore]
   ST --> PG[(san-mateo-postgres)]
+  ST --> SQ[(san-mateo-sqlite)]
   TR -->|no redirects| P[(Provider APIs)]
+  P -->|signed webhooks| IN
   WH -->|HMAC-SHA256| BE
   subgraph Ecosystem
     AUT[autumn-plugin-san-mateo] --> API
@@ -138,7 +143,7 @@ flowchart LR
 
 | Crate | Contents | Depends on |
 |---|---|---|
-| `san-mateo` | Core. Model, catalog, templates, policy, crypto, OAuth2, transport, proxy, pagination, records, store trait, memory store, syncs and actions, webhooks, service, axum API. | tokio, axum, reqwest and rustls with `aws-lc-rs` (ML-KEM, ADR 0009), aes-gcm, hmac, sha2, serde, serde_norway (YAML). |
+| `san-mateo` | Core. Model, catalog, templates, policy, crypto, OAuth2, transport, proxy, pagination, records, store trait, memory store, syncs and actions, webhooks, service, axum API. | tokio, axum, reqwest and rustls with `aws-lc-rs` (ML-KEM, ADR 0009), aes-gcm, hmac, sha1 (OAuth 1.0a), sha2, tower, serde, serde_norway (YAML). |
 | `san-mateo-postgres` | `PgStore` with diesel-async. SQL migrations. | `san-mateo`, diesel 2.4, diesel-async 0.10, deadpool 0.13. |
 | `san-mateo-sqlite` | `SqliteStore` with rusqlite (bundled). SQL migrations. `with_connector` (ADR 0008). | `san-mateo`, rusqlite 0.42. |
 | `san-mateo-server` | The `san-mateo` binary. Config from env vars. | `san-mateo`, `san-mateo-postgres`, `san-mateo-sqlite` (feature `sqlite`). |
@@ -148,7 +153,7 @@ flowchart LR
 
 ### 6.2 Core modules (`san-mateo`)
 
-- `policy`: pure functions. Token expiry, refresh gate, failure count, retry decision, backoff, refresh lease, SSRF IP classes. Verified core. A ghost model proves the refresh lease and the version fence. Same text as `verus/policy.rs`.
+- `policy`: pure functions. Token expiry, refresh gate, failure count, retry decision, backoff, refresh lease, SSRF IP classes, inbound webhook decision, scope relation. Verified core. A ghost model proves the refresh lease and the version fence. Same text as `verus/policy.rs`.
 - `clock`: `Clock` and `Entropy` seams. System and fixed versions.
 - `secret`: `Secret` string with a redacting `Debug`.
 - `crypto`: `KeyRing`. AES-256-GCM seal and open with AAD. Keyed hash for lookups.
@@ -156,6 +161,10 @@ flowchart LR
 - `template`: `${...}` interpolation, `||` fallback, `base64(...)`, URL-safe values.
 - `credentials`: `Credentials` enum. Nango-compatible JSON.
 - `oauth2`: authorize URL, PKCE, token request, token reply parse, refresh request, client credentials request.
+- `oauth1`: RFC 5849 signature base string, HMAC-SHA1 and PLAINTEXT, `Authorization` header (ADR 0012).
+- `tokens`: TWO_STEP token request and reply, HS256 and RS256 JWTs, GitHub App JWT and installation token reply (ADR 0012).
+- `scopes`: Nango scope parse and `ScopeSet` checks over `policy::scope_grants` (ADR 0011).
+- `inbound`: signature facts, shared secrets, challenge reply and event type of provider webhooks (ADR 0010).
 - `transport`: `HttpTransport`, `ReqwestTransport`, `MemoryTransport`.
 - `proxy`: upstream URL, auth headers, header rules, SSRF checks, retry loop.
 - `paginate`: cursor, link and offset pagination.
@@ -164,7 +173,7 @@ flowchart LR
 - `functions`: `SyncFunction` and `ActionFunction` traits, contexts, `Registry`.
 - `webhook`: outbound event types, signer, sender with bounded retry.
 - `service`: `SanMateo` facade and builder. Connect sessions, auth flows, integrations, connections, refresh, proxy, records, syncs, actions, in-process scheduler.
-- `api`: axum `Router` with the public REST API and the connect page.
+- `api`: axum `Router` with the public REST API, the connect page and the management MCP server (`api::mcp`, ADR 0013).
 - `error`: `Error` with stable codes. JSON `{"error":{"code","message"}}`.
 
 ### 6.3 Data flow: OAuth2
@@ -194,8 +203,23 @@ flowchart LR
 3. Add provider headers and query (interpolated), auth headers, and caller `San-Mateo-Proxy-*` / `Nango-Proxy-*` headers.
 4. Send with no redirect.
 5. `policy::decide` gives done, retry with a wait, or give up.
-6. On a 401 for OAuth2, refresh one time (with the cooldown and the exhaustion gate) and send again.
+6. On a 401 for a mode that refreshes (OAuth2 with a refresh token, client credentials, TWO_STEP, JWT, APP), refresh one time (with the cooldown and the exhaustion gate) and send again. An OAUTH1 call gets a new signature for each send.
 7. Return status, safe headers and body.
+
+### 6.6 Data flow: inbound provider webhook
+
+1. Provider: `POST /webhook/{env}/{integration}`.
+2. San Mateo answers a URL check (`challenge`), if the body is one.
+3. San Mateo finds the connections with the `routing` rules, or with `connectionId` in the query.
+4. San Mateo checks the signature (integration secret) or the shared secret of the connection. `policy::webhook_check` gives verified, unverified or reject.
+5. For each connection: a `forward` webhook to the product, and the `on_webhook` handlers of the syncs that subscribe to the event type.
+
+### 6.7 Data flow: MCP tool call
+
+1. Agent: `POST /mcp` with `tools/call` and an API key with `environment:mcp`.
+2. San Mateo builds one REST request from the arguments. Path values are one encoded segment.
+3. The REST router runs the request with the principal of the caller, so the route scope check applies.
+4. The REST reply becomes the tool result. A non-2xx reply has `isError: true`.
 
 ## 7. Delivery semantics
 
@@ -215,7 +239,10 @@ San Mateo uses the same paths and JSON shapes as the Nango public API for:
 `/integrations`, `/integrations/:key`, `/providers`, `/providers/:name`,
 `/proxy/*`, `/records`, `/sync/trigger`, `/sync/pause`, `/sync/start`,
 `/sync/status`, `/sync/update-connection-frequency`, `/records/prune`,
-`/action/trigger`, `/connections/:id/tools/:name/calls`.
+`/action/trigger`, `/connections/:id/tools/:name/calls`,
+`/auth/two-step/:key`, `/auth/jwt/:key`, `/webhook/:env/:key`,
+`/environment/webhook-signing-key/rotate`, `/environments/:env/api-keys`,
+`/environments/:env/api-keys/:id`, `/mcp`.
 San Mateo also has `/health`, `/openapi.yaml` (the OpenAPI 3.1 document; `tests/openapi.rs` checks it against `api::ROUTES`) and the
 connect page `/connect`. `api::ROUTES` lists all routes. Differences are in
 `README.md`.

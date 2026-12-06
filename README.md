@@ -7,11 +7,15 @@ San Mateo does these tasks for the users of your product:
 
 - It keeps OAuth tokens, API keys and passwords. It seals them with
   AES-256-GCM.
-- It refreshes OAuth tokens before they expire.
+- It connects users with OAuth 2.0, OAuth 1.0a, GitHub Apps, JWTs,
+  two-step token requests, API keys and Basic auth.
+- It refreshes tokens before they expire.
 - It sends authorized calls to provider APIs through a proxy.
 - It runs syncs and actions that you write in Rust. It keeps the records
   that syncs make.
-- It sends signed webhooks to your backend.
+- It sends signed webhooks to your backend. It checks webhooks from
+  providers and forwards them.
+- It gives scoped API keys and a management MCP server for agents.
 
 San Mateo is part of the autumn ecosystem. Use it as a standalone server, as
 an [autumn-web](https://github.com/autumn-foundation/autumn) plugin, from
@@ -35,11 +39,14 @@ workflows, or from rust-camel routes.
 ```mermaid
 flowchart LR
   subgraph Product
-    BE[Backend] -->|Bearer secret key| API
+    BE[Backend] -->|Bearer secret or API key| API
+    AG[Agent] -->|MCP, scoped API key| MCP
     FE[End user browser] -->|connect session token| CONNECT
   end
   subgraph Core[san-mateo]
-    API[REST API] --> SVC[SanMateo service]
+    API[REST API: scope check for each route] --> SVC[SanMateo service]
+    MCP[MCP server /mcp] -->|one REST call for each tool| API
+    IN[Provider webhooks /webhook] --> SVC
     CONNECT[Connect page and auth flows] --> SVC
     SVC --> CAT[Catalog: Nango-format YAML]
     SVC --> POL{{policy: proved with Verus}}
@@ -53,6 +60,7 @@ flowchart LR
   ST --> PG[(PgStore)]
   ST --> SQ[(SqliteStore)]
   TR --> P[(Provider APIs)]
+  P -->|signed webhooks| IN
   WH -->|HMAC-SHA256| BE
   AUT[autumn-plugin-san-mateo] --> API
   HAR[san-mateo-harvest] --> SVC
@@ -134,6 +142,20 @@ curl -s localhost:3003/proxy/user \
   -H 'Connection-Id: <connection id>'
 ```
 
+6. Make a scoped API key, for example for an agent. The secret shows only
+   in this reply:
+
+```sh
+curl -s localhost:3003/environments/dev/api-keys \
+  -H "Authorization: Bearer $SAN_MATEO_DEV_SECRET_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"display_name":"agent","scopes":["environment:mcp","environment:connections:list","environment:proxy"]}'
+```
+
+7. Point an MCP client at `http://localhost:3003/mcp` with
+   `Authorization: Bearer <smk_ secret>`. `tools/list` shows only the
+   tools that the scopes of the key allow.
+
 The server reads these variables:
 
 | Variable | Meaning |
@@ -150,7 +172,7 @@ The server reads these variables:
 | `SAN_MATEO_<ENV>_SECRET_KEY` | Secret key of each environment. Required. |
 | `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. |
 | `SAN_MATEO_<ENV>_WEBHOOK_URL`, `..._WEBHOOK_URL_SECONDARY` | Webhook URLs. |
-| `SAN_MATEO_<ENV>_WEBHOOK_SECRET` | Webhook signing secret. |
+| `SAN_MATEO_<ENV>_WEBHOOK_SECRET` | Webhook signing secret. A key set with `POST /environment/webhook-signing-key/rotate` replaces it. |
 | `SAN_MATEO_PROVIDERS_FILE` | A Nango-format YAML file. It adds to the built-in catalog. |
 | `SAN_MATEO_ALLOWED_HOSTS` | Extra hosts for `Base-Url-Override` and end-user host values, comma separated. |
 | `SAN_MATEO_ALLOW_PRIVATE_HOSTS`, `SAN_MATEO_ALLOW_PLAIN_HTTP` | Development only. Default `false`. |
@@ -484,6 +506,19 @@ API keys use the scopes `environment:grants:list`, `:read`, `:create` and
 - **OAuth parameters.** An end user cannot set `client_id`,
   `client_secret`, `redirect_uri`, `state`, `scope`, `response_type` or the
   PKCE parameters. Session defaults can set them.
+- **API keys.** The store keeps only the lookup hash of each `smk_` key.
+  The secret shows one time. See
+  [ADR 0011](docs/adr/0011-scoped-api-keys.md).
+- **Auth modes.** `TWO_STEP` and `JWT` keep the inputs of the end user in
+  the sealed credentials, to make the next token. GitHub App private keys
+  are the sealed client secret of the integration. The `OAUTH1` temporary
+  secret is sealed in the flow row. `installation_id` must be digits only.
+  Each token URL goes through the SSRF check. See
+  [ADR 0012](docs/adr/0012-token-making-auth-modes.md).
+- **MCP.** Each MCP tool makes one REST call as the caller, so it needs
+  the scope of that route. Path values are one encoded segment. A request
+  with an `Origin` that is not the server URL gets 403. See
+  [ADR 0013](docs/adr/0013-management-mcp-server.md).
 - **Webhook overrides** must use HTTPS and a public host.
 - **Provider webhooks.** San Mateo seals the integration webhook secret
   with the AAD of its row and compares signatures in constant time.
@@ -492,7 +527,8 @@ API keys use the scopes `environment:grants:list`, `:read`, `:create` and
   never goes through and that the `allow_unverified_webhooks` setting
   changes only webhooks that San Mateo cannot check. Without a provider
   signature, an unknown `connectionId` gives the same 401 as a wrong
-  secret, so the route does not tell which connections exist.
+  secret, so the route does not tell which connections exist. See
+  [ADR 0010](docs/adr/0010-inbound-provider-webhooks.md).
 - **DNS.** The SSRF check reads IP literals. It does not resolve host names.
   Put a network policy in front of San Mateo if a provider host can resolve
   to a private address.
@@ -533,7 +569,8 @@ cargo llvm-cov --workspace --fail-under-lines 85
 - `cargo test -p san-mateo-server --features sqlite` runs the server tests
   with SQLite. CI runs the server tests with and without the feature.
 - `verus/policy.rs` holds the proofs: retry, backoff, refresh gate, refresh
-  lease and fence, and the SSRF IP classes. The test
+  lease and fence, the SSRF IP classes, the inbound webhook decision and
+  the scope relation. The test
   `policy::verus_bodies_match` fails when `src/policy.rs` and the spec are
   not the same. CI runs Verus.
 - Set the git hooks: `git config core.hooksPath .githooks`.
