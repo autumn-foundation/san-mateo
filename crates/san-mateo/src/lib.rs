@@ -29,6 +29,7 @@ pub mod credentials;
 pub mod crypto;
 pub mod error;
 pub mod functions;
+pub mod inbound;
 pub mod model;
 pub mod oauth2;
 pub mod paginate;
@@ -50,6 +51,7 @@ pub use functions::{
     ActionContext, ActionFunction, ActionSpec, PaginateOptions, Registry, SyncContext,
     SyncFunction, SyncSpec, parse_frequency,
 };
+pub use inbound::InboundRequest;
 pub use model::{ConnectionKey, EndUser, IntegrationDefaults, Organization, Tags};
 pub use provider::{AuthMode, Catalog, Provider};
 pub use proxy::{ProxyRequest, ProxyResponse, ProxySettings};
@@ -57,9 +59,9 @@ pub use secret::Secret;
 pub use service::{
     Background, BackgroundSettings, Config, ConnectOptions, ConnectSession, ConnectSessionCreated,
     ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary, EnvironmentConfig,
-    GetOptions, ImportConnection, Integration, IntegrationPatch, NewIntegration, PruneOutcome,
-    RecordPage, RecordsRequest, RefreshReport, SanMateo, SanMateoBuilder, SyncRunReport,
-    SyncStatusEntry, TriggerOptions,
+    GetOptions, ImportConnection, InboundReply, InboundReport, Integration, IntegrationPatch,
+    NewIntegration, PruneOutcome, RecordPage, RecordsRequest, RefreshReport, SanMateo,
+    SanMateoBuilder, SyncRunReport, SyncStatusEntry, TriggerOptions,
 };
 pub use store::{MemoryStore, Store};
 pub use transport::{HttpTransport, KeyExchange, MemoryTransport, ReqwestTransport};

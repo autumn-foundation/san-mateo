@@ -43,6 +43,17 @@ pub trait SyncFunction: Send + Sync + 'static {
     fn spec(&self) -> SyncSpec;
     /// Runs one time for one connection.
     async fn run(&self, ctx: &SyncContext) -> Result<()>;
+    /// Returns the event types of inbound provider webhooks that the sync
+    /// takes. `*` takes all. Default: none.
+    fn webhook_subscriptions(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Runs for an inbound provider webhook of the connection, after the
+    /// signature check. The payload is the provider body. Default: nothing.
+    async fn on_webhook(&self, ctx: &SyncContext, payload: Value) -> Result<()> {
+        let _ = (ctx, payload);
+        Ok(())
+    }
 }
 
 /// The description of an action.

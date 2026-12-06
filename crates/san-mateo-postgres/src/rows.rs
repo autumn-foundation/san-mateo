@@ -40,6 +40,8 @@ pub struct IntegrationDb {
     pub custom: Value,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub webhook_secret: Option<String>,
+    pub allow_unverified_webhooks: bool,
 }
 
 impl IntegrationDb {
@@ -55,6 +57,8 @@ impl IntegrationDb {
             custom: to_json(&r.custom)?,
             created_at: r.created_at,
             updated_at: r.updated_at,
+            webhook_secret: r.webhook_secret.clone(),
+            allow_unverified_webhooks: r.allow_unverified_webhooks,
         })
     }
 
@@ -68,6 +72,8 @@ impl IntegrationDb {
             client_secret: self.client_secret,
             scopes: from_json(self.scopes)?,
             custom: from_json::<BTreeMap<String, String>>(self.custom)?,
+            webhook_secret: self.webhook_secret,
+            allow_unverified_webhooks: self.allow_unverified_webhooks,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })

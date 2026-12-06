@@ -59,6 +59,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "20261206120000_record_pruned_at",
         include_str!("../migrations/20261206120000_record_pruned_at/up.sql"),
     ),
+    (
+        "20261206130000_integration_webhooks",
+        include_str!("../migrations/20261206130000_integration_webhooks/up.sql"),
+    ),
 ];
 
 /// Returns all migrations as one SQL text. Tests and tools can run it.
@@ -573,6 +577,19 @@ impl Store for PgStore {
         }
         if let Some(u) = &filter.end_user_id {
             q = q.filter(cn::end_user_id.eq(u));
+        }
+        if let Some((key, value)) = &filter.connection_config {
+            use diesel::sql_types::{Bool, Text};
+            // `->` reads one top-level key, so a dot in the key is not a
+            // path. Only strings and numbers match.
+            q = q.filter(
+                diesel::dsl::sql::<Bool>("jsonb_typeof(connection_config -> ")
+                    .bind::<Text, _>(key.clone())
+                    .sql(") IN ('string', 'number') AND connection_config ->> ")
+                    .bind::<Text, _>(key.clone())
+                    .sql(" = ")
+                    .bind::<Text, _>(value.clone()),
+            );
         }
         let rows: Vec<rows::ConnectionDb> = q
             .order((cn::created_at.asc(), cn::id.asc()))

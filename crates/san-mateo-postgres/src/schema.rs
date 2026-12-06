@@ -18,6 +18,8 @@ diesel::table! {
         custom -> Jsonb,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        webhook_secret -> Nullable<Text>,
+        allow_unverified_webhooks -> Bool,
     }
 }
 

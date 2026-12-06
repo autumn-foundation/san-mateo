@@ -87,6 +87,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "20261206120000_record_pruned_at",
         include_str!("../migrations/20261206120000_record_pruned_at/up.sql"),
     ),
+    (
+        "20261206130000_integration_webhooks",
+        include_str!("../migrations/20261206130000_integration_webhooks/up.sql"),
+    ),
 ];
 
 /// The longest wait for the write lock of the file.
@@ -181,7 +185,8 @@ const SESSION_COLUMNS: &str = "id, environment, token_hash, data, created_at, ex
 
 /// The columns of `sm_integrations`, in the order of [`read_integration`].
 const INTEGRATION_COLUMNS: &str = "environment, unique_key, provider, display_name, client_id, \
-     client_secret, scopes, custom, created_at, updated_at";
+     client_secret, scopes, custom, created_at, updated_at, webhook_secret, \
+     allow_unverified_webhooks";
 
 /// Returns a time as microseconds since the Unix epoch.
 const fn us(t: DateTime<Utc>) -> i64 {
@@ -257,6 +262,8 @@ fn read_integration(r: &Row<'_>) -> rusqlite::Result<IntegrationRow> {
         custom: get_json(r, 7)?,
         created_at: get_time(r, 8)?,
         updated_at: get_time(r, 9)?,
+        webhook_secret: r.get(10)?,
+        allow_unverified_webhooks: r.get(11)?,
     })
 }
 
@@ -738,7 +745,8 @@ impl Store for SqliteStore {
                 c.execute(
                     &format!(
                         "INSERT INTO sm_integrations ({INTEGRATION_COLUMNS}) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING"
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+                         ON CONFLICT DO NOTHING"
                     ),
                     params![
                         row.environment,
@@ -751,6 +759,8 @@ impl Store for SqliteStore {
                         custom,
                         us(row.created_at),
                         us(row.updated_at),
+                        row.webhook_secret,
+                        row.allow_unverified_webhooks,
                     ],
                 )
             })
@@ -767,7 +777,8 @@ impl Store for SqliteStore {
             .write(move |c| {
                 c.execute(
                     "UPDATE sm_integrations SET provider = ?3, display_name = ?4, client_id = ?5, \
-                     client_secret = ?6, scopes = ?7, custom = ?8, created_at = ?9, updated_at = ?10 \
+                     client_secret = ?6, scopes = ?7, custom = ?8, created_at = ?9, updated_at = ?10, \
+                     webhook_secret = ?11, allow_unverified_webhooks = ?12 \
                      WHERE environment = ?1 AND unique_key = ?2",
                     params![
                         row.environment,
@@ -780,6 +791,8 @@ impl Store for SqliteStore {
                         custom,
                         us(row.created_at),
                         us(row.updated_at),
+                        row.webhook_secret,
+                        row.allow_unverified_webhooks,
                     ],
                 )
             })
@@ -909,6 +922,17 @@ impl Store for SqliteStore {
                 sql.push_str(" = ?");
                 args.push(v.clone());
             }
+        }
+        if let Some((key, value)) = &filter.connection_config {
+            // `json_each` reads the top-level keys, so a dot in the key is
+            // not a path. Only text and numbers match.
+            sql.push_str(
+                " AND EXISTS (SELECT 1 FROM json_each(sm_connections.connection_config) AS j \
+                 WHERE j.key = ? AND j.type IN ('text', 'integer', 'real') \
+                 AND CAST(j.value AS TEXT) = ?)",
+            );
+            args.push(key.clone());
+            args.push(value.clone());
         }
         sql.push_str(" ORDER BY created_at, id");
         self.read(move |c| {
