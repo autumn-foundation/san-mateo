@@ -449,11 +449,11 @@ impl Catalog {
     /// [`Error::Invalid`] when the YAML does not parse, an alias is unknown or
     /// makes a loop, or an entry does not match the schema.
     pub fn from_yaml_str(yaml: &str) -> Result<Self> {
-        let root: serde_yaml::Value =
-            serde_yaml::from_str(yaml).map_err(|e| Error::Invalid(format!("catalog YAML: {e}")))?;
+        let root: serde_norway::Value = serde_norway::from_str(yaml)
+            .map_err(|e| Error::Invalid(format!("catalog YAML: {e}")))?;
         let entries = match root {
-            serde_yaml::Value::Mapping(m) => m,
-            serde_yaml::Value::Null => serde_yaml::Mapping::new(),
+            serde_norway::Value::Mapping(m) => m,
+            serde_norway::Value::Null => serde_norway::Mapping::new(),
             _ => {
                 return Err(Error::Invalid(
                     "the catalog must be a map of providers".to_owned(),
@@ -469,7 +469,7 @@ impl Catalog {
         let mut providers = BTreeMap::new();
         for name in raw.keys() {
             let merged = resolve_alias(&raw, name)?;
-            let mut p: Provider = serde_yaml::from_value(merged)
+            let mut p: Provider = serde_norway::from_value(merged)
                 .map_err(|e| Error::Invalid(format!("provider {name}: {e}")))?;
             p.name.clone_from(name);
             providers.insert(name.clone(), Arc::new(p));
@@ -532,11 +532,11 @@ impl Catalog {
 }
 
 /// Reads a string, a number or a bool as a string.
-fn scalar_to_string(v: serde_yaml::Value) -> Option<String> {
+fn scalar_to_string(v: serde_norway::Value) -> Option<String> {
     match v {
-        serde_yaml::Value::String(s) => Some(s),
-        serde_yaml::Value::Number(n) => Some(n.to_string()),
-        serde_yaml::Value::Bool(b) => Some(b.to_string()),
+        serde_norway::Value::String(s) => Some(s),
+        serde_norway::Value::Number(n) => Some(n.to_string()),
+        serde_norway::Value::Bool(b) => Some(b.to_string()),
         _ => None,
     }
 }
@@ -546,21 +546,21 @@ const MAX_ALIAS_DEPTH: usize = 8;
 
 /// Returns the entry with its alias chain merged in (shallow, own keys win).
 fn resolve_alias(
-    raw: &BTreeMap<String, serde_yaml::Value>,
+    raw: &BTreeMap<String, serde_norway::Value>,
     name: &str,
-) -> Result<serde_yaml::Value> {
-    let alias_key = serde_yaml::Value::String("alias".to_owned());
+) -> Result<serde_norway::Value> {
+    let alias_key = serde_norway::Value::String("alias".to_owned());
     let mut chain = vec![name.to_owned()];
     let mut current = raw
         .get(name)
         .cloned()
         .ok_or_else(|| Error::Invalid(format!("unknown provider {name}")))?;
     loop {
-        let serde_yaml::Value::Mapping(mut own) = current else {
+        let serde_norway::Value::Mapping(mut own) = current else {
             return Err(Error::Invalid(format!("provider {name} is not a map")));
         };
         let Some(base_name) = own.remove(&alias_key).and_then(scalar_to_string) else {
-            return Ok(serde_yaml::Value::Mapping(own));
+            return Ok(serde_norway::Value::Mapping(own));
         };
         if chain.contains(&base_name) || chain.len() > MAX_ALIAS_DEPTH {
             return Err(Error::Invalid(format!("provider {name} has an alias loop")));
@@ -568,14 +568,14 @@ fn resolve_alias(
         let base = raw
             .get(&base_name)
             .ok_or_else(|| Error::Invalid(format!("provider {name}: unknown alias {base_name}")))?;
-        let serde_yaml::Value::Mapping(mut merged) = base.clone() else {
+        let serde_norway::Value::Mapping(mut merged) = base.clone() else {
             return Err(Error::Invalid(format!("provider {base_name} is not a map")));
         };
         for (k, v) in own {
             merged.insert(k, v);
         }
         chain.push(base_name);
-        current = serde_yaml::Value::Mapping(merged);
+        current = serde_norway::Value::Mapping(merged);
     }
 }
 
@@ -585,18 +585,18 @@ where
     D: Deserializer<'de>,
     T: serde::de::DeserializeOwned,
 {
-    let v = serde_yaml::Value::deserialize(d)?;
-    Ok(serde_yaml::from_value(v).ok())
+    let v = serde_norway::Value::deserialize(d)?;
+    Ok(serde_norway::from_value(v).ok())
 }
 
 fn de_schema_map<'de, D: Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<BTreeMap<String, FieldSchema>, D::Error> {
-    let v = serde_yaml::Value::deserialize(d)?;
+    let v = serde_norway::Value::deserialize(d)?;
     let mut out = BTreeMap::new();
-    if let serde_yaml::Value::Mapping(m) = v {
+    if let serde_norway::Value::Mapping(m) = v {
         for (k, v) in m {
-            if let (Some(k), Ok(f)) = (scalar_to_string(k), serde_yaml::from_value(v)) {
+            if let (Some(k), Ok(f)) = (scalar_to_string(k), serde_norway::from_value(v)) {
                 out.insert(k, f);
             }
         }
@@ -605,25 +605,25 @@ fn de_schema_map<'de, D: Deserializer<'de>>(
 }
 
 fn de_opt_bool<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<bool>, D::Error> {
-    let v = serde_yaml::Value::deserialize(d)?;
+    let v = serde_norway::Value::deserialize(d)?;
     Ok(match v {
-        serde_yaml::Value::Bool(b) => Some(b),
-        serde_yaml::Value::String(s) => s.parse().ok(),
+        serde_norway::Value::Bool(b) => Some(b),
+        serde_norway::Value::String(s) => s.parse().ok(),
         _ => None,
     })
 }
 
 fn de_opt_string<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
-    let v = serde_yaml::Value::deserialize(d)?;
+    let v = serde_norway::Value::deserialize(d)?;
     Ok(scalar_to_string(v))
 }
 
 fn de_string_map<'de, D: Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<BTreeMap<String, String>, D::Error> {
-    let v = serde_yaml::Value::deserialize(d)?;
+    let v = serde_norway::Value::deserialize(d)?;
     let mut out = BTreeMap::new();
-    if let serde_yaml::Value::Mapping(m) = v {
+    if let serde_norway::Value::Mapping(m) = v {
         for (k, v) in m {
             if let (Some(k), Some(v)) = (scalar_to_string(k), scalar_to_string(v)) {
                 out.insert(k, v);
@@ -634,9 +634,9 @@ fn de_string_map<'de, D: Deserializer<'de>>(
 }
 
 fn de_string_vec<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
-    let v = serde_yaml::Value::deserialize(d)?;
+    let v = serde_norway::Value::deserialize(d)?;
     Ok(match v {
-        serde_yaml::Value::Sequence(items) => {
+        serde_norway::Value::Sequence(items) => {
             items.into_iter().filter_map(scalar_to_string).collect()
         }
         other => scalar_to_string(other).into_iter().collect(),

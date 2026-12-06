@@ -138,11 +138,12 @@ flowchart LR
 
 | Crate | Contents | Depends on |
 |---|---|---|
-| `san-mateo` | Core. Model, catalog, templates, policy, crypto, OAuth2, transport, proxy, pagination, records, store trait, memory store, syncs and actions, webhooks, service, axum API. | tokio, axum, reqwest (rustls + ring), aes-gcm, hmac, sha2, serde. |
-| `san-mateo-postgres` | `PgStore` with diesel-async. SQL migrations. | `san-mateo`, diesel-async 0.9, deadpool 0.13. |
-| `san-mateo-server` | The `san-mateo` binary. Config from env vars. | `san-mateo`, `san-mateo-postgres`. |
-| `autumn-plugin-san-mateo` | `SanMateoPlugin` for autumn-web 0.8. | `san-mateo`, `autumn-web`. |
-| `san-mateo-harvest` | Activities and workflows for autumn-harvest 0.8. | `san-mateo`, `autumn-harvest`. |
+| `san-mateo` | Core. Model, catalog, templates, policy, crypto, OAuth2, transport, proxy, pagination, records, store trait, memory store, syncs and actions, webhooks, service, axum API. | tokio, axum, reqwest and rustls with `aws-lc-rs` (ML-KEM, ADR 0009), aes-gcm, hmac, sha2, serde, serde_norway (YAML). |
+| `san-mateo-postgres` | `PgStore` with diesel-async. SQL migrations. | `san-mateo`, diesel 2.4, diesel-async 0.10, deadpool 0.13. |
+| `san-mateo-sqlite` | `SqliteStore` with rusqlite (bundled). SQL migrations. `with_connector` (ADR 0008). | `san-mateo`, rusqlite 0.42. |
+| `san-mateo-server` | The `san-mateo` binary. Config from env vars. | `san-mateo`, `san-mateo-postgres`, `san-mateo-sqlite` (feature `sqlite`). |
+| `autumn-plugin-san-mateo` | `SanMateoPlugin` for autumn-web 0.11. | `san-mateo`, `autumn-web`. |
+| `san-mateo-harvest` | Activities and workflows for autumn-harvest 0.11. | `san-mateo`, `autumn-harvest`. |
 | `san-mateo-camel` | `san-mateo:` component for rust-camel 0.57. | `san-mateo`, camel crates. |
 
 ### 6.2 Core modules (`san-mateo`)

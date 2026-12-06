@@ -51,6 +51,7 @@ flowchart LR
   end
   ST --> MEM[MemoryStore]
   ST --> PG[(PgStore)]
+  ST --> SQ[(SqliteStore)]
   TR --> P[(Provider APIs)]
   WH -->|HMAC-SHA256| BE
   AUT[autumn-plugin-san-mateo] --> API

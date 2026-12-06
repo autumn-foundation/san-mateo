@@ -39,14 +39,10 @@
 //!   [`ActivityQueue::Workflow`] (the queue of the workflow run) or
 //!   [`ActivityQueue::Named`]. Run a worker on that queue.
 //!
-//! With `autumn-harvest-plugin`, the plugin has the same three calls:
-//!
-//! ```ignore
-//! let plugin = HarvestPlugin::new()
-//!     .workflows(san_mateo_harvest::workflows())
-//!     .activities(san_mateo_harvest::activities())
-//!     .state(san);
-//! ```
+//! With `autumn-harvest-plugin`, call the same three methods on the plugin:
+//! `.workflows(san_mateo_harvest::workflows())`,
+//! `.activities(san_mateo_harvest::activities())` and `.state(san)`. This
+//! crate does not depend on the plugin, so no doc test shows it.
 //!
 //! # Activities
 //!
