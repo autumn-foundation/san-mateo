@@ -171,7 +171,7 @@ async fn two_step_connects_and_gets_a_new_token_when_it_expires() {
             assert_eq!(c.expires_at, Some(start() + chrono::Duration::hours(1)));
             assert_eq!(c.fields["username"], "u");
         }
-        other => panic!("{other:?}"),
+        _ => panic!("the credentials have the wrong mode"),
     }
     // The stored row is sealed: no plaintext password.
     let row = san_mateo::store::Store::get_connection(
@@ -213,7 +213,7 @@ async fn two_step_connects_and_gets_a_new_token_when_it_expires() {
         .unwrap();
     match &fresh.credentials {
         Credentials::TwoStep(c) => assert_eq!(c.token.expose(), "tk-2"),
-        other => panic!("{other:?}"),
+        _ => panic!("the credentials have the wrong mode"),
     }
     let calls = h.http.requests_to("https://auth.tstep.example.com/token");
     assert_eq!(calls.len(), 2);
@@ -244,7 +244,7 @@ async fn two_step_errors() {
             assert_eq!(status, Some(401));
             assert_eq!(message, "bad login");
         }
-        other => panic!("{other:?}"),
+        _ => panic!("the credentials have the wrong mode"),
     }
     h.http.reply(
         "POST",
@@ -303,7 +303,7 @@ async fn jwt_connections_sign_a_new_token_when_it_expires() {
         .await
         .unwrap();
     let Credentials::Jwt(c) = &conn.credentials else {
-        panic!("{:?}", conn.credentials)
+        panic!("the credentials have the wrong mode")
     };
     let (header, payload) = claims(c.token.expose());
     assert_eq!(header["alg"], "RS256");
@@ -347,10 +347,7 @@ async fn github_app_install_flow() {
         .oauth_start(&token, "ghapp", ConnectOptions::default())
         .await
         .unwrap();
-    assert!(
-        url.starts_with("https://github.example.com/apps/sm-test/installations/new?state="),
-        "{url}"
-    );
+    assert!(url.starts_with("https://github.example.com/apps/sm-test/installations/new?state="));
     let state = query_of(&url)["state"].clone();
     let token_url = "https://api.gh.example.com/app/installations/77/access_tokens";
     h.http.reply(
@@ -389,7 +386,7 @@ async fn github_app_install_flow() {
             assert_eq!(c.access_token.expose(), "ghs_1");
             assert_eq!(c.expires_at, Some(start() + chrono::Duration::hours(1)));
         }
-        other => panic!("{other:?}"),
+        _ => panic!("the credentials have the wrong mode"),
     }
     let sent = &h.http.requests_to(token_url)[0];
     let jwt = sent
@@ -420,7 +417,7 @@ async fn github_app_install_flow() {
         .unwrap();
     match &fresh.credentials {
         Credentials::App(c) => assert_eq!(c.access_token.expose(), "ghs_2"),
-        other => panic!("{other:?}"),
+        _ => panic!("the credentials have the wrong mode"),
     }
 
     // Without the app link the flow cannot start.
@@ -499,7 +496,7 @@ async fn oauth1_flow_and_signed_proxy_calls() {
             assert_eq!(c.oauth_token_secret.expose(), "ats-1");
             assert_eq!(c.raw["user_id"], "9");
         }
-        other => panic!("{other:?}"),
+        _ => panic!("the credentials have the wrong mode"),
     }
     let req = &h
         .http
