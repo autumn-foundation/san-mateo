@@ -1028,3 +1028,35 @@ async fn the_server_serves_the_document_without_a_key() {
     );
     assert_eq!(r.text(), include_str!("../openapi.yaml"));
 }
+
+#[tokio::test]
+async fn a_json_body_above_the_limit_is_refused_before_the_parse() {
+    let h = ready().await;
+    let big = "x".repeat(san_mateo::api::MAX_JSON_BODY);
+    let r = call(
+        &h,
+        "POST",
+        "/integrations",
+        &[AUTH],
+        Some(json!({"unique_key": "k", "provider": "crm", "display_name": big})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert!(
+        r.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("larger than")
+    );
+    // Just below the limit still parses (and fails on the content only).
+    let ok = "x".repeat(1_000);
+    let r = call(
+        &h,
+        "POST",
+        "/integrations",
+        &[AUTH],
+        Some(json!({"unique_key": "k2", "provider": "crm", "display_name": ok})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}

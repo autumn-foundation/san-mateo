@@ -192,8 +192,17 @@ fn invalid(msg: impl Into<String>) -> ApiError {
     ApiError(Error::Invalid(msg.into()))
 }
 
+/// The largest JSON body that the API reads: 1 MiB. A larger body gives
+/// 400 before any parse (CWE-502: no unbounded parse of client data).
+pub const MAX_JSON_BODY: usize = 1024 * 1024;
+
 /// Parses a JSON body. An empty body gives `Value::Null`.
 fn body_json<T: serde::de::DeserializeOwned>(bytes: &Bytes) -> ApiResult<T> {
+    if bytes.len() > MAX_JSON_BODY {
+        return Err(invalid(format!(
+            "the body is larger than {MAX_JSON_BODY} bytes"
+        )));
+    }
     let v: Value = if bytes.is_empty() {
         Value::Null
     } else {
