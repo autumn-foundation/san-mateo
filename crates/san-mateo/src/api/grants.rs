@@ -1,0 +1,235 @@
+//! The grant routes.
+//!
+//! An API key with a `grants` scope manages the grants of its environment.
+//! An agent holds only a grant token. With it, the agent narrows its grant
+//! and calls the proxy. The grant token never reaches a route that takes a
+//! secret key.
+
+use axum::body::Bytes;
+use axum::extract::{Path, RawQuery, State};
+use axum::http::{HeaderMap, Method, Uri, header};
+use axum::response::Response;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{
+    ApiError, ApiResult, Env, body_json, invalid, proxy_request, proxy_response, query_get,
+    query_pairs, rfc3339,
+};
+use crate::error::Error;
+use crate::policy;
+use crate::service::{Grant, GrantCreated, GrantSpec, NarrowSpec, SanMateo};
+use crate::store::{GrantCallRow, GrantIntegration};
+
+/// The default number of call log rows.
+const DEFAULT_CALLS: u32 = 100;
+
+fn grant_json(g: &Grant) -> Value {
+    json!({
+        "id": g.id,
+        "parent_id": g.parent_id,
+        "display_name": g.display_name,
+        "end_user_id": g.end_user_id,
+        "integrations": g.integrations,
+        "expires_at": rfc3339(g.expires_at),
+        "max_uses": g.max_uses,
+        "uses": g.uses,
+        "created_at": rfc3339(g.created_at),
+        "revoked_at": g.revoked_at.map(rfc3339),
+        "last_used_at": g.last_used_at.map(rfc3339),
+    })
+}
+
+fn created_json(c: &GrantCreated) -> Value {
+    let mut v = grant_json(&c.grant);
+    v["token"] = json!(c.token.expose());
+    json!({ "data": v })
+}
+
+fn call_json(c: &GrantCallRow) -> Value {
+    json!({
+        "id": c.id,
+        "integration": c.integration,
+        "connection_id": c.connection_id,
+        "method": c.method,
+        "path": c.path,
+        "status": c.status,
+        "verdict": verdict_name(c.verdict),
+        "at": rfc3339(c.at),
+    })
+}
+
+/// The name of a `GRANT_*` verdict in the call log. The log is for the
+/// operator, so it tells another end user apart from a missing integration.
+const fn verdict_name(verdict: u8) -> &'static str {
+    match verdict {
+        policy::GRANT_ALLOW => "allow",
+        policy::GRANT_REVOKED => "revoked",
+        policy::GRANT_EXPIRED => "expired",
+        policy::GRANT_OTHER_END_USER => "other_end_user",
+        policy::GRANT_NO_INTEGRATION => "no_integration",
+        policy::GRANT_READ_ONLY => "read_only",
+        policy::GRANT_EXHAUSTED => "exhausted",
+        _ => "unknown",
+    }
+}
+
+fn grant_id(id: &str) -> ApiResult<Uuid> {
+    Uuid::parse_str(id).map_err(|_| ApiError(Error::UnknownGrant(id.to_owned())))
+}
+
+/// The grant token of the caller, from `Authorization: Bearer`.
+fn grant_token(headers: &HeaderMap) -> ApiResult<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim())
+        .ok_or_else(|| {
+            ApiError(Error::Unauthorized(
+                "send the grant token as Authorization: Bearer".to_owned(),
+            ))
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateGrantBody {
+    display_name: String,
+    end_user_id: String,
+    integrations: Vec<GrantIntegration>,
+    expires_in_ms: u64,
+    #[serde(default)]
+    max_uses: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct NarrowGrantBody {
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    integrations: Option<Vec<GrantIntegration>>,
+    #[serde(default)]
+    expires_in_ms: Option<u64>,
+    #[serde(default)]
+    max_uses: Option<u64>,
+}
+
+pub(super) async fn create_grant(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let b: CreateGrantBody = body_json(&body)?;
+    let created = san
+        .create_grant(
+            &env,
+            GrantSpec {
+                display_name: b.display_name,
+                end_user_id: b.end_user_id,
+                integrations: b.integrations,
+                expires_in_ms: b.expires_in_ms,
+                max_uses: b.max_uses,
+            },
+        )
+        .await?;
+    Ok(axum::Json(created_json(&created)))
+}
+
+pub(super) async fn list_grants(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+) -> ApiResult<axum::Json<Value>> {
+    let grants = san.list_grants(&env).await?;
+    let data: Vec<Value> = grants.iter().map(grant_json).collect();
+    Ok(axum::Json(json!({ "data": data })))
+}
+
+pub(super) async fn get_grant(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(id): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    let g = san.get_grant(&env, grant_id(&id)?).await?;
+    Ok(axum::Json(json!({ "data": grant_json(&g) })))
+}
+
+pub(super) async fn revoke_grant(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(id): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    san.revoke_grant(&env, grant_id(&id)?).await?;
+    Ok(axum::Json(json!({ "success": true })))
+}
+
+pub(super) async fn grant_calls(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(id): Path<String>,
+    RawQuery(q): RawQuery,
+) -> ApiResult<axum::Json<Value>> {
+    let pairs = query_pairs(q.as_deref());
+    let limit = match query_get(&pairs, "limit") {
+        Some(v) => v
+            .parse::<u32>()
+            .map_err(|_| invalid("limit must be a whole number"))?,
+        None => DEFAULT_CALLS,
+    };
+    let calls = san.grant_calls(&env, grant_id(&id)?, limit).await?;
+    let data: Vec<Value> = calls.iter().map(call_json).collect();
+    Ok(axum::Json(json!({ "data": data })))
+}
+
+/// `POST /grants/narrow`: the agent narrows its own grant. It needs no
+/// secret key, only the grant token.
+pub(super) async fn narrow_grant(
+    State(san): State<SanMateo>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let token = grant_token(&headers)?;
+    let b: Option<NarrowGrantBody> = body_json(&body)?;
+    let b = b.unwrap_or_default();
+    let created = san
+        .narrow_grant(
+            token,
+            NarrowSpec {
+                display_name: b.display_name,
+                integrations: b.integrations,
+                expires_in_ms: b.expires_in_ms,
+                max_uses: b.max_uses,
+            },
+        )
+        .await?;
+    Ok(axum::Json(created_json(&created)))
+}
+
+/// `ANY /grant/proxy/{key}/{*path}`: the agent calls the provider for the
+/// end user of its grant. The headers and retries are those of `/proxy`.
+pub(super) async fn grant_proxy(
+    State(san): State<SanMateo>,
+    Path((key, _path)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let token = grant_token(&headers)?;
+    let path_and_query = uri
+        .path_and_query()
+        .map_or_else(|| uri.path().to_owned(), |p| p.as_str().to_owned());
+    // The route matched `/grant/proxy/{key}/`, so the prefix is there. The
+    // key is percent-decoded in `key`, so cut the raw segment from the URI.
+    let rest = path_and_query
+        .strip_prefix("/grant/proxy/")
+        .and_then(|r| r.split_once('/'))
+        .map(|(_, r)| format!("/{r}"))
+        .ok_or_else(|| invalid("the proxy path is not valid"))?;
+    let request = proxy_request(&method, rest, &headers, &body)?;
+    let reply = san.grant_proxy(token, &key, request).await?;
+    Ok(proxy_response(reply))
+}

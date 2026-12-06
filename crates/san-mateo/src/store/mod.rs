@@ -291,6 +291,75 @@ pub struct ApiKeyRow {
     pub last_used_at: Option<DateTime<Utc>>,
 }
 
+/// One integration that a grant lists, with its access class.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantIntegration {
+    /// The integration key (`provider_config_key`).
+    pub key: String,
+    /// `true`: every method. `false`: `GET`, `HEAD` and `OPTIONS` only.
+    pub write: bool,
+}
+
+/// A stored grant: a right for one agent to call the connections of one
+/// end user through the proxy. The store keeps only the lookup hash of the
+/// grant token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantRow {
+    /// The id.
+    pub id: Uuid,
+    /// The environment id.
+    pub environment: String,
+    /// The grant that this grant was narrowed from. The proxy checks the
+    /// whole chain at each call.
+    pub parent_id: Option<Uuid>,
+    /// The name to show, for example the agent.
+    pub display_name: String,
+    /// The end user whose connections the grant reaches. No other.
+    pub end_user_id: String,
+    /// The keyed lookup hash of the grant token.
+    pub token_hash: String,
+    /// The integrations that the grant lists. No other.
+    pub integrations: Vec<GrantIntegration>,
+    /// The grant allows no call at or after this time.
+    pub expires_at: DateTime<Utc>,
+    /// The most calls. `None`: no limit.
+    pub max_uses: Option<u64>,
+    /// The calls so far. It only goes up.
+    pub uses: u64,
+    /// Creation time.
+    pub created_at: DateTime<Utc>,
+    /// The time of the revocation. A revoked grant stays revoked.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// The last time that a call used the grant.
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+/// One entry of the append-only call log of the grants. It never holds a
+/// body, a header or a query string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantCallRow {
+    /// The id.
+    pub id: Uuid,
+    /// The environment id.
+    pub environment: String,
+    /// The grant that the caller presented.
+    pub grant_id: Uuid,
+    /// The integration key of the call.
+    pub integration: String,
+    /// The connection that the call used, if one was found.
+    pub connection_id: Option<String>,
+    /// The HTTP method.
+    pub method: String,
+    /// The path, without the query string.
+    pub path: String,
+    /// The HTTP status of the provider. `None` when the call did not go out.
+    pub status: Option<u16>,
+    /// The `GRANT_*` verdict of [`crate::policy::grant_check`].
+    pub verdict: u8,
+    /// The time of the call.
+    pub at: DateTime<Utc>,
+}
+
 /// Stored settings of an environment that change at run time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvironmentStateRow {
@@ -504,6 +573,32 @@ pub trait Store: Send + Sync + 'static {
     async fn delete_api_key(&self, env: &str, id: Uuid) -> Result<bool>;
     /// Sets `last_used_at` of an API key. A missing key is not an error.
     async fn touch_api_key(&self, id: Uuid, at: DateTime<Utc>) -> Result<()>;
+    /// Adds a grant. [`crate::Error::Conflict`] when a grant has the same
+    /// token hash. [`crate::Error::UnknownGrant`] when `parent_id` names no
+    /// grant of the same environment.
+    async fn insert_grant(&self, row: GrantRow) -> Result<()>;
+    /// Reads a grant of an environment.
+    async fn get_grant(&self, env: &str, id: Uuid) -> Result<Option<GrantRow>>;
+    /// Finds a grant by the lookup hash of its token.
+    async fn get_grant_by_hash(&self, token_hash: &str) -> Result<Option<GrantRow>>;
+    /// Lists the grants of an environment, sorted by creation time and id.
+    async fn list_grants(&self, env: &str) -> Result<Vec<GrantRow>>;
+    /// Revokes a grant. A second revocation keeps the first time. Returns
+    /// `false` when the grant does not exist.
+    async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool>;
+    /// Counts one call against each grant of `ids`, in one transaction.
+    /// Each grant must exist, must not be revoked, and must have a call
+    /// left. Otherwise nothing changes and the result is `false`.
+    async fn charge_grants(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<bool>;
+    /// Appends an entry to the call log of the grants.
+    async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()>;
+    /// Lists the call log of a grant, newest first, at most `limit` rows.
+    async fn list_grant_calls(
+        &self,
+        env: &str,
+        grant_id: Uuid,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>>;
     /// Reads the stored settings of an environment.
     async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>>;
     /// Adds or replaces the stored settings of an environment.

@@ -18,7 +18,8 @@ use san_mateo::credentials::OAuth2Credentials;
 use san_mateo::records::{Change, RecordQuery};
 use san_mateo::store::{
     ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    IntegrationRow, OAuthSessionRow, RecordRow, RecordWrite, SyncStateRow, Upserted,
+    GrantCallRow, GrantRow, IntegrationRow, OAuthSessionRow, RecordRow, RecordWrite, SyncStateRow,
+    Upserted,
 };
 use san_mateo::transport::{HttpRequest, HttpResponse, TransportError};
 use san_mateo::{
@@ -308,6 +309,35 @@ impl Store for Flaky {
     }
     async fn touch_api_key(&self, id: Uuid, at: DateTime<Utc>) -> Result<()> {
         self.inner.touch_api_key(id, at).await
+    }
+    async fn insert_grant(&self, row: GrantRow) -> Result<()> {
+        self.inner.insert_grant(row).await
+    }
+    async fn get_grant(&self, env: &str, id: Uuid) -> Result<Option<GrantRow>> {
+        self.inner.get_grant(env, id).await
+    }
+    async fn get_grant_by_hash(&self, token_hash: &str) -> Result<Option<GrantRow>> {
+        self.inner.get_grant_by_hash(token_hash).await
+    }
+    async fn list_grants(&self, env: &str) -> Result<Vec<GrantRow>> {
+        self.inner.list_grants(env).await
+    }
+    async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+        self.inner.revoke_grant(env, id, at).await
+    }
+    async fn charge_grants(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<bool> {
+        self.inner.charge_grants(ids, at).await
+    }
+    async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {
+        self.inner.insert_grant_call(row).await
+    }
+    async fn list_grant_calls(
+        &self,
+        env: &str,
+        grant_id: Uuid,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>> {
+        self.inner.list_grant_calls(env, grant_id, limit).await
     }
     async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {
         self.inner.get_environment_state(env).await

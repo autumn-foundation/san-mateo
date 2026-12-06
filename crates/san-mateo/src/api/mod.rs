@@ -34,6 +34,7 @@ use crate::service::{
 };
 use crate::store::ConnectionFilter;
 
+mod grants;
 mod html;
 pub mod mcp;
 
@@ -149,6 +150,13 @@ pub const ROUTES: &[RouteSpec] = &[
     r("POST", "/environments/{env}/api-keys", FULL),
     r("GET", "/environments/{env}/api-keys/{id}", FULL),
     r("DELETE", "/environments/{env}/api-keys/{id}", FULL),
+    r("GET", "/grants", "environment:grants:list"),
+    r("POST", "/grants", "environment:grants:create"),
+    r("GET", "/grants/{id}", "environment:grants:read"),
+    r("DELETE", "/grants/{id}", "environment:grants:delete"),
+    r("GET", "/grants/{id}/calls", "environment:grants:read"),
+    open("POST", "/grants/narrow"),
+    open("ANY", "/grant/proxy/{key}/{*path}"),
 ];
 
 /// Returns the scope of a route, by its method and its router path.
@@ -237,6 +245,17 @@ pub fn router(san: SanMateo) -> Router {
             "/environments/{env}/api-keys/{id}",
             get(get_api_key).delete(delete_api_key),
         )
+        .route(
+            "/grants",
+            get(grants::list_grants).post(grants::create_grant),
+        )
+        .route("/grants/narrow", post(grants::narrow_grant))
+        .route(
+            "/grants/{id}",
+            get(grants::get_grant).delete(grants::revoke_grant),
+        )
+        .route("/grants/{id}/calls", get(grants::grant_calls))
+        .route("/grant/proxy/{key}/{*path}", any(grants::grant_proxy))
         .with_state(san)
 }
 
@@ -1430,6 +1449,19 @@ async fn proxy(
         .strip_prefix("/proxy")
         .unwrap_or(&path_and_query)
         .to_owned();
+    let request = proxy_request(&method, endpoint, &headers, &body)?;
+    let reply = san.proxy(&env, &key, request).await?;
+    Ok(proxy_response(reply))
+}
+
+/// Builds the upstream request of a proxy route from the caller request.
+/// `endpoint` is the upstream path with its query string.
+fn proxy_request(
+    method: &Method,
+    endpoint: String,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> ApiResult<ProxyRequest> {
     let pairs: Vec<(String, String)> = headers
         .iter()
         .filter_map(|(k, v)| {
@@ -1440,19 +1472,19 @@ async fn proxy(
         .collect();
     let mut forwarded = crate::proxy::forwarded_headers(&pairs);
     for name in PASS_HEADERS {
-        if let Some(v) = header_str(&headers, name)
+        if let Some(v) = header_str(headers, name)
             && !forwarded.iter().any(|(k, _)| k == name)
         {
             forwarded.push(((*name).to_owned(), v.to_owned()));
         }
     }
-    let retries = match header_str(&headers, "retries") {
+    let retries = match header_str(headers, "retries") {
         Some(v) => v
             .parse::<u32>()
             .map_err(|_| invalid("Retries must be a whole number"))?,
         None => 0,
     };
-    let retry_on = match header_str(&headers, "retry-on") {
+    let retry_on = match header_str(headers, "retry-on") {
         Some(v) => v
             .split(',')
             .map(|s| {
@@ -1463,17 +1495,20 @@ async fn proxy(
             .collect::<ApiResult<Vec<u16>>>()?,
         None => Vec::new(),
     };
-    let request = ProxyRequest {
+    Ok(ProxyRequest {
         method: method.as_str().to_owned(),
         endpoint,
         headers: forwarded,
         body: body.to_vec(),
         retries,
         retry_on,
-        base_url_override: header_str(&headers, "base-url-override").map(str::to_owned),
+        base_url_override: header_str(headers, "base-url-override").map(str::to_owned),
         params: Vec::new(),
-    };
-    let reply = san.proxy(&env, &key, request).await?;
+    })
+}
+
+/// Turns the reply of the provider into the response of a proxy route.
+fn proxy_response(reply: crate::proxy::ProxyResponse) -> Response {
     let mut res = Response::new(Body::from(reply.body));
     *res.status_mut() = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
     for (k, v) in reply.headers {
@@ -1484,7 +1519,7 @@ async fn proxy(
             res.headers_mut().append(name, value);
         }
     }
-    Ok(res)
+    res
 }
 
 async fn list_records(

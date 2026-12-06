@@ -34,6 +34,15 @@ pub enum Error {
     /// No API key has this id.
     #[error("unknown API key: {0}")]
     UnknownApiKey(String),
+
+    /// No grant has this id or token in the environment.
+    #[error("unknown grant: {0}")]
+    UnknownGrant(String),
+
+    /// The grant refuses the call. The value is a `GRANT_*` verdict of
+    /// [`crate::policy::grant_check`].
+    #[error("the grant refuses the call ({})", grant_reason(*.0))]
+    GrantRefused(u8),
     /// The API key does not have the scope for the route.
     #[error("forbidden: {0}")]
     Forbidden(String),
@@ -100,6 +109,40 @@ pub enum Error {
     Internal(String),
 }
 
+/// The reason text of a `GRANT_*` verdict.
+const fn grant_reason(verdict: u8) -> &'static str {
+    match verdict {
+        crate::policy::GRANT_REVOKED => "revoked",
+        crate::policy::GRANT_EXPIRED => "expired",
+        crate::policy::GRANT_READ_ONLY => "read only",
+        crate::policy::GRANT_EXHAUSTED => "no calls left",
+        // Another end user and a missing integration look the same, so a
+        // caller cannot learn which connections exist.
+        _ => "no such integration",
+    }
+}
+
+/// The API code of a `GRANT_*` verdict.
+const fn grant_code(verdict: u8) -> &'static str {
+    match verdict {
+        crate::policy::GRANT_REVOKED => "grant_revoked",
+        crate::policy::GRANT_EXPIRED => "grant_expired",
+        crate::policy::GRANT_READ_ONLY => "grant_read_only",
+        crate::policy::GRANT_EXHAUSTED => "grant_exhausted",
+        _ => "unknown_provider_config",
+    }
+}
+
+/// The HTTP status of a `GRANT_*` verdict.
+const fn grant_status(verdict: u8) -> u16 {
+    match verdict {
+        crate::policy::GRANT_REVOKED | crate::policy::GRANT_EXPIRED => 401,
+        crate::policy::GRANT_READ_ONLY => 403,
+        crate::policy::GRANT_EXHAUSTED => 429,
+        _ => 404,
+    }
+}
+
 impl Error {
     /// Returns the stable error code for the API.
     #[must_use]
@@ -115,6 +158,8 @@ impl Error {
             Self::WebhookRejected => "invalid_webhook_signature",
             Self::Forbidden(_) => "forbidden",
             Self::UnknownApiKey(_) => "unknown_api_key",
+            Self::UnknownGrant(_) => "unknown_grant",
+            Self::GrantRefused(v) => grant_code(*v),
             Self::Invalid(_) => "invalid_body",
             Self::MissingField(_) => "missing_field",
             Self::UnsupportedAuthMode(_) => "unsupported_auth_mode",
@@ -155,7 +200,9 @@ impl Error {
             | Self::UnknownIntegration(_)
             | Self::UnknownConnection(_)
             | Self::UnknownApiKey(_)
+            | Self::UnknownGrant(_)
             | Self::UnknownFunction(_) => 404,
+            Self::GrantRefused(v) => grant_status(*v),
             Self::Conflict(_) => 409,
             Self::RefreshExhausted | Self::RefreshCooldown => 424,
             Self::Provider { .. } | Self::Upstream(_) | Self::UpstreamTooLarge => 502,

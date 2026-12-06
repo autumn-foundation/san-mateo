@@ -126,6 +126,39 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    sm_grants (id) {
+        id -> Uuid,
+        environment -> Text,
+        parent_id -> Nullable<Uuid>,
+        display_name -> Text,
+        end_user_id -> Text,
+        token_hash -> Text,
+        integrations -> Jsonb,
+        expires_at -> Timestamptz,
+        max_uses -> Nullable<Int8>,
+        uses -> Int8,
+        created_at -> Timestamptz,
+        revoked_at -> Nullable<Timestamptz>,
+        last_used_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    sm_grant_calls (id) {
+        id -> Uuid,
+        environment -> Text,
+        grant_id -> Uuid,
+        integration -> Text,
+        connection_id -> Nullable<Text>,
+        method -> Text,
+        path -> Text,
+        status -> Nullable<Int4>,
+        verdict -> Int2,
+        at -> Timestamptz,
+    }
+}
+
 // Foreign keys: `ON DELETE CASCADE` from each table to `sm_connections`.
 diesel::joinable!(sm_records -> sm_connections (connection));
 diesel::joinable!(sm_sync_states -> sm_connections (connection));

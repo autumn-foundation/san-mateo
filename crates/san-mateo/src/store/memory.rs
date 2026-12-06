@@ -13,7 +13,8 @@ use uuid::Uuid;
 
 use super::{
     ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    IntegrationRow, OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
+    GrantCallRow, GrantRow, IntegrationRow, OAuthSessionRow, RecordRow, RecordWrite, Store,
+    SyncStateRow, Upserted,
 };
 use crate::error::{Error, Result};
 use crate::records::{
@@ -32,6 +33,8 @@ struct Inner {
     records: BTreeMap<(Uuid, String, Uuid), RecordRow>,
     sync_states: BTreeMap<(Uuid, String), SyncStateRow>,
     api_keys: BTreeMap<Uuid, ApiKeyRow>,
+    grants: BTreeMap<Uuid, GrantRow>,
+    grant_calls: Vec<GrantCallRow>,
     environment_states: BTreeMap<String, EnvironmentStateRow>,
 }
 
@@ -640,6 +643,105 @@ impl Store for MemoryStore {
             k.last_used_at = Some(at);
         }
         Ok(())
+    }
+
+    async fn insert_grant(&self, row: GrantRow) -> Result<()> {
+        let mut g = self.lock();
+        if g.grants.values().any(|k| k.token_hash == row.token_hash) {
+            return Err(Error::Conflict(format!("grant {} exists", row.id)));
+        }
+        if let Some(parent) = row.parent_id
+            && g.grants
+                .get(&parent)
+                .is_none_or(|p| p.environment != row.environment)
+        {
+            return Err(Error::UnknownGrant(parent.to_string()));
+        }
+        g.grants.insert(row.id, row);
+        Ok(())
+    }
+
+    async fn get_grant(&self, env: &str, id: Uuid) -> Result<Option<GrantRow>> {
+        Ok(self
+            .lock()
+            .grants
+            .get(&id)
+            .filter(|k| k.environment == env)
+            .cloned())
+    }
+
+    async fn get_grant_by_hash(&self, token_hash: &str) -> Result<Option<GrantRow>> {
+        Ok(self
+            .lock()
+            .grants
+            .values()
+            .find(|k| k.token_hash == token_hash)
+            .cloned())
+    }
+
+    async fn list_grants(&self, env: &str) -> Result<Vec<GrantRow>> {
+        let mut rows: Vec<GrantRow> = self
+            .lock()
+            .grants
+            .values()
+            .filter(|k| k.environment == env)
+            .cloned()
+            .collect();
+        rows.sort_by_key(|k| (k.created_at, k.id));
+        Ok(rows)
+    }
+
+    async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+        let mut g = self.lock();
+        match g.grants.get_mut(&id).filter(|k| k.environment == env) {
+            Some(k) => {
+                k.revoked_at.get_or_insert(at);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn charge_grants(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<bool> {
+        let mut g = self.lock();
+        let chargeable = ids.iter().all(|id| {
+            g.grants.get(id).is_some_and(|k| {
+                k.revoked_at.is_none() && k.max_uses.is_none_or(|max| k.uses < max)
+            })
+        });
+        if !chargeable {
+            return Ok(false);
+        }
+        for id in ids {
+            if let Some(k) = g.grants.get_mut(id) {
+                k.uses = k.uses.saturating_add(1);
+                k.last_used_at = Some(at);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {
+        self.lock().grant_calls.push(row);
+        Ok(())
+    }
+
+    async fn list_grant_calls(
+        &self,
+        env: &str,
+        grant_id: Uuid,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>> {
+        let mut rows: Vec<GrantCallRow> = self
+            .lock()
+            .grant_calls
+            .iter()
+            .filter(|c| c.environment == env && c.grant_id == grant_id)
+            .cloned()
+            .collect();
+        rows.sort_by_key(|a| std::cmp::Reverse((a.at, a.id)));
+        rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(rows)
     }
 
     async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {

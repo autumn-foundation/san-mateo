@@ -399,6 +399,49 @@ items are different:
   `CUSTOM`, `SIGNATURE`, `AWS_SIGV4`), TypeScript deploy, billing and
   KMS-wrapped keys.
 
+## Grants for agents
+
+A grant lets an agent call the connections of one end user, and no more.
+The backend creates it with its secret key. The agent gets only the grant
+token (`smg_...`), never a provider credential and never the secret key.
+
+```bash
+# The backend: a read-only grant on `github` for end user `user-1`, one day.
+curl -s -X POST "$SM/grants" -H "Authorization: Bearer $SECRET_KEY" \
+  -H 'Content-Type: application/json' -d '{
+    "display_name": "triage-agent",
+    "end_user_id": "user-1",
+    "integrations": [{"key": "github", "write": false}],
+    "expires_in_ms": 86400000,
+    "max_uses": 500
+  }'
+# The agent: a call through the grant proxy.
+curl -s "$SM/grant/proxy/github/repos/acme/app/issues" \
+  -H "Authorization: Bearer $GRANT_TOKEN"
+# The agent: a narrower grant for a sub-agent, with ten calls.
+curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"max_uses": 10}'
+```
+
+- **Access class.** `write: false` allows only `GET`, `HEAD` and
+  `OPTIONS`. `write: true` allows each method.
+- **One end user.** The proxy uses the newest working connection of the
+  end user of the grant. Another end user and a missing integration give
+  the same 404, so an agent cannot learn which connections exist.
+- **Narrowing.** A child keeps the end user of its parent. It gets only
+  integrations that the parent lists, write access only where the parent
+  has it, an expiry no later than the parent, and no more calls than the
+  parent has left. Each call checks the whole chain and charges each
+  grant of it. A revoked grant stops each grant under it.
+- **Call log.** `GET /grants/{id}/calls` lists each call, allowed or
+  refused, with its verdict. It holds no body, header or query string.
+- **Proofs.** `verus/policy.rs` proves that a grant never reaches another
+  end user, that a read grant never writes, that expiry and exhaustion are
+  final, and that a chain allows only what its root allows.
+
+API keys use the scopes `environment:grants:list`, `:read`, `:create` and
+`:delete`. See [ADR 0014](docs/adr/0014-grants.md).
+
 ## Security
 
 - **At rest.** San Mateo seals credentials, client secrets, PKCE verifiers

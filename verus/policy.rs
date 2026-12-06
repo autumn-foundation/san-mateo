@@ -1180,6 +1180,318 @@ proof fn lemma_scope_grants_is_transitive(a_r: u8, a_a: u8, b_r: u8, b_a: u8, c_
 {
 }
 
+// --------------------------------------------------------------------- grants
+
+/// The verdict of a grant check: the call goes through.
+pub const GRANT_ALLOW: u8 = 0;
+/// The grant, or a grant that it was narrowed from, is revoked.
+pub const GRANT_REVOKED: u8 = 1;
+/// The grant is past its expiry.
+pub const GRANT_EXPIRED: u8 = 2;
+/// The connection belongs to another end user.
+pub const GRANT_OTHER_END_USER: u8 = 3;
+/// The grant does not list the integration.
+pub const GRANT_NO_INTEGRATION: u8 = 4;
+/// The grant allows reads only, and the call can change something.
+pub const GRANT_READ_ONLY: u8 = 5;
+/// The grant has used all of its calls.
+pub const GRANT_EXHAUSTED: u8 = 6;
+
+/// Spec: a grant allows a call when it is not revoked, it has not expired,
+/// the connection belongs to the end user of the grant, the grant lists
+/// the integration, it has write access when the call needs it, and it has
+/// calls left. Each other case is a refusal.
+pub open spec fn spec_grant_allows(
+    revoked: bool,
+    now: int,
+    expires_at: int,
+    uses: int,
+    max_uses: int,
+    same_end_user: bool,
+    has_integration: bool,
+    may_write: bool,
+    needs_write: bool,
+) -> bool {
+    !revoked && now < expires_at && same_end_user && has_integration && (may_write || !needs_write)
+        && uses < max_uses
+}
+
+/// Checks one call against one grant and returns a `GRANT_*` verdict.
+/// `same_end_user` compares the end user of the connection with the end
+/// user of the grant. `needs_write` is true for each method other than
+/// `GET`, `HEAD` and `OPTIONS`. A `max_uses` of `u64::MAX` is no limit in
+/// practice.
+pub fn grant_check(
+    revoked: bool,
+    now_ms: u64,
+    expires_at_ms: u64,
+    uses: u64,
+    max_uses: u64,
+    same_end_user: bool,
+    has_integration: bool,
+    may_write: bool,
+    needs_write: bool,
+) -> (r: u8)
+    ensures
+        (r == GRANT_ALLOW) == spec_grant_allows(
+            revoked,
+            now_ms as int,
+            expires_at_ms as int,
+            uses as int,
+            max_uses as int,
+            same_end_user,
+            has_integration,
+            may_write,
+            needs_write,
+        ),
+        r <= GRANT_EXHAUSTED,
+        revoked ==> r == GRANT_REVOKED,
+        !same_end_user && r != GRANT_REVOKED && r != GRANT_EXPIRED ==> r == GRANT_OTHER_END_USER,
+{
+    if revoked {
+        GRANT_REVOKED
+    } else if now_ms >= expires_at_ms {
+        GRANT_EXPIRED
+    } else if !same_end_user {
+        GRANT_OTHER_END_USER
+    } else if !has_integration {
+        GRANT_NO_INTEGRATION
+    } else if needs_write && !may_write {
+        GRANT_READ_ONLY
+    } else if uses >= max_uses {
+        GRANT_EXHAUSTED
+    } else {
+        GRANT_ALLOW
+    }
+}
+
+/// A connection of another end user is never reached, whatever the grant.
+proof fn lemma_grant_never_reaches_another_end_user(
+    revoked: bool,
+    now: int,
+    expires_at: int,
+    uses: int,
+    max_uses: int,
+    has_integration: bool,
+    may_write: bool,
+    needs_write: bool,
+)
+    ensures
+        !spec_grant_allows(
+            revoked,
+            now,
+            expires_at,
+            uses,
+            max_uses,
+            false,
+            has_integration,
+            may_write,
+            needs_write,
+        ),
+{
+}
+
+/// No integration in the grant gives no access: deny by default.
+proof fn lemma_grant_denies_by_default(
+    revoked: bool,
+    now: int,
+    expires_at: int,
+    uses: int,
+    max_uses: int,
+    same_end_user: bool,
+    may_write: bool,
+    needs_write: bool,
+)
+    ensures
+        !spec_grant_allows(
+            revoked,
+            now,
+            expires_at,
+            uses,
+            max_uses,
+            same_end_user,
+            false,
+            may_write,
+            needs_write,
+        ),
+{
+}
+
+/// A read grant never allows a call that can change something.
+proof fn lemma_read_grant_never_writes(
+    revoked: bool,
+    now: int,
+    expires_at: int,
+    uses: int,
+    max_uses: int,
+    same_end_user: bool,
+    has_integration: bool,
+)
+    ensures
+        !spec_grant_allows(
+            revoked,
+            now,
+            expires_at,
+            uses,
+            max_uses,
+            same_end_user,
+            has_integration,
+            false,
+            true,
+        ),
+{
+}
+
+/// Expiry is final: a grant that is past its expiry at `t1` is past it at
+/// each later time.
+proof fn lemma_grant_expiry_is_final(t1: int, t2: int, expires_at: int)
+    requires
+        t1 >= expires_at,
+        t2 >= t1,
+    ensures
+        forall|r: bool, u: int, m: int, s: bool, h: bool, w: bool, n: bool|
+            !spec_grant_allows(r, t2, expires_at, u, m, s, h, w, n),
+{
+}
+
+/// The use count of a grant only goes up. So a grant that has used all of
+/// its calls stays refused.
+proof fn lemma_grant_exhaustion_is_final(u1: int, u2: int, max_uses: int)
+    requires
+        u1 >= max_uses,
+        u2 >= u1,
+    ensures
+        forall|r: bool, t: int, e: int, s: bool, h: bool, w: bool, n: bool|
+            !spec_grant_allows(r, t, e, u2, max_uses, s, h, w, n),
+{
+}
+
+/// The ghost model of one grant. `integrations` maps the id of each
+/// integration that the grant lists to its write access. `left` is the
+/// number of calls that the grant has left.
+pub ghost struct GrantModel {
+    pub revoked: bool,
+    pub expires_at: int,
+    pub end_user: int,
+    pub integrations: Map<int, bool>,
+    pub left: int,
+}
+
+/// One call: the end user of its connection, its integration, and whether
+/// it can change something.
+pub ghost struct CallModel {
+    pub end_user: int,
+    pub integration: int,
+    pub needs_write: bool,
+}
+
+/// Spec: `g` allows `c` at `now`.
+pub open spec fn spec_model_allows(g: GrantModel, c: CallModel, now: int) -> bool {
+    spec_grant_allows(
+        g.revoked,
+        now,
+        g.expires_at,
+        0,
+        g.left,
+        g.end_user == c.end_user,
+        g.integrations.dom().contains(c.integration),
+        g.integrations.dom().contains(c.integration) && g.integrations[c.integration],
+        c.needs_write,
+    )
+}
+
+/// The narrowed limits of a child grant: the earlier expiry, and no more
+/// calls than the parent has left. Returns (expiry, calls).
+pub fn grant_narrow_limits(
+    parent_expires_at_ms: u64,
+    parent_left: u64,
+    asked_expires_at_ms: u64,
+    asked_uses: u64,
+) -> (r: (u64, u64))
+    ensures
+        r.0 as int == spec_min(parent_expires_at_ms as int, asked_expires_at_ms as int),
+        r.1 as int == spec_min(parent_left as int, asked_uses as int),
+{
+    let expires_at_ms = if asked_expires_at_ms < parent_expires_at_ms {
+        asked_expires_at_ms
+    } else {
+        parent_expires_at_ms
+    };
+    let uses = if asked_uses < parent_left {
+        asked_uses
+    } else {
+        parent_left
+    };
+    (expires_at_ms, uses)
+}
+
+/// Spec: the integrations of a narrowed grant: the ones that both grants
+/// list, with write access only when both have it.
+pub open spec fn spec_narrow_integrations(p: Map<int, bool>, a: Map<int, bool>) -> Map<int, bool> {
+    Map::new(p.dom().intersect(a.dom()), |k: int| p[k] && a[k])
+}
+
+/// Spec: the child grant that `asked` narrows from `parent`. The end user
+/// stays.
+pub open spec fn spec_narrow(parent: GrantModel, asked: GrantModel) -> GrantModel {
+    GrantModel {
+        revoked: parent.revoked || asked.revoked,
+        expires_at: spec_min(parent.expires_at, asked.expires_at),
+        end_user: parent.end_user,
+        integrations: spec_narrow_integrations(parent.integrations, asked.integrations),
+        left: spec_min(parent.left, asked.left),
+    }
+}
+
+/// Attenuation: each call that a narrowed grant allows, its parent allows
+/// too. A narrowing never widens authority.
+proof fn lemma_narrowing_never_widens(parent: GrantModel, asked: GrantModel, c: CallModel, now: int)
+    requires
+        spec_model_allows(spec_narrow(parent, asked), c, now),
+    ensures
+        spec_model_allows(parent, c, now),
+{
+}
+
+/// A narrowed grant never has more calls, a later expiry, another end user,
+/// an integration or write access that its parent does not have.
+proof fn lemma_narrowed_limits(parent: GrantModel, asked: GrantModel, k: int)
+    ensures
+        spec_narrow(parent, asked).left <= parent.left,
+        spec_narrow(parent, asked).expires_at <= parent.expires_at,
+        spec_narrow(parent, asked).end_user == parent.end_user,
+        spec_narrow(parent, asked).integrations.dom().contains(k) ==> parent.integrations.dom().contains(k),
+        spec_narrow(parent, asked).integrations.dom().contains(k) && spec_narrow(parent, asked).integrations[k] ==> parent.integrations[k],
+{
+}
+
+/// Spec: a chain of grants, root first, allows a call when each grant of
+/// the chain allows it. The proxy checks the whole chain at each call.
+pub open spec fn spec_chain_allows(chain: Seq<GrantModel>, c: CallModel, now: int) -> bool {
+    chain.len() > 0 && forall|i: int| 0 <= i < chain.len() ==> spec_model_allows(#[trigger] chain[i], c, now)
+}
+
+/// Revocation is final down the chain: when any grant of the chain is
+/// revoked, the chain allows no call.
+proof fn lemma_revoked_ancestor_stops_the_chain(chain: Seq<GrantModel>, i: int, c: CallModel, now: int)
+    requires
+        0 <= i < chain.len(),
+        chain[i].revoked,
+    ensures
+        !spec_chain_allows(chain, c, now),
+{
+    assert(!spec_model_allows(chain[i], c, now));
+}
+
+/// A chain never allows more than its root.
+proof fn lemma_chain_allows_only_what_the_root_allows(chain: Seq<GrantModel>, c: CallModel, now: int)
+    requires
+        spec_chain_allows(chain, c, now),
+    ensures
+        spec_model_allows(chain[0], c, now),
+{
+}
+
 fn main() {
 }
 

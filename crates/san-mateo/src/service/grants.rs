@@ -1,0 +1,566 @@
+//! Grants: a short-lived, narrowed right for one agent to call the
+//! connections of one end user through the proxy.
+//!
+//! A grant lists integrations, each with an access class: `write: false`
+//! allows `GET`, `HEAD` and `OPTIONS` only. It has an expiry and can have a
+//! call limit. A grant can be narrowed into a child grant, which has no more
+//! than its parent. A revoked grant stays revoked, and so does each grant
+//! that was narrowed from it.
+//!
+//! [`SanMateo::grant_proxy`] checks the whole chain of the presented grant
+//! with [`crate::policy::grant_check`] at each call, charges one call
+//! against each grant of the chain in one store transaction, and writes an
+//! entry to the call log. The Verus spec proves the kernel: a grant never
+//! reaches a connection of another end user, a grant with no integration
+//! gives no access, a read grant never writes, expiry, exhaustion and
+//! revocation are final, and a narrowed grant allows only what its parent
+//! allows.
+//!
+//! The store keeps only the lookup hash of a grant token: the token shows
+//! one time, in the reply of [`SanMateo::create_grant`] or
+//! [`SanMateo::narrow_grant`].
+
+use std::collections::BTreeSet;
+
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
+use super::{SanMateo, invalid};
+use crate::error::{Error, Result};
+use crate::model::ConnectionKey;
+use crate::policy::{GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_OTHER_END_USER, grant_check};
+use crate::proxy::{ProxyRequest, ProxyResponse};
+use crate::secret::Secret;
+use crate::store::{ConnectionFilter, GrantCallRow, GrantIntegration, GrantRow};
+
+/// The prefix of a grant token.
+pub const GRANT_TOKEN_PREFIX: &str = "smg_";
+
+/// The longest chain of narrowed grants, root included.
+pub const MAX_GRANT_DEPTH: usize = 8;
+
+/// The longest life of a grant: 366 days.
+pub const MAX_GRANT_TTL_MS: u64 = 366 * 24 * 60 * 60 * 1000;
+
+/// The most rows that [`SanMateo::grant_calls`] returns.
+pub const MAX_GRANT_CALLS: u32 = 1_000;
+
+/// What a new root grant allows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantSpec {
+    /// The name to show, for example the agent.
+    pub display_name: String,
+    /// The end user whose connections the grant reaches.
+    pub end_user_id: String,
+    /// The integrations, each with its access class.
+    pub integrations: Vec<GrantIntegration>,
+    /// The life of the grant, in milliseconds.
+    pub expires_in_ms: u64,
+    /// The most calls. `None`: no limit.
+    pub max_uses: Option<u64>,
+}
+
+/// What a child grant asks for. Each limit can only narrow the parent.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NarrowSpec {
+    /// The name to show. Empty: the name of the parent.
+    pub display_name: String,
+    /// The integrations. `None`: those of the parent.
+    pub integrations: Option<Vec<GrantIntegration>>,
+    /// The life of the child, in milliseconds. `None`: the expiry of the
+    /// parent.
+    pub expires_in_ms: Option<u64>,
+    /// The most calls. `None`: the calls that the parent has left.
+    pub max_uses: Option<u64>,
+}
+
+/// A grant, with no token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    /// The id.
+    pub id: Uuid,
+    /// The grant that this grant was narrowed from.
+    pub parent_id: Option<Uuid>,
+    /// The name to show.
+    pub display_name: String,
+    /// The end user whose connections the grant reaches.
+    pub end_user_id: String,
+    /// The integrations, each with its access class.
+    pub integrations: Vec<GrantIntegration>,
+    /// The grant allows no call at or after this time.
+    pub expires_at: DateTime<Utc>,
+    /// The most calls. `None`: no limit.
+    pub max_uses: Option<u64>,
+    /// The calls so far.
+    pub uses: u64,
+    /// Creation time.
+    pub created_at: DateTime<Utc>,
+    /// The time of the revocation.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// The last time that a call used the grant.
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+/// A new grant and its token. The token shows only this one time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantCreated {
+    /// The grant.
+    pub grant: Grant,
+    /// The token. The agent sends it as `Authorization: Bearer`.
+    pub token: Secret,
+}
+
+fn to_grant(row: GrantRow) -> Grant {
+    Grant {
+        id: row.id,
+        parent_id: row.parent_id,
+        display_name: row.display_name,
+        end_user_id: row.end_user_id,
+        integrations: row.integrations,
+        expires_at: row.expires_at,
+        max_uses: row.max_uses,
+        uses: row.uses,
+        created_at: row.created_at,
+        revoked_at: row.revoked_at,
+        last_used_at: row.last_used_at,
+    }
+}
+
+/// Whether a call with `method` can change something. Only `GET`, `HEAD`
+/// and `OPTIONS` are reads.
+#[must_use]
+pub fn method_needs_write(method: &str) -> bool {
+    !matches!(
+        method.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "OPTIONS"
+    )
+}
+
+fn ms(t: DateTime<Utc>) -> u64 {
+    u64::try_from(t.timestamp_millis()).unwrap_or(0)
+}
+
+fn from_ms(ms: u64) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(i64::try_from(ms).unwrap_or(i64::MAX))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+}
+
+fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.chars().count() > 255 {
+        return Err(invalid("display_name must be 1 to 255 characters"));
+    }
+    Ok(())
+}
+
+fn check_ttl(ms: u64) -> Result<()> {
+    if ms == 0 || ms > MAX_GRANT_TTL_MS {
+        return Err(invalid("expires_in_ms must be 1 to 31622400000"));
+    }
+    Ok(())
+}
+
+fn check_integrations(list: &[GrantIntegration]) -> Result<()> {
+    if list.is_empty() {
+        return Err(invalid("integrations must not be empty"));
+    }
+    let mut seen = BTreeSet::new();
+    for i in list {
+        if !seen.insert(i.key.as_str()) {
+            return Err(invalid(format!("integration {} is listed twice", i.key)));
+        }
+    }
+    Ok(())
+}
+
+/// The calls that a grant has left. `u64::MAX` when it has no limit.
+fn left(row: &GrantRow) -> u64 {
+    row.max_uses
+        .map_or(u64::MAX, |max| max.saturating_sub(row.uses))
+}
+
+/// The integrations of a child: those that both list, with write access
+/// only when both have it. The order is the order of the request.
+fn narrow_integrations(
+    parent: &[GrantIntegration],
+    asked: &[GrantIntegration],
+) -> Vec<GrantIntegration> {
+    asked
+        .iter()
+        .filter_map(|a| {
+            parent
+                .iter()
+                .find(|p| p.key == a.key)
+                .map(|p| GrantIntegration {
+                    key: a.key.clone(),
+                    write: p.write && a.write,
+                })
+        })
+        .collect()
+}
+
+impl SanMateo {
+    /// Adds a root grant. Each integration must exist in the environment.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a bad name, end user, life or integration
+    /// list, [`Error::UnknownIntegration`] for an integration that does not
+    /// exist.
+    pub async fn create_grant(&self, env: &str, spec: GrantSpec) -> Result<GrantCreated> {
+        self.environment(env)?;
+        check_name(&spec.display_name)?;
+        if spec.end_user_id.is_empty() {
+            return Err(invalid("end_user_id must not be empty"));
+        }
+        check_ttl(spec.expires_in_ms)?;
+        check_integrations(&spec.integrations)?;
+        for i in &spec.integrations {
+            self.inner
+                .store
+                .get_integration(env, &i.key)
+                .await?
+                .ok_or_else(|| Error::UnknownIntegration(i.key.clone()))?;
+        }
+        let now = self.now();
+        let expires_at = from_ms(ms(now).saturating_add(spec.expires_in_ms));
+        self.insert_new_grant(GrantRow {
+            id: self.inner.entropy.uuid(),
+            environment: env.to_owned(),
+            parent_id: None,
+            display_name: spec.display_name,
+            end_user_id: spec.end_user_id,
+            token_hash: String::new(),
+            integrations: spec.integrations,
+            expires_at,
+            max_uses: spec.max_uses,
+            uses: 0,
+            created_at: now,
+            revoked_at: None,
+            last_used_at: None,
+        })
+        .await
+    }
+
+    /// Narrows the grant of `token` into a child grant. The child has the
+    /// end user of the parent, only integrations that the parent lists,
+    /// write access only where the parent has it, an expiry no later than
+    /// the parent, and no more calls than the parent has left.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unauthorized`] for an unknown token, [`Error::GrantRefused`]
+    /// when the parent chain is revoked or expired, [`Error::Invalid`] for
+    /// a bad request or a chain that is too deep.
+    pub async fn narrow_grant(&self, token: &str, spec: NarrowSpec) -> Result<GrantCreated> {
+        let parent = self.grant_by_token(token).await?;
+        let chain = self.grant_chain(&parent).await?;
+        if chain.len() >= MAX_GRANT_DEPTH {
+            return Err(invalid("the grant chain is too deep"));
+        }
+        let now = self.now();
+        for g in &chain {
+            if g.revoked_at.is_some() {
+                return Err(Error::GrantRefused(crate::policy::GRANT_REVOKED));
+            }
+            if ms(now) >= ms(g.expires_at) {
+                return Err(Error::GrantRefused(crate::policy::GRANT_EXPIRED));
+            }
+        }
+        let name = if spec.display_name.is_empty() {
+            parent.display_name.clone()
+        } else {
+            spec.display_name
+        };
+        check_name(&name)?;
+        let integrations = match &spec.integrations {
+            Some(asked) => {
+                check_integrations(asked)?;
+                narrow_integrations(&parent.integrations, asked)
+            }
+            None => parent.integrations.clone(),
+        };
+        if integrations.is_empty() {
+            return Err(invalid("the parent grant lists none of these integrations"));
+        }
+        let asked_expiry = match spec.expires_in_ms {
+            Some(ttl) => {
+                check_ttl(ttl)?;
+                ms(now).saturating_add(ttl)
+            }
+            None => ms(parent.expires_at),
+        };
+        let (expires_at_ms, uses) = crate::policy::grant_narrow_limits(
+            ms(parent.expires_at),
+            left(&parent),
+            asked_expiry,
+            spec.max_uses.unwrap_or(u64::MAX),
+        );
+        self.insert_new_grant(GrantRow {
+            id: self.inner.entropy.uuid(),
+            environment: parent.environment.clone(),
+            parent_id: Some(parent.id),
+            display_name: name,
+            end_user_id: parent.end_user_id.clone(),
+            token_hash: String::new(),
+            integrations,
+            expires_at: from_ms(expires_at_ms),
+            max_uses: (uses != u64::MAX).then_some(uses),
+            uses: 0,
+            created_at: now,
+            revoked_at: None,
+            last_used_at: None,
+        })
+        .await
+    }
+
+    async fn insert_new_grant(&self, mut row: GrantRow) -> Result<GrantCreated> {
+        let token = format!("{GRANT_TOKEN_PREFIX}{}", self.inner.entropy.hex(32));
+        row.token_hash = self.inner.keys.lookup_hash(&token);
+        self.inner.store.insert_grant(row.clone()).await?;
+        Ok(GrantCreated {
+            grant: to_grant(row),
+            token: Secret::new(token),
+        })
+    }
+
+    /// Lists the grants of an environment, sorted by creation time.
+    ///
+    /// # Errors
+    ///
+    /// Store errors.
+    pub async fn list_grants(&self, env: &str) -> Result<Vec<Grant>> {
+        self.environment(env)?;
+        Ok(self
+            .inner
+            .store
+            .list_grants(env)
+            .await?
+            .into_iter()
+            .map(to_grant)
+            .collect())
+    }
+
+    /// Reads one grant.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownGrant`].
+    pub async fn get_grant(&self, env: &str, id: Uuid) -> Result<Grant> {
+        self.environment(env)?;
+        self.inner
+            .store
+            .get_grant(env, id)
+            .await?
+            .map(to_grant)
+            .ok_or_else(|| Error::UnknownGrant(id.to_string()))
+    }
+
+    /// Revokes a grant, and with it each grant that was narrowed from it.
+    /// A second revocation changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownGrant`].
+    pub async fn revoke_grant(&self, env: &str, id: Uuid) -> Result<()> {
+        self.environment(env)?;
+        if self.inner.store.revoke_grant(env, id, self.now()).await? {
+            Ok(())
+        } else {
+            Err(Error::UnknownGrant(id.to_string()))
+        }
+    }
+
+    /// Lists the call log of a grant, newest first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownGrant`].
+    pub async fn grant_calls(&self, env: &str, id: Uuid, limit: u32) -> Result<Vec<GrantCallRow>> {
+        self.get_grant(env, id).await?;
+        self.inner
+            .store
+            .list_grant_calls(env, id, limit.min(MAX_GRANT_CALLS))
+            .await
+    }
+
+    /// Finds the grant of a token.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unauthorized`] when no grant matches, or its environment is
+    /// no longer in the configuration.
+    pub async fn grant_by_token(&self, token: &str) -> Result<GrantRow> {
+        let deny = || Error::Unauthorized("the grant token is not valid".to_owned());
+        if !token.starts_with(GRANT_TOKEN_PREFIX) {
+            return Err(deny());
+        }
+        let hash = self.inner.keys.lookup_hash(token);
+        let row = self
+            .inner
+            .store
+            .get_grant_by_hash(&hash)
+            .await?
+            .ok_or_else(deny)?;
+        self.environment(&row.environment).map_err(|_| deny())?;
+        Ok(row)
+    }
+
+    /// The chain of `grant`, root first, `grant` last.
+    async fn grant_chain(&self, grant: &GrantRow) -> Result<Vec<GrantRow>> {
+        let mut chain = vec![grant.clone()];
+        let mut next = grant.parent_id;
+        while let Some(id) = next {
+            if chain.len() > MAX_GRANT_DEPTH {
+                return Err(Error::Internal("the grant chain is too deep".to_owned()));
+            }
+            let row = self
+                .inner
+                .store
+                .get_grant(&grant.environment, id)
+                .await?
+                .ok_or_else(|| Error::Internal(format!("grant {id} has no parent row")))?;
+            next = row.parent_id;
+            chain.push(row);
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    /// Sends `request` to `integration` for the end user of the grant of
+    /// `token`, with the credential of the newest connection of that end
+    /// user that still works.
+    ///
+    /// The path never picks the host: any base URL override is dropped.
+    /// Each grant of the chain must allow the call, and each is charged one
+    /// call. Each call, allowed or refused, gets an entry in the call log,
+    /// with no body, header or query string.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unauthorized`] for an unknown token, [`Error::GrantRefused`]
+    /// when a grant of the chain refuses the call, and the errors of
+    /// [`SanMateo::proxy`].
+    pub async fn grant_proxy(
+        &self,
+        token: &str,
+        integration: &str,
+        mut request: ProxyRequest,
+    ) -> Result<ProxyResponse> {
+        let grant = self.grant_by_token(token).await?;
+        let env = grant.environment.clone();
+        let chain = self.grant_chain(&grant).await?;
+        let needs_write = method_needs_write(&request.method);
+        let path = request
+            .endpoint
+            .split_once('?')
+            .map_or(request.endpoint.as_str(), |(p, _)| p)
+            .to_owned();
+        let filter = ConnectionFilter {
+            provider_config_key: Some(integration.to_owned()),
+            end_user_id: Some(grant.end_user_id.clone()),
+            ..ConnectionFilter::default()
+        };
+        let connection = self
+            .inner
+            .store
+            .list_connections(&env, &filter)
+            .await?
+            .into_iter()
+            .filter(|c| !c.refresh_exhausted)
+            .max_by_key(|c| (c.created_at, c.id));
+        let now = self.now();
+        let mut log = GrantCallRow {
+            id: self.inner.entropy.uuid(),
+            environment: env.clone(),
+            grant_id: grant.id,
+            integration: integration.to_owned(),
+            connection_id: connection.as_ref().map(|c| c.connection_id.clone()),
+            method: request.method.clone(),
+            path,
+            status: None,
+            verdict: GRANT_ALLOW,
+            at: now,
+        };
+        // The store filter already picks the end user. The kernel checks it
+        // again, so a store bug cannot lend one end user's account.
+        let same_end_user = connection.as_ref().is_some_and(|c| {
+            c.end_user
+                .as_ref()
+                .is_some_and(|u| u.id == grant.end_user_id)
+        });
+        for g in &chain {
+            let entry = g.integrations.iter().find(|i| i.key == integration);
+            let verdict = grant_check(
+                g.revoked_at.is_some(),
+                ms(now),
+                ms(g.expires_at),
+                g.uses,
+                g.max_uses.unwrap_or(u64::MAX),
+                same_end_user,
+                entry.is_some(),
+                entry.is_some_and(|i| i.write),
+                needs_write,
+            );
+            if verdict != GRANT_ALLOW {
+                log.verdict = verdict;
+                self.log_grant_call(log).await;
+                return Err(Error::GrantRefused(verdict));
+            }
+        }
+        let Some(connection) = connection else {
+            log.verdict = GRANT_OTHER_END_USER;
+            self.log_grant_call(log).await;
+            return Err(Error::GrantRefused(GRANT_OTHER_END_USER));
+        };
+        let ids: Vec<Uuid> = chain.iter().map(|g| g.id).collect();
+        if !self.inner.store.charge_grants(&ids, now).await? {
+            log.verdict = GRANT_EXHAUSTED;
+            self.log_grant_call(log).await;
+            return Err(Error::GrantRefused(GRANT_EXHAUSTED));
+        }
+        request.base_url_override = None;
+        let key = ConnectionKey::new(integration, &connection.connection_id);
+        let result = self.proxy(&env, &key, request).await;
+        log.status = result.as_ref().ok().map(|r| r.status);
+        self.log_grant_call(log).await;
+        result
+    }
+
+    async fn log_grant_call(&self, row: GrantCallRow) {
+        if let Err(e) = self.inner.store.insert_grant_call(row).await {
+            tracing::warn!(code = e.code(), "a grant call log entry was not written");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_get_head_and_options_are_reads() {
+        for m in ["GET", "get", "HEAD", "OPTIONS"] {
+            assert!(!method_needs_write(m), "{m}");
+        }
+        for m in [
+            "POST", "PUT", "PATCH", "DELETE", "TRACE", "CONNECT", "PROPFIND",
+        ] {
+            assert!(method_needs_write(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn narrowing_keeps_common_integrations_and_the_weaker_access() {
+        let gi = |k: &str, w: bool| GrantIntegration {
+            key: k.to_owned(),
+            write: w,
+        };
+        let parent = [gi("github", false), gi("linear", true)];
+        let asked = [gi("linear", true), gi("github", true), gi("slack", true)];
+        assert_eq!(
+            narrow_integrations(&parent, &asked),
+            vec![gi("linear", true), gi("github", false)]
+        );
+        assert!(narrow_integrations(&parent, &[gi("slack", true)]).is_empty());
+    }
+}
