@@ -41,7 +41,7 @@ No GitHub issue exists for this work. Section 9 gives the acceptance criteria.
 | `autumn-plugin-slack` | `HttpTransport` + `MemoryTransport`. Verus-proven policy. 85% coverage gate. | The same structure. |
 | `autumn-harvest` | Activities are fn pointers. They read state with `ctx.state::<T>()`. One schedule for each workflow name. | Activities read `SanMateo` from state. A sync is an entity workflow with `timer` and `continue_as_new`. |
 | `harvest-camel/src/route.rs` | 5xx, 408, 425 and 429 are retryable activity failures. | Same mapping for proxy failures. |
-| `camel-component-api` 0.57 | `Component`, `Endpoint`, `BoxProcessor`. | `san-mateo:` producer. |
+| `camel-component-api` 0.72 | `Component`, `Endpoint`, `BoxProcessor`. | `san-mateo:` producer. |
 
 ## 3. Brainstorming (use cases)
 
@@ -149,7 +149,7 @@ flowchart LR
 | `san-mateo-server` | The `san-mateo` binary. Config from env vars. | `san-mateo`, `san-mateo-postgres`, `san-mateo-sqlite` (feature `sqlite`). |
 | `autumn-plugin-san-mateo` | `SanMateoPlugin` for autumn-web 0.11. | `san-mateo`, `autumn-web`. |
 | `san-mateo-harvest` | Activities and workflows for autumn-harvest 0.11. | `san-mateo`, `autumn-harvest`. |
-| `san-mateo-camel` | `san-mateo:` component for rust-camel 0.57. | `san-mateo`, camel crates. |
+| `san-mateo-camel` | `san-mateo:` component for rust-camel 0.72. | `san-mateo`, camel crates. |
 
 ### 6.2 Core modules (`san-mateo`)
 
