@@ -190,6 +190,17 @@ let background = san.start_background(Default::default());
 
 Write syncs and actions as Rust types that implement `SyncFunction` and
 `ActionFunction`. Put them in a `Registry` and give it to the builder.
+A sync can save a checkpoint with `ctx.save_checkpoint(json)` after each
+page and read it with `ctx.get_checkpoint()`. A run that stops goes on from
+the checkpoint. San Mateo seals the checkpoint at rest. `POST /sync/trigger`
+with `"opts": {"reset": true}` clears the checkpoint and the last sync date;
+`"emptyCache": true` also removes the records of the sync models.
+`PUT /sync/update-connection-frequency` sets the frequency of a sync for one
+connection (`"every 2 hours"`, 30 s or more, `null` for the default). The
+`san-mateo-harvest` sync loop uses that frequency too. `PATCH /records/prune`
+empties the data of old records and keeps their metadata; a save of the same
+data puts it back with no change event.
+
 The server gives its OpenAPI 3.1 document at `GET /openapi.yaml` (no key).
 An action is also a tool: `POST /connections/{id}/tools/{name}/calls` with
 `{"input": ...}` runs it, as in the Nango tools API. The older
@@ -338,10 +349,34 @@ items are different:
 - **Functions.** Syncs and actions are Rust types, not TypeScript scripts.
   In-process syncs are not durable. Use `san-mateo-harvest` for durable syncs.
 - **Auth modes.** San Mateo supports `OAUTH2`, `OAUTH2_CC`, `API_KEY`,
-  `BASIC` and `NONE`. The catalog reads all other modes. The service rejects
-  them with `unsupported_auth_mode`.
-- **Environments and secret keys** come from the configuration, not from a
-  database. There is no dashboard.
+  `BASIC`, `NONE`, `TWO_STEP`, `JWT` (HS256 and RS256), `APP` (GitHub App
+  installations) and `OAUTH1` (OAuth 1.0a, `HMAC-SHA1` or `PLAINTEXT`).
+  The catalog reads all other modes. The service rejects them with
+  `unsupported_auth_mode`. `TWO_STEP` and `JWT` keep the fields of the end
+  user (sealed) to get or sign the next token. For `APP`, the integration
+  client id is the app id, the client secret is the PEM private key, and
+  `custom.app_link` is the public link of the app (Nango names:
+  `app_id`, `private_key`, `app_link`). Set the Setup URL of the app to
+  `/oauth/callback`. The built-in `github-app` provider uses `APP`.
+  `OAUTH1` connections sign each proxy call.
+- **Environments** come from the configuration, not from a database. There
+  is no dashboard and no account key. The secret key of an environment in
+  the configuration has full access.
+- **API keys.** More keys (`smk_...`) live in the store, each with Nango
+  scopes, for example `environment:connections:read`. Manage them at
+  `/environments/{env}/api-keys` with a full-access key of that
+  environment (Nango uses an account key). The secret shows only in the
+  create reply, because the store keeps only its lookup hash. Each route
+  names its scope in `x-scope` in the OpenAPI document.
+  `POST /environment/webhook-signing-key/rotate` sets a new webhook signing
+  key.
+- **Management MCP.** `POST /mcp` is an MCP server (Streamable HTTP, JSON
+  replies, no SSE). Use an API key with the `environment:mcp` scope. The
+  tools have the Nango Management MCP names for an API key, for example
+  `connections_get`, `tools_call` and `proxy_request`. Each tool needs the
+  scope of its REST route, and `tools/list` shows only the tools that the
+  key can call. There is no MCP OAuth, no `environments_list` and no docs,
+  logs or deploy tools.
 - **Connect UI.** A small server-side HTML page replaces the React Connect
   UI. Connect session tokens start with `smcs_`.
 - **Proxy headers.** San Mateo accepts `San-Mateo-Proxy-*` and
@@ -351,8 +386,18 @@ items are different:
   Mateo does not send the old `X-Nango-Signature` header.
 - **Records** have the Nango `_nango_metadata` key. San Mateo seals record
   data at rest.
-- **Not included:** OAuth 1.0a and the other auth modes above, provider
-  webhook routing scripts, TypeScript deploy, billing and KMS-wrapped keys.
+- **Provider webhooks.** `POST /webhook/{env}/{key}` takes webhooks from
+  providers. A provider `inbound_webhook` block (a San Mateo extension of
+  the Nango file format) sets the signature check, the routing rules, the
+  URL check and the event type. The built-in `github` and `slack`
+  providers have one. Routing rules replace the Nango TypeScript routing
+  scripts. A wrong or stale signature is always refused. An unsigned
+  webhook goes through only with `allow_unverified_webhooks`, and then has
+  `unverified: true`. Syncs take webhooks with `webhook_subscriptions` and
+  `on_webhook`.
+- **Not included:** the other auth modes above (for example `TBA`,
+  `CUSTOM`, `SIGNATURE`, `AWS_SIGV4`), TypeScript deploy, billing and
+  KMS-wrapped keys.
 
 ## Security
 
@@ -374,6 +419,11 @@ items are different:
   Set `SAN_MATEO_LOOKUP_KEY_ID` to the first key id: the lookup hashes of
   secret keys, tokens and records use it. The server and the autumn plugin
   do not start with old keys and no lookup key id.
+- **Scopes.** [`policy::scope_grants`](crates/san-mateo/src/policy.rs)
+  decides each scope check. The Verus spec proves that a scope stays in its
+  resource, that only a `*_credentials` scope shows credentials, and that
+  only `environment:*` manages API keys. A route that is not in the route
+  list needs full access.
 - **Lookups.** San Mateo finds secret keys, connect session tokens and
   OAuth state by their HMAC-SHA256 hash. The store keeps only the hashes of
   tokens and state. San Mateo compares secret keys in constant time.
@@ -392,6 +442,14 @@ items are different:
   `client_secret`, `redirect_uri`, `state`, `scope`, `response_type` or the
   PKCE parameters. Session defaults can set them.
 - **Webhook overrides** must use HTTPS and a public host.
+- **Provider webhooks.** San Mateo seals the integration webhook secret
+  with the AAD of its row and compares signatures in constant time.
+  [`policy::webhook_check`](crates/san-mateo/src/policy.rs) makes the
+  accept decision. The Verus spec proves that a wrong or stale signature
+  never goes through and that the `allow_unverified_webhooks` setting
+  changes only webhooks that San Mateo cannot check. Without a provider
+  signature, an unknown `connectionId` gives the same 401 as a wrong
+  secret, so the route does not tell which connections exist.
 - **DNS.** The SSRF check reads IP literals. It does not resolve host names.
   Put a network policy in front of San Mateo if a provider host can resolve
   to a private address.

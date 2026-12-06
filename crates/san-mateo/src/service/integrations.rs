@@ -22,6 +22,12 @@ impl SanMateo {
                 .get(&row.provider)
                 .map_or_else(|| row.provider.clone(), |p| p.display_name.clone())
         });
+        let webhook_url = format!(
+            "{}/webhook/{}/{}",
+            self.inner.config.server_url.trim_end_matches('/'),
+            crate::template::encode_component(&row.environment),
+            crate::template::encode_component(&row.unique_key),
+        );
         Integration {
             unique_key: row.unique_key,
             provider: row.provider,
@@ -30,6 +36,9 @@ impl SanMateo {
             has_client_secret: row.client_secret.is_some(),
             scopes: row.scopes,
             custom: row.custom,
+            has_webhook_secret: row.webhook_secret.is_some(),
+            allow_unverified_webhooks: row.allow_unverified_webhooks,
+            webhook_url,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -47,6 +56,43 @@ impl SanMateo {
                 self.inner
                     .keys
                     .seal(s.expose().as_bytes(), &Self::integration_aad(env, key))
+            })
+            .transpose()
+    }
+
+    fn seal_webhook_secret(
+        &self,
+        env: &str,
+        key: &str,
+        secret: Option<&Secret>,
+    ) -> Result<Option<String>> {
+        secret
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                self.inner.keys.seal(
+                    s.expose().as_bytes(),
+                    &Self::integration_webhook_aad(env, key),
+                )
+            })
+            .transpose()
+    }
+
+    fn integration_webhook_aad(env: &str, key: &str) -> Vec<u8> {
+        crate::crypto::aad(&["integration_webhook_secret", env, key])
+    }
+
+    /// Returns the plaintext webhook secret of an integration row.
+    pub(crate) fn webhook_secret(&self, row: &IntegrationRow) -> Result<Option<Secret>> {
+        row.webhook_secret
+            .as_deref()
+            .map(|sealed| {
+                let bytes = self.inner.keys.open(
+                    sealed,
+                    &Self::integration_webhook_aad(&row.environment, &row.unique_key),
+                )?;
+                String::from_utf8(bytes)
+                    .map(Secret::new)
+                    .map_err(|_| Error::Crypto)
             })
             .transpose()
     }
@@ -94,6 +140,8 @@ impl SanMateo {
         }
         self.catalog().require(&input.provider)?;
         let now = self.now();
+        let webhook_secret =
+            self.seal_webhook_secret(env, &input.unique_key, input.webhook_secret.as_ref())?;
         let row = IntegrationRow {
             environment: env.to_owned(),
             client_secret: self.seal_client_secret(
@@ -107,6 +155,8 @@ impl SanMateo {
             client_id: input.client_id.filter(|c| !c.is_empty()),
             scopes: input.scopes,
             custom: input.custom,
+            webhook_secret,
+            allow_unverified_webhooks: input.allow_unverified_webhooks,
             created_at: now,
             updated_at: now,
         };
@@ -159,6 +209,12 @@ impl SanMateo {
         }
         if let Some(custom) = patch.custom {
             row.custom = custom;
+        }
+        if let Some(secret) = patch.webhook_secret {
+            row.webhook_secret = self.seal_webhook_secret(env, key, Some(&secret))?;
+        }
+        if let Some(allow) = patch.allow_unverified_webhooks {
+            row.allow_unverified_webhooks = allow;
         }
         row.updated_at = self.now();
         if !self.inner.store.update_integration(row.clone()).await? {

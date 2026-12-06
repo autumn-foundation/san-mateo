@@ -22,6 +22,9 @@ tags:
   - name: Records
   - name: Syncs
   - name: Tools
+  - name: Webhooks
+  - name: Environments
+  - name: MCP
 paths:
   /health:
     get:
@@ -54,6 +57,7 @@ paths:
     get:
       tags: [Providers]
       operationId: listProviders
+      x-scope: "environment:integrations:list"
       summary: Lists the providers in the catalog.
       responses:
         "200":
@@ -69,6 +73,7 @@ paths:
     get:
       tags: [Providers]
       operationId: getProvider
+      x-scope: "environment:integrations:read"
       summary: Returns one provider.
       parameters:
         - { name: name, in: path, required: true, schema: { type: string } }
@@ -87,6 +92,7 @@ paths:
     get:
       tags: [Integrations]
       operationId: listIntegrations
+      x-scope: "environment:integrations:list"
       summary: Lists the integrations of the environment.
       responses:
         "200":
@@ -101,6 +107,7 @@ paths:
     post:
       tags: [Integrations]
       operationId: createIntegration
+      x-scope: "environment:integrations:create"
       summary: Creates an integration. The client secret is sealed and never returned.
       requestBody:
         required: true
@@ -115,6 +122,7 @@ paths:
                 display_name: { type: string }
                 credentials: { $ref: "#/components/schemas/IntegrationCredentials" }
                 custom: { type: object, additionalProperties: { type: string } }
+                allow_unverified_webhooks: { type: boolean, description: Forward provider webhooks that San Mateo cannot check. }
       responses:
         "200":
           description: The new integration.
@@ -134,6 +142,7 @@ paths:
     get:
       tags: [Integrations]
       operationId: getIntegration
+      x-scope: "environment:integrations:read"
       summary: Returns one integration.
       parameters:
         - name: include
@@ -154,6 +163,7 @@ paths:
     patch:
       tags: [Integrations]
       operationId: updateIntegration
+      x-scope: "environment:integrations:update"
       summary: Changes an integration.
       requestBody:
         required: true
@@ -165,6 +175,7 @@ paths:
                 display_name: { type: string }
                 credentials: { $ref: "#/components/schemas/IntegrationCredentials" }
                 custom: { type: object, additionalProperties: { type: string } }
+                allow_unverified_webhooks: { type: boolean, description: Forward provider webhooks that San Mateo cannot check. }
       responses:
         "200":
           description: The changed integration.
@@ -180,6 +191,7 @@ paths:
     delete:
       tags: [Integrations]
       operationId: deleteIntegration
+      x-scope: "environment:integrations:delete"
       summary: Deletes an integration.
       responses:
         "200": { $ref: "#/components/responses/Success" }
@@ -189,6 +201,7 @@ paths:
     post:
       tags: [Connect]
       operationId: createConnectSession
+      x-scope: "environment:connect_sessions:write"
       summary: Creates a connect session for an end user. The token lives 30 minutes.
       requestBody:
         content:
@@ -202,6 +215,7 @@ paths:
     post:
       tags: [Connect]
       operationId: createReconnectSession
+      x-scope: "environment:connect_sessions:write"
       summary: Creates a connect session that replaces the credentials of a connection.
       requestBody:
         required: true
@@ -263,7 +277,7 @@ paths:
     get:
       tags: [Connect]
       operationId: oauthConnect
-      summary: Starts an OAuth flow. Replies 302 to the provider.
+      summary: Starts an OAUTH2, OAUTH1 or APP (GitHub App install) flow. Replies 302 to the provider.
       security: []
       parameters:
         - $ref: "#/components/parameters/IntegrationKey"
@@ -370,6 +384,51 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
+  /auth/two-step/{key}:
+    post:
+      tags: [Connect]
+      operationId: connectTwoStep
+      summary: Makes a TWO_STEP connection. San Mateo keeps the fields (sealed) to get the next token.
+      security: [{ connectSession: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IntegrationKey"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              description: The credential fields of the provider, and connection_config.
+              additionalProperties: true
+              properties:
+                connection_config: { type: object }
+      responses:
+        "200": { $ref: "#/components/responses/AuthResult" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+  /auth/jwt/{key}:
+    post:
+      tags: [Connect]
+      operationId: connectJwt
+      summary: Makes a JWT connection. San Mateo keeps the fields (sealed) to sign the next token.
+      security: [{ connectSession: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IntegrationKey"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              description: The credential fields of the provider (for example privateKey), and connection_config.
+              additionalProperties: true
+              properties:
+                connection_config: { type: object }
+      responses:
+        "200": { $ref: "#/components/responses/AuthResult" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
   /auth/unauthenticated/{key}:
     post:
       tags: [Connect]
@@ -394,6 +453,7 @@ paths:
     get:
       tags: [Connections]
       operationId: listConnections
+      x-scope: "environment:connections:list"
       summary: Lists connections.
       parameters:
         - { name: integrationId, in: query, schema: { type: string } }
@@ -405,6 +465,7 @@ paths:
     post:
       tags: [Connections]
       operationId: importConnection
+      x-scope: "environment:connections:create"
       summary: Imports a connection with existing credentials.
       requestBody:
         required: true
@@ -435,6 +496,7 @@ paths:
     post:
       tags: [Connections]
       operationId: setMetadata
+      x-scope: "environment:connections:update"
       summary: Replaces the metadata of one or more connections.
       requestBody: { $ref: "#/components/requestBodies/Metadata" }
       responses:
@@ -445,6 +507,7 @@ paths:
     patch:
       tags: [Connections]
       operationId: updateMetadata
+      x-scope: "environment:connections:update"
       summary: Merges keys into the metadata of one or more connections.
       requestBody: { $ref: "#/components/requestBodies/Metadata" }
       responses:
@@ -458,6 +521,7 @@ paths:
     get:
       tags: [Connections]
       operationId: getConnection
+      x-scope: "environment:connections:read_credentials"
       summary: Returns a connection with fresh credentials.
       parameters:
         - $ref: "#/components/parameters/ProviderConfigKeyQuery"
@@ -479,6 +543,7 @@ paths:
     patch:
       tags: [Connections]
       operationId: patchConnection
+      x-scope: "environment:connections:update"
       summary: Changes the end user, tags or webhook override of a connection.
       parameters:
         - $ref: "#/components/parameters/ProviderConfigKeyQuery"
@@ -500,6 +565,7 @@ paths:
     delete:
       tags: [Connections]
       operationId: deleteConnection
+      x-scope: "environment:connections:delete"
       summary: Deletes a connection and sends a deletion webhook.
       parameters:
         - $ref: "#/components/parameters/ProviderConfigKeyQuery"
@@ -511,6 +577,7 @@ paths:
     get:
       tags: [Connections]
       operationId: listConnectionsLegacy
+      x-scope: "environment:connections:list"
       summary: Lists connections (older path).
       deprecated: true
       parameters:
@@ -526,6 +593,7 @@ paths:
     get:
       tags: [Connections]
       operationId: getConnectionLegacy
+      x-scope: "environment:connections:read_credentials"
       summary: Returns a connection (older path).
       deprecated: true
       parameters:
@@ -543,6 +611,7 @@ paths:
     delete:
       tags: [Connections]
       operationId: deleteConnectionLegacy
+      x-scope: "environment:connections:delete"
       summary: Deletes a connection (older path).
       deprecated: true
       parameters:
@@ -572,6 +641,7 @@ paths:
     get:
       tags: [Proxy]
       operationId: proxyGet
+      x-scope: "environment:proxy"
       summary: Sends an authorized GET call to the provider API.
       description: |
         San Mateo adds the auth, retries by the retry policy and never follows a
@@ -588,6 +658,7 @@ paths:
     post:
       tags: [Proxy]
       operationId: proxyPost
+      x-scope: "environment:proxy"
       summary: Sends an authorized POST call to the provider API.
       description: |
         San Mateo adds the auth, retries by the retry policy and never follows a
@@ -604,6 +675,7 @@ paths:
     put:
       tags: [Proxy]
       operationId: proxyPut
+      x-scope: "environment:proxy"
       summary: Sends an authorized PUT call to the provider API.
       description: |
         San Mateo adds the auth, retries by the retry policy and never follows a
@@ -620,6 +692,7 @@ paths:
     patch:
       tags: [Proxy]
       operationId: proxyPatch
+      x-scope: "environment:proxy"
       summary: Sends an authorized PATCH call to the provider API.
       description: |
         San Mateo adds the auth, retries by the retry policy and never follows a
@@ -636,6 +709,7 @@ paths:
     delete:
       tags: [Proxy]
       operationId: proxyDelete
+      x-scope: "environment:proxy"
       summary: Sends an authorized DELETE call to the provider API.
       description: |
         San Mateo adds the auth, retries by the retry policy and never follows a
@@ -653,6 +727,7 @@ paths:
     get:
       tags: [Records]
       operationId: listRecords
+      x-scope: "environment:records:read"
       summary: Lists the records of a model, with a cursor.
       parameters:
         - $ref: "#/components/parameters/ConnectionIdHeader"
@@ -676,10 +751,81 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /records/prune:
+    patch:
+      tags: [Records]
+      operationId: pruneRecords
+      x-scope: "environment:records:write"
+      summary: Empties the data of records up to and with a cursor. The metadata stays.
+      description: |
+        A later save of the same data puts it back with no change event.
+        When `has_more` is true, send the same call again.
+      parameters:
+        - $ref: "#/components/parameters/ConnectionIdHeader"
+        - $ref: "#/components/parameters/ProviderConfigKeyHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model, until_cursor]
+              properties:
+                model: { type: string }
+                variant: { type: string, enum: [base] }
+                until_cursor: { type: string, description: A `_nango_metadata.cursor` value. }
+                limit: { type: integer, minimum: 1, maximum: 10000, default: 1000 }
+      responses:
+        "200":
+          description: The count of pruned records.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer }
+                  has_more: { type: boolean }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /sync/update-connection-frequency:
+    put:
+      tags: [Syncs]
+      operationId: updateConnectionFrequency
+      x-scope: "environment:syncs:update"
+      summary: Sets the frequency of a sync for one connection.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [provider_config_key, connection_id, sync_name, frequency]
+              properties:
+                provider_config_key: { type: string }
+                connection_id: { type: string }
+                sync_name: { type: string }
+                sync_variant: { type: string, enum: [base] }
+                frequency:
+                  type: [string, "null"]
+                  description: vercel/ms notation, for example `every hour`. 30 s or more. `null` goes back to the sync default.
+      responses:
+        "200":
+          description: The frequency that now applies.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  frequency: { type: string }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /sync/trigger:
     post:
       tags: [Syncs]
       operationId: triggerSyncs
+      x-scope: "environment:syncs:execute"
       summary: Runs syncs now.
       requestBody: { $ref: "#/components/requestBodies/Syncs" }
       responses:
@@ -691,6 +837,7 @@ paths:
     post:
       tags: [Syncs]
       operationId: pauseSyncs
+      x-scope: "environment:syncs:execute"
       summary: Pauses the schedule of syncs.
       requestBody: { $ref: "#/components/requestBodies/Syncs" }
       responses:
@@ -701,6 +848,7 @@ paths:
     post:
       tags: [Syncs]
       operationId: startSyncs
+      x-scope: "environment:syncs:execute"
       summary: Starts the schedule of syncs.
       requestBody: { $ref: "#/components/requestBodies/Syncs" }
       responses:
@@ -711,6 +859,7 @@ paths:
     get:
       tags: [Syncs]
       operationId: syncStatus
+      x-scope: "environment:syncs:read"
       summary: Returns the status of syncs.
       parameters:
         - $ref: "#/components/parameters/ProviderConfigKeyQuery"
@@ -735,6 +884,7 @@ paths:
     post:
       tags: [Tools]
       operationId: triggerAction
+      x-scope: "environment:tools:call"
       summary: Runs an action. Use the tools route for new code.
       deprecated: true
       parameters:
@@ -764,6 +914,7 @@ paths:
     post:
       tags: [Tools]
       operationId: callTool
+      x-scope: "environment:tools:call"
       summary: Calls a tool (an action) for a connection.
       parameters:
         - $ref: "#/components/parameters/ConnectionIdPath"
@@ -791,12 +942,248 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
+  /webhook/{env}/{key}:
+    post:
+      tags: [Webhooks]
+      operationId: receiveProviderWebhook
+      summary: Receives a webhook from a provider.
+      description: |
+        The provider sends its webhooks to this URL. There is no secret key:
+        the signature check is the auth. With a provider signature config,
+        San Mateo checks the HMAC with the webhook secret of the integration.
+        Else it checks the `webhookSecret` of the connection metadata, sent
+        in `X-Nango-Webhook-Secret` or the `nangoWebhookSecret` query
+        parameter. A wrong or stale signature is always refused. A webhook
+        with no signature or no secret goes through only when the
+        integration has `allow_unverified_webhooks`. San Mateo then sends a
+        `forward` event to the environment webhook URLs.
+      security: []
+      parameters:
+        - name: env
+          in: path
+          required: true
+          description: The environment id.
+          schema: { type: string }
+        - name: key
+          in: path
+          required: true
+          description: The integration key.
+          schema: { type: string }
+        - name: connectionId
+          in: query
+          description: The connection. `nangoConnectionId` is the same. Else the provider routing rules find the connections.
+          schema: { type: string }
+        - name: nangoWebhookSecret
+          in: query
+          description: The shared secret of the connection.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          "*/*":
+            schema: {}
+      responses:
+        "200":
+          description: The webhook was accepted, or the reply to a URL check of the provider (plain text).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+            text/plain:
+              schema: { type: string }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /mcp:
+    post:
+      tags: [MCP]
+      operationId: mcp
+      x-scope: "environment:mcp"
+      summary: The management MCP server (Streamable HTTP, JSON replies).
+      description: |
+        One JSON-RPC 2.0 message for each request: `initialize`, `ping`,
+        `tools/list` and `tools/call`. A notification gets 202 with no body.
+        The tools have the Nango Management MCP names for an environment
+        API key: providers_get, connect_session_create, integrations_list,
+        integrations_get, integrations_create, integrations_update,
+        integrations_delete, connections_list, connections_get,
+        actions_trigger, tools_call, syncs_set_state, syncs_trigger,
+        functions_list and proxy_request. Each tool needs the scope of its
+        REST route, and `tools/list` shows only the tools that the key can
+        call. A request with an `Origin` that is not the server URL gets 403.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jsonrpc, method]
+              properties:
+                jsonrpc: { type: string, const: "2.0" }
+                id: { type: [string, integer] }
+                method: { type: string }
+                params: { type: object }
+      responses:
+        "200":
+          description: The JSON-RPC reply.
+          content:
+            application/json:
+              schema: { type: object }
+        "202": { description: A notification was accepted. }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+  /environment/webhook-signing-key/rotate:
+    post:
+      tags: [Environments]
+      operationId: rotateWebhookSigningKey
+      x-scope: "environment:webhook_signing_key:rotate"
+      summary: Sets a new webhook signing key for the environment of the key.
+      description: |
+        With no body, San Mateo makes a random UUID v4. To import a key, send
+        a UUID v4 in `webhook_signing_key`. Events from now on use the new
+        key. Accept the old and the new key for 5 minutes.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                webhook_signing_key: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The new key.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      webhook_signing_key: { type: string, format: uuid }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+  /environments/{env}/api-keys:
+    parameters:
+      - name: env
+        in: path
+        required: true
+        description: The environment id. It must be the environment of the key.
+        schema: { type: string }
+    get:
+      tags: [Environments]
+      operationId: listApiKeys
+      x-scope: "environment:*"
+      summary: Lists the API keys of the environment. There are no secrets in the list.
+      responses:
+        "200":
+          description: The keys.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/ApiKey" } }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Environments]
+      operationId: createApiKey
+      x-scope: "environment:*"
+      summary: Creates an API key. The secret shows only in this reply.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [display_name]
+              properties:
+                display_name: { type: string, minLength: 1, maxLength: 255 }
+                scopes:
+                  type: array
+                  minItems: 1
+                  items: { type: string, examples: ["environment:connections:read"] }
+                  description: Nango scopes. Default `environment:*` (full access).
+      responses:
+        "200":
+          description: The new key with its secret.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    allOf:
+                      - $ref: "#/components/schemas/ApiKey"
+                      - type: object
+                        properties:
+                          secret: { type: string }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /environments/{env}/api-keys/{id}:
+    parameters:
+      - name: env
+        in: path
+        required: true
+        description: The environment id. It must be the environment of the key.
+        schema: { type: string }
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Environments]
+      operationId: getApiKey
+      x-scope: "environment:*"
+      summary: Returns one API key, with no secret.
+      responses:
+        "200":
+          description: The key.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/ApiKey" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Environments]
+      operationId: deleteApiKey
+      x-scope: "environment:*"
+      summary: Deletes an API key. Requests with it fail at once.
+      responses:
+        "200":
+          description: The key is gone.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
-      description: The secret key of an environment.
+      description: |
+        The secret key of an environment (full access), or an environment
+        API key (`smk_...`). An API key needs the scope in the `x-scope` of
+        the operation, else the reply is 403 `forbidden`.
     connectSession:
       type: apiKey
       in: query
@@ -840,6 +1227,12 @@ components:
             properties:
               provider_config_key: { type: string }
               connection_id: { type: string }
+              opts:
+                type: object
+                description: Only for `/sync/trigger`.
+                properties:
+                  reset: { type: boolean, description: Clear the checkpoint and the last sync date first. }
+                  emptyCache: { type: boolean, description: Also remove the records of the sync models. Needs reset. }
               syncs:
                 type: array
                 items:
@@ -925,6 +1318,14 @@ components:
         display_name: { type: string }
         auth_mode: { type: string }
       additionalProperties: true
+    ApiKey:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        display_name: { type: string }
+        scopes: { type: array, items: { type: string } }
+        created_at: { type: string, format: date-time }
+        last_used_at: { type: [string, "null"], format: date-time }
     IntegrationCredentials:
       type: object
       properties:
@@ -932,12 +1333,24 @@ components:
         client_id: { type: string }
         client_secret: { type: string, writeOnly: true }
         scopes: { type: string, description: Comma-separated. }
+        webhook_secret:
+          type: string
+          writeOnly: true
+          description: The secret that the provider signs its webhooks with. An empty string removes it.
+        app_id: { type: string, description: "APP: the same as client_id (the GitHub App id)." }
+        private_key:
+          type: string
+          writeOnly: true
+          description: "APP: the same as client_secret (the PEM private key of the app)."
+        app_link: { type: string, description: "APP: the public link of the app. It goes into custom.app_link." }
     Integration:
       type: object
       properties:
         unique_key: { type: string }
         provider: { type: string }
         display_name: { type: [string, "null"] }
+        webhook_url: { type: string, description: The URL for provider webhooks. }
+        allow_unverified_webhooks: { type: boolean }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
         credentials:
@@ -946,6 +1359,7 @@ components:
             type: { type: [string, "null"] }
             client_id: { type: [string, "null"] }
             scopes: { type: string }
+            has_webhook_secret: { type: boolean }
     ConnectSessionInput:
       type: object
       properties:
@@ -1027,6 +1441,7 @@ components:
             last_modified_at: { type: string, format: date-time }
             last_action: { type: string, enum: [ADDED, UPDATED, DELETED] }
             deleted_at: { type: [string, "null"], format: date-time }
+            pruned_at: { type: [string, "null"], format: date-time }
             cursor: { type: string }
       additionalProperties: true
     SyncStatus:

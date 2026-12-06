@@ -43,6 +43,17 @@ pub trait SyncFunction: Send + Sync + 'static {
     fn spec(&self) -> SyncSpec;
     /// Runs one time for one connection.
     async fn run(&self, ctx: &SyncContext) -> Result<()>;
+    /// Returns the event types of inbound provider webhooks that the sync
+    /// takes. `*` takes all. Default: none.
+    fn webhook_subscriptions(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Runs for an inbound provider webhook of the connection, after the
+    /// signature check. The payload is the provider body. Default: nothing.
+    async fn on_webhook(&self, ctx: &SyncContext, payload: Value) -> Result<()> {
+        let _ = (ctx, payload);
+        Ok(())
+    }
 }
 
 /// The description of an action.
@@ -83,6 +94,9 @@ pub struct SyncContext {
     pub(crate) sync_name: String,
     pub(crate) last_success_at: Option<DateTime<Utc>>,
     pub(crate) outcome: Mutex<BatchOutcome>,
+    /// The default frequency of the sync, for a state row that the
+    /// checkpoint write adds.
+    pub(crate) frequency_ms: u64,
 }
 
 impl std::fmt::Debug for SyncContext {
@@ -212,6 +226,97 @@ impl SyncContext {
     pub const fn connection_uuid(&self) -> Uuid {
         self.connection
     }
+
+    /// Returns the checkpoint that this sync saved for this connection, or
+    /// `None` on the first run, after [`SyncContext::clear_checkpoint`] and
+    /// after a reset. Start from it to resume a run that stopped.
+    ///
+    /// # Errors
+    ///
+    /// Store errors, and [`crate::Error::Crypto`] when the sealed value
+    /// does not open.
+    pub async fn get_checkpoint(&self) -> Result<Option<Value>> {
+        self.san
+            .sync_checkpoint(self.connection, &self.sync_name)
+            .await
+    }
+
+    /// Saves a checkpoint, sealed at rest. Save one after each page, with
+    /// the records of the page, so a later run can go on from it.
+    ///
+    /// # Errors
+    ///
+    /// Store and seal errors.
+    pub async fn save_checkpoint(&self, checkpoint: Value) -> Result<()> {
+        self.san
+            .write_sync_checkpoint(
+                self.connection,
+                &self.sync_name,
+                self.frequency_ms,
+                Some(&checkpoint),
+            )
+            .await
+    }
+
+    /// Removes the checkpoint, so the next run starts from the first page.
+    ///
+    /// # Errors
+    ///
+    /// Store errors.
+    pub async fn clear_checkpoint(&self) -> Result<()> {
+        self.san
+            .write_sync_checkpoint(self.connection, &self.sync_name, self.frequency_ms, None)
+            .await
+    }
+}
+
+/// Parses a sync frequency in the vercel/ms notation that Nango uses.
+///
+/// Examples: `every hour`, `every 5 minutes`, `30s`, `2 days`, `1.5h`. A
+/// number with no unit is milliseconds. The `every` word is optional; with
+/// it, the number is optional (`every hour`).
+///
+/// # Errors
+///
+/// [`crate::Error::Invalid`] when the text is not a positive duration.
+pub fn parse_frequency(text: &str) -> Result<Duration> {
+    let bad = || crate::error::Error::Invalid(format!("not a frequency: {text:?}"));
+    let t = text.trim().to_ascii_lowercase();
+    let every = t.starts_with("every");
+    let t = t.strip_prefix("every").map_or(t.as_str(), str::trim_start);
+    let split = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let n: f64 = if num.is_empty() {
+        // `every hour`: one unit. A unit alone (`h`) is not valid.
+        if unit.is_empty() || !every {
+            return Err(bad());
+        }
+        1.0
+    } else {
+        num.parse().map_err(|_| bad())?
+    };
+    let unit_ms: f64 = match unit.trim() {
+        "" | "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => 1.0,
+        "s" | "sec" | "secs" | "second" | "seconds" => 1_000.0,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60_000.0,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000.0,
+        "d" | "day" | "days" => 86_400_000.0,
+        "w" | "week" | "weeks" => 604_800_000.0,
+        _ => return Err(bad()),
+    };
+    let ms = (n * unit_ms).round();
+    // About 292 million years: far above any useful frequency.
+    if !ms.is_finite() || ms <= 0.0 || ms > 9.0e18 {
+        return Err(bad());
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the value is finite, positive and below u64::MAX"
+    )]
+    Ok(Duration::from_millis(ms as u64))
 }
 
 /// What an action function can do.

@@ -24,10 +24,17 @@ use crate::store::{MemoryStore, Store, SyncCounts, SyncStatus};
 use crate::transport::{HttpTransport, KeyExchange, ReqwestTransport, TransportConfig};
 use crate::webhook::{WebhookEvent, WebhookSender, WebhookSettings};
 
+mod api_keys;
 mod connect;
 mod connections;
 mod functions;
+mod inbound;
+pub use api_keys::{API_KEY_PREFIX, ApiKey, ApiKeyCreated, Principal};
+pub use inbound::{CONNECTION_QUERY, InboundReply, InboundReport};
 mod integrations;
+mod modes;
+
+pub use modes::APP_LINK;
 mod proxying;
 mod records;
 
@@ -114,6 +121,12 @@ pub struct Integration {
     pub scopes: Vec<String>,
     /// Free-form config.
     pub custom: BTreeMap<String, String>,
+    /// `true` when a webhook secret is set.
+    pub has_webhook_secret: bool,
+    /// `true` to forward inbound webhooks that San Mateo cannot check.
+    pub allow_unverified_webhooks: bool,
+    /// The URL for provider webhooks: `<server_url>/webhook/<env>/<key>`.
+    pub webhook_url: String,
     /// Creation time.
     pub created_at: DateTime<Utc>,
     /// Last change time.
@@ -137,6 +150,10 @@ pub struct NewIntegration {
     pub scopes: Vec<String>,
     /// Free-form config.
     pub custom: BTreeMap<String, String>,
+    /// The secret that the provider signs its webhooks with.
+    pub webhook_secret: Option<Secret>,
+    /// `true` to forward inbound webhooks that San Mateo cannot check.
+    pub allow_unverified_webhooks: bool,
 }
 
 /// Changes to an integration. `None` keeps the value.
@@ -152,6 +169,10 @@ pub struct IntegrationPatch {
     pub scopes: Option<Vec<String>>,
     /// Free-form config.
     pub custom: Option<BTreeMap<String, String>>,
+    /// The webhook secret. An empty secret removes it.
+    pub webhook_secret: Option<Secret>,
+    /// `true` to forward inbound webhooks that San Mateo cannot check.
+    pub allow_unverified_webhooks: Option<bool>,
 }
 
 /// Input for a connect session.
@@ -386,6 +407,29 @@ pub struct SyncRunReport {
     pub counts: SyncCounts,
     /// The error, when it failed.
     pub error: Option<String>,
+    /// The frequency of the sync for this connection: its own value, else
+    /// the sync default.
+    pub frequency: Duration,
+}
+
+/// Options of [`SanMateo::trigger_syncs_with`], as in the Nango `opts`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TriggerOptions {
+    /// Clear the checkpoint and the last sync date first, so the run reads
+    /// all data again.
+    pub reset: bool,
+    /// Also remove the records of the sync models. Needs `reset`.
+    pub empty_cache: bool,
+}
+
+/// The result of [`SanMateo::prune_records`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PruneOutcome {
+    /// The count of records that this call pruned.
+    pub count: u64,
+    /// `true` when more records at or before the cursor have data. Send the
+    /// same call again.
+    pub has_more: bool,
 }
 
 /// The state of one sync for one connection.
@@ -806,11 +850,24 @@ impl SanMateo {
         url_override: Option<String>,
         event: WebhookEvent,
     ) {
-        let Ok(settings) = self.environment(env).map(|e| e.webhooks.clone()) else {
+        let Ok(mut settings) = self.environment(env).map(|e| e.webhooks.clone()) else {
             return;
         };
         let sender = self.inner.webhooks.clone();
+        let san = self.clone();
+        let env = env.to_owned();
         self.inner.tasks.spawn(async move {
+            // A rotated key replaces the key of the configuration.
+            match san.stored_signing_key(&env).await {
+                Ok(Some(key)) => settings.signing_secret = Some(key),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        code = e.code(),
+                        "the rotated webhook signing key was not read; the configured key signs"
+                    );
+                }
+            }
             sender
                 .deliver(&settings, url_override.as_deref(), &event)
                 .await;

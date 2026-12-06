@@ -204,6 +204,11 @@ pub struct SyncData {
     pub last_success_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub last_counts: SyncCounts,
+    // Rows from before these fields have no key: `None`.
+    #[serde(default)]
+    pub frequency_override_ms: Option<u64>,
+    #[serde(default)]
+    pub checkpoint: Option<String>,
 }
 
 impl SyncData {
@@ -217,6 +222,8 @@ impl SyncData {
             last_success_at: r.last_success_at,
             last_error: r.last_error.clone(),
             last_counts: r.last_counts,
+            frequency_override_ms: r.frequency_override_ms,
+            checkpoint: r.checkpoint.clone(),
         }
     }
 
@@ -232,6 +239,8 @@ impl SyncData {
             last_success_at: self.last_success_at,
             last_error: self.last_error,
             last_counts: self.last_counts,
+            frequency_override_ms: self.frequency_override_ms,
+            checkpoint: self.checkpoint,
         }
     }
 }

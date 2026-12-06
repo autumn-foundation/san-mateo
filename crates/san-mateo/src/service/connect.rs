@@ -112,15 +112,15 @@ fn to_session(row: ConnectSessionRow) -> ConnectSession {
 }
 
 /// The parts of a connect call after the session and integration checks.
-struct Target {
-    session: ConnectSession,
-    integration: IntegrationRow,
-    provider: Arc<Provider>,
-    defaults: IntegrationDefaults,
+pub(super) struct Target {
+    pub(super) session: ConnectSession,
+    pub(super) integration: IntegrationRow,
+    pub(super) provider: Arc<Provider>,
+    pub(super) defaults: IntegrationDefaults,
 }
 
 impl Target {
-    fn connection_id(&self, san: &SanMateo) -> String {
+    pub(super) fn connection_id(&self, san: &SanMateo) -> String {
         self.session.reconnect.as_ref().map_or_else(
             || san.inner.entropy.uuid().to_string(),
             |k| k.connection_id.clone(),
@@ -260,7 +260,12 @@ impl SanMateo {
     }
 
     /// Checks the session and the integration, and gives the defaults.
-    async fn target(&self, token: &str, integration: &str, mode: &AuthMode) -> Result<Target> {
+    pub(super) async fn target(
+        &self,
+        token: &str,
+        integration: &str,
+        modes: &[AuthMode],
+    ) -> Result<Target> {
         let session = self.connect_session(token).await?;
         let allowed = match &session.reconnect {
             Some(k) => k.provider_config_key == integration,
@@ -279,7 +284,7 @@ impl SanMateo {
             .integration_row(&session.environment, integration)
             .await?;
         let provider = self.catalog().require(&row.provider)?;
-        if &provider.auth_mode != mode {
+        if !modes.contains(&provider.auth_mode) {
             return Err(Error::UnsupportedAuthMode(format!(
                 "{} uses {}",
                 integration,
@@ -302,7 +307,7 @@ impl SanMateo {
     /// Merges and checks connection config: end-user values, then the
     /// session defaults (they win). See [`Self::check_user_hosts`] for the
     /// end-user values that can set a host.
-    fn connection_config(
+    pub(super) fn connection_config(
         &self,
         provider: &Provider,
         user: Map<String, Value>,
@@ -348,7 +353,7 @@ impl SanMateo {
     /// Such a value needs one of: an `allowed` list, a `pattern` that fixes
     /// the domain, or a host in the allowed hosts. Values from the session
     /// defaults come from the developer. They need no check.
-    fn check_user_hosts(
+    pub(super) fn check_user_hosts(
         &self,
         provider: &Provider,
         cfg: &Map<String, Value>,
@@ -398,7 +403,7 @@ impl SanMateo {
         }
     }
 
-    fn render_params(
+    pub(super) fn render_params(
         params: &BTreeMap<String, String>,
         vars: &Value,
     ) -> Result<BTreeMap<String, String>> {
@@ -408,7 +413,7 @@ impl SanMateo {
             .collect()
     }
 
-    fn redirect_uri(&self, env: &str) -> Result<String> {
+    pub(super) fn redirect_uri(&self, env: &str) -> Result<String> {
         Ok(self
             .environment(env)?
             .callback_url
@@ -436,7 +441,13 @@ impl SanMateo {
         integration: &str,
         options: ConnectOptions,
     ) -> Result<String> {
-        let t = self.target(token, integration, &AuthMode::OAuth2).await?;
+        let t = self
+            .target(
+                token,
+                integration,
+                &[AuthMode::OAuth2, AuthMode::App, AuthMode::OAuth1],
+            )
+            .await?;
         if let Some(k) = options
             .authorization_params
             .keys()
@@ -456,6 +467,15 @@ impl SanMateo {
         let user_scope = t.defaults.user_scopes.clone().filter(|s| !s.is_empty());
         if let Some(us) = &user_scope {
             cfg.insert("user_scope".to_owned(), json!(us));
+        }
+        match t.provider.auth_mode {
+            AuthMode::App => return self.app_start(&t, cfg).await,
+            AuthMode::OAuth1 => {
+                return self
+                    .oauth1_start(&t, cfg, options.authorization_params)
+                    .await;
+            }
+            _ => {}
         }
         let vars = json!({ "connectionConfig": cfg });
         let auth_url = t.provider.authorization_url.as_deref().ok_or_else(|| {
@@ -494,9 +514,6 @@ impl SanMateo {
             code_challenge: challenge.as_deref(),
             params: &params,
         })?;
-        let now = self.now();
-        let ttl = Duration::from_std(self.inner.config.oauth_session_ttl)
-            .unwrap_or(Duration::minutes(15));
         let code_verifier = verifier
             .map(|v| {
                 self.inner
@@ -504,23 +521,39 @@ impl SanMateo {
                     .seal(v.as_bytes(), &crate::crypto::aad(&["oauth", &state_hash]))
             })
             .transpose()?;
+        self.insert_flow(&t, state_hash, code_verifier, cfg, redirect_uri)
+            .await?;
+        Ok(url)
+    }
+
+    /// Stores the state of a browser flow. The flow ends with its connect
+    /// session.
+    pub(super) async fn insert_flow(
+        &self,
+        t: &Target,
+        state_hash: String,
+        code_verifier: Option<String>,
+        cfg: Map<String, Value>,
+        redirect_uri: String,
+    ) -> Result<()> {
+        let now = self.now();
+        let ttl = Duration::from_std(self.inner.config.oauth_session_ttl)
+            .unwrap_or(Duration::minutes(15));
         self.inner
             .store
             .insert_oauth_session(OAuthSessionRow {
                 connection_id: t.connection_id(self),
                 state_hash,
-                environment: env,
-                provider_config_key: integration.to_owned(),
+                environment: t.session.environment.clone(),
+                provider_config_key: t.integration.unique_key.clone(),
                 connect_session_id: Some(t.session.id),
                 code_verifier,
                 connection_config: Value::Object(cfg),
                 redirect_uri,
                 created_at: now,
-                // The flow ends with its connect session.
                 expires_at: (now + ttl).min(t.session.expires_at),
             })
-            .await?;
-        Ok(url)
+            .await
     }
 
     /// Sends an `auth` failure event for a connect call.
@@ -561,11 +594,20 @@ impl SanMateo {
     /// [`Error::InvalidOAuthState`], [`Error::Provider`] when the provider
     /// gives an error or the code exchange fails.
     pub async fn oauth_callback(&self, query: &BTreeMap<String, String>) -> Result<Connection> {
+        // An `OAuth1` callback has no state: its temporary token finds the
+        // flow.
         let state = query
             .get("state")
             .filter(|s| !s.is_empty())
+            .cloned()
+            .or_else(|| {
+                query
+                    .get("oauth_token")
+                    .filter(|s| !s.is_empty())
+                    .map(|t| super::modes::oauth1_state(t))
+            })
             .ok_or(Error::InvalidOAuthState)?;
-        let state_hash = self.inner.keys.lookup_hash(state);
+        let state_hash = self.inner.keys.lookup_hash(&state);
         let row = self
             .inner
             .store
@@ -612,10 +654,22 @@ impl SanMateo {
         let integration = self.integration_row(&env, &row.provider_config_key).await?;
         let provider = self.catalog().require(&integration.provider)?;
         let key = ConnectionKey::new(&row.provider_config_key, &row.connection_id);
-        match self
-            .exchange_code(&row, &integration, &provider, query, session.as_ref())
-            .await
-        {
+        let s = session.as_ref();
+        let result = match provider.auth_mode {
+            AuthMode::App => {
+                self.app_callback(&row, &integration, &provider, query, s)
+                    .await
+            }
+            AuthMode::OAuth1 => {
+                self.oauth1_callback(&row, &integration, &provider, query, s)
+                    .await
+            }
+            _ => {
+                self.exchange_code(&row, &integration, &provider, query, s)
+                    .await
+            }
+        };
+        match result {
             Ok(conn) => Ok(conn),
             Err(e) => {
                 self.auth_failure(&env, &key, &provider, session.as_ref(), &e);
@@ -864,7 +918,7 @@ impl SanMateo {
 
     /// Checks new credentials with the provider `proxy.verification`. One
     /// endpoint with a 2xx reply is enough.
-    async fn verify_credentials(
+    pub(super) async fn verify_credentials(
         &self,
         provider: &Provider,
         credentials: &Credentials,
@@ -943,7 +997,7 @@ impl SanMateo {
         options: ConnectOptions,
         make: impl FnOnce(&Target) -> Result<Credentials>,
     ) -> Result<Connection> {
-        let t = self.target(token, integration, &mode).await?;
+        let t = self.target(token, integration, &[mode]).await?;
         let cfg = self.connection_config(
             &t.provider,
             options.connection_config,
@@ -1067,7 +1121,7 @@ impl SanMateo {
         options: ConnectOptions,
     ) -> Result<Connection> {
         let t = self
-            .target(token, integration, &AuthMode::OAuth2ClientCredentials)
+            .target(token, integration, &[AuthMode::OAuth2ClientCredentials])
             .await?;
         if client_id.is_empty() {
             return Err(Error::MissingField("client_id".to_owned()));

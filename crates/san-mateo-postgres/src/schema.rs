@@ -18,6 +18,8 @@ diesel::table! {
         custom -> Jsonb,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        webhook_secret -> Nullable<Text>,
+        allow_unverified_webhooks -> Bool,
     }
 }
 
@@ -92,6 +94,7 @@ diesel::table! {
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
         deleted_at -> Nullable<Timestamptz>,
+        pruned_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -100,6 +103,26 @@ diesel::table! {
         connection -> Uuid,
         sync_name -> Text,
         data -> Jsonb,
+    }
+}
+
+diesel::table! {
+    sm_api_keys (id) {
+        id -> Uuid,
+        environment -> Text,
+        display_name -> Text,
+        key_hash -> Text,
+        scopes -> Jsonb,
+        created_at -> Timestamptz,
+        last_used_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    sm_environment_states (environment) {
+        environment -> Text,
+        webhook_signing_key -> Nullable<Text>,
+        updated_at -> Timestamptz,
     }
 }
 

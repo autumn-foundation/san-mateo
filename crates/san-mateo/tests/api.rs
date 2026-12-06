@@ -171,6 +171,37 @@ async fn integrations_over_http() {
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(r.json()["error"]["code"], "invalid_body");
+
+    // The Nango `APP` credential form.
+    let r = call(&h, "POST", "/integrations", &[AUTH], Some(json!({"unique_key": "app", "provider": "crm", "custom": {"x": "1"}, "credentials": {"type": "APP", "app_id": "42", "private_key": "pem", "app_link": "https://github.com/apps/a"}}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let i = h.san.get_integration("dev", "app").await.unwrap();
+    assert_eq!(i.client_id.as_deref(), Some("42"));
+    assert_eq!(i.custom["app_link"], "https://github.com/apps/a");
+    assert_eq!(i.custom["x"], "1");
+    let r = call(
+        &h,
+        "PATCH",
+        "/integrations/app",
+        &[AUTH],
+        Some(json!({"credentials": {"type": "APP", "app_link": "https://github.com/apps/b"}})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let i = h.san.get_integration("dev", "app").await.unwrap();
+    assert_eq!(i.custom["app_link"], "https://github.com/apps/b");
+    assert_eq!(i.custom["x"], "1");
+    let r = call(
+        &h,
+        "PATCH",
+        "/integrations/app",
+        &[AUTH],
+        Some(json!({"custom": {}, "credentials": {"app_link": "https://github.com/apps/c"}})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let i = h.san.get_integration("dev", "app").await.unwrap();
+    assert_eq!(i.custom.len(), 1);
 }
 
 async fn session_token(h: &Harness, body: Value) -> String {
@@ -372,6 +403,51 @@ async fn other_auth_modes_over_http() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    h.http.reply(
+        "POST",
+        "https://auth.twostep.example.com/token",
+        HttpResponse::json(200, &json!({"token": "t2", "expires_in": 60})),
+    );
+    let r = call(
+        &h,
+        "POST",
+        &format!("/auth/two-step/twostep?connect_session_token={token}"),
+        &[],
+        Some(json!({"username": "u", "password": "p", "connection_config": {}})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let sent = &h.http.requests_to("https://auth.twostep.example.com/token")[0];
+    assert_eq!(sent.body, b"{}");
+    // The fields can also come in a `credentials` object.
+    let r = call(
+        &h,
+        "POST",
+        &format!("/auth/two-step/twostep?connect_session_token={token}"),
+        &[],
+        Some(json!({"credentials": {"username": "u", "password": "p"}})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = call(
+        &h,
+        "POST",
+        &format!("/auth/two-step/twostep?connect_session_token={token}"),
+        &[],
+        Some(json!({"username": "u"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    let r = call(
+        &h,
+        "POST",
+        &format!("/auth/jwt/twostep?connect_session_token={token}"),
+        &[],
+        Some(json!({"privateKey": "k"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert_eq!(r.json()["error"]["code"], "unsupported_auth_mode");
     let r = call(
         &h,
         "POST",
@@ -382,7 +458,7 @@ async fn other_auth_modes_over_http() {
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     let r = call(&h, "GET", "/connections", &[AUTH], None).await;
-    assert_eq!(r.json()["connections"].as_array().unwrap().len(), 4);
+    assert_eq!(r.json()["connections"].as_array().unwrap().len(), 6);
 }
 
 #[tokio::test]
@@ -946,6 +1022,184 @@ async fn tools_are_called_over_http() {
 }
 
 #[tokio::test]
+async fn sync_frequency_prune_and_reset_over_http() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let h = ready_with(Registry::new().sync(Tiny(runs.clone()))).await;
+    let conn = connect_crm(&h, "at-1", None, None).await;
+    let id = conn.connection_id.clone();
+
+    // Frequency for one connection.
+    let body = |f: Value| json!({"provider_config_key": "crm", "connection_id": id, "sync_name": "tiny", "frequency": f});
+    let r = call(
+        &h,
+        "PUT",
+        "/sync/update-connection-frequency",
+        &[AUTH],
+        Some(body(json!("every 2 hours"))),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json(), json!({"frequency": "every 2h"}));
+    let r = call(
+        &h,
+        "GET",
+        &format!("/sync/status?provider_config_key=crm&syncs=tiny&connection_id={id}"),
+        &[AUTH],
+        None,
+    )
+    .await;
+    assert_eq!(r.json()["syncs"][0]["frequency"], "every 2h");
+    let r = call(
+        &h,
+        "PUT",
+        "/sync/update-connection-frequency",
+        &[AUTH],
+        Some(body(json!("10s"))),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    let r = call(
+        &h,
+        "PUT",
+        "/sync/update-connection-frequency",
+        &[AUTH],
+        Some(body(json!("soon"))),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    let r = call(
+        &h,
+        "PUT",
+        "/sync/update-connection-frequency",
+        &[AUTH],
+        Some(body(Value::Null)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json(), json!({"frequency": "every 1m"}));
+    let r = call(
+        &h,
+        "PUT",
+        "/sync/update-connection-frequency",
+        &[AUTH],
+        Some(json!({"provider_config_key": "crm", "connection_id": id, "sync_name": "tiny"})),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::BAD_REQUEST,
+        "frequency is required: {}",
+        r.text()
+    );
+
+    // Prune.
+    let headers = [
+        AUTH,
+        ("connection-id", id.as_str()),
+        ("provider-config-key", "crm"),
+    ];
+    h.san
+        .save_records(
+            "dev",
+            &conn.key(),
+            "T",
+            vec![json!({"id": "1", "x": 1}), json!({"id": "2", "x": 2})],
+        )
+        .await
+        .unwrap();
+    let r = call(&h, "GET", "/records?model=T", &headers, None).await;
+    let cursor = r.json()["records"][1]["_nango_metadata"]["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = call(
+        &h,
+        "PATCH",
+        "/records/prune",
+        &headers,
+        Some(json!({"model": "T", "until_cursor": cursor, "limit": 1})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json(), json!({"count": 1, "has_more": true}));
+    let r = call(
+        &h,
+        "PATCH",
+        "/records/prune",
+        &headers,
+        Some(json!({"model": "T", "until_cursor": cursor})),
+    )
+    .await;
+    assert_eq!(r.json(), json!({"count": 1, "has_more": false}));
+    let r = call(&h, "GET", "/records?model=T", &headers, None).await;
+    // Both records are at or before the cursor of the second.
+    let first = r.json()["records"][0].clone();
+    assert!(first["id"].is_string());
+    assert!(first.get("x").is_none(), "{first}");
+    assert!(first["_nango_metadata"]["pruned_at"].is_string());
+    let r = call(
+        &h,
+        "PATCH",
+        "/records/prune",
+        &headers,
+        Some(json!({"model": "T"})),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::BAD_REQUEST,
+        "until_cursor is required"
+    );
+    let r = call(
+        &h,
+        "PATCH",
+        "/records/prune",
+        &headers,
+        Some(json!({"model": "T", "until_cursor": cursor, "variant": "other"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "only the base variant");
+    let r = call(
+        &h,
+        "PATCH",
+        "/records/prune",
+        &[AUTH],
+        Some(json!({"model": "T", "until_cursor": cursor})),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::BAD_REQUEST,
+        "the connection headers are required"
+    );
+
+    // Trigger with reset and emptyCache.
+    let r = call(
+        &h,
+        "POST",
+        "/sync/trigger",
+        &[AUTH],
+        Some(
+            json!({"syncs": ["tiny"], "provider_config_key": "crm", "opts": {"emptyCache": true}}),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    let r = call(&h, "POST", "/sync/trigger", &[AUTH], Some(json!({"syncs": ["tiny"], "provider_config_key": "crm", "opts": {"reset": true, "emptyCache": true}}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    h.san.flush().await;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    // The cache of model T is empty; the run saved one record again.
+    let r = call(&h, "GET", "/records?model=T", &headers, None).await;
+    assert_eq!(
+        r.json()["records"].as_array().unwrap().len(),
+        1,
+        "{}",
+        r.text()
+    );
+}
+
+#[tokio::test]
 async fn the_connect_page_lists_integrations_and_escapes_text() {
     let h = ready().await;
     let token = session_token(&h, json!({"end_user": {"id": "u1"}, "allowed_integrations": ["crm", "keyed", "basic", "open"]})).await;
@@ -1102,4 +1356,410 @@ async fn bad_json_bodies_give_400_and_an_empty_body_is_null() {
     // An empty body is `null`: the handler reports the missing field.
     let (status, v) = send("").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+}
+
+const SIGNED_CATALOG: &str = r"
+hub:
+    display_name: Hub
+    auth_mode: OAUTH2
+    authorization_url: https://hub.example.com/authorize
+    token_url: https://hub.example.com/token
+    inbound_webhook:
+        signature:
+            header: x-hub-signature-256
+            prefix: sha256=
+        challenge:
+            pointer: /type
+            equals: check
+            reply: /challenge
+";
+
+#[tokio::test]
+async fn provider_webhooks_come_in_with_no_secret_key() {
+    let h = harness_with_catalog(Registry::new(), SIGNED_CATALOG);
+    let r = call(
+        &h,
+        "POST",
+        "/integrations",
+        &[AUTH],
+        Some(json!({
+            "unique_key": "hub",
+            "provider": "hub",
+            "credentials": {"type": "OAUTH2", "client_id": "i", "client_secret": "s", "webhook_secret": "whk"}
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(
+        r.json()["data"]["webhook_url"],
+        format!("{SERVER}/webhook/dev/hub")
+    );
+    assert_eq!(r.json()["data"]["allow_unverified_webhooks"], false);
+    assert!(!r.text().contains("whk"), "the secret never comes back");
+    let r = call(
+        &h,
+        "GET",
+        "/integrations/hub?include=credentials",
+        &[AUTH],
+        None,
+    )
+    .await;
+    assert_eq!(r.json()["data"]["credentials"]["has_webhook_secret"], true);
+
+    let body = json!({"action": "opened"});
+    let sig = format!(
+        "sha256={}",
+        san_mateo::webhook::sign("whk", body.to_string().as_bytes())
+    );
+    let r = call(
+        &h,
+        "POST",
+        "/webhook/dev/hub",
+        &[("x-hub-signature-256", &sig)],
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json(), json!({"success": true}));
+    h.san.flush().await;
+    let sent = webhooks_sent(&h);
+    assert_eq!(sent.last().unwrap()["type"], "forward");
+    assert_eq!(sent.last().unwrap()["payload"], body);
+
+    // No signature: 401 until the integration allows unverified webhooks.
+    let r = call(&h, "POST", "/webhook/dev/hub", &[], Some(body.clone())).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text());
+    assert_eq!(r.json()["error"]["code"], "invalid_webhook_signature");
+    let r = call(
+        &h,
+        "PATCH",
+        "/integrations/hub",
+        &[AUTH],
+        Some(json!({"allow_unverified_webhooks": true})),
+    )
+    .await;
+    assert_eq!(r.json()["data"]["allow_unverified_webhooks"], true);
+    let r = call(&h, "POST", "/webhook/dev/hub", &[], Some(body.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    // A URL check gets its value back as plain text.
+    let check = json!({"type": "check", "challenge": "c-42"});
+    let sig = format!(
+        "sha256={}",
+        san_mateo::webhook::sign("whk", check.to_string().as_bytes())
+    );
+    let r = call(
+        &h,
+        "POST",
+        "/webhook/dev/hub",
+        &[("x-hub-signature-256", &sig)],
+        Some(check),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.text(), "c-42");
+    assert!(r.header("content-type").unwrap().starts_with("text/plain"));
+
+    // Unknown integration.
+    let r = call(&h, "POST", "/webhook/dev/nope", &[], Some(json!({}))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+async fn new_key(h: &Harness, name: &str, scopes: Value) -> (String, String) {
+    let r = call(
+        h,
+        "POST",
+        "/environments/dev/api-keys",
+        &[AUTH],
+        Some(json!({"display_name": name, "scopes": scopes})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let d = &r.json()["data"];
+    (
+        d["id"].as_str().unwrap().to_owned(),
+        d["secret"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn each_secret_key_route_has_a_valid_scope() {
+    for route in san_mateo::api::ROUTES {
+        match route.scope {
+            Some(s) => {
+                assert!(route.secret_key, "{}", route.path);
+                san_mateo::scopes::Scope::parse(s).unwrap();
+            }
+            None => assert!(!route.secret_key, "{} needs a scope", route.path),
+        }
+    }
+}
+
+#[tokio::test]
+async fn scoped_api_keys_open_only_their_routes() {
+    let h = ready().await;
+    connect_crm(&h, "at-1", None, None).await;
+    let (id, secret) = new_key(
+        &h,
+        "Reader",
+        json!([
+            "environment:connections:list",
+            "environment:integrations:read"
+        ]),
+    )
+    .await;
+    assert!(secret.starts_with("smk_"));
+    let bearer = format!("Bearer {secret}");
+    let key = [("authorization", bearer.as_str())];
+
+    let ok = call(&h, "GET", "/connections", &key, None).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    let ok = call(&h, "GET", "/integrations/crm", &key, None).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    for (m, p) in [
+        ("GET", "/integrations"),
+        ("GET", "/integrations/crm?include=credentials"),
+        ("POST", "/connect/sessions"),
+        ("GET", "/proxy/v1/me"),
+        ("GET", "/environments/dev/api-keys"),
+        ("POST", "/environment/webhook-signing-key/rotate"),
+    ] {
+        let r = call(&h, m, p, &key, Some(json!({}))).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{m} {p}: {}", r.text());
+        assert_eq!(r.json()["error"]["code"], "forbidden");
+    }
+    // The connection id route shows credentials: `list` is not enough.
+    let list = call(&h, "GET", "/connections", &key, None).await;
+    let cid = list.json()["connections"][0]["connection_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = call(
+        &h,
+        "GET",
+        &format!("/connections/{cid}?provider_config_key=crm"),
+        &key,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+
+    // The list shows the key with no secret and the use time.
+    let r = call(&h, "GET", "/environments/dev/api-keys", &[AUTH], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!r.text().contains(&secret));
+    let listed = &r.json()["data"][0];
+    assert_eq!(listed["id"], id.as_str());
+    assert_eq!(listed["display_name"], "Reader");
+    assert!(listed["last_used_at"].is_string());
+    let r = call(
+        &h,
+        "GET",
+        &format!("/environments/dev/api-keys/{id}"),
+        &[AUTH],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r.json()["data"]["scopes"][0],
+        "environment:connections:list"
+    );
+
+    // A delete stops the key at once.
+    let r = call(
+        &h,
+        "DELETE",
+        &format!("/environments/dev/api-keys/{id}"),
+        &[AUTH],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = call(&h, "GET", "/connections", &key, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = call(
+        &h,
+        "DELETE",
+        &format!("/environments/dev/api-keys/{id}"),
+        &[AUTH],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.json()["error"]["code"], "unknown_api_key");
+}
+
+#[tokio::test]
+async fn credentials_scopes_and_full_access_keys() {
+    let h = ready().await;
+    let (_, creds) = new_key(
+        &h,
+        "Creds",
+        json!(["environment:integrations:read_credentials"]),
+    )
+    .await;
+    let bearer = format!("Bearer {creds}");
+    let r = call(
+        &h,
+        "GET",
+        "/integrations/crm?include=credentials",
+        &[("authorization", bearer.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    // No scopes: full access, also to the key routes of its environment.
+    let r = call(
+        &h,
+        "POST",
+        "/environments/dev/api-keys",
+        &[AUTH],
+        Some(json!({"display_name": "Admin"})),
+    )
+    .await;
+    assert_eq!(r.json()["data"]["scopes"], json!(["environment:*"]));
+    let admin = format!("Bearer {}", r.json()["data"]["secret"].as_str().unwrap());
+    let admin = [("authorization", admin.as_str())];
+    let r = call(&h, "GET", "/environments/dev/api-keys", &admin, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // Not the keys of another environment.
+    let r = call(&h, "GET", "/environments/prod/api-keys", &admin, None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn bad_api_key_requests() {
+    let h = ready().await;
+    new_key(&h, "One", json!(["environment:proxy"])).await;
+    for (body, status) in [
+        (json!({"display_name": "One"}), StatusCode::CONFLICT),
+        (json!({"display_name": ""}), StatusCode::BAD_REQUEST),
+        (
+            json!({"display_name": "x".repeat(256)}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"display_name": "Two", "scopes": []}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"display_name": "Two", "scopes": ["environment:fly"]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"display_name": "Two", "extra": 1}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let r = call(
+            &h,
+            "POST",
+            "/environments/dev/api-keys",
+            &[AUTH],
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(r.status, status, "{body}: {}", r.text());
+    }
+    let r = call(
+        &h,
+        "GET",
+        "/environments/dev/api-keys/not-a-uuid",
+        &[AUTH],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = call(
+        &h,
+        "GET",
+        "/connections",
+        &[("authorization", "Bearer smk_0000")],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_use_time_is_written_once_a_minute() {
+    let h = ready().await;
+    let (id, secret) = new_key(&h, "Busy", json!(["environment:connections:list"])).await;
+    let used = || async {
+        h.san
+            .list_api_keys("dev")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|k| k.id.to_string() == id)
+            .unwrap()
+            .last_used_at
+    };
+    assert_eq!(used().await, None);
+    h.san.authorize(&secret).await.unwrap();
+    let first = used().await.unwrap();
+    h.clock.advance(chrono::Duration::seconds(59));
+    h.san.authorize(&secret).await.unwrap();
+    assert_eq!(used().await.unwrap(), first);
+    h.clock.advance(chrono::Duration::seconds(1));
+    let p = h.san.authorize(&secret).await.unwrap();
+    assert_eq!(used().await.unwrap(), first + chrono::Duration::seconds(60));
+    assert_eq!(p.environment, "dev");
+    assert_eq!(p.api_key.unwrap().to_string(), id);
+}
+
+#[tokio::test]
+async fn a_rotated_signing_key_signs_the_next_webhooks() {
+    let h = ready().await;
+    let r = call(
+        &h,
+        "POST",
+        "/environment/webhook-signing-key/rotate",
+        &[AUTH],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let key = r.json()["data"]["webhook_signing_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(uuid::Uuid::parse_str(&key).unwrap().get_version_num(), 4);
+    connect_crm(&h, "at-1", None, None).await;
+    h.san.flush().await;
+    let sent = h.http.requests_to(HOOK);
+    let last = sent.last().unwrap();
+    assert_eq!(
+        last.header_value("x-san-mateo-hmac-sha256"),
+        Some(san_mateo::webhook::sign(&key, &last.body).as_str())
+    );
+
+    // An imported key: a UUID v4, in lower case.
+    let mine = "5F1C0D2E-6A1B-4F3C-9D8E-7B6A5C4D3E2F";
+    let r = call(
+        &h,
+        "POST",
+        "/environment/webhook-signing-key/rotate",
+        &[AUTH],
+        Some(json!({"webhook_signing_key": mine})),
+    )
+    .await;
+    assert_eq!(
+        r.json()["data"]["webhook_signing_key"],
+        mine.to_ascii_lowercase()
+    );
+    for bad in ["nope", "5f1c0d2e-6a1b-1f3c-9d8e-7b6a5c4d3e2f"] {
+        let r = call(
+            &h,
+            "POST",
+            "/environment/webhook-signing-key/rotate",
+            &[AUTH],
+            Some(json!({"webhook_signing_key": bad})),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // The other environment keeps its key.
+    assert!(h.san.list_api_keys("prod").await.unwrap().is_empty());
 }

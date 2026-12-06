@@ -12,12 +12,12 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::{
-    ConnectSessionRow, ConnectionFilter, ConnectionRow, IntegrationRow, OAuthSessionRow, RecordRow,
-    RecordWrite, Store, SyncStateRow, Upserted,
+    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
+    IntegrationRow, OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
 };
 use crate::error::{Error, Result};
 use crate::records::{
-    Change, RecordQuery, RecordState, classify_delete, classify_upsert, next_write_time,
+    Change, Cursor, RecordQuery, RecordState, classify_delete, classify_upsert, next_write_time,
 };
 
 #[derive(Debug, Default)]
@@ -31,6 +31,8 @@ struct Inner {
     oauth_sessions: BTreeMap<String, OAuthSessionRow>,
     records: BTreeMap<(Uuid, String, Uuid), RecordRow>,
     sync_states: BTreeMap<(Uuid, String), SyncStateRow>,
+    api_keys: BTreeMap<Uuid, ApiKeyRow>,
+    environment_states: BTreeMap<String, EnvironmentStateRow>,
 }
 
 fn key_of(row: &ConnectionRow) -> (String, String, String) {
@@ -207,30 +209,35 @@ impl Store for MemoryStore {
         filter: &ConnectionFilter,
     ) -> Result<Vec<ConnectionRow>> {
         let g = self.lock();
-        let mut rows: Vec<ConnectionRow> = g
-            .connections
-            .values()
-            .filter(|c| c.environment == env)
-            .filter(|c| {
-                filter
-                    .provider_config_key
-                    .as_ref()
-                    .is_none_or(|k| &c.provider_config_key == k)
-            })
-            .filter(|c| {
-                filter
-                    .connection_id
-                    .as_ref()
-                    .is_none_or(|k| &c.connection_id == k)
-            })
-            .filter(|c| {
-                filter
-                    .end_user_id
-                    .as_ref()
-                    .is_none_or(|u| c.end_user.as_ref().is_some_and(|e| &e.id == u))
-            })
-            .cloned()
-            .collect();
+        let mut rows: Vec<ConnectionRow> =
+            g.connections
+                .values()
+                .filter(|c| c.environment == env)
+                .filter(|c| {
+                    filter
+                        .provider_config_key
+                        .as_ref()
+                        .is_none_or(|k| &c.provider_config_key == k)
+                })
+                .filter(|c| {
+                    filter
+                        .connection_id
+                        .as_ref()
+                        .is_none_or(|k| &c.connection_id == k)
+                })
+                .filter(|c| {
+                    filter
+                        .end_user_id
+                        .as_ref()
+                        .is_none_or(|u| c.end_user.as_ref().is_some_and(|e| &e.id == u))
+                })
+                .filter(|c| {
+                    filter.connection_config.as_ref().is_none_or(|(k, v)| {
+                        super::config_value_matches(&c.connection_config, k, v)
+                    })
+                })
+                .cloned()
+                .collect();
         rows.sort_by_key(|a| (a.created_at, a.id));
         Ok(rows)
     }
@@ -400,6 +407,7 @@ impl Store for MemoryStore {
                             created_at: now,
                             updated_at: now,
                             deleted_at: None,
+                            pruned_at: None,
                         },
                     );
                 }
@@ -408,9 +416,19 @@ impl Store for MemoryStore {
                         r.data = w.data;
                         r.data_hash = w.data_hash;
                         r.updated_at = now;
+                        r.pruned_at = None;
                     }
                 }
-                Change::Unchanged | Change::Deleted | Change::Ignored => {}
+                Change::Unchanged => {
+                    // Pruned data comes back. The time does not change.
+                    if let Some(r) = g.records.get_mut(&key)
+                        && r.data.is_empty()
+                    {
+                        r.data = w.data;
+                        r.pruned_at = None;
+                    }
+                }
+                Change::Deleted | Change::Ignored => {}
             }
             out.push((w.external_id, change));
         }
@@ -446,6 +464,48 @@ impl Store for MemoryStore {
         Ok(out)
     }
 
+    async fn prune_records(
+        &self,
+        connection: Uuid,
+        model: &str,
+        until: Cursor,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<(u64, bool)> {
+        let mut g = self.lock();
+        g.require_connection(connection)?;
+        let mut due: Vec<&mut RecordRow> = g
+            .records
+            .iter_mut()
+            .filter(|((c, m, _), r)| {
+                *c == connection
+                    && m == model
+                    && !r.data.is_empty()
+                    && (r.updated_at.timestamp_micros(), r.id) <= (until.updated_at_us, until.id)
+            })
+            .map(|(_, r)| r)
+            .collect();
+        due.sort_by_key(|r| (r.updated_at.timestamp_micros(), r.id));
+        let limit = limit as usize;
+        let more = due.len() > limit;
+        let mut n = 0_u64;
+        for r in due.into_iter().take(limit) {
+            r.data.clear();
+            r.pruned_at = Some(now);
+            n += 1;
+        }
+        Ok((n, more))
+    }
+
+    async fn purge_records(&self, connection: Uuid, model: &str) -> Result<u64> {
+        let mut g = self.lock();
+        g.require_connection(connection)?;
+        let before = g.records.len();
+        g.records
+            .retain(|(c, m, _), _| !(*c == connection && m == model));
+        Ok(u64::try_from(before - g.records.len()).unwrap_or(u64::MAX))
+    }
+
     async fn list_records(&self, connection: Uuid, query: &RecordQuery) -> Result<Vec<RecordRow>> {
         let g = self.lock();
         let mut rows: Vec<RecordRow> = g
@@ -467,6 +527,8 @@ impl Store for MemoryStore {
         let key = (row.connection, row.sync_name.clone());
         if let Some(old) = g.sync_states.get(&key) {
             row.paused = old.paused;
+            row.frequency_override_ms = old.frequency_override_ms;
+            row.checkpoint.clone_from(&old.checkpoint);
         }
         g.sync_states.insert(key, row);
         Ok(())
@@ -479,6 +541,28 @@ impl Store for MemoryStore {
         g.sync_states
             .entry((row.connection, row.sync_name.clone()))
             .and_modify(|s| s.paused = paused)
+            .or_insert(row);
+        Ok(())
+    }
+
+    async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
+        let mut g = self.lock();
+        g.require_connection(row.connection)?;
+        let f = row.frequency_override_ms;
+        g.sync_states
+            .entry((row.connection, row.sync_name.clone()))
+            .and_modify(|s| s.frequency_override_ms = f)
+            .or_insert(row);
+        Ok(())
+    }
+
+    async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()> {
+        let mut g = self.lock();
+        g.require_connection(row.connection)?;
+        let cp = row.checkpoint.clone();
+        g.sync_states
+            .entry((row.connection, row.sync_name.clone()))
+            .and_modify(|s| s.checkpoint = cp)
             .or_insert(row);
         Ok(())
     }
@@ -503,6 +587,70 @@ impl Store for MemoryStore {
             .filter(|((c, _), _)| *c == connection)
             .map(|(_, r)| r.clone())
             .collect())
+    }
+
+    async fn insert_api_key(&self, row: ApiKeyRow) -> Result<()> {
+        let mut g = self.lock();
+        if g.api_keys.values().any(|k| {
+            k.key_hash == row.key_hash
+                || (k.environment == row.environment && k.display_name == row.display_name)
+        }) {
+            return Err(Error::Conflict(format!(
+                "API key {} exists",
+                row.display_name
+            )));
+        }
+        g.api_keys.insert(row.id, row);
+        Ok(())
+    }
+
+    async fn list_api_keys(&self, env: &str) -> Result<Vec<ApiKeyRow>> {
+        let mut rows: Vec<ApiKeyRow> = self
+            .lock()
+            .api_keys
+            .values()
+            .filter(|k| k.environment == env)
+            .cloned()
+            .collect();
+        rows.sort_by_key(|k| (k.created_at, k.id));
+        Ok(rows)
+    }
+
+    async fn get_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKeyRow>> {
+        Ok(self
+            .lock()
+            .api_keys
+            .values()
+            .find(|k| k.key_hash == key_hash)
+            .cloned())
+    }
+
+    async fn delete_api_key(&self, env: &str, id: Uuid) -> Result<bool> {
+        let mut g = self.lock();
+        if g.api_keys.get(&id).is_some_and(|k| k.environment == env) {
+            g.api_keys.remove(&id);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn touch_api_key(&self, id: Uuid, at: DateTime<Utc>) -> Result<()> {
+        if let Some(k) = self.lock().api_keys.get_mut(&id) {
+            k.last_used_at = Some(at);
+        }
+        Ok(())
+    }
+
+    async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {
+        Ok(self.lock().environment_states.get(env).cloned())
+    }
+
+    async fn put_environment_state(&self, row: EnvironmentStateRow) -> Result<()> {
+        self.lock()
+            .environment_states
+            .insert(row.environment.clone(), row);
+        Ok(())
     }
 }
 

@@ -58,11 +58,12 @@ use rusqlite::config::DbConfig;
 use rusqlite::types::{ToSql, Type};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use san_mateo::records::{
-    Change, LastAction, RecordQuery, RecordState, classify_delete, classify_upsert, next_write_time,
+    Change, Cursor, LastAction, RecordQuery, RecordState, classify_delete, classify_upsert,
+    next_write_time,
 };
 use san_mateo::store::{
-    ConnectSessionRow, ConnectionFilter, ConnectionRow, IntegrationRow, OAuthSessionRow, RecordRow,
-    RecordWrite, Store, SyncStateRow, Upserted,
+    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
+    IntegrationRow, OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
 };
 use san_mateo::{Error, Result};
 use uuid::Uuid;
@@ -77,10 +78,24 @@ pub use rusqlite;
 use rows::{ConnectionDb, SessionData, SyncData};
 
 /// The embedded migrations: (version, SQL), in order.
-pub const MIGRATIONS: &[(&str, &str)] = &[(
-    "20261106200622_san_mateo_init",
-    include_str!("../migrations/20261106200622_san_mateo_init/up.sql"),
-)];
+pub const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "20261106200622_san_mateo_init",
+        include_str!("../migrations/20261106200622_san_mateo_init/up.sql"),
+    ),
+    (
+        "20261206120000_record_pruned_at",
+        include_str!("../migrations/20261206120000_record_pruned_at/up.sql"),
+    ),
+    (
+        "20261206130000_integration_webhooks",
+        include_str!("../migrations/20261206130000_integration_webhooks/up.sql"),
+    ),
+    (
+        "20261206140000_api_keys",
+        include_str!("../migrations/20261206140000_api_keys/up.sql"),
+    ),
+];
 
 /// The longest wait for the write lock of the file.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -162,7 +177,8 @@ const CONNECTION_COLUMNS: &str = "id, environment, provider_config_key, connecti
      last_refresh_success, last_refresh_failure, refresh_attempts, refresh_exhausted, version";
 
 /// The columns of `sm_records`, in the order of [`read_record`].
-const RECORD_COLUMNS: &str = "id, external_id, data, data_hash, created_at, updated_at, deleted_at";
+const RECORD_COLUMNS: &str =
+    "id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at";
 
 /// The columns of `sm_oauth_sessions`, in the order of [`read_oauth`].
 const OAUTH_COLUMNS: &str = "state_hash, environment, provider_config_key, connection_id, \
@@ -173,7 +189,8 @@ const SESSION_COLUMNS: &str = "id, environment, token_hash, data, created_at, ex
 
 /// The columns of `sm_integrations`, in the order of [`read_integration`].
 const INTEGRATION_COLUMNS: &str = "environment, unique_key, provider, display_name, client_id, \
-     client_secret, scopes, custom, created_at, updated_at";
+     client_secret, scopes, custom, created_at, updated_at, webhook_secret, \
+     allow_unverified_webhooks";
 
 /// Returns a time as microseconds since the Unix epoch.
 const fn us(t: DateTime<Utc>) -> i64 {
@@ -249,6 +266,8 @@ fn read_integration(r: &Row<'_>) -> rusqlite::Result<IntegrationRow> {
         custom: get_json(r, 7)?,
         created_at: get_time(r, 8)?,
         updated_at: get_time(r, 9)?,
+        webhook_secret: r.get(10)?,
+        allow_unverified_webhooks: r.get(11)?,
     })
 }
 
@@ -316,6 +335,7 @@ fn read_record(r: &Row<'_>) -> rusqlite::Result<RecordRow> {
         created_at: get_time(r, 4)?,
         updated_at: get_time(r, 5)?,
         deleted_at: get_opt_time(r, 6)?,
+        pruned_at: get_opt_time(r, 7)?,
     })
 }
 
@@ -656,7 +676,7 @@ fn upsert_record(
         (Change::Added, Some(_)) => {
             c.execute(
                 "UPDATE sm_records SET external_id = ?4, data = ?5, data_hash = ?6, \
-                 created_at = ?7, updated_at = ?7, deleted_at = NULL \
+                 created_at = ?7, updated_at = ?7, deleted_at = NULL, pruned_at = NULL \
                  WHERE connection = ?1 AND model = ?2 AND id = ?3",
                 params![
                     connection,
@@ -671,9 +691,17 @@ fn upsert_record(
         }
         (Change::Updated, _) => {
             c.execute(
-                "UPDATE sm_records SET data = ?4, data_hash = ?5, updated_at = ?6 \
+                "UPDATE sm_records SET data = ?4, data_hash = ?5, updated_at = ?6, pruned_at = NULL \
                  WHERE connection = ?1 AND model = ?2 AND id = ?3",
                 params![connection, model, id, w.data, w.data_hash, at],
+            )?;
+        }
+        // Pruned data comes back. The time does not change.
+        (Change::Unchanged, _) => {
+            c.execute(
+                "UPDATE sm_records SET data = ?4, pruned_at = NULL \
+                 WHERE connection = ?1 AND model = ?2 AND id = ?3 AND data = ''",
+                params![connection, model, id, w.data],
             )?;
         }
         _ => {}
@@ -721,7 +749,8 @@ impl Store for SqliteStore {
                 c.execute(
                     &format!(
                         "INSERT INTO sm_integrations ({INTEGRATION_COLUMNS}) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING"
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+                         ON CONFLICT DO NOTHING"
                     ),
                     params![
                         row.environment,
@@ -734,6 +763,8 @@ impl Store for SqliteStore {
                         custom,
                         us(row.created_at),
                         us(row.updated_at),
+                        row.webhook_secret,
+                        row.allow_unverified_webhooks,
                     ],
                 )
             })
@@ -750,7 +781,8 @@ impl Store for SqliteStore {
             .write(move |c| {
                 c.execute(
                     "UPDATE sm_integrations SET provider = ?3, display_name = ?4, client_id = ?5, \
-                     client_secret = ?6, scopes = ?7, custom = ?8, created_at = ?9, updated_at = ?10 \
+                     client_secret = ?6, scopes = ?7, custom = ?8, created_at = ?9, updated_at = ?10, \
+                     webhook_secret = ?11, allow_unverified_webhooks = ?12 \
                      WHERE environment = ?1 AND unique_key = ?2",
                     params![
                         row.environment,
@@ -763,6 +795,8 @@ impl Store for SqliteStore {
                         custom,
                         us(row.created_at),
                         us(row.updated_at),
+                        row.webhook_secret,
+                        row.allow_unverified_webhooks,
                     ],
                 )
             })
@@ -892,6 +926,17 @@ impl Store for SqliteStore {
                 sql.push_str(" = ?");
                 args.push(v.clone());
             }
+        }
+        if let Some((key, value)) = &filter.connection_config {
+            // `json_each` reads the top-level keys, so a dot in the key is
+            // not a path. Only text and numbers match.
+            sql.push_str(
+                " AND EXISTS (SELECT 1 FROM json_each(sm_connections.connection_config) AS j \
+                 WHERE j.key = ? AND j.type IN ('text', 'integer', 'real') \
+                 AND CAST(j.value AS TEXT) = ?)",
+            );
+            args.push(key.clone());
+            args.push(value.clone());
         }
         sql.push_str(" ORDER BY created_at, id");
         self.read(move |c| {
@@ -1205,6 +1250,69 @@ impl Store for SqliteStore {
         .ok_or_else(|| unknown_connection(connection))
     }
 
+    async fn prune_records(
+        &self,
+        connection: Uuid,
+        model: &str,
+        until: Cursor,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<(u64, bool)> {
+        let model = model.to_owned();
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            if !connection_exists(&tx, connection)? {
+                return Ok(None);
+            }
+            let conn = connection.to_string();
+            let id = until.id.to_string();
+            // The same `(updated_at, id)` order as `list_records`.
+            let due = "connection = ?1 AND model = ?2 AND data <> '' \
+                       AND (updated_at < ?3 OR (updated_at = ?3 AND id <= ?4))";
+            let n = tx.execute(
+                &format!(
+                    "UPDATE sm_records SET data = '', pruned_at = ?6 WHERE rowid IN \
+                     (SELECT rowid FROM sm_records WHERE {due} ORDER BY updated_at, id LIMIT ?5)"
+                ),
+                params![
+                    conn,
+                    model,
+                    until.updated_at_us,
+                    id,
+                    i64::from(limit),
+                    us(now)
+                ],
+            )?;
+            let more: bool = tx.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM sm_records WHERE {due})"),
+                params![conn, model, until.updated_at_us, id],
+                |r| r.get(0),
+            )?;
+            tx.commit()?;
+            Ok(Some((u64::try_from(n).unwrap_or(u64::MAX), more)))
+        })
+        .await?
+        .ok_or_else(|| unknown_connection(connection))
+    }
+
+    async fn purge_records(&self, connection: Uuid, model: &str) -> Result<u64> {
+        let model = model.to_owned();
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            if !connection_exists(&tx, connection)? {
+                return Ok(None);
+            }
+            let n = tx.execute(
+                "DELETE FROM sm_records WHERE connection = ?1 AND model = ?2",
+                params![connection.to_string(), model],
+            )?;
+            tx.commit()?;
+            Ok(Some(u64::try_from(n).unwrap_or(u64::MAX)))
+        })
+        .await?
+        .ok_or_else(|| unknown_connection(connection))
+    }
+
     async fn list_records(&self, connection: Uuid, query: &RecordQuery) -> Result<Vec<RecordRow>> {
         let mut sql =
             format!("SELECT {RECORD_COLUMNS} FROM sm_records WHERE connection = ? AND model = ?");
@@ -1263,9 +1371,12 @@ impl Store for SqliteStore {
         let id = row.connection;
         let written = self
             .write(move |c| {
-                // `paused` belongs to `set_sync_paused`: keep the stored value.
+                // `paused`, `frequency_override_ms` and `checkpoint` have
+                // their own writes: keep the stored values.
                 write_sync_state(c, &row, |old| SyncData {
                     paused: old.paused,
+                    frequency_override_ms: old.frequency_override_ms,
+                    checkpoint: old.checkpoint,
                     ..SyncData::of(&row)
                 })
             })
@@ -1283,6 +1394,42 @@ impl Store for SqliteStore {
             .write(move |c| {
                 let paused = row.paused;
                 write_sync_state(c, &row, |old| SyncData { paused, ..old })
+            })
+            .await?;
+        if written {
+            Ok(())
+        } else {
+            Err(unknown_connection(id))
+        }
+    }
+
+    async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
+        let id = row.connection;
+        let written = self
+            .write(move |c| {
+                let f = row.frequency_override_ms;
+                write_sync_state(c, &row, |old| SyncData {
+                    frequency_override_ms: f,
+                    ..old
+                })
+            })
+            .await?;
+        if written {
+            Ok(())
+        } else {
+            Err(unknown_connection(id))
+        }
+    }
+
+    async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()> {
+        let id = row.connection;
+        let written = self
+            .write(move |c| {
+                let cp = row.checkpoint.clone();
+                write_sync_state(c, &row, |old| SyncData {
+                    checkpoint: cp,
+                    ..old
+                })
             })
             .await?;
         if written {
@@ -1325,6 +1472,131 @@ impl Store for SqliteStore {
         })
         .await
     }
+    async fn insert_api_key(&self, row: ApiKeyRow) -> Result<()> {
+        let scopes = rows::json(&row.scopes)?;
+        let name = row.display_name.clone();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "INSERT INTO sm_api_keys (id, environment, display_name, key_hash, scopes, \
+                     created_at, last_used_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                     ON CONFLICT DO NOTHING",
+                    params![
+                        row.id.to_string(),
+                        row.environment,
+                        row.display_name,
+                        row.key_hash,
+                        scopes,
+                        us(row.created_at),
+                        row.last_used_at.map(us),
+                    ],
+                )
+            })
+            .await?;
+        if n == 0 {
+            return Err(Error::Conflict(format!("API key {name} exists")));
+        }
+        Ok(())
+    }
+
+    async fn list_api_keys(&self, env: &str) -> Result<Vec<ApiKeyRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {API_KEY_COLUMNS} FROM sm_api_keys WHERE environment = ?1 \
+                 ORDER BY created_at, id"
+            ))?
+            .query_map([env], read_api_key)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn get_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKeyRow>> {
+        let hash = key_hash.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                &format!("SELECT {API_KEY_COLUMNS} FROM sm_api_keys WHERE key_hash = ?1"),
+                [hash],
+                read_api_key,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn delete_api_key(&self, env: &str, id: Uuid) -> Result<bool> {
+        let env = env.to_owned();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "DELETE FROM sm_api_keys WHERE environment = ?1 AND id = ?2",
+                    params![env, id.to_string()],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn touch_api_key(&self, id: Uuid, at: DateTime<Utc>) -> Result<()> {
+        self.write(move |c| {
+            c.execute(
+                "UPDATE sm_api_keys SET last_used_at = ?2 WHERE id = ?1",
+                params![id.to_string(), us(at)],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                "SELECT environment, webhook_signing_key, updated_at \
+                 FROM sm_environment_states WHERE environment = ?1",
+                [env],
+                |r| {
+                    Ok(EnvironmentStateRow {
+                        environment: r.get(0)?,
+                        webhook_signing_key: r.get(1)?,
+                        updated_at: get_time(r, 2)?,
+                    })
+                },
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn put_environment_state(&self, row: EnvironmentStateRow) -> Result<()> {
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO sm_environment_states (environment, webhook_signing_key, updated_at) \
+                 VALUES (?1, ?2, ?3) ON CONFLICT (environment) DO UPDATE SET \
+                 webhook_signing_key = excluded.webhook_signing_key, \
+                 updated_at = excluded.updated_at",
+                params![row.environment, row.webhook_signing_key, us(row.updated_at)],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+}
+
+const API_KEY_COLUMNS: &str =
+    "id, environment, display_name, key_hash, scopes, created_at, last_used_at";
+
+fn read_api_key(r: &Row<'_>) -> rusqlite::Result<ApiKeyRow> {
+    Ok(ApiKeyRow {
+        id: get_uuid(r, 0)?,
+        environment: r.get(1)?,
+        display_name: r.get(2)?,
+        key_hash: r.get(3)?,
+        scopes: get_json(r, 4)?,
+        created_at: get_time(r, 5)?,
+        last_used_at: get_opt_time(r, 6)?,
+    })
 }
 
 #[cfg(test)]

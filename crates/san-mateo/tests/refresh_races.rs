@@ -17,8 +17,8 @@ use san_mateo::clock::OsEntropy;
 use san_mateo::credentials::OAuth2Credentials;
 use san_mateo::records::{Change, RecordQuery};
 use san_mateo::store::{
-    ConnectSessionRow, ConnectionFilter, ConnectionRow, IntegrationRow, OAuthSessionRow, RecordRow,
-    RecordWrite, SyncStateRow, Upserted,
+    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
+    IntegrationRow, OAuthSessionRow, RecordRow, RecordWrite, SyncStateRow, Upserted,
 };
 use san_mateo::transport::{HttpRequest, HttpResponse, TransportError};
 use san_mateo::{
@@ -263,6 +263,27 @@ impl Store for Flaky {
     async fn set_sync_paused(&self, row: SyncStateRow) -> Result<()> {
         self.inner.set_sync_paused(row).await
     }
+    async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
+        self.inner.set_sync_frequency(row).await
+    }
+    async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()> {
+        self.inner.set_sync_checkpoint(row).await
+    }
+    async fn prune_records(
+        &self,
+        connection: Uuid,
+        model: &str,
+        until: san_mateo::records::Cursor,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<(u64, bool)> {
+        self.inner
+            .prune_records(connection, model, until, limit, now)
+            .await
+    }
+    async fn purge_records(&self, connection: Uuid, model: &str) -> Result<u64> {
+        self.inner.purge_records(connection, model).await
+    }
     async fn get_sync_state(
         &self,
         connection: Uuid,
@@ -272,6 +293,27 @@ impl Store for Flaky {
     }
     async fn list_sync_states(&self, connection: Uuid) -> Result<Vec<SyncStateRow>> {
         self.inner.list_sync_states(connection).await
+    }
+    async fn insert_api_key(&self, row: ApiKeyRow) -> Result<()> {
+        self.inner.insert_api_key(row).await
+    }
+    async fn list_api_keys(&self, env: &str) -> Result<Vec<ApiKeyRow>> {
+        self.inner.list_api_keys(env).await
+    }
+    async fn get_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKeyRow>> {
+        self.inner.get_api_key_by_hash(key_hash).await
+    }
+    async fn delete_api_key(&self, env: &str, id: Uuid) -> Result<bool> {
+        self.inner.delete_api_key(env, id).await
+    }
+    async fn touch_api_key(&self, id: Uuid, at: DateTime<Utc>) -> Result<()> {
+        self.inner.touch_api_key(id, at).await
+    }
+    async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {
+        self.inner.get_environment_state(env).await
+    }
+    async fn put_environment_state(&self, row: EnvironmentStateRow) -> Result<()> {
+        self.inner.put_environment_state(row).await
     }
 }
 

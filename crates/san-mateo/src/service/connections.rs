@@ -93,7 +93,10 @@ fn as_map(v: &Value) -> Map<String, Value> {
 fn refreshable(c: &Credentials) -> bool {
     match c {
         Credentials::OAuth2(o) => o.refresh_token.as_ref().is_some_and(|t| !t.is_empty()),
-        Credentials::OAuth2ClientCredentials(_) => true,
+        Credentials::OAuth2ClientCredentials(_)
+        | Credentials::TwoStep(_)
+        | Credentials::Jwt(_)
+        | Credentials::App(_) => true,
         _ => false,
     }
 }
@@ -659,6 +662,18 @@ impl SanMateo {
                     )
                     .await?;
                 Ok(Credentials::OAuth2ClientCredentials(fresh))
+            }
+            Credentials::TwoStep(old) => {
+                self.two_step_credentials(provider, &cfg, old.fields.clone(), "refresh_failed")
+                    .await
+            }
+            Credentials::Jwt(old) => self.jwt_credentials(provider, &cfg, old.fields.clone()),
+            Credentials::App(_) => {
+                let integration = self
+                    .integration_row(&row.environment, &row.provider_config_key)
+                    .await?;
+                self.app_credentials(provider, &integration, &cfg, "refresh_failed")
+                    .await
             }
             _ => Err(invalid("these credentials do not refresh")),
         }

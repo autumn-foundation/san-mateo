@@ -29,17 +29,21 @@ pub mod credentials;
 pub mod crypto;
 pub mod error;
 pub mod functions;
+pub mod inbound;
 pub mod model;
+pub mod oauth1;
 pub mod oauth2;
 pub mod paginate;
 pub mod policy;
 pub mod provider;
 pub mod proxy;
 pub mod records;
+pub mod scopes;
 pub mod secret;
 pub mod service;
 pub mod store;
 pub mod template;
+pub mod tokens;
 pub mod transport;
 pub mod webhook;
 
@@ -48,17 +52,19 @@ pub use crypto::KeyRing;
 pub use error::{Error, Result};
 pub use functions::{
     ActionContext, ActionFunction, ActionSpec, PaginateOptions, Registry, SyncContext,
-    SyncFunction, SyncSpec,
+    SyncFunction, SyncSpec, parse_frequency,
 };
+pub use inbound::InboundRequest;
 pub use model::{ConnectionKey, EndUser, IntegrationDefaults, Organization, Tags};
 pub use provider::{AuthMode, Catalog, Provider};
 pub use proxy::{ProxyRequest, ProxyResponse, ProxySettings};
 pub use secret::Secret;
 pub use service::{
-    Background, BackgroundSettings, Config, ConnectOptions, ConnectSession, ConnectSessionCreated,
-    ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary, EnvironmentConfig,
-    GetOptions, ImportConnection, Integration, IntegrationPatch, NewIntegration, RecordPage,
-    RecordsRequest, RefreshReport, SanMateo, SanMateoBuilder, SyncRunReport, SyncStatusEntry,
+    ApiKey, ApiKeyCreated, Background, BackgroundSettings, Config, ConnectOptions, ConnectSession,
+    ConnectSessionCreated, ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary,
+    EnvironmentConfig, GetOptions, ImportConnection, InboundReply, InboundReport, Integration,
+    IntegrationPatch, NewIntegration, Principal, PruneOutcome, RecordPage, RecordsRequest,
+    RefreshReport, SanMateo, SanMateoBuilder, SyncRunReport, SyncStatusEntry, TriggerOptions,
 };
 pub use store::{MemoryStore, Store};
 pub use transport::{HttpTransport, KeyExchange, MemoryTransport, ReqwestTransport};

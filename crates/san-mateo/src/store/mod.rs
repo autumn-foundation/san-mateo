@@ -42,6 +42,10 @@ pub struct IntegrationRow {
     pub scopes: Vec<String>,
     /// Free-form config.
     pub custom: BTreeMap<String, String>,
+    /// The sealed secret of inbound provider webhooks, if any.
+    pub webhook_secret: Option<String>,
+    /// Forward inbound webhooks that San Mateo cannot verify, with a flag.
+    pub allow_unverified_webhooks: bool,
     /// Creation time.
     pub created_at: DateTime<Utc>,
     /// Last change time.
@@ -119,6 +123,22 @@ pub struct ConnectionFilter {
     pub connection_id: Option<String>,
     /// Only this end user id.
     pub end_user_id: Option<String>,
+    /// Only connections with this (key, value) in the connection config.
+    /// The key is a top-level key: a dot in it is not a path. A string
+    /// value or the text of a number matches.
+    pub connection_config: Option<(String, String)>,
+}
+
+/// Returns `true` when the top-level `key` of `config` is the string
+/// `value` or a number with the text `value`. It is the rule of
+/// [`ConnectionFilter::connection_config`] for each store.
+#[must_use]
+pub fn config_value_matches(config: &Value, key: &str, value: &str) -> bool {
+    match config.get(key) {
+        Some(Value::String(s)) => s == value,
+        Some(Value::Number(n)) => n.to_string() == value,
+        _ => false,
+    }
 }
 
 /// A stored connect session.
@@ -205,6 +225,9 @@ pub struct RecordRow {
     pub updated_at: DateTime<Utc>,
     /// Delete time.
     pub deleted_at: Option<DateTime<Utc>>,
+    /// When [`Store::prune_records`] emptied the data. A save of the data
+    /// sets it back to `None`.
+    pub pruned_at: Option<DateTime<Utc>>,
 }
 
 impl RecordRow {
@@ -248,6 +271,38 @@ pub struct SyncCounts {
     pub deleted: u64,
 }
 
+/// A stored environment API key. The store keeps only the lookup hash of
+/// the secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiKeyRow {
+    /// The id.
+    pub id: Uuid,
+    /// The environment id.
+    pub environment: String,
+    /// The name to show. It is unique in the environment.
+    pub display_name: String,
+    /// The keyed lookup hash of the secret.
+    pub key_hash: String,
+    /// The scopes, in the Nango notation.
+    pub scopes: Vec<String>,
+    /// Creation time.
+    pub created_at: DateTime<Utc>,
+    /// The last time that a request used the key.
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+/// Stored settings of an environment that change at run time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvironmentStateRow {
+    /// The environment id.
+    pub environment: String,
+    /// The webhook signing key, sealed with the AAD of the environment.
+    /// `None`: the key from the configuration.
+    pub webhook_signing_key: Option<String>,
+    /// Last change time.
+    pub updated_at: DateTime<Utc>,
+}
+
 /// The state of one sync for one connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncStateRow {
@@ -271,6 +326,12 @@ pub struct SyncStateRow {
     pub last_error: Option<String>,
     /// Counts of the last run.
     pub last_counts: SyncCounts,
+    /// A frequency for this connection, in ms, in place of the sync
+    /// default. Only [`Store::set_sync_frequency`] changes it.
+    pub frequency_override_ms: Option<u64>,
+    /// The sealed checkpoint of the sync. Only
+    /// [`Store::set_sync_checkpoint`] changes it.
+    pub checkpoint: Option<String>,
 }
 
 /// Storage for San Mateo.
@@ -360,7 +421,8 @@ pub trait Store: Send + Sync + 'static {
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64>;
 
     /// Writes records. Each row is compared with the stored row. Returns the
-    /// change for each external id, in input order.
+    /// change for each external id, in input order. An unchanged row with
+    /// pruned (empty) data gets the data again, with no change of time.
     ///
     /// The write time is [`crate::records::next_write_time`] of `now`, so
     /// times of one (connection, model) only go up. Batches of one
@@ -382,18 +444,45 @@ pub trait Store: Send + Sync + 'static {
         ids: Vec<(Uuid, String)>,
         now: DateTime<Utc>,
     ) -> Result<Vec<(String, Change)>>;
+    /// Empties the data of at most `limit` records of a model at or before
+    /// `until`, in `(updated_at, id)` order, and sets `pruned_at` to `now`.
+    /// The other times, the hash and the delete mark stay, so a later save of the same data is
+    /// [`crate::records::Change::Unchanged`] and puts the data back. Returns
+    /// the count and `true` when more records at or before `until` have
+    /// data. [`crate::Error::UnknownConnection`] when the connection does
+    /// not exist.
+    async fn prune_records(
+        &self,
+        connection: Uuid,
+        model: &str,
+        until: crate::records::Cursor,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<(u64, bool)>;
+    /// Removes all records of a model, with their metadata. Returns the
+    /// count. The errors are as for [`Store::prune_records`].
+    async fn purge_records(&self, connection: Uuid, model: &str) -> Result<u64>;
     /// Lists records sorted by `(updated_at, id)`. Returns up to
     /// `query.limit + 1` rows, so the caller can tell if a next page exists.
     async fn list_records(&self, connection: Uuid, query: &RecordQuery) -> Result<Vec<RecordRow>>;
 
-    /// Writes the state of a sync. It keeps the stored `paused` value: only
-    /// [`Store::set_sync_paused`] changes it. A new state takes `row.paused`.
+    /// Writes the state of a sync. It keeps the stored `paused`,
+    /// `frequency_override_ms` and `checkpoint` values: only their own
+    /// methods change them. A new state takes the values of `row`.
     /// [`crate::Error::UnknownConnection`] when the connection does not exist.
     async fn put_sync_state(&self, row: SyncStateRow) -> Result<()>;
     /// Sets `paused` of a sync state to `row.paused`. It changes no other
     /// field. When no state is stored, it adds `row`. The errors are as for
     /// [`Store::put_sync_state`].
     async fn set_sync_paused(&self, row: SyncStateRow) -> Result<()>;
+    /// Sets `frequency_override_ms` of a sync state to the value of `row`.
+    /// It changes no other field. When no state is stored, it adds `row`.
+    /// The errors are as for [`Store::put_sync_state`].
+    async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()>;
+    /// Sets `checkpoint` of a sync state to the value of `row`. It changes
+    /// no other field. When no state is stored, it adds `row`. The errors
+    /// are as for [`Store::put_sync_state`].
+    async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()>;
     /// Reads the state of a sync.
     async fn get_sync_state(
         &self,
@@ -402,4 +491,21 @@ pub trait Store: Send + Sync + 'static {
     ) -> Result<Option<SyncStateRow>>;
     /// Lists the sync states of a connection, sorted by name.
     async fn list_sync_states(&self, connection: Uuid) -> Result<Vec<SyncStateRow>>;
+
+    /// Adds an API key. [`crate::Error::Conflict`] when the environment has
+    /// a key with the same display name, or a key has the same hash.
+    async fn insert_api_key(&self, row: ApiKeyRow) -> Result<()>;
+    /// Lists the API keys of an environment, sorted by creation time and id.
+    async fn list_api_keys(&self, env: &str) -> Result<Vec<ApiKeyRow>>;
+    /// Finds an API key by the lookup hash of its secret.
+    async fn get_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKeyRow>>;
+    /// Deletes an API key of an environment. Returns `false` when it does
+    /// not exist.
+    async fn delete_api_key(&self, env: &str, id: Uuid) -> Result<bool>;
+    /// Sets `last_used_at` of an API key. A missing key is not an error.
+    async fn touch_api_key(&self, id: Uuid, at: DateTime<Utc>) -> Result<()>;
+    /// Reads the stored settings of an environment.
+    async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>>;
+    /// Adds or replaces the stored settings of an environment.
+    async fn put_environment_state(&self, row: EnvironmentStateRow) -> Result<()>;
 }

@@ -624,3 +624,264 @@ async fn deleting_a_connection_during_a_sync_leaves_no_rows() {
     };
     assert!(h.store.list_records(conn.id, &q).await.unwrap().is_empty());
 }
+
+/// What a run of [`Paged`] saw: the checkpoint and the last sync date.
+type Seen = Arc<Mutex<Vec<(Option<Value>, Option<DateTime<Utc>>)>>>;
+
+/// A sync that reads its checkpoint, saves a page and a checkpoint, then
+/// fails when `fail` is on, else clears the checkpoint.
+struct Paged {
+    seen: Seen,
+    fail: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl SyncFunction for Paged {
+    fn spec(&self) -> SyncSpec {
+        SyncSpec {
+            name: "paged".into(),
+            integration: "crm".into(),
+            models: vec!["P".into()],
+            frequency: Duration::from_secs(60),
+            auto_start: false,
+        }
+    }
+
+    async fn run(&self, ctx: &SyncContext) -> Result<()> {
+        let cp = ctx.get_checkpoint().await?;
+        self.seen.lock().unwrap().push((cp, ctx.last_sync_date()));
+        ctx.batch_save("P", vec![json!({"id": "1", "secret_page": 2})])
+            .await?;
+        ctx.save_checkpoint(json!({"page": 2})).await?;
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(Error::Function("cut".into()));
+        }
+        ctx.clear_checkpoint().await
+    }
+}
+
+#[tokio::test]
+async fn checkpoints_resume_a_failed_run_and_a_reset_clears_them() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let h = ready_with(Registry::new().sync(Paged {
+        seen: seen.clone(),
+        fail: fail.clone(),
+    }))
+    .await;
+    let conn = connect_crm(&h, "at", None, None).await;
+    let key = conn.key();
+    let r = h.san.run_sync("dev", &key, "paged").await.unwrap();
+    assert!(!r.success);
+    // The checkpoint is sealed in the store.
+    let row = h
+        .store
+        .get_connection("dev", "crm", &key.connection_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let stored = h
+        .store
+        .get_sync_state(row.id, "paged")
+        .await
+        .unwrap()
+        .unwrap()
+        .checkpoint
+        .unwrap();
+    assert!(!stored.contains("page"), "{stored}");
+    fail.store(false, Ordering::SeqCst);
+    assert!(h.san.run_sync("dev", &key, "paged").await.unwrap().success);
+    let first_ok = seen.lock().unwrap().len();
+    assert!(h.san.run_sync("dev", &key, "paged").await.unwrap().success);
+    {
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0].0, None);
+        assert_eq!(seen[1].0, Some(json!({"page": 2})), "resumed");
+        assert_eq!(seen[2].0, None, "cleared at the end");
+        assert!(seen[2].1.is_some(), "a last sync date after a success");
+        assert_eq!(first_ok, 2);
+    }
+    // A reset clears the checkpoint and the last sync date.
+    fail.store(true, Ordering::SeqCst);
+    h.san.run_sync("dev", &key, "paged").await.unwrap();
+    h.san.reset_sync("dev", &key, "paged", false).await.unwrap();
+    fail.store(false, Ordering::SeqCst);
+    h.san.run_sync("dev", &key, "paged").await.unwrap();
+    assert_eq!(seen.lock().unwrap().last().unwrap(), &(None, None));
+    // The records stay without `empty_cache`.
+    let q = RecordQuery {
+        model: "P".into(),
+        limit: 10,
+        ..RecordQuery::default()
+    };
+    assert_eq!(h.store.list_records(row.id, &q).await.unwrap().len(), 1);
+    h.san.reset_sync("dev", &key, "paged", true).await.unwrap();
+    assert!(h.store.list_records(row.id, &q).await.unwrap().is_empty());
+    // The trigger options do the same. `empty_cache` needs `reset`.
+    let opts = san_mateo::TriggerOptions {
+        reset: false,
+        empty_cache: true,
+    };
+    assert!(matches!(
+        h.san
+            .trigger_syncs_with("dev", "crm", None, &["paged".into()], opts)
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    let opts = san_mateo::TriggerOptions {
+        reset: true,
+        empty_cache: true,
+    };
+    assert_eq!(
+        h.san
+            .trigger_syncs_with("dev", "crm", None, &["paged".into()], opts)
+            .await
+            .unwrap(),
+        1
+    );
+    h.san.flush().await;
+    assert_eq!(seen.lock().unwrap().last().unwrap(), &(None, None));
+    // A checkpoint outside a run of the sync: unknown sync.
+    assert!(matches!(
+        h.san.reset_sync("dev", &key, "nope", false).await,
+        Err(Error::UnknownFunction(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_connection_can_have_its_own_sync_frequency() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let h = ready_with(registry(&runs, None)).await;
+    let a = connect_crm(&h, "at-a", None, None).await.key();
+    let b = connect_crm(&h, "at-b", None, None).await.key();
+    stub_crm(&h);
+    assert_eq!(h.san.run_due_syncs().await.unwrap().len(), 2);
+    let f = h
+        .san
+        .set_sync_frequency("dev", &a, "contacts", Some(Duration::from_secs(600)))
+        .await
+        .unwrap();
+    assert_eq!(f, Duration::from_secs(600));
+    h.clock.advance(chrono::Duration::minutes(11));
+    let reports = h.san.run_due_syncs().await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].connection, a);
+    assert_eq!(reports[0].frequency, Duration::from_secs(600));
+    let status = h
+        .san
+        .sync_status("dev", "crm", None, &["contacts".into()])
+        .await
+        .unwrap();
+    let of = |id: &str| {
+        status
+            .iter()
+            .find(|s| s.connection_id == id)
+            .unwrap()
+            .frequency
+    };
+    assert_eq!(of(&a.connection_id), Duration::from_secs(600));
+    assert_eq!(of(&b.connection_id), Duration::from_secs(3_600));
+    // Below 30 s is not valid.
+    assert!(matches!(
+        h.san
+            .set_sync_frequency("dev", &a, "contacts", Some(Duration::from_secs(10)))
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    // `None` goes back to the default.
+    let f = h
+        .san
+        .set_sync_frequency("dev", &a, "contacts", None)
+        .await
+        .unwrap();
+    assert_eq!(f, Duration::from_secs(3_600));
+    assert!(matches!(
+        h.san.set_sync_frequency("dev", &a, "nope", None).await,
+        Err(Error::UnknownFunction(_))
+    ));
+}
+
+#[tokio::test]
+async fn pruned_records_keep_metadata_and_come_back_on_save() {
+    let h = ready().await;
+    let key = connect_crm(&h, "at", None, None).await.key();
+    for (i, id) in ["1", "2", "3"].iter().enumerate() {
+        h.san
+            .save_records("dev", &key, "P", vec![json!({"id": id, "n": i})])
+            .await
+            .unwrap();
+        h.clock.advance(chrono::Duration::seconds(1));
+    }
+    let list = |h: &Harness| {
+        let san = h.san.clone();
+        let key = key.clone();
+        async move {
+            san.list_records(
+                "dev",
+                &key,
+                san_mateo::RecordsRequest {
+                    model: "P".into(),
+                    ..san_mateo::RecordsRequest::default()
+                },
+            )
+            .await
+            .unwrap()
+            .records
+        }
+    };
+    let before = list(&h).await;
+    let until = before[1]["_nango_metadata"]["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let out = h
+        .san
+        .prune_records("dev", &key, "P", &until, None)
+        .await
+        .unwrap();
+    assert_eq!((out.count, out.has_more), (2, false));
+    let after = list(&h).await;
+    assert_eq!(after[0]["id"], "1");
+    assert!(after[0].get("n").is_none(), "{}", after[0]);
+    assert!(after[0]["_nango_metadata"]["pruned_at"].is_string());
+    assert_eq!(
+        after[0]["_nango_metadata"]["cursor"],
+        before[0]["_nango_metadata"]["cursor"]
+    );
+    assert_eq!(after[2], before[2]);
+    // The same data again gives it back. It is not a change.
+    let o = h
+        .san
+        .save_records("dev", &key, "P", vec![json!({"id": "1", "n": 0})])
+        .await
+        .unwrap();
+    assert_eq!(o.unchanged, vec!["1".to_owned()]);
+    assert_eq!(list(&h).await[0], before[0]);
+    // Limits and a bad cursor.
+    assert!(matches!(
+        h.san.prune_records("dev", &key, "P", &until, Some(0)).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        h.san.prune_records("dev", &key, "P", "bad", None).await,
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn frequencies_parse_in_the_vercel_ms_notation() {
+    use san_mateo::parse_frequency as p;
+    let s = Duration::from_secs;
+    assert_eq!(p("every hour").unwrap(), s(3_600));
+    assert_eq!(p("every 5 minutes").unwrap(), s(300));
+    assert_eq!(p("30s").unwrap(), s(30));
+    assert_eq!(p("2 days").unwrap(), s(172_800));
+    assert_eq!(p("1h").unwrap(), s(3_600));
+    assert_eq!(p("1.5h").unwrap(), s(5_400));
+    assert_eq!(p("1w").unwrap(), s(604_800));
+    assert_eq!(p("every day").unwrap(), s(86_400));
+    assert_eq!(p("90000").unwrap(), s(90));
+    for bad in ["", "every", "5 parsecs", "-1h", "h", "1e9999h"] {
+        assert!(p(bad).is_err(), "{bad}");
+    }
+}

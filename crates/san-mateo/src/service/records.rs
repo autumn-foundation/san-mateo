@@ -4,7 +4,10 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{RecordPage, RecordsRequest, SanMateo, invalid};
+use super::{PruneOutcome, RecordPage, RecordsRequest, SanMateo, invalid};
+
+/// The page size of a prune call with no limit, as in Nango.
+const PRUNE_DEFAULT_LIMIT: u32 = 1_000;
 use crate::error::Result;
 use crate::model::ConnectionKey;
 use crate::records::{self, BatchOutcome, Cursor, RecordQuery};
@@ -111,10 +114,14 @@ impl SanMateo {
     }
 
     fn record_json(&self, connection: Uuid, model: &str, row: &RecordRow) -> Result<Value> {
-        let mut data: Value = self
-            .inner
-            .keys
-            .open_json(&row.data, &record_aad(connection, model, row.id))?;
+        // A pruned record keeps only its id and metadata.
+        let mut data: Value = if row.pruned_at.is_some() || row.data.is_empty() {
+            json!({ "id": row.external_id })
+        } else {
+            self.inner
+                .keys
+                .open_json(&row.data, &record_aad(connection, model, row.id))?
+        };
         let cursor = Cursor {
             updated_at_us: row.updated_at.timestamp_micros(),
             id: row.id,
@@ -124,7 +131,7 @@ impl SanMateo {
             "last_modified_at": rfc3339(row.updated_at),
             "last_action": row.last_action(),
             "deleted_at": row.deleted_at.map(rfc3339),
-            "pruned_at": Value::Null,
+            "pruned_at": row.pruned_at.map(rfc3339),
             "cursor": cursor.encode(),
         });
         match &mut data {
@@ -136,6 +143,35 @@ impl SanMateo {
             }
         }
         Ok(data)
+    }
+
+    /// Empties the data of records up to and with the record of
+    /// `until_cursor` (a `_nango_metadata.cursor`), as Nango
+    /// `PATCH /records/prune`. The metadata stays. A later save of the same
+    /// data puts it back. `limit` is 1 to 10,000, default 1,000. When
+    /// `has_more` is `true`, call again with the same cursor.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::UnknownConnection`], [`crate::Error::Invalid`].
+    pub async fn prune_records(
+        &self,
+        env: &str,
+        key: &ConnectionKey,
+        model: &str,
+        until_cursor: &str,
+        limit: Option<u32>,
+    ) -> Result<PruneOutcome> {
+        check_model(model)?;
+        let limit = records::check_limit(limit.or(Some(PRUNE_DEFAULT_LIMIT)))?;
+        let until = Cursor::decode(until_cursor)?;
+        let conn = self.connection_row(env, key).await?;
+        let (count, has_more) = self
+            .inner
+            .store
+            .prune_records(conn.id, model, until, limit, self.now())
+            .await?;
+        Ok(PruneOutcome { count, has_more })
     }
 
     /// Reads a page of records.
