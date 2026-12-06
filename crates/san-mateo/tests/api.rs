@@ -862,6 +862,90 @@ async fn syncs_and_actions_over_http() {
 }
 
 #[tokio::test]
+async fn tools_are_called_over_http() {
+    let h = ready_with(Registry::new().action(Echo)).await;
+    let conn = connect_crm(&h, "at-1", None, None).await;
+    let id = conn.connection_id.clone();
+    let path = format!("/connections/{id}/tools/echo/calls");
+
+    // With the integration header.
+    let r = call(
+        &h,
+        "POST",
+        &path,
+        &[AUTH, ("provider-config-key", "crm")],
+        Some(json!({"input": {"a": 1}})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json(), json!({"echo": {"a": 1}}));
+
+    // Without the header: the connection id is unique, so it resolves.
+    let r = call(&h, "POST", &path, &[AUTH], Some(json!({"input": 2}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json(), json!({"echo": 2}));
+
+    // No input: the tool gets null.
+    let r = call(&h, "POST", &path, &[AUTH], Some(json!({}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json(), json!({"echo": null}));
+
+    // The body allows no other properties.
+    let r = call(
+        &h,
+        "POST",
+        &path,
+        &[AUTH],
+        Some(json!({"input": 1, "x": 2})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+
+    // An unknown tool gives 404.
+    let r = call(
+        &h,
+        "POST",
+        &format!("/connections/{id}/tools/nope/calls"),
+        &[AUTH],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.json()["error"]["code"], "unknown_function");
+
+    // An unknown connection gives 404.
+    let r = call(
+        &h,
+        "POST",
+        "/connections/missing/tools/echo/calls",
+        &[AUTH],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+
+    // The same connection id on two integrations needs the header.
+    let r = call(&h, "POST", "/connections", &[AUTH], Some(json!({"connection_id": id, "provider_config_key": "keyed", "credentials": {"type": "API_KEY", "apiKey": "zz"}}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = call(&h, "POST", &path, &[AUTH], Some(json!({}))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert_eq!(r.json()["error"]["code"], "ambiguous_connection");
+    let r = call(
+        &h,
+        "POST",
+        &path,
+        &[AUTH, ("provider-config-key", "crm")],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    // The route needs the secret key.
+    let r = call(&h, "POST", &path, &[], Some(json!({}))).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn the_connect_page_lists_integrations_and_escapes_text() {
     let h = ready().await;
     let token = session_token(&h, json!({"end_user": {"id": "u1"}, "allowed_integrations": ["crm", "keyed", "basic", "open"]})).await;
@@ -929,4 +1013,93 @@ async fn the_route_list_matches_the_router() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn the_server_serves_the_document_without_a_key() {
+    let h = ready().await;
+    let r = call(&h, "GET", "/openapi.yaml", &[], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(
+        r.header("content-type")
+            .is_some_and(|c| c.starts_with("application/yaml")),
+        "{:?}",
+        r.header("content-type")
+    );
+    assert_eq!(r.text(), include_str!("../openapi.yaml"));
+}
+
+#[tokio::test]
+async fn a_json_body_above_the_limit_is_refused_before_the_parse() {
+    let h = ready().await;
+    let big = "x".repeat(san_mateo::api::MAX_JSON_BODY);
+    let r = call(
+        &h,
+        "POST",
+        "/integrations",
+        &[AUTH],
+        Some(json!({"unique_key": "k", "provider": "crm", "display_name": big})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert!(
+        r.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("larger than")
+    );
+    // Just below the limit still parses (and fails on the content only).
+    let ok = "x".repeat(1_000);
+    let r = call(
+        &h,
+        "POST",
+        "/integrations",
+        &[AUTH],
+        Some(json!({"unique_key": "k2", "provider": "crm", "display_name": ok})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+#[tokio::test]
+async fn bad_json_bodies_give_400_and_an_empty_body_is_null() {
+    let h = ready().await;
+    let send = |body: &'static str| {
+        let app = san_mateo::api::router(h.san.clone());
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/sync/trigger")
+                .header(AUTH.0, AUTH.1)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        }
+    };
+    let (status, v) = send("{not json").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], "invalid_body");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not valid JSON"),
+        "{v}"
+    );
+    let (status, v) = send(r#"{"provider_config_key": 5}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("the body is not valid: ") && msg.contains("invalid type"),
+        "{v}"
+    );
+    // An empty body is `null`: the handler reports the missing field.
+    let (status, v) = send("").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
 }

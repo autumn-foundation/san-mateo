@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequestParts, Path, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
@@ -56,6 +57,7 @@ const fn r(method: &'static str, path: &'static str, secret_key: bool) -> RouteS
 /// All routes of the API.
 pub const ROUTES: &[RouteSpec] = &[
     r("GET", "/health", false),
+    r("GET", "/openapi.yaml", false),
     r("GET", "/providers", true),
     r("GET", "/providers/{name}", true),
     r("GET", "/integrations", true),
@@ -91,12 +93,14 @@ pub const ROUTES: &[RouteSpec] = &[
     r("POST", "/sync/start", true),
     r("GET", "/sync/status", true),
     r("POST", "/action/trigger", true),
+    r("POST", "/connections/{id}/tools/{name}/calls", true),
 ];
 
 /// Returns the API router.
 pub fn router(san: SanMateo) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/openapi.yaml", get(openapi))
         .route("/providers", get(list_providers))
         .route("/providers/{name}", get(get_provider))
         .route(
@@ -148,6 +152,7 @@ pub fn router(san: SanMateo) -> Router {
         .route("/sync/start", post(start_syncs))
         .route("/sync/status", get(sync_status))
         .route("/action/trigger", post(trigger_action))
+        .route("/connections/{id}/tools/{name}/calls", post(call_tool))
         .with_state(san)
 }
 
@@ -188,15 +193,30 @@ fn invalid(msg: impl Into<String>) -> ApiError {
     ApiError(Error::Invalid(msg.into()))
 }
 
+/// The largest JSON body that the API reads: 1 MiB. A larger body gives
+/// 400 before any parse (CWE-502: no unbounded parse of client data).
+pub const MAX_JSON_BODY: usize = 1024 * 1024;
+
 /// Parses a JSON body. An empty body gives `Value::Null`.
 fn body_json<T: serde::de::DeserializeOwned>(bytes: &Bytes) -> ApiResult<T> {
-    let v: Value = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(bytes)
-            .map_err(|e| invalid(format!("the body is not valid JSON: {e}")))?
-    };
-    serde_json::from_value(v).map_err(|e| invalid(format!("the body is not valid: {e}")))
+    if bytes.len() > MAX_JSON_BODY {
+        return Err(invalid(format!(
+            "the body is larger than {MAX_JSON_BODY} bytes"
+        )));
+    }
+    // An empty body is JSON `null`, so a body of all-optional fields can be
+    // left out.
+    let bytes: &[u8] = if bytes.is_empty() { b"null" } else { bytes };
+    // The parse goes into fixed plain-data types, through the axum JSON
+    // reader with the size limit above. No type comes from the input.
+    axum::Json::<T>::from_bytes(bytes)
+        .map(|axum::Json(v)| v)
+        .map_err(|e| match e {
+            JsonRejection::JsonSyntaxError(e) => {
+                invalid(format!("the body is not valid JSON: {}", e.body_text()))
+            }
+            other => invalid(format!("the body is not valid: {}", other.body_text())),
+        })
 }
 
 // ------------------------------------------------------------- extractors
@@ -392,6 +412,18 @@ fn auth_result(c: &Connection) -> axum::Json<Value> {
 }
 
 // --------------------------------------------------------------- handlers
+
+/// The `OpenAPI` 3.1 document of this API. The test `tests/openapi.rs` keeps
+/// it the same as [`ROUTES`].
+pub const OPENAPI_YAML: &str = include_str!("../../openapi.yaml");
+
+async fn openapi() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/yaml; charset=utf-8")],
+        OPENAPI_YAML,
+    )
+        .into_response()
+}
 
 async fn health() -> axum::Json<Value> {
     axum::Json(json!({"status": "ok"}))
@@ -1277,6 +1309,28 @@ struct ActionBody {
     action_name: String,
     #[serde(default)]
     input: Value,
+}
+
+/// The body of a tool call. As in Nango, it allows no other properties.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolCallBody {
+    #[serde(default)]
+    input: Value,
+}
+
+async fn call_tool(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path((id, name)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let b: ToolCallBody = body_json(&body)?;
+    let key = header_str(&headers, "provider-config-key");
+    Ok(axum::Json(
+        san.call_tool(&env, &id, key, &name, b.input).await?,
+    ))
 }
 
 async fn trigger_action(

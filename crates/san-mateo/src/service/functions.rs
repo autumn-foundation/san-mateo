@@ -512,6 +512,62 @@ impl SanMateo {
             .unwrap_or_else(|_| Err(panic_text()))
     }
 
+    /// Calls a tool (an action) for a connection, as `POST
+    /// /connections/{id}/tools/{name}/calls` in the Nango API.
+    ///
+    /// When `provider_config_key` is `None`, the connection id must match
+    /// exactly one connection in the environment.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownConnection`] when no connection matches,
+    /// [`Error::AmbiguousConnection`] when more than one matches, and the
+    /// errors of [`SanMateo::run_action`].
+    pub async fn call_tool(
+        &self,
+        env: &str,
+        connection_id: &str,
+        provider_config_key: Option<&str>,
+        tool: &str,
+        input: Value,
+    ) -> Result<Value> {
+        let key = self
+            .resolve_connection_key(env, connection_id, provider_config_key)
+            .await?;
+        self.run_action(env, &key, tool, input).await
+    }
+
+    /// Finds the key of a connection from its id and an optional
+    /// integration.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownConnection`] when no connection matches, and
+    /// [`Error::AmbiguousConnection`] when more than one matches.
+    pub async fn resolve_connection_key(
+        &self,
+        env: &str,
+        connection_id: &str,
+        provider_config_key: Option<&str>,
+    ) -> Result<ConnectionKey> {
+        if let Some(k) = provider_config_key {
+            return Ok(ConnectionKey::new(k, connection_id));
+        }
+        let filter = crate::store::ConnectionFilter {
+            connection_id: Some(connection_id.to_owned()),
+            ..crate::store::ConnectionFilter::default()
+        };
+        let rows = self.inner.store.list_connections(env, &filter).await?;
+        match rows.as_slice() {
+            [] => Err(Error::UnknownConnection(connection_id.to_owned())),
+            [one] => Ok(ConnectionKey::new(
+                one.provider_config_key.clone(),
+                one.connection_id.clone(),
+            )),
+            _ => Err(Error::AmbiguousConnection(connection_id.to_owned())),
+        }
+    }
+
     /// Starts the background loops: refresh sweep, sync scheduler and session
     /// purge. Stop them with [`Background::stop`].
     #[must_use]
