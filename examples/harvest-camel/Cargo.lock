@@ -2463,7 +2463,8 @@ dependencies = [
 [[package]]
 name = "harvest-camel"
 version = "0.6.0"
-source = "git+https://github.com/autumn-foundation/harvest-camel?rev=740fe924e9a720db534057953ffec5784e255074#740fe924e9a720db534057953ffec5784e255074"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a4f131791d61507e6ab817d34921f7e02e4a6c412ced1deb84a4d7adb44fef5"
 dependencies = [
  "async-trait",
  "autumn-harvest",
