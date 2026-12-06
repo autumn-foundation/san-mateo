@@ -321,6 +321,7 @@ pub struct RecordDb {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
+    pub pruned_at: Option<DateTime<Utc>>,
 }
 
 impl RecordDb {
@@ -333,6 +334,7 @@ impl RecordDb {
             created_at: self.created_at,
             updated_at: self.updated_at,
             deleted_at: self.deleted_at,
+            pruned_at: self.pruned_at,
         }
     }
 }
@@ -348,6 +350,11 @@ struct SyncData {
     last_success_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
     last_counts: SyncCounts,
+    // Rows from before these fields have no key: `None`.
+    #[serde(default)]
+    frequency_override_ms: Option<u64>,
+    #[serde(default)]
+    checkpoint: Option<String>,
 }
 
 pub fn sync_data(r: &SyncStateRow) -> Result<Value> {
@@ -360,6 +367,8 @@ pub fn sync_data(r: &SyncStateRow) -> Result<Value> {
         last_success_at: r.last_success_at,
         last_error: r.last_error.clone(),
         last_counts: r.last_counts,
+        frequency_override_ms: r.frequency_override_ms,
+        checkpoint: r.checkpoint.clone(),
     })
 }
 
@@ -376,5 +385,7 @@ pub fn sync_row(connection: Uuid, sync_name: String, data: Value) -> Result<Sync
         last_success_at: d.last_success_at,
         last_error: d.last_error,
         last_counts: d.last_counts,
+        frequency_override_ms: d.frequency_override_ms,
+        checkpoint: d.checkpoint,
     })
 }

@@ -13,7 +13,9 @@ use futures::FutureExt as _;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{Background, BackgroundSettings, SanMateo, SyncRunReport, SyncStatusEntry};
+use super::{
+    Background, BackgroundSettings, SanMateo, SyncRunReport, SyncStatusEntry, TriggerOptions,
+};
 use crate::error::{Error, Result};
 use crate::functions::{ActionContext, SyncContext, SyncFunction};
 use crate::model::ConnectionKey;
@@ -60,6 +62,17 @@ fn frequency_ms(sync: &dyn SyncFunction) -> u64 {
     policy::sync_frequency_ms(u64::try_from(sync.spec().frequency.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// The frequency for one connection: its own value, else the sync default.
+fn effective_frequency_ms(state: &SyncStateRow, sync: &dyn SyncFunction) -> u64 {
+    state
+        .frequency_override_ms
+        .map_or_else(|| frequency_ms(sync), policy::sync_frequency_ms)
+}
+
+fn checkpoint_aad(connection: Uuid, sync_name: &str) -> Vec<u8> {
+    crate::crypto::aad(&["sync_checkpoint", &connection.to_string(), sync_name])
+}
+
 fn panic_text() -> Error {
     Error::Function("the function panicked".to_owned())
 }
@@ -83,6 +96,8 @@ impl SanMateo {
             last_success_at: None,
             last_error: None,
             last_counts: SyncCounts::default(),
+            frequency_override_ms: None,
+            checkpoint: None,
         }
     }
 
@@ -179,6 +194,7 @@ impl SanMateo {
             sync_name: spec.name.clone(),
             last_success_at: state.last_success_at,
             outcome: Mutex::new(BatchOutcome::default()),
+            frequency_ms: frequency_ms(sync.as_ref()),
         };
         let result = self.run_with_lease(&ctx, sync.as_ref(), lease).await;
         let run_counts = counts(
@@ -200,6 +216,7 @@ impl SanMateo {
         }
         state.last_error = result.as_ref().err().map(ToString::to_string);
         state.last_counts = run_counts;
+        let frequency = Duration::from_millis(effective_frequency_ms(&state, sync.as_ref()));
         // The store keeps a pause that a caller set during the run.
         self.inner.store.put_sync_state(state).await?;
         self.spawn_webhook(
@@ -225,6 +242,7 @@ impl SanMateo {
             success: result.is_ok(),
             counts: run_counts,
             error: result.err().map(|e| e.to_string()),
+            frequency,
         })
     }
 
@@ -338,6 +356,176 @@ impl SanMateo {
         Ok(started)
     }
 
+    /// Starts syncs in the background, as [`SanMateo::trigger_syncs`], with
+    /// the Nango trigger options. With `reset`, each run starts with no
+    /// checkpoint and no last sync date. With `empty_cache` too, the
+    /// records of the sync models go first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for `empty_cache` without `reset`, and the errors
+    /// of [`SanMateo::trigger_syncs`].
+    pub async fn trigger_syncs_with(
+        &self,
+        env: &str,
+        integration: &str,
+        connection_id: Option<&str>,
+        syncs: &[String],
+        options: TriggerOptions,
+    ) -> Result<usize> {
+        if options.empty_cache && !options.reset {
+            return Err(Error::Invalid("empty_cache needs reset".to_owned()));
+        }
+        if options.reset {
+            let picked = self.pick_syncs(integration, syncs)?;
+            for conn in self
+                .pick_connections(env, integration, connection_id)
+                .await?
+            {
+                for sync in &picked {
+                    self.reset_sync_row(&conn, sync.as_ref(), options.empty_cache)
+                        .await?;
+                }
+            }
+        }
+        self.trigger_syncs(env, integration, connection_id, syncs)
+            .await
+    }
+
+    /// Clears the checkpoint and the last sync date of a sync for one
+    /// connection. With `empty_cache`, it also removes the records of the
+    /// sync models. A run that goes on now keeps its own start values.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownFunction`], [`Error::UnknownConnection`].
+    pub async fn reset_sync(
+        &self,
+        env: &str,
+        key: &ConnectionKey,
+        sync_name: &str,
+        empty_cache: bool,
+    ) -> Result<()> {
+        let sync = self.sync_fn(&key.provider_config_key, sync_name)?;
+        let conn = self.connection_row(env, key).await?;
+        self.reset_sync_row(&conn, sync.as_ref(), empty_cache).await
+    }
+
+    async fn reset_sync_row(
+        &self,
+        conn: &ConnectionRow,
+        sync: &dyn SyncFunction,
+        empty_cache: bool,
+    ) -> Result<()> {
+        let mut state = self.state_of(conn.id, sync).await?;
+        state.last_success_at = None;
+        self.inner.store.put_sync_state(state.clone()).await?;
+        state.checkpoint = None;
+        self.inner.store.set_sync_checkpoint(state).await?;
+        if empty_cache {
+            for model in sync.spec().models {
+                self.inner.store.purge_records(conn.id, &model).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets the frequency of a sync for one connection, as Nango
+    /// `PUT /sync/update-connection-frequency`. `None` goes back to the
+    /// sync default. Returns the frequency that now applies.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] below 30 s, [`Error::UnknownFunction`],
+    /// [`Error::UnknownConnection`].
+    pub async fn set_sync_frequency(
+        &self,
+        env: &str,
+        key: &ConnectionKey,
+        sync_name: &str,
+        frequency: Option<Duration>,
+    ) -> Result<Duration> {
+        let sync = self.sync_fn(&key.provider_config_key, sync_name)?;
+        let ms = frequency
+            .map(|f| u64::try_from(f.as_millis()).unwrap_or(u64::MAX))
+            .map(|ms| {
+                if ms < policy::MIN_SYNC_FREQUENCY_MS {
+                    Err(Error::Invalid(
+                        "the frequency must be 30 s or more".to_owned(),
+                    ))
+                } else {
+                    Ok(ms)
+                }
+            })
+            .transpose()?;
+        let conn = self.connection_row(env, key).await?;
+        let mut state = Self::default_state(conn.id, sync.as_ref());
+        state.frequency_override_ms = ms;
+        // This write changes only the frequency of a stored state.
+        self.inner.store.set_sync_frequency(state.clone()).await?;
+        Ok(Duration::from_millis(effective_frequency_ms(
+            &state,
+            sync.as_ref(),
+        )))
+    }
+
+    /// Reads and opens the checkpoint of a sync.
+    pub(crate) async fn sync_checkpoint(
+        &self,
+        connection: Uuid,
+        sync_name: &str,
+    ) -> Result<Option<Value>> {
+        let Some(state) = self
+            .inner
+            .store
+            .get_sync_state(connection, sync_name)
+            .await?
+        else {
+            return Ok(None);
+        };
+        state
+            .checkpoint
+            .map(|sealed| {
+                self.inner
+                    .keys
+                    .open_json(&sealed, &checkpoint_aad(connection, sync_name))
+            })
+            .transpose()
+    }
+
+    /// Seals and writes the checkpoint of a sync, or removes it.
+    pub(crate) async fn write_sync_checkpoint(
+        &self,
+        connection: Uuid,
+        sync_name: &str,
+        default_frequency_ms: u64,
+        checkpoint: Option<&Value>,
+    ) -> Result<()> {
+        let sealed = checkpoint
+            .map(|c| {
+                self.inner
+                    .keys
+                    .seal_json(c, &checkpoint_aad(connection, sync_name))
+            })
+            .transpose()?;
+        let state = SyncStateRow {
+            connection,
+            sync_name: sync_name.to_owned(),
+            status: SyncStatus::Stopped,
+            frequency_ms: default_frequency_ms,
+            paused: false,
+            last_started_at: None,
+            last_finished_at: None,
+            last_success_at: None,
+            last_error: None,
+            last_counts: SyncCounts::default(),
+            frequency_override_ms: None,
+            checkpoint: sealed,
+        };
+        // This write changes only the checkpoint of a stored state.
+        self.inner.store.set_sync_checkpoint(state).await
+    }
+
     /// Pauses or starts the schedule of syncs for connections.
     ///
     /// # Errors
@@ -386,7 +574,8 @@ impl SanMateo {
         {
             for sync in &picked {
                 let state = self.state_of(conn.id, sync.as_ref()).await?;
-                let frequency = Duration::from_millis(state.frequency_ms);
+                let frequency =
+                    Duration::from_millis(effective_frequency_ms(&state, sync.as_ref()));
                 let next = (sync.spec().auto_start && !state.paused).then(|| {
                     state.last_started_at.map_or_else(
                         || self.now(),
@@ -470,7 +659,8 @@ impl SanMateo {
                 {
                     let state = self.state_of(conn.id, sync.as_ref()).await?;
                     let next = state.last_started_at.map_or(0, |t| {
-                        crate::clock::to_ms(t).saturating_add(frequency_ms(sync.as_ref()))
+                        crate::clock::to_ms(t)
+                            .saturating_add(effective_frequency_ms(&state, sync.as_ref()))
                     });
                     if !state.paused && now_ms >= next && !self.is_running(conn.id, &spec.name) {
                         due.push((env.id.clone(), conn, sync.clone()));

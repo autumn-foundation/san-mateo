@@ -190,6 +190,17 @@ let background = san.start_background(Default::default());
 
 Write syncs and actions as Rust types that implement `SyncFunction` and
 `ActionFunction`. Put them in a `Registry` and give it to the builder.
+A sync can save a checkpoint with `ctx.save_checkpoint(json)` after each
+page and read it with `ctx.get_checkpoint()`. A run that stops goes on from
+the checkpoint. San Mateo seals the checkpoint at rest. `POST /sync/trigger`
+with `"opts": {"reset": true}` clears the checkpoint and the last sync date;
+`"emptyCache": true` also removes the records of the sync models.
+`PUT /sync/update-connection-frequency` sets the frequency of a sync for one
+connection (`"every 2 hours"`, 30 s or more, `null` for the default). The
+`san-mateo-harvest` sync loop uses that frequency too. `PATCH /records/prune`
+empties the data of old records and keeps their metadata; a save of the same
+data puts it back with no change event.
+
 The server gives its OpenAPI 3.1 document at `GET /openapi.yaml` (no key).
 An action is also a tool: `POST /connections/{id}/tools/{name}/calls` with
 `{"input": ...}` runs it, as in the Nango tools API. The older

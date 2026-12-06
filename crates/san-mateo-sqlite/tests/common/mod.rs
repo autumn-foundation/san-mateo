@@ -169,5 +169,7 @@ pub fn sync_state(conn: Uuid) -> SyncStateRow {
         last_success_at: None,
         last_error: None,
         last_counts: SyncCounts::default(),
+        frequency_override_ms: None,
+        checkpoint: None,
     }
 }

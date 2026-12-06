@@ -30,7 +30,8 @@ use diesel::sql_types::{Bool, Text, Timestamptz};
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use san_mateo::records::{
-    Change, LastAction, RecordQuery, RecordState, classify_delete, classify_upsert, next_write_time,
+    Change, Cursor, LastAction, RecordQuery, RecordState, classify_delete, classify_upsert,
+    next_write_time,
 };
 use san_mateo::store::{
     ConnectSessionRow, ConnectionFilter, ConnectionRow, IntegrationRow, OAuthSessionRow, RecordRow,
@@ -49,10 +50,16 @@ use rows::RecordDb;
 pub type Pool = diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>;
 
 /// The embedded migrations: (version, SQL), in order.
-pub const MIGRATIONS: &[(&str, &str)] = &[(
-    "20261013000000_san_mateo_init",
-    include_str!("../migrations/20261013000000_san_mateo_init/up.sql"),
-)];
+pub const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "20261013000000_san_mateo_init",
+        include_str!("../migrations/20261013000000_san_mateo_init/up.sql"),
+    ),
+    (
+        "20261206120000_record_pruned_at",
+        include_str!("../migrations/20261206120000_record_pruned_at/up.sql"),
+    ),
+];
 
 /// Returns all migrations as one SQL text. Tests and tools can run it.
 #[must_use]
@@ -337,6 +344,7 @@ async fn upsert_record(
                     created_at: now,
                     updated_at: now,
                     deleted_at: None,
+                    pruned_at: None,
                 };
                 let n = diesel::insert_into(r::sm_records)
                     .values(&row)
@@ -356,6 +364,7 @@ async fn upsert_record(
                         r::created_at.eq(now),
                         r::updated_at.eq(now),
                         r::deleted_at.eq(None::<DateTime<Utc>>),
+                        r::pruned_at.eq(None::<DateTime<Utc>>),
                     ))
                     .execute(c)
                     .await?;
@@ -367,10 +376,19 @@ async fn upsert_record(
                         r::data.eq(&w.data),
                         r::data_hash.eq(&w.data_hash),
                         r::updated_at.eq(now),
+                        r::pruned_at.eq(None::<DateTime<Utc>>),
                     ))
                     .execute(c)
                     .await?;
                 return Ok(Change::Updated);
+            }
+            // Pruned data comes back. The time does not change.
+            (Change::Unchanged, _) => {
+                diesel::update(target.filter(r::data.eq("")))
+                    .set((r::data.eq(&w.data), r::pruned_at.eq(None::<DateTime<Utc>>)))
+                    .execute(c)
+                    .await?;
+                return Ok(Change::Unchanged);
             }
             (other, _) => return Ok(other),
         }
@@ -858,6 +876,80 @@ impl Store for PgStore {
         .ok_or_else(|| unknown_connection(connection))
     }
 
+    async fn prune_records(
+        &self,
+        connection: Uuid,
+        model: &str,
+        until: Cursor,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<(u64, bool)> {
+        use schema::sm_records::dsl as r;
+        let ts = from_micros(until.updated_at_us)?;
+        let mut c = self.conn().await?;
+        let model = model.to_owned();
+        c.transaction(async |c| {
+            if !lock_connection(c, connection).await? {
+                return Ok(None);
+            }
+            // The same `(updated_at, id)` order as `list_records`.
+            let n = diesel::sql_query(
+                "UPDATE sm_records SET data = '', pruned_at = $6 WHERE (connection, model, id) IN \
+                 (SELECT connection, model, id FROM sm_records \
+                  WHERE connection = $1 AND model = $2 AND data <> '' \
+                  AND (updated_at < $3 OR (updated_at = $3 AND id <= $4)) \
+                  ORDER BY updated_at, id LIMIT $5 FOR UPDATE)",
+            )
+            .bind::<diesel::sql_types::Uuid, _>(connection)
+            .bind::<Text, _>(&model)
+            .bind::<Timestamptz, _>(ts)
+            .bind::<diesel::sql_types::Uuid, _>(until.id)
+            .bind::<diesel::sql_types::BigInt, _>(i64::from(limit))
+            .bind::<Timestamptz, _>(now)
+            .execute(c)
+            .await?;
+            let more: bool = diesel::select(diesel::dsl::exists(
+                r::sm_records
+                    .filter(r::connection.eq(connection))
+                    .filter(r::model.eq(&model))
+                    .filter(r::data.ne(""))
+                    .filter(
+                        r::updated_at
+                            .lt(ts)
+                            .or(r::updated_at.eq(ts).and(r::id.le(until.id))),
+                    ),
+            ))
+            .get_result(c)
+            .await?;
+            Ok::<_, diesel::result::Error>(Some((u64::try_from(n).unwrap_or(u64::MAX), more)))
+        })
+        .await
+        .map_err(db)?
+        .ok_or_else(|| unknown_connection(connection))
+    }
+
+    async fn purge_records(&self, connection: Uuid, model: &str) -> Result<u64> {
+        use schema::sm_records::dsl as r;
+        let mut c = self.conn().await?;
+        let model = model.to_owned();
+        c.transaction(async |c| {
+            if !lock_connection(c, connection).await? {
+                return Ok(None);
+            }
+            let n = diesel::delete(
+                r::sm_records
+                    .filter(r::connection.eq(connection))
+                    .filter(r::model.eq(&model)),
+            )
+            .execute(c)
+            .await?;
+            Ok::<_, diesel::result::Error>(Some(u64::try_from(n).unwrap_or(u64::MAX)))
+        })
+        .await
+        .map_err(db)?
+        .ok_or_else(|| unknown_connection(connection))
+    }
+
     async fn list_records(&self, connection: Uuid, query: &RecordQuery) -> Result<Vec<RecordRow>> {
         use schema::sm_records::dsl as r;
         let mut q = r::sm_records
@@ -903,11 +995,15 @@ impl Store for PgStore {
     }
 
     async fn put_sync_state(&self, row: SyncStateRow) -> Result<()> {
-        // `paused` belongs to `set_sync_paused`: keep the stored value.
+        // `paused`, `frequency_override_ms` and `checkpoint` have their own
+        // writes: keep the stored values.
         self.write_sync_state(
             &row,
-            "EXCLUDED.data || jsonb_build_object('paused', \
-             COALESCE(sm_sync_states.data -> 'paused', 'false'::jsonb))",
+            "EXCLUDED.data || jsonb_build_object(\
+             'paused', COALESCE(sm_sync_states.data -> 'paused', 'false'::jsonb), \
+             'frequency_override_ms', \
+             COALESCE(sm_sync_states.data -> 'frequency_override_ms', 'null'::jsonb), \
+             'checkpoint', COALESCE(sm_sync_states.data -> 'checkpoint', 'null'::jsonb))",
         )
         .await
     }
@@ -916,6 +1012,23 @@ impl Store for PgStore {
         self.write_sync_state(
             &row,
             "jsonb_set(sm_sync_states.data, '{paused}', EXCLUDED.data -> 'paused')",
+        )
+        .await
+    }
+
+    async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
+        self.write_sync_state(
+            &row,
+            "jsonb_set(sm_sync_states.data, '{frequency_override_ms}', \
+             EXCLUDED.data -> 'frequency_override_ms')",
+        )
+        .await
+    }
+
+    async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()> {
+        self.write_sync_state(
+            &row,
+            "jsonb_set(sm_sync_states.data, '{checkpoint}', EXCLUDED.data -> 'checkpoint')",
         )
         .await
     }

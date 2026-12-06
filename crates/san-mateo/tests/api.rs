@@ -946,6 +946,184 @@ async fn tools_are_called_over_http() {
 }
 
 #[tokio::test]
+async fn sync_frequency_prune_and_reset_over_http() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let h = ready_with(Registry::new().sync(Tiny(runs.clone()))).await;
+    let conn = connect_crm(&h, "at-1", None, None).await;
+    let id = conn.connection_id.clone();
+
+    // Frequency for one connection.
+    let body = |f: Value| json!({"provider_config_key": "crm", "connection_id": id, "sync_name": "tiny", "frequency": f});
+    let r = call(
+        &h,
+        "PUT",
+        "/sync/update-connection-frequency",
+        &[AUTH],
+        Some(body(json!("every 2 hours"))),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json(), json!({"frequency": "every 2h"}));
+    let r = call(
+        &h,
+        "GET",
+        &format!("/sync/status?provider_config_key=crm&syncs=tiny&connection_id={id}"),
+        &[AUTH],
+        None,
+    )
+    .await;
+    assert_eq!(r.json()["syncs"][0]["frequency"], "every 2h");
+    let r = call(
+        &h,
+        "PUT",
+        "/sync/update-connection-frequency",
+        &[AUTH],
+        Some(body(json!("10s"))),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    let r = call(
+        &h,
+        "PUT",
+        "/sync/update-connection-frequency",
+        &[AUTH],
+        Some(body(json!("soon"))),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    let r = call(
+        &h,
+        "PUT",
+        "/sync/update-connection-frequency",
+        &[AUTH],
+        Some(body(Value::Null)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json(), json!({"frequency": "every 1m"}));
+    let r = call(
+        &h,
+        "PUT",
+        "/sync/update-connection-frequency",
+        &[AUTH],
+        Some(json!({"provider_config_key": "crm", "connection_id": id, "sync_name": "tiny"})),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::BAD_REQUEST,
+        "frequency is required: {}",
+        r.text()
+    );
+
+    // Prune.
+    let headers = [
+        AUTH,
+        ("connection-id", id.as_str()),
+        ("provider-config-key", "crm"),
+    ];
+    h.san
+        .save_records(
+            "dev",
+            &conn.key(),
+            "T",
+            vec![json!({"id": "1", "x": 1}), json!({"id": "2", "x": 2})],
+        )
+        .await
+        .unwrap();
+    let r = call(&h, "GET", "/records?model=T", &headers, None).await;
+    let cursor = r.json()["records"][1]["_nango_metadata"]["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = call(
+        &h,
+        "PATCH",
+        "/records/prune",
+        &headers,
+        Some(json!({"model": "T", "until_cursor": cursor, "limit": 1})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json(), json!({"count": 1, "has_more": true}));
+    let r = call(
+        &h,
+        "PATCH",
+        "/records/prune",
+        &headers,
+        Some(json!({"model": "T", "until_cursor": cursor})),
+    )
+    .await;
+    assert_eq!(r.json(), json!({"count": 1, "has_more": false}));
+    let r = call(&h, "GET", "/records?model=T", &headers, None).await;
+    // Both records are at or before the cursor of the second.
+    let first = r.json()["records"][0].clone();
+    assert!(first["id"].is_string());
+    assert!(first.get("x").is_none(), "{first}");
+    assert!(first["_nango_metadata"]["pruned_at"].is_string());
+    let r = call(
+        &h,
+        "PATCH",
+        "/records/prune",
+        &headers,
+        Some(json!({"model": "T"})),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::BAD_REQUEST,
+        "until_cursor is required"
+    );
+    let r = call(
+        &h,
+        "PATCH",
+        "/records/prune",
+        &headers,
+        Some(json!({"model": "T", "until_cursor": cursor, "variant": "other"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "only the base variant");
+    let r = call(
+        &h,
+        "PATCH",
+        "/records/prune",
+        &[AUTH],
+        Some(json!({"model": "T", "until_cursor": cursor})),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::BAD_REQUEST,
+        "the connection headers are required"
+    );
+
+    // Trigger with reset and emptyCache.
+    let r = call(
+        &h,
+        "POST",
+        "/sync/trigger",
+        &[AUTH],
+        Some(
+            json!({"syncs": ["tiny"], "provider_config_key": "crm", "opts": {"emptyCache": true}}),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    let r = call(&h, "POST", "/sync/trigger", &[AUTH], Some(json!({"syncs": ["tiny"], "provider_config_key": "crm", "opts": {"reset": true, "emptyCache": true}}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    h.san.flush().await;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    // The cache of model T is empty; the run saved one record again.
+    let r = call(&h, "GET", "/records?model=T", &headers, None).await;
+    assert_eq!(
+        r.json()["records"].as_array().unwrap().len(),
+        1,
+        "{}",
+        r.text()
+    );
+}
+
+#[tokio::test]
 async fn the_connect_page_lists_integrations_and_escapes_text() {
     let h = ready().await;
     let token = session_token(&h, json!({"end_user": {"id": "u1"}, "allowed_integrations": ["crm", "keyed", "basic", "open"]})).await;

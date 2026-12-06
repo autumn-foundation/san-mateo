@@ -55,6 +55,9 @@ where
     writes_for_an_unknown_connection_fail(make().await).await;
     sync_states(make().await).await;
     sync_pause_is_its_own_write(make().await).await;
+    sync_frequency_and_checkpoint_are_their_own_writes(make().await).await;
+    record_prune_keeps_metadata_and_a_save_restores_data(make().await).await;
+    record_purge_removes_one_model(make().await).await;
     environments_are_isolated(make().await).await;
 }
 
@@ -318,6 +321,8 @@ fn sync_state(conn: Uuid, name: &str) -> SyncStateRow {
             updated: 2,
             deleted: 3,
         },
+        frequency_override_ms: None,
+        checkpoint: None,
     }
 }
 
@@ -1009,6 +1014,202 @@ pub async fn sync_pause_is_its_own_write(s: Arc<dyn Store>) {
     b.paused = true;
     s.put_sync_state(b.clone()).await.unwrap();
     assert_eq!(s.get_sync_state(conn, "b").await.unwrap(), Some(b));
+}
+
+pub async fn sync_frequency_and_checkpoint_are_their_own_writes(s: Arc<dyn Store>) {
+    let conn = new_connection(&s).await;
+    // With no state, a frequency change adds the row.
+    let mut f = sync_state(conn, "a");
+    f.frequency_override_ms = Some(120_000);
+    s.set_sync_frequency(f.clone()).await.unwrap();
+    assert_eq!(s.get_sync_state(conn, "a").await.unwrap(), Some(f));
+    // A checkpoint change keeps all other fields.
+    let mut c = sync_state(conn, "a");
+    c.checkpoint = Some("sm1.k.cp".to_owned());
+    c.status = SyncStatus::Running;
+    s.set_sync_checkpoint(c).await.unwrap();
+    let got = s.get_sync_state(conn, "a").await.unwrap().unwrap();
+    assert_eq!(got.checkpoint.as_deref(), Some("sm1.k.cp"));
+    assert_eq!(got.frequency_override_ms, Some(120_000));
+    assert_eq!(got.status, SyncStatus::Success);
+    // The end of a run keeps both, and the pause.
+    s.set_sync_paused(SyncStateRow {
+        paused: true,
+        ..sync_state(conn, "a")
+    })
+    .await
+    .unwrap();
+    let mut run = sync_state(conn, "a");
+    run.status = SyncStatus::Error;
+    s.put_sync_state(run).await.unwrap();
+    let got = s.get_sync_state(conn, "a").await.unwrap().unwrap();
+    assert_eq!(got.status, SyncStatus::Error);
+    assert_eq!(got.frequency_override_ms, Some(120_000));
+    assert_eq!(got.checkpoint.as_deref(), Some("sm1.k.cp"));
+    assert!(got.paused);
+    // A frequency change keeps the checkpoint, and the reverse.
+    s.set_sync_frequency(sync_state(conn, "a")).await.unwrap();
+    let got = s.get_sync_state(conn, "a").await.unwrap().unwrap();
+    assert_eq!(got.frequency_override_ms, None);
+    assert_eq!(got.checkpoint.as_deref(), Some("sm1.k.cp"));
+    s.set_sync_checkpoint(sync_state(conn, "a")).await.unwrap();
+    let got = s.get_sync_state(conn, "a").await.unwrap().unwrap();
+    assert_eq!(got.checkpoint, None);
+    assert_eq!(got.status, SyncStatus::Error);
+    // A new state from a run takes its own values.
+    let mut b = sync_state(conn, "b");
+    b.frequency_override_ms = Some(90_000);
+    b.checkpoint = Some("sm1.k.b".to_owned());
+    s.put_sync_state(b.clone()).await.unwrap();
+    assert_eq!(s.get_sync_state(conn, "b").await.unwrap(), Some(b));
+    // An unknown connection fails.
+    for r in [
+        s.set_sync_frequency(sync_state(Uuid::new_v4(), "x")).await,
+        s.set_sync_checkpoint(sync_state(Uuid::new_v4(), "x")).await,
+    ] {
+        assert!(matches!(r, Err(Error::UnknownConnection(_))), "{r:?}");
+    }
+}
+
+const fn cursor_of(r: &super::RecordRow) -> Cursor {
+    Cursor {
+        updated_at_us: crate::records::to_micros(r.updated_at),
+        id: r.id,
+    }
+}
+
+async fn list_model(s: &Arc<dyn Store>, conn: Uuid, model: &str) -> Vec<super::RecordRow> {
+    let q = RecordQuery {
+        model: model.to_owned(),
+        limit: 100,
+        ..RecordQuery::default()
+    };
+    s.list_records(conn, &q).await.unwrap()
+}
+
+pub async fn record_prune_keeps_metadata_and_a_save_restores_data(s: Arc<dyn Store>) {
+    let conn = new_connection(&s).await;
+    for (i, ext) in ["a", "b", "c"].iter().enumerate() {
+        s.upsert_records(
+            conn,
+            "m",
+            vec![write(conn, ext, "h")],
+            t(i64::try_from(i).unwrap()),
+        )
+        .await
+        .unwrap();
+    }
+    s.upsert_records(conn, "n", vec![write(conn, "a", "h")], t(0))
+        .await
+        .unwrap();
+    s.delete_records(
+        conn,
+        "m",
+        vec![(crate::records::record_id(conn, "m", "a"), "a".to_owned())],
+        t(3),
+    )
+    .await
+    .unwrap();
+    let before = list_model(&s, conn, "m").await;
+    let names: Vec<&str> = before.iter().map(|r| r.external_id.as_str()).collect();
+    assert_eq!(names, ["b", "c", "a"]);
+    // Up to and with `c`: b and c. The deleted a is after c.
+    let until = cursor_of(&before[1]);
+    assert_eq!(
+        s.prune_records(conn, "m", until, 1, t(20)).await.unwrap(),
+        (1, true)
+    );
+    assert_eq!(
+        s.prune_records(conn, "m", until, 1000, t(20))
+            .await
+            .unwrap(),
+        (1, false)
+    );
+    assert_eq!(
+        s.prune_records(conn, "m", until, 1000, t(20))
+            .await
+            .unwrap(),
+        (0, false)
+    );
+    let after = list_model(&s, conn, "m").await;
+    for (b, a) in before.iter().zip(&after) {
+        // Metadata, hash and times stay. Only the data goes.
+        assert_eq!(
+            (
+                &b.id,
+                &b.external_id,
+                &b.data_hash,
+                b.created_at,
+                b.updated_at,
+                b.deleted_at
+            ),
+            (
+                &a.id,
+                &a.external_id,
+                &a.data_hash,
+                a.created_at,
+                a.updated_at,
+                a.deleted_at
+            )
+        );
+    }
+    assert_eq!(after[0].data, "");
+    assert_eq!(after[1].data, "");
+    assert_eq!(after[2].data, before[2].data);
+    assert_eq!(after[0].pruned_at, Some(t(20)));
+    assert_eq!(after[1].pruned_at, Some(t(20)));
+    assert_eq!(after[2].pruned_at, None);
+    // Another model is not pruned.
+    assert_ne!(list_model(&s, conn, "n").await[0].data, "");
+    // The same data again: unchanged, and the data comes back.
+    let out = s
+        .upsert_records(conn, "m", vec![write(conn, "b", "h")], t(10))
+        .await
+        .unwrap();
+    assert_eq!(out, vec![("b".to_owned(), Change::Unchanged)]);
+    let again = list_model(&s, conn, "m").await;
+    assert_eq!(again[0].data, before[0].data);
+    assert_eq!(again[0].updated_at, before[0].updated_at);
+    assert_eq!(again[0].pruned_at, None);
+    // New data: updated, as before.
+    let out = s
+        .upsert_records(conn, "m", vec![write(conn, "c", "h2")], t(11))
+        .await
+        .unwrap();
+    assert_eq!(out, vec![("c".to_owned(), Change::Updated)]);
+    let again = list_model(&s, conn, "m").await;
+    let c = again.iter().find(|r| r.external_id == "c").unwrap();
+    assert_eq!((c.pruned_at, c.data.is_empty()), (None, false));
+    // An unknown connection fails.
+    let r = s.prune_records(Uuid::new_v4(), "m", until, 10, t(20)).await;
+    assert!(matches!(r, Err(Error::UnknownConnection(_))), "{r:?}");
+}
+
+pub async fn record_purge_removes_one_model(s: Arc<dyn Store>) {
+    let conn = new_connection(&s).await;
+    s.upsert_records(
+        conn,
+        "m",
+        vec![write(conn, "a", "h"), write(conn, "b", "h")],
+        t(0),
+    )
+    .await
+    .unwrap();
+    s.upsert_records(conn, "n", vec![write(conn, "a", "h")], t(0))
+        .await
+        .unwrap();
+    assert_eq!(s.purge_records(conn, "m").await.unwrap(), 2);
+    assert!(list_model(&s, conn, "m").await.is_empty());
+    assert_eq!(list_model(&s, conn, "n").await.len(), 1);
+    assert_eq!(s.purge_records(conn, "m").await.unwrap(), 0);
+    // After a purge, a record is new again.
+    let out = s
+        .upsert_records(conn, "m", vec![write(conn, "a", "h")], t(1))
+        .await
+        .unwrap();
+    assert_eq!(out, vec![("a".to_owned(), Change::Added)]);
+    let r = s.purge_records(Uuid::new_v4(), "m").await;
+    assert!(matches!(r, Err(Error::UnknownConnection(_))), "{r:?}");
 }
 
 pub async fn environments_are_isolated(s: Arc<dyn Store>) {

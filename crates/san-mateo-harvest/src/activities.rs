@@ -330,7 +330,7 @@ impl RunSyncInput {
     pub async fn run(&self, san: &SanMateo) -> Result<SyncRunOutput, ActivityFailure> {
         // A pause stops the harvest loop too, not only the in-process
         // scheduler.
-        let paused = san
+        let status = san
             .sync_status(
                 &self.environment,
                 &self.provider_config_key,
@@ -338,9 +338,8 @@ impl RunSyncInput {
                 std::slice::from_ref(&self.sync_name),
             )
             .await
-            .map_err(|e| failure_for_error(&e))?
-            .iter()
-            .any(|s| s.status == SyncStatus::Paused);
+            .map_err(|e| failure_for_error(&e))?;
+        let paused = status.iter().any(|s| s.status == SyncStatus::Paused);
         if paused {
             return Ok(SyncRunOutput {
                 sync_name: self.sync_name.clone(),
@@ -350,6 +349,7 @@ impl RunSyncInput {
                 counts: SyncCounts::default(),
                 error: None,
                 skipped: true,
+                frequency_secs: status.first().map(|s| s.frequency.as_secs()),
             });
         }
         let report = san
@@ -394,6 +394,11 @@ pub struct SyncRunOutput {
     /// `true` when the sync is paused, so it did not run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skipped: bool,
+    /// The frequency of the sync for this connection, in seconds: its own
+    /// value (`PUT /sync/update-connection-frequency`), else the sync
+    /// default. The sync loop waits this long before the next run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_secs: Option<u64>,
 }
 
 impl From<SyncRunReport> for SyncRunOutput {
@@ -406,6 +411,7 @@ impl From<SyncRunReport> for SyncRunOutput {
             counts: report.counts,
             error: report.error,
             skipped: false,
+            frequency_secs: Some(report.frequency.as_secs()),
         }
     }
 }
@@ -808,6 +814,7 @@ mod tests {
                 deleted: 0,
             },
             error: None,
+            frequency: std::time::Duration::from_secs(600),
         });
         assert_eq!(
             serde_json::to_value(&out).unwrap(),
@@ -816,7 +823,8 @@ mod tests {
                 "provider_config_key": "crm",
                 "connection_id": "c-1",
                 "success": true,
-                "counts": {"added": 2, "updated": 1, "deleted": 0}
+                "counts": {"added": 2, "updated": 1, "deleted": 0},
+                "frequency_secs": 600
             })
         );
     }

@@ -386,6 +386,29 @@ pub struct SyncRunReport {
     pub counts: SyncCounts,
     /// The error, when it failed.
     pub error: Option<String>,
+    /// The frequency of the sync for this connection: its own value, else
+    /// the sync default.
+    pub frequency: Duration,
+}
+
+/// Options of [`SanMateo::trigger_syncs_with`], as in the Nango `opts`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TriggerOptions {
+    /// Clear the checkpoint and the last sync date first, so the run reads
+    /// all data again.
+    pub reset: bool,
+    /// Also remove the records of the sync models. Needs `reset`.
+    pub empty_cache: bool,
+}
+
+/// The result of [`SanMateo::prune_records`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PruneOutcome {
+    /// The count of records that this call pruned.
+    pub count: u64,
+    /// `true` when more records at or before the cursor have data. Send the
+    /// same call again.
+    pub has_more: bool,
 }
 
 /// The state of one sync for one connection.

@@ -17,7 +17,7 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::records::{
-    Change, RecordQuery, RecordState, classify_delete, classify_upsert, next_write_time,
+    Change, Cursor, RecordQuery, RecordState, classify_delete, classify_upsert, next_write_time,
 };
 
 #[derive(Debug, Default)]
@@ -400,6 +400,7 @@ impl Store for MemoryStore {
                             created_at: now,
                             updated_at: now,
                             deleted_at: None,
+                            pruned_at: None,
                         },
                     );
                 }
@@ -408,9 +409,19 @@ impl Store for MemoryStore {
                         r.data = w.data;
                         r.data_hash = w.data_hash;
                         r.updated_at = now;
+                        r.pruned_at = None;
                     }
                 }
-                Change::Unchanged | Change::Deleted | Change::Ignored => {}
+                Change::Unchanged => {
+                    // Pruned data comes back. The time does not change.
+                    if let Some(r) = g.records.get_mut(&key)
+                        && r.data.is_empty()
+                    {
+                        r.data = w.data;
+                        r.pruned_at = None;
+                    }
+                }
+                Change::Deleted | Change::Ignored => {}
             }
             out.push((w.external_id, change));
         }
@@ -446,6 +457,48 @@ impl Store for MemoryStore {
         Ok(out)
     }
 
+    async fn prune_records(
+        &self,
+        connection: Uuid,
+        model: &str,
+        until: Cursor,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<(u64, bool)> {
+        let mut g = self.lock();
+        g.require_connection(connection)?;
+        let mut due: Vec<&mut RecordRow> = g
+            .records
+            .iter_mut()
+            .filter(|((c, m, _), r)| {
+                *c == connection
+                    && m == model
+                    && !r.data.is_empty()
+                    && (r.updated_at.timestamp_micros(), r.id) <= (until.updated_at_us, until.id)
+            })
+            .map(|(_, r)| r)
+            .collect();
+        due.sort_by_key(|r| (r.updated_at.timestamp_micros(), r.id));
+        let limit = limit as usize;
+        let more = due.len() > limit;
+        let mut n = 0_u64;
+        for r in due.into_iter().take(limit) {
+            r.data.clear();
+            r.pruned_at = Some(now);
+            n += 1;
+        }
+        Ok((n, more))
+    }
+
+    async fn purge_records(&self, connection: Uuid, model: &str) -> Result<u64> {
+        let mut g = self.lock();
+        g.require_connection(connection)?;
+        let before = g.records.len();
+        g.records
+            .retain(|(c, m, _), _| !(*c == connection && m == model));
+        Ok(u64::try_from(before - g.records.len()).unwrap_or(u64::MAX))
+    }
+
     async fn list_records(&self, connection: Uuid, query: &RecordQuery) -> Result<Vec<RecordRow>> {
         let g = self.lock();
         let mut rows: Vec<RecordRow> = g
@@ -467,6 +520,8 @@ impl Store for MemoryStore {
         let key = (row.connection, row.sync_name.clone());
         if let Some(old) = g.sync_states.get(&key) {
             row.paused = old.paused;
+            row.frequency_override_ms = old.frequency_override_ms;
+            row.checkpoint.clone_from(&old.checkpoint);
         }
         g.sync_states.insert(key, row);
         Ok(())
@@ -479,6 +534,28 @@ impl Store for MemoryStore {
         g.sync_states
             .entry((row.connection, row.sync_name.clone()))
             .and_modify(|s| s.paused = paused)
+            .or_insert(row);
+        Ok(())
+    }
+
+    async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
+        let mut g = self.lock();
+        g.require_connection(row.connection)?;
+        let f = row.frequency_override_ms;
+        g.sync_states
+            .entry((row.connection, row.sync_name.clone()))
+            .and_modify(|s| s.frequency_override_ms = f)
+            .or_insert(row);
+        Ok(())
+    }
+
+    async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()> {
+        let mut g = self.lock();
+        g.require_connection(row.connection)?;
+        let cp = row.checkpoint.clone();
+        g.sync_states
+            .entry((row.connection, row.sync_name.clone()))
+            .and_modify(|s| s.checkpoint = cp)
             .or_insert(row);
         Ok(())
     }
