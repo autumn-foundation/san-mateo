@@ -1,0 +1,69 @@
+# ADR 0014: Grants for agents
+
+- Status: Accepted
+- Date: 2026-12-06
+
+## Context
+
+An agent acts for an end user. It must call the provider APIs of that end
+user. It must not call the APIs of another end user. It must not hold a
+provider credential or the secret key of the environment.
+
+The secret key opens every connection of the environment. A scoped API key
+(`environment:proxy`) still opens every connection. Two products that use
+San Mateo built the missing part by hand:
+
+- zerg links each agent role to integrations, each read or write. It
+  proves in Verus that an agent reaches only the connections of its owner.
+  It sends each call through its own proxy route and keeps an append-only
+  log with the verdict of each call.
+- littleguy runs agents on remote machines. It fakes an API-key provider
+  to reach the proxy of zerg.
+
+## Decision
+
+San Mateo has grants as a native model. The Nango-compatible routes stay
+as they are.
+
+- A root grant names one end user, a list of integrations with an access
+  class each, an expiry and an optional call budget. The backend creates
+  it with the secret key or an API key with `environment:grants:create`.
+- The access class is set by the HTTP method. A read grant allows `GET`,
+  `HEAD` and `OPTIONS` only.
+- The agent holds a grant token. The store keeps only its lookup hash.
+  The token opens only `POST /grants/narrow` and
+  `/grant/proxy/{integration}/{path}`.
+- A grant holder can narrow its grant into a child. The child cannot
+  widen any limit. The proxy checks every grant of the chain at each call
+  and charges each one call in one transaction.
+- The proxy uses the newest connection of the end user that is not
+  exhausted. It drops `Base-Url-Override`, so the grant holder cannot pick
+  the host.
+- A missing connection and another end user give the same reply.
+- Each call, allowed or refused, goes into an append-only call log with
+  its verdict.
+
+`policy::grant_check` decides each call. `policy::grant_narrow_limits`
+computes the limits of a child. Both are in `verus/policy.rs` with these
+proofs:
+
+- a grant never allows a call to another end user;
+- a missing integration, a revoked grant, an expired grant and an
+  exhausted grant refuse each call;
+- a read grant never allows a write;
+- expiry and exhaustion are final;
+- narrowing never widens a grant;
+- a chain allows a call only when its root allows it, and a revoked
+  ancestor stops the chain.
+
+## Consequences
+
+- An agent can work with a token that is worth little when it leaks: one
+  end user, a short life, a budget, and a revocation that stops each child.
+- The grant proxy charges a call before it goes out. A call that fails
+  upstream still uses one call of the budget.
+- A child grant does not store the integrations of its chain again. The
+  proxy reads the chain at each call. `MAX_GRANT_DEPTH` (8) bounds that
+  read.
+- A remote client and an MCP endpoint for grants come next. They use the
+  same routes.

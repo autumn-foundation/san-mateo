@@ -62,9 +62,11 @@ pub use secret::Secret;
 pub use service::{
     ApiKey, ApiKeyCreated, Background, BackgroundSettings, Config, ConnectOptions, ConnectSession,
     ConnectSessionCreated, ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary,
-    EnvironmentConfig, GetOptions, ImportConnection, InboundReply, InboundReport, Integration,
-    IntegrationPatch, NewIntegration, Principal, PruneOutcome, RecordPage, RecordsRequest,
-    RefreshReport, SanMateo, SanMateoBuilder, SyncRunReport, SyncStatusEntry, TriggerOptions,
+    EnvironmentConfig, GRANT_TOKEN_PREFIX, GetOptions, Grant, GrantCreated, GrantSpec,
+    ImportConnection, InboundReply, InboundReport, Integration, IntegrationPatch, MAX_GRANT_CALLS,
+    MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, NarrowSpec, NewIntegration, Principal, PruneOutcome,
+    RecordPage, RecordsRequest, RefreshReport, SanMateo, SanMateoBuilder, SyncRunReport,
+    SyncStatusEntry, TriggerOptions,
 };
 pub use store::{MemoryStore, Store};
 pub use transport::{HttpTransport, KeyExchange, MemoryTransport, ReqwestTransport};

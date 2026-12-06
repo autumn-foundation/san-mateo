@@ -28,8 +28,13 @@ mod api_keys;
 mod connect;
 mod connections;
 mod functions;
+mod grants;
 mod inbound;
 pub use api_keys::{API_KEY_PREFIX, ApiKey, ApiKeyCreated, Principal};
+pub use grants::{
+    GRANT_TOKEN_PREFIX, Grant, GrantCreated, GrantSpec, MAX_GRANT_CALLS, MAX_GRANT_DEPTH,
+    MAX_GRANT_TTL_MS, NarrowSpec, method_needs_write,
+};
 pub use inbound::{CONNECTION_QUERY, InboundReply, InboundReport};
 mod integrations;
 mod modes;

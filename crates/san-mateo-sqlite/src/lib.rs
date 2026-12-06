@@ -63,7 +63,8 @@ use san_mateo::records::{
 };
 use san_mateo::store::{
     ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    IntegrationRow, OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
+    GrantCallRow, GrantRow, IntegrationRow, OAuthSessionRow, RecordRow, RecordWrite, Store,
+    SyncStateRow, Upserted,
 };
 use san_mateo::{Error, Result};
 use uuid::Uuid;
@@ -94,6 +95,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     (
         "20261206140000_api_keys",
         include_str!("../migrations/20261206140000_api_keys/up.sql"),
+    ),
+    (
+        "20261206150000_grants",
+        include_str!("../migrations/20261206150000_grants/up.sql"),
     ),
 ];
 
@@ -1549,6 +1554,197 @@ impl Store for SqliteStore {
         Ok(())
     }
 
+    async fn insert_grant(&self, row: GrantRow) -> Result<()> {
+        let integrations = rows::json(&row.integrations)?;
+        let id = row.id;
+        let parent = row.parent_id;
+        let outcome = self
+            .write(move |c| {
+                let tx = write_tx(c)?;
+                if let Some(parent) = row.parent_id {
+                    let found: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM sm_grants WHERE id = ?1 AND environment = ?2",
+                            params![parent.to_string(), row.environment],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if found.is_none() {
+                        return Ok(GrantInsert::UnknownParent);
+                    }
+                }
+                let n = tx.execute(
+                    "INSERT INTO sm_grants (id, environment, parent_id, display_name, \
+                     end_user_id, token_hash, integrations, expires_at, max_uses, uses, \
+                     created_at, revoked_at, last_used_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+                     ON CONFLICT DO NOTHING",
+                    params![
+                        row.id.to_string(),
+                        row.environment,
+                        row.parent_id.map(|p| p.to_string()),
+                        row.display_name,
+                        row.end_user_id,
+                        row.token_hash,
+                        integrations,
+                        us(row.expires_at),
+                        row.max_uses.map(count),
+                        count(row.uses),
+                        us(row.created_at),
+                        row.revoked_at.map(us),
+                        row.last_used_at.map(us),
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(if n == 0 {
+                    GrantInsert::Conflict
+                } else {
+                    GrantInsert::Done
+                })
+            })
+            .await?;
+        match outcome {
+            GrantInsert::Done => Ok(()),
+            GrantInsert::Conflict => Err(Error::Conflict(format!("grant {id} exists"))),
+            GrantInsert::UnknownParent => Err(Error::UnknownGrant(
+                parent.map(|p| p.to_string()).unwrap_or_default(),
+            )),
+        }
+    }
+
+    async fn get_grant(&self, env: &str, id: Uuid) -> Result<Option<GrantRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                &format!(
+                    "SELECT {GRANT_COLUMNS} FROM sm_grants WHERE id = ?1 AND environment = ?2"
+                ),
+                params![id.to_string(), env],
+                read_grant,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn get_grant_by_hash(&self, token_hash: &str) -> Result<Option<GrantRow>> {
+        let hash = token_hash.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                &format!("SELECT {GRANT_COLUMNS} FROM sm_grants WHERE token_hash = ?1"),
+                [hash],
+                read_grant,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn list_grants(&self, env: &str) -> Result<Vec<GrantRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {GRANT_COLUMNS} FROM sm_grants WHERE environment = ?1 \
+                 ORDER BY created_at, id"
+            ))?
+            .query_map([env], read_grant)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+        let env = env.to_owned();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sm_grants SET revoked_at = COALESCE(revoked_at, ?3) \
+                     WHERE id = ?1 AND environment = ?2",
+                    params![id.to_string(), env, us(at)],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn charge_grants(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<bool> {
+        let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            for id in &ids {
+                let n = tx.execute(
+                    "UPDATE sm_grants SET uses = uses + 1, last_used_at = ?2 \
+                     WHERE id = ?1 AND revoked_at IS NULL \
+                     AND (max_uses IS NULL OR uses < max_uses)",
+                    params![id, us(at)],
+                )?;
+                if n == 0 {
+                    // Dropping the transaction rolls back the charges so far.
+                    return Ok(false);
+                }
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO sm_grant_calls (id, environment, grant_id, integration, \
+                 connection_id, method, path, status, verdict, at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    row.id.to_string(),
+                    row.environment,
+                    row.grant_id.to_string(),
+                    row.integration,
+                    row.connection_id,
+                    row.method,
+                    row.path,
+                    row.status,
+                    row.verdict,
+                    us(row.at),
+                ],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn list_grant_calls(
+        &self,
+        env: &str,
+        grant_id: Uuid,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.prepare(
+                "SELECT id, environment, grant_id, integration, connection_id, method, path, \
+                 status, verdict, at FROM sm_grant_calls \
+                 WHERE environment = ?1 AND grant_id = ?2 ORDER BY at DESC, id DESC LIMIT ?3",
+            )?
+            .query_map(params![env, grant_id.to_string(), limit], |r| {
+                Ok(GrantCallRow {
+                    id: get_uuid(r, 0)?,
+                    environment: r.get(1)?,
+                    grant_id: get_uuid(r, 2)?,
+                    integration: r.get(3)?,
+                    connection_id: r.get(4)?,
+                    method: r.get(5)?,
+                    path: r.get(6)?,
+                    status: r.get(7)?,
+                    verdict: r.get(8)?,
+                    at: get_time(r, 9)?,
+                })
+            })?
+            .collect()
+        })
+        .await
+    }
+
     async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {
         let env = env.to_owned();
         self.read(move |c| {
@@ -1582,6 +1778,53 @@ impl Store for SqliteStore {
         .await?;
         Ok(())
     }
+}
+
+const GRANT_COLUMNS: &str = "id, environment, parent_id, display_name, end_user_id, token_hash, \
+     integrations, expires_at, max_uses, uses, created_at, revoked_at, last_used_at";
+
+/// The result of a grant insert inside its transaction.
+enum GrantInsert {
+    Done,
+    Conflict,
+    UnknownParent,
+}
+
+/// A count as SQLite stores it. A count past `i64::MAX` saturates.
+fn count(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+fn read_grant(r: &Row<'_>) -> rusqlite::Result<GrantRow> {
+    let parent: Option<String> = r.get(2)?;
+    let parent_id = parent
+        .map(|p| {
+            Uuid::parse_str(&p).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })
+        })
+        .transpose()?;
+    let max_uses: Option<i64> = r.get(8)?;
+    let uses: i64 = r.get(9)?;
+    Ok(GrantRow {
+        id: get_uuid(r, 0)?,
+        environment: r.get(1)?,
+        parent_id,
+        display_name: r.get(3)?,
+        end_user_id: r.get(4)?,
+        token_hash: r.get(5)?,
+        integrations: get_json(r, 6)?,
+        expires_at: get_time(r, 7)?,
+        max_uses: max_uses.map(|n| u64::try_from(n).unwrap_or(0)),
+        uses: u64::try_from(uses).unwrap_or(0),
+        created_at: get_time(r, 10)?,
+        revoked_at: get_opt_time(r, 11)?,
+        last_used_at: get_opt_time(r, 12)?,
+    })
 }
 
 const API_KEY_COLUMNS: &str =

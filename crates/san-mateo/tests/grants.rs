@@ -1,0 +1,396 @@
+//! Grants over HTTP: create, narrow, revoke, the grant proxy and the call
+//! log.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use common::*;
+use san_mateo::transport::HttpResponse;
+use serde_json::{Value, json};
+use tower::ServiceExt as _;
+
+const AUTH: (&str, &str) = ("authorization", "Bearer sk_test_dev_0123456789");
+const NOTES: &str = "https://api.crm.example.com/v3/notes";
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+struct Reply {
+    status: StatusCode,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&self.body)))
+    }
+    fn code(&self) -> String {
+        self.json()["error"]["code"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned()
+    }
+}
+
+async fn call(
+    h: &Harness,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> Reply {
+    let app = san_mateo::api::router(h.san.clone());
+    let mut req = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let req = match body {
+        Some(b) => req
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string()))
+            .unwrap(),
+        None => req.body(Body::empty()).unwrap(),
+    };
+    let res = app.oneshot(req).await.unwrap();
+    let status = res.status();
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    Reply { status, body }
+}
+
+fn bearer(token: &str) -> (&'static str, String) {
+    ("authorization", format!("Bearer {token}"))
+}
+
+/// Creates a grant over HTTP and returns `(id, token)`.
+async fn new_grant(h: &Harness, body: Value) -> (String, String) {
+    let r = call(h, "POST", "/grants", &[AUTH], Some(body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let d = &r.json()["data"];
+    assert!(d["token"].as_str().unwrap().starts_with("smg_"));
+    (
+        d["id"].as_str().unwrap().to_owned(),
+        d["token"].as_str().unwrap().to_owned(),
+    )
+}
+
+fn crm_grant(end_user: &str, write: bool) -> Value {
+    json!({
+        "display_name": "agent-1",
+        "end_user_id": end_user,
+        "integrations": [{"key": "crm", "write": write}],
+        "expires_in_ms": DAY_MS,
+    })
+}
+
+async fn proxy(h: &Harness, method: &str, token: &str, extra: &[(&str, &str)]) -> Reply {
+    let auth = bearer(token);
+    let mut headers = vec![(auth.0, auth.1.as_str())];
+    headers.extend_from_slice(extra);
+    call(
+        h,
+        method,
+        "/grant/proxy/crm/v3/notes?limit=5",
+        &headers,
+        None,
+    )
+    .await
+}
+
+async fn calls(h: &Harness, id: &str) -> Vec<Value> {
+    let r = call(h, "GET", &format!("/grants/{id}/calls"), &[AUTH], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    r.json()["data"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn a_read_grant_reads_the_newest_connection_and_never_writes() {
+    let h = ready().await;
+    connect_crm(&h, "at-old", None, None).await;
+    h.clock.advance(chrono::Duration::seconds(1));
+    connect_crm(&h, "at-new", None, None).await;
+    h.http
+        .reply("GET", NOTES, HttpResponse::json(200, &json!([])));
+    let (id, token) = new_grant(&h, crm_grant("user-1", false)).await;
+
+    let r = proxy(
+        &h,
+        "GET",
+        &token,
+        &[("base-url-override", "https://evil.example.com")],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let sent = h.http.requests_to(NOTES);
+    assert_eq!(sent.len(), 1, "the override is dropped");
+    assert_eq!(sent[0].url, format!("{NOTES}?limit=5"));
+    assert_eq!(sent[0].header_value("authorization"), Some("Bearer at-new"));
+
+    let r = proxy(&h, "POST", &token, &[]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.code(), "grant_read_only");
+    assert_eq!(h.http.requests_to(NOTES).len(), 1, "no write went out");
+
+    let log = calls(&h, &id).await;
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0]["method"], "POST");
+    assert_eq!(log[0]["verdict"], "read_only");
+    assert_eq!(log[0]["status"], Value::Null);
+    assert_eq!(log[1]["verdict"], "allow");
+    assert_eq!(log[1]["status"], 200);
+    assert_eq!(log[1]["path"], "/v3/notes", "no query string in the log");
+
+    let r = call(&h, "GET", &format!("/grants/{id}"), &[AUTH], None).await;
+    assert_eq!(r.json()["data"]["uses"], 1, "a refused call is not charged");
+    assert!(r.json()["data"].get("token").is_none());
+}
+
+#[tokio::test]
+async fn another_end_user_and_another_integration_look_the_same() {
+    let h = ready().await;
+    connect_crm(&h, "at-1", None, None).await;
+    let (id, token) = new_grant(&h, crm_grant("user-2", true)).await;
+    let other = proxy(&h, "GET", &token, &[]).await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND);
+
+    let (_, crm_only) = new_grant(&h, crm_grant("user-1", true)).await;
+    let auth = bearer(&crm_only);
+    let missing = call(
+        &h,
+        "GET",
+        "/grant/proxy/hubspot/v3/notes",
+        &[(auth.0, auth.1.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(other.json(), missing.json(), "a caller learns nothing");
+    assert!(h.http.requests_to(NOTES).is_empty());
+    assert_eq!(calls(&h, &id).await[0]["verdict"], "other_end_user");
+}
+
+#[tokio::test]
+async fn a_narrowed_grant_stays_inside_its_parent() {
+    let h = ready().await;
+    connect_crm(&h, "at-1", None, None).await;
+    h.http
+        .reply("GET", NOTES, HttpResponse::json(200, &json!([])));
+    h.http
+        .reply("POST", NOTES, HttpResponse::json(201, &json!({})));
+    let (parent_id, parent) = new_grant(&h, crm_grant("user-1", false)).await;
+    let auth = bearer(&parent);
+
+    // The child asks for write access and more integrations. It gets
+    // neither, and it gets one call.
+    let r = call(
+        &h,
+        "POST",
+        "/grants/narrow",
+        &[(auth.0, auth.1.as_str())],
+        Some(json!({
+            "display_name": "sub-agent",
+            "integrations": [{"key": "crm", "write": true}, {"key": "hubspot", "write": true}],
+            "expires_in_ms": 30 * DAY_MS,
+            "max_uses": 1,
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let child = r.json()["data"].clone();
+    assert_eq!(child["parent_id"], parent_id);
+    assert_eq!(child["end_user_id"], "user-1");
+    assert_eq!(
+        child["integrations"],
+        json!([{"key": "crm", "write": false}])
+    );
+    let parent_row = call(&h, "GET", &format!("/grants/{parent_id}"), &[AUTH], None).await;
+    assert_eq!(child["expires_at"], parent_row.json()["data"]["expires_at"]);
+    let child_token = child["token"].as_str().unwrap();
+
+    assert_eq!(
+        proxy(&h, "POST", child_token, &[]).await.code(),
+        "grant_read_only"
+    );
+    assert_eq!(
+        proxy(&h, "GET", child_token, &[]).await.status,
+        StatusCode::OK
+    );
+    let r = proxy(&h, "GET", child_token, &[]).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(r.code(), "grant_exhausted");
+    let parent_row = call(&h, "GET", &format!("/grants/{parent_id}"), &[AUTH], None).await;
+    assert_eq!(
+        parent_row.json()["data"]["uses"],
+        1,
+        "a child call charges its parent"
+    );
+
+    // A revoked parent stops each child.
+    let (_, second) = {
+        let r = call(
+            &h,
+            "POST",
+            "/grants/narrow",
+            &[(auth.0, auth.1.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let d = r.json()["data"].clone();
+        (d["id"].clone(), d["token"].as_str().unwrap().to_owned())
+    };
+    assert_eq!(proxy(&h, "GET", &second, &[]).await.status, StatusCode::OK);
+    let r = call(&h, "DELETE", &format!("/grants/{parent_id}"), &[AUTH], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = proxy(&h, "GET", &second, &[]).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.code(), "grant_revoked");
+    let r = call(
+        &h,
+        "POST",
+        "/grants/narrow",
+        &[(auth.0, auth.1.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(r.code(), "grant_revoked", "a revoked grant cannot narrow");
+}
+
+#[tokio::test]
+async fn a_grant_expires() {
+    let h = ready().await;
+    connect_crm(&h, "at-1", None, None).await;
+    h.http
+        .reply("GET", NOTES, HttpResponse::json(200, &json!([])));
+    let (_, token) = new_grant(&h, crm_grant("user-1", false)).await;
+    assert_eq!(proxy(&h, "GET", &token, &[]).await.status, StatusCode::OK);
+    h.clock.advance(chrono::Duration::days(1));
+    let r = proxy(&h, "GET", &token, &[]).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.code(), "grant_expired");
+}
+
+#[tokio::test]
+async fn tokens_and_keys_do_not_cross() {
+    let h = ready().await;
+    let (_, token) = new_grant(&h, crm_grant("user-1", true)).await;
+
+    // No token, a secret key, and a made-up token are refused.
+    let r = call(&h, "GET", "/grant/proxy/crm/v3/notes", &[], None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        proxy(&h, "GET", "sk_test_dev_0123456789", &[]).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        proxy(&h, "GET", "smg_made_up", &[]).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // A grant token is not a secret key.
+    let auth = bearer(&token);
+    for (m, p) in [
+        ("GET", "/grants"),
+        ("GET", "/connections"),
+        ("GET", "/proxy/x"),
+    ] {
+        let r = call(&h, m, p, &[(auth.0, auth.1.as_str())], None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{m} {p}");
+    }
+
+    // The list never shows a token.
+    let r = call(&h, "GET", "/grants", &[AUTH], None).await;
+    let list = r.json()["data"].as_array().unwrap().clone();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].get("token").is_none());
+}
+
+#[tokio::test]
+async fn bad_grant_requests() {
+    let h = ready().await;
+    for (body, why) in [
+        (
+            json!({"display_name": "a", "end_user_id": "u", "integrations": [], "expires_in_ms": DAY_MS}),
+            "no integration",
+        ),
+        (
+            json!({"display_name": "a", "end_user_id": "", "integrations": [{"key": "crm", "write": false}], "expires_in_ms": DAY_MS}),
+            "no end user",
+        ),
+        (
+            json!({"display_name": "a", "end_user_id": "u", "integrations": [{"key": "crm", "write": false}], "expires_in_ms": 0}),
+            "no life",
+        ),
+        (
+            json!({"display_name": "a", "end_user_id": "u", "integrations": [{"key": "crm", "write": false}], "expires_in_ms": 400 * DAY_MS}),
+            "too long",
+        ),
+        (
+            json!({"display_name": "a", "end_user_id": "u", "integrations": [{"key": "crm", "write": false}], "expires_in_ms": DAY_MS, "scopes": []}),
+            "unknown field",
+        ),
+    ] {
+        let r = call(&h, "POST", "/grants", &[AUTH], Some(body)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{why}: {}", r.json());
+    }
+    let r = call(
+        &h,
+        "POST",
+        "/grants",
+        &[AUTH],
+        Some(json!({"display_name": "a", "end_user_id": "u", "integrations": [{"key": "nope", "write": false}], "expires_in_ms": DAY_MS})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    for p in [
+        "/grants/not-a-uuid",
+        "/grants/00000000-0000-0000-0000-000000000000",
+    ] {
+        assert_eq!(
+            call(&h, "GET", p, &[AUTH], None).await.code(),
+            "unknown_grant"
+        );
+        assert_eq!(
+            call(&h, "DELETE", p, &[AUTH], None).await.code(),
+            "unknown_grant"
+        );
+    }
+}
+
+#[tokio::test]
+async fn grant_scopes_open_only_their_routes() {
+    let h = ready().await;
+    let r = call(
+        &h,
+        "POST",
+        "/environments/dev/api-keys",
+        &[AUTH],
+        Some(json!({"display_name": "reader", "scopes": ["environment:grants:list", "environment:grants:read"]})),
+    )
+    .await;
+    let secret = r.json()["data"]["secret"].as_str().unwrap().to_owned();
+    let key = bearer(&secret);
+    let key = (key.0, key.1.as_str());
+    assert_eq!(
+        call(&h, "GET", "/grants", &[key], None).await.status,
+        StatusCode::OK
+    );
+    let r = call(
+        &h,
+        "POST",
+        "/grants",
+        &[key],
+        Some(crm_grant("user-1", false)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let (id, _) = new_grant(&h, crm_grant("user-1", false)).await;
+    let r = call(&h, "DELETE", &format!("/grants/{id}"), &[key], None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = call(&h, "GET", &format!("/grants/{id}/calls"), &[key], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+}

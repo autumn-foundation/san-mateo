@@ -22,7 +22,8 @@ use uuid::Uuid;
 
 use super::{
     ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    IntegrationRow, OAuthSessionRow, RecordWrite, Store, SyncCounts, SyncStateRow, SyncStatus,
+    GrantCallRow, GrantIntegration, GrantRow, IntegrationRow, OAuthSessionRow, RecordWrite, Store,
+    SyncCounts, SyncStateRow, SyncStatus,
 };
 use crate::error::Error;
 use crate::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization};
@@ -59,6 +60,9 @@ where
     sync_frequency_and_checkpoint_are_their_own_writes(make().await).await;
     record_prune_keeps_metadata_and_a_save_restores_data(make().await).await;
     api_keys(make().await).await;
+    grants(make().await).await;
+    grant_charges_are_all_or_nothing(make().await).await;
+    grant_calls(make().await).await;
     environment_state(make().await).await;
     record_purge_removes_one_model(make().await).await;
     environments_are_isolated(make().await).await;
@@ -1306,6 +1310,155 @@ pub async fn environments_are_isolated(s: Arc<dyn Store>) {
     assert!(s.delete_integration(&e2, "gh").await.unwrap());
     assert!(s.get_connection(&e1, "gh", "c1").await.unwrap().is_some());
     assert_eq!(s.list_integrations(&e1).await.unwrap().len(), 1);
+}
+
+fn grant(env: &str, parent: Option<Uuid>, created: i64, max_uses: Option<u64>) -> GrantRow {
+    GrantRow {
+        id: Uuid::new_v4(),
+        environment: env.to_owned(),
+        parent_id: parent,
+        display_name: format!("agent-{created}"),
+        end_user_id: "owner-1".to_owned(),
+        token_hash: format!("grant-{}", Uuid::new_v4().simple()),
+        integrations: vec![
+            GrantIntegration {
+                key: "github".to_owned(),
+                write: false,
+            },
+            GrantIntegration {
+                key: "linear".to_owned(),
+                write: true,
+            },
+        ],
+        expires_at: t(10_000),
+        max_uses,
+        uses: 0,
+        created_at: t(created),
+        revoked_at: None,
+        last_used_at: None,
+    }
+}
+
+pub async fn grants(s: Arc<dyn Store>) {
+    let e = env();
+    let other = env();
+    let root = grant(&e, None, 2, None);
+    let child = grant(&e, Some(root.id), 3, Some(5));
+    let elsewhere = grant(&other, None, 1, None);
+    for r in [root.clone(), child.clone(), elsewhere.clone()] {
+        s.insert_grant(r).await.unwrap();
+    }
+    // The same token hash twice is a conflict.
+    let mut dup = grant(&e, None, 4, None);
+    dup.token_hash.clone_from(&root.token_hash);
+    assert!(matches!(s.insert_grant(dup).await, Err(Error::Conflict(_))));
+    // A parent must exist in the same environment.
+    let orphan = grant(&e, Some(Uuid::new_v4()), 5, None);
+    assert!(matches!(
+        s.insert_grant(orphan).await,
+        Err(Error::UnknownGrant(_))
+    ));
+    let cross = grant(&other, Some(root.id), 5, None);
+    assert!(matches!(
+        s.insert_grant(cross).await,
+        Err(Error::UnknownGrant(_))
+    ));
+
+    assert_eq!(
+        s.list_grants(&e).await.unwrap(),
+        vec![root.clone(), child.clone()]
+    );
+    assert_eq!(s.list_grants(&other).await.unwrap(), vec![elsewhere]);
+    assert_eq!(
+        s.get_grant_by_hash(&child.token_hash).await.unwrap(),
+        Some(child.clone())
+    );
+    assert_eq!(s.get_grant_by_hash("nope").await.unwrap(), None);
+    assert_eq!(s.get_grant(&e, root.id).await.unwrap(), Some(root.clone()));
+    assert_eq!(s.get_grant(&other, root.id).await.unwrap(), None);
+
+    // Revocation keeps the first time and is per environment.
+    assert!(!s.revoke_grant(&other, root.id, t(20)).await.unwrap());
+    assert!(s.revoke_grant(&e, root.id, t(20)).await.unwrap());
+    assert!(s.revoke_grant(&e, root.id, t(30)).await.unwrap());
+    let got = s.get_grant(&e, root.id).await.unwrap().unwrap();
+    assert_eq!(got.revoked_at, Some(t(20)));
+    assert!(!s.revoke_grant(&e, Uuid::new_v4(), t(20)).await.unwrap());
+}
+
+pub async fn grant_charges_are_all_or_nothing(s: Arc<dyn Store>) {
+    let e = env();
+    let root = grant(&e, None, 1, Some(3));
+    let child = grant(&e, Some(root.id), 2, Some(1));
+    s.insert_grant(root.clone()).await.unwrap();
+    s.insert_grant(child.clone()).await.unwrap();
+
+    // One call through the child charges both.
+    assert!(s.charge_grants(&[root.id, child.id], t(5)).await.unwrap());
+    let r = s.get_grant(&e, root.id).await.unwrap().unwrap();
+    let c = s.get_grant(&e, child.id).await.unwrap().unwrap();
+    assert_eq!((r.uses, c.uses), (1, 1));
+    assert_eq!(c.last_used_at, Some(t(5)));
+
+    // The child is spent, so the second charge fails and the root keeps
+    // its count.
+    assert!(!s.charge_grants(&[root.id, child.id], t(6)).await.unwrap());
+    let r = s.get_grant(&e, root.id).await.unwrap().unwrap();
+    assert_eq!(r.uses, 1);
+    assert_eq!(r.last_used_at, Some(t(5)));
+
+    // The root alone still has calls, up to its limit.
+    assert!(s.charge_grants(&[root.id], t(7)).await.unwrap());
+    assert!(s.charge_grants(&[root.id], t(8)).await.unwrap());
+    assert!(!s.charge_grants(&[root.id], t(9)).await.unwrap());
+    assert_eq!(s.get_grant(&e, root.id).await.unwrap().unwrap().uses, 3);
+
+    // A revoked grant takes no charge. No limit means no limit.
+    let open = grant(&e, None, 3, None);
+    s.insert_grant(open.clone()).await.unwrap();
+    for i in 0..4 {
+        assert!(s.charge_grants(&[open.id], t(10 + i)).await.unwrap());
+    }
+    s.revoke_grant(&e, open.id, t(20)).await.unwrap();
+    assert!(!s.charge_grants(&[open.id], t(21)).await.unwrap());
+    // An unknown grant takes no charge.
+    assert!(!s.charge_grants(&[Uuid::new_v4()], t(22)).await.unwrap());
+}
+
+pub async fn grant_calls(s: Arc<dyn Store>) {
+    let e = env();
+    let g = grant(&e, None, 1, None);
+    s.insert_grant(g.clone()).await.unwrap();
+    let call = |at: i64, verdict: u8| GrantCallRow {
+        id: Uuid::new_v4(),
+        environment: e.clone(),
+        grant_id: g.id,
+        integration: "github".to_owned(),
+        connection_id: Some("conn-1".to_owned()),
+        method: "GET".to_owned(),
+        path: "/user/repos".to_owned(),
+        status: (verdict == 0).then_some(200),
+        verdict,
+        at: t(at),
+    };
+    let a = call(5, 0);
+    let b = call(6, 5);
+    let c = call(7, 0);
+    for r in [a.clone(), b.clone(), c.clone()] {
+        s.insert_grant_call(r).await.unwrap();
+    }
+    // Newest first, with a limit.
+    assert_eq!(
+        s.list_grant_calls(&e, g.id, 2).await.unwrap(),
+        vec![c.clone(), b.clone()]
+    );
+    assert_eq!(s.list_grant_calls(&e, g.id, 10).await.unwrap().len(), 3);
+    assert!(
+        s.list_grant_calls(&env(), g.id, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 fn api_key(env: &str, name: &str, created: i64) -> ApiKeyRow {

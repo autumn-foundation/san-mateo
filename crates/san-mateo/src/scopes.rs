@@ -28,6 +28,7 @@ const RESOURCES: &[(&str, u8)] = &[
     ("variables", 12),
     ("mcp", 13),
     ("agent_sessions", 14),
+    ("grants", 15),
 ];
 
 const ACTIONS: &[(&str, u8)] = &[
@@ -102,6 +103,8 @@ const VALID: &[(&str, &[&str])] = &[
     ("tools", &["call"]),
     ("variables", &["read"]),
     ("webhook_signing_key", &["rotate"]),
+    // A San Mateo resource. Nango has no grants.
+    ("grants", &["list", "read", "create", "delete"]),
 ];
 
 /// Resources with no action: the scope is the resource only.
