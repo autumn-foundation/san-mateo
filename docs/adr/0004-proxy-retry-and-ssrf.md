@@ -27,7 +27,10 @@ did the call. A `POST` can then occur two times. Nango also accepts any
   `retry.after` headers. Else it is exponential backoff with a cap. A wait above
   the cap gives up.
 - Attempts are bounded: `1 + Retries`, max 10.
-- `policy::decide` holds these rules. Verus proves them.
+- `policy::decide` holds these rules. Verus proves them. The IP classes are
+  `policy::ipv4_internal` and `policy::ipv6_internal`. Verus proves that each
+  mask is its network and that no IPv6 form of an internal IPv4 address
+  passes.
 - `Base-Url-Override` must use HTTPS. Its host must be the provider host or a
   host in `proxy.allowed_hosts`.
 - The proxy rejects upstream URLs with internal IP literals, unless

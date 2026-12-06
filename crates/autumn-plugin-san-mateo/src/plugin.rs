@@ -42,12 +42,44 @@ pub fn plugin_contract() -> PluginContract {
 
 /// San Mateo plugin for autumn-web.
 ///
-/// ```rust,ignore
+/// ```rust,no_run
+/// use std::time::Duration;
+///
+/// use autumn_plugin_san_mateo::SanMateoPlugin;
+/// use autumn_plugin_san_mateo::san_mateo::{SyncContext, SyncFunction, SyncSpec};
+/// use autumn_web::prelude::*;
+///
+/// #[get("/")]
+/// async fn index() -> &'static str {
+///     "Hello"
+/// }
+///
+/// struct ContactsSync;
+///
+/// #[async_trait::async_trait]
+/// impl SyncFunction for ContactsSync {
+///     fn spec(&self) -> SyncSpec {
+///         SyncSpec {
+///             name: "contacts".into(),
+///             integration: "hubspot".into(),
+///             models: vec!["Contact".into()],
+///             frequency: Duration::from_secs(3_600),
+///             auto_start: true,
+///         }
+///     }
+///
+///     async fn run(&self, _ctx: &SyncContext) -> autumn_plugin_san_mateo::san_mateo::Result<()> {
+///         Ok(())
+///     }
+/// }
+///
+/// # async fn demo() {
 /// autumn_web::app()
 ///     .routes(routes![index])
 ///     .plugin(SanMateoPlugin::new().prefix("/integrations-api").sync(ContactsSync))
 ///     .run()
 ///     .await;
+/// # }
 /// ```
 pub struct SanMateoPlugin {
     config: Option<SanMateoConfig>,

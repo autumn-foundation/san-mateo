@@ -1,5 +1,5 @@
 //! Pure policy functions: token expiry, refresh gate, failure count, retry
-//! decision and backoff.
+//! decision, backoff, refresh lease and the SSRF IP classes.
 //!
 //! `verus/policy.rs` holds the spec and the proofs. Keep the bodies the same.
 //! The test `verus_bodies_match` compares them.
@@ -160,6 +160,88 @@ pub const fn backoff_ms(initial_ms: u64, attempt: u32, cap_ms: u64) -> u64 {
     b
 }
 
+/// Returns `true` when an owner can take a lease now.
+///
+/// `held`: a lease row exists. `holder_is_owner`: the row has this owner. A
+/// lease is free when no one holds it, when this owner holds it, or when it
+/// ended at or before `now_ms`. The SQL of `PgStore` and `SqliteStore` uses
+/// the same rule.
+#[must_use]
+pub const fn lease_free(held: bool, holder_is_owner: bool, until_ms: u64, now_ms: u64) -> bool {
+    !held || holder_is_owner || until_ms <= now_ms
+}
+
+/// Returns the end of a lease taken at `now_ms` for `ttl_ms`. It saturates.
+#[must_use]
+pub const fn lease_until_ms(now_ms: u64, ttl_ms: u64) -> u64 {
+    if now_ms <= u64::MAX - ttl_ms {
+        now_ms + ttl_ms
+    } else {
+        u64::MAX
+    }
+}
+
+/// Returns the time limit of a token call in a lease of `ttl_ms`: 3/4 of the
+/// lease life, rounded up. For `ttl_ms >= 4` the call ends before the lease.
+#[must_use]
+pub const fn token_call_limit_ms(ttl_ms: u64) -> u64 {
+    ttl_ms - ttl_ms / 4
+}
+
+/// Returns `true` for an IPv4 address (as `u32`) that is not public unicast.
+///
+/// The internal networks: "this network" (`0/8`), private, shared (`100.64/10`), loopback,
+/// link-local, benchmark (`198.18/15`), multicast, reserved or broadcast
+/// (`224/3`).
+#[must_use]
+pub const fn ipv4_internal(x: u32) -> bool {
+    // The Verus proof shows that each mask is the network in the spec.
+    (x & 0xff00_0000) == 0x0000_0000
+        || (x & 0xff00_0000) == 0x0a00_0000
+        || (x & 0xffc0_0000) == 0x6440_0000
+        || (x & 0xff00_0000) == 0x7f00_0000
+        || (x & 0xffff_0000) == 0xa9fe_0000
+        || (x & 0xfff0_0000) == 0xac10_0000
+        || (x & 0xffff_0000) == 0xc0a8_0000
+        || (x & 0xfffe_0000) == 0xc612_0000
+        || (x & 0xe000_0000) == 0xe000_0000
+}
+
+/// Returns the IPv4 address in two IPv6 segments.
+#[must_use]
+// `u32::from` is not `const`. The body is the same text as in the Verus spec.
+#[allow(clippy::cast_lossless)]
+pub const fn ipv4_of_segments(hi: u16, lo: u16) -> u32 {
+    ((hi as u32) << 16) | (lo as u32)
+}
+
+/// Returns `true` for an IPv6 address (as segments) that is not public
+/// unicast.
+///
+/// An address with an IPv4 address in it (mapped, compatible, NAT64
+/// or 6to4) uses the IPv4 rule. `::` and `::1` are compatible forms of
+/// `0.0.0.0` and `0.0.0.1`. Local NAT64 (`64:ff9b:1::/48`), unique local,
+/// link-local, site-local and multicast are internal.
+#[must_use]
+pub const fn ipv6_internal(s: [u16; 8]) -> bool {
+    let first = s[0];
+    let zero = s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0;
+    if first == 0 && zero && (s[5] == 0xffff || s[5] == 0) {
+        return ipv4_internal(ipv4_of_segments(s[6], s[7]));
+    }
+    if first == 0x64 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        return ipv4_internal(ipv4_of_segments(s[6], s[7]));
+    }
+    if first == 0x2002 {
+        return ipv4_internal(ipv4_of_segments(s[1], s[2]));
+    }
+    (first == 0x64 && s[1] == 0xff9b && s[2] == 1)
+        || (first & 0xfe00) == 0xfc00
+        || (first & 0xffc0) == 0xfe80
+        || (first & 0xffc0) == 0xfec0
+        || (first & 0xff00) == 0xff00
+}
+
 /// The class of one upstream attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -273,6 +355,65 @@ mod tests {
             .collect()
     }
 
+    /// Returns the index after the group that opens at `open` (a `(` or `{`).
+    fn group_end(text: &str, open: usize) -> usize {
+        let (o, c) = if text[open..].starts_with('(') {
+            ('(', ')')
+        } else {
+            ('{', '}')
+        };
+        let mut depth = 0_i32;
+        for (i, ch) in text[open..].char_indices() {
+            if ch == o {
+                depth += 1;
+            } else if ch == c {
+                depth -= 1;
+                if depth == 0 {
+                    return open + i + 1;
+                }
+            }
+        }
+        text.len()
+    }
+
+    /// Removes the Verus proof code from a body: `proof { .. }` blocks,
+    /// `assert(..);` and `assert(..) by (..);` statements, and the
+    /// `invariant` and `decreases` clauses of a loop.
+    fn strip_verus(text: &str) -> String {
+        let mut out = text.to_owned();
+        while let Some(at) = out.find("proof {") {
+            let end = group_end(&out, at + "proof ".len());
+            out.replace_range(at..end, "");
+        }
+        while let Some(at) = out.find("assert(") {
+            let mut end = group_end(&out, at + "assert".len());
+            let rest = out[end..].trim_start();
+            if let Some(by) = rest.strip_prefix("by") {
+                let open = out.len() - by.trim_start().len();
+                end = group_end(&out, open);
+            }
+            let rest = out[end..].trim_start();
+            if rest.starts_with(';') {
+                end = out.len() - rest.len() + 1;
+            }
+            out.replace_range(at..end, "");
+        }
+        let mut kept = Vec::new();
+        let mut in_clauses = false;
+        for line in out.lines() {
+            let t = line.trim();
+            if t == "invariant" {
+                in_clauses = true;
+            } else if in_clauses && t == "{" {
+                in_clauses = false;
+                kept.push(line);
+            } else if !in_clauses {
+                kept.push(line);
+            }
+        }
+        kept.join("\n")
+    }
+
     fn body(text: &str, name: &str, spec: bool) -> String {
         let at = text
             .find(&format!("pub fn {name}("))
@@ -299,21 +440,28 @@ mod tests {
                 _ => {}
             }
         }
-        strip_block_comments(&text[start..end])
+        let text = strip_block_comments(&text[start..end])
             .lines()
             .map(|l| l.split("//").next().unwrap_or(""))
-            .collect::<String>()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = if spec { strip_verus(&text) } else { text };
+        text.chars().filter(|c| !c.is_whitespace()).collect()
     }
 
     #[test]
     fn verus_bodies_match() {
         let spec = include_str!("../../../verus/policy.rs");
         let code = include_str!("policy.rs");
-        // `backoff_ms` has proof code in its loop. A proptest checks it.
+        // `strip_verus` removes the proof code, so `backoff_ms` is in the list.
         for name in [
+            "backoff_ms",
+            "lease_free",
+            "lease_until_ms",
+            "token_call_limit_ms",
+            "ipv4_internal",
+            "ipv4_of_segments",
+            "ipv6_internal",
             "token_expired",
             "secs_to_ms",
             "expires_at_ms",
@@ -342,6 +490,14 @@ mod tests {
         assert_eq!(body(code, "f", false), "x+1");
         assert_eq!(constants(code).get("A").map(String::as_str), Some("u64=1;"));
         assert_eq!(strip_block_comments("a/*b*/c/*d"), "ac");
+        // Proof code goes. Code that is not proof code stays.
+        let spec = "pub fn g(x: u64) -> (r: u64)\n    ensures r == x,\n{\n    let mut i = 0;\n    while i < x\n        invariant\n            i <= x,\n        decreases x - i,\n    {\n        proof { lemma(i); }\n        assert(i < x) by (bit_vector);\n        i += 1;\n    }\n    assert(i == x);\n    i\n}\n";
+        let code = "pub fn g(x: u64) -> u64 {\n    let mut i = 0;\n    while i < x {\n        i += 1;\n    }\n    i\n}\n";
+        assert_eq!(body(spec, "g", true), body(code, "g", false));
+        assert_eq!(body(code, "g", false), "letmuti=0;whilei<x{i+=1;}i");
+        // A change in the code is still seen.
+        let changed = code.replace("i += 1", "i += 2");
+        assert_ne!(body(spec, "g", true), body(&changed, "g", false));
     }
 
     #[test]
@@ -448,6 +604,128 @@ mod tests {
         assert_eq!(backoff_ms(0, 9, 1_000), 0);
         assert_eq!(backoff_ms(u64::MAX, 60, u64::MAX), u64::MAX);
         assert_eq!(backoff_ms(3, u32::MAX, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn lease_rules() {
+        // No row, the own row, or an ended row: the lease is free.
+        assert!(lease_free(false, false, u64::MAX, 0));
+        assert!(lease_free(true, true, u64::MAX, 0));
+        assert!(lease_free(true, false, 1_000, 1_000));
+        assert!(lease_free(true, false, 1_000, 1_001));
+        // Another owner holds a lease that has not ended.
+        assert!(!lease_free(true, false, 1_000, 999));
+        assert_eq!(lease_until_ms(1_000, 120_000), 121_000);
+        assert_eq!(lease_until_ms(u64::MAX - 5, 120_000), u64::MAX);
+        assert_eq!(lease_until_ms(7, 0), 7);
+    }
+
+    #[test]
+    fn token_call_limit_is_three_quarters() {
+        assert_eq!(token_call_limit_ms(120_000), 90_000);
+        assert_eq!(token_call_limit_ms(4), 3);
+        // Rounded up: 3/4 of 5 is 3.75.
+        assert_eq!(token_call_limit_ms(5), 4);
+        assert_eq!(token_call_limit_ms(1), 1);
+        assert_eq!(token_call_limit_ms(0), 0);
+        assert_eq!(token_call_limit_ms(u64::MAX), u64::MAX - u64::MAX / 4);
+    }
+
+    /// The rule before the verified classifier, with the `std` helpers. The
+    /// proptests compare the two.
+    fn std_internal4(v4: std::net::Ipv4Addr) -> bool {
+        let [a, b, ..] = v4.octets();
+        v4.is_private()
+            || v4.is_loopback()
+            || v4.is_link_local()
+            || v4.is_multicast()
+            || a == 0
+            || a >= 240
+            || (a == 100 && (64..128).contains(&b))
+            || (a == 198 && (b == 18 || b == 19))
+    }
+
+    fn std_internal6(v6: std::net::Ipv6Addr) -> bool {
+        let s = v6.segments();
+        let embedded = |hi: u16, lo: u16| {
+            let [h1, h2] = hi.to_be_bytes();
+            let [l1, l2] = lo.to_be_bytes();
+            std_internal4(std::net::Ipv4Addr::new(h1, h2, l1, l2))
+        };
+        if let Some(mapped) = v6.to_ipv4_mapped() {
+            return std_internal4(mapped);
+        }
+        if v6.is_loopback() || v6.is_unspecified() {
+            return true;
+        }
+        match s {
+            [0, 0, 0, 0, 0, 0, hi, lo]
+            | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo]
+            | [0x2002, hi, lo, ..] => embedded(hi, lo),
+            [0x64, 0xff9b, 1, ..] => true,
+            [first, ..] => {
+                (first & 0xfe00) == 0xfc00
+                    || (first & 0xffc0) == 0xfe80
+                    || (first & 0xffc0) == 0xfec0
+                    || (first & 0xff00) == 0xff00
+            }
+        }
+    }
+
+    #[test]
+    fn ip_classes() {
+        let v4 = |a: u8, b: u8, c: u8, d: u8| ipv4_internal(u32::from_be_bytes([a, b, c, d]));
+        for (ip, internal) in [
+            ((0, 1, 2, 3), true),
+            ((10, 0, 0, 5), true),
+            ((100, 64, 0, 1), true),
+            ((100, 127, 255, 254), true),
+            ((100, 63, 255, 255), false),
+            ((100, 128, 0, 1), false),
+            ((127, 0, 0, 1), true),
+            ((169, 254, 169, 254), true),
+            ((172, 16, 0, 1), true),
+            ((172, 31, 255, 255), true),
+            ((172, 15, 255, 255), false),
+            ((172, 32, 0, 0), false),
+            ((192, 168, 1, 1), true),
+            ((198, 18, 0, 1), true),
+            ((198, 19, 255, 1), true),
+            ((198, 17, 255, 255), false),
+            ((198, 20, 0, 1), false),
+            ((224, 0, 0, 1), true),
+            ((240, 0, 0, 1), true),
+            ((255, 255, 255, 255), true),
+            ((223, 255, 255, 255), false),
+            ((8, 8, 8, 8), false),
+            ((1, 0, 0, 1), false),
+        ] {
+            assert_eq!(v4(ip.0, ip.1, ip.2, ip.3), internal, "{ip:?}");
+        }
+        assert_eq!(ipv4_of_segments(0x7f00, 0x0001), 0x7f00_0001);
+        let v6 = |text: &str| ipv6_internal(text.parse::<std::net::Ipv6Addr>().unwrap().segments());
+        for (ip, internal) in [
+            ("::", true),
+            ("::1", true),
+            ("::7f00:1", true),
+            ("::808:808", false),
+            ("::ffff:127.0.0.1", true),
+            ("::ffff:8.8.8.8", false),
+            ("64:ff9b::a00:1", true),
+            ("64:ff9b::808:808", false),
+            ("64:ff9b:1::1", true),
+            ("2002:7f00:1::", true),
+            ("2002:808:808::", false),
+            ("fc00::1", true),
+            ("fdff::1", true),
+            ("fe80::1", true),
+            ("fec0::1", true),
+            ("ff02::1", true),
+            ("2001:4860:4860::8888", false),
+            ("fe00::1", false),
+        ] {
+            assert_eq!(v6(ip), internal, "{ip}");
+        }
     }
 
     const RULE: RetryRule = RetryRule {
@@ -567,6 +845,37 @@ mod tests {
                 }
             }
             prop_assert_eq!(step == Step::Done, !retryable);
+        }
+
+        #[test]
+        fn ipv4_class_matches_the_std_rule(x: u32) {
+            prop_assert_eq!(ipv4_internal(x), std_internal4(std::net::Ipv4Addr::from(x)));
+        }
+
+        #[test]
+        fn ipv6_class_matches_the_std_rule(
+            first in prop_oneof![Just(0_u16), Just(0x64), Just(0x2002), Just(0xfc00), Just(0xfe80), Just(0xfec0), Just(0xff00), any::<u16>()],
+            second in prop_oneof![Just(0_u16), Just(0xff9b), any::<u16>()],
+            third in prop_oneof![Just(0_u16), Just(1), any::<u16>()],
+            mid in prop_oneof![Just([0_u16; 2]), any::<[u16; 2]>()],
+            sixth in prop_oneof![Just(0_u16), Just(0xffff), any::<u16>()],
+            tail: [u16; 2],
+        ) {
+            let s = [first, second, third, mid[0], mid[1], sixth, tail[0], tail[1]];
+            prop_assert_eq!(ipv6_internal(s), std_internal6(std::net::Ipv6Addr::from(s)));
+        }
+
+        #[test]
+        fn a_lease_of_another_owner_blocks_until_it_ends(until: u64, now: u64) {
+            prop_assert_eq!(lease_free(true, false, until, now), until <= now);
+        }
+
+        #[test]
+        fn token_call_ends_inside_the_lease(ttl in 4_u64.., now in 0_u64..u64::MAX / 2) {
+            let limit = token_call_limit_ms(ttl);
+            prop_assert!(limit < ttl);
+            prop_assert!(u128::from(limit) * 4 >= u128::from(ttl) * 3);
+            prop_assert!(now.saturating_add(limit) <= lease_until_ms(now, ttl));
         }
 
         #[test]

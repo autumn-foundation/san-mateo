@@ -35,18 +35,14 @@
 //!   (`run_syncs = false` in the autumn plugin). Else each sync runs two
 //!   times.
 //! - The workflows of this crate send their activities to the queue
-//!   `default`. Run a worker on `default`. Or write your own workflow that
-//!   sends activities to `ctx.queue_name()`, as the `harvest_workflow`
-//!   example does (`examples/harvest_workflow.rs`).
+//!   `default`, unless the input sets `activity_queue`:
+//!   [`ActivityQueue::Workflow`] (the queue of the workflow run) or
+//!   [`ActivityQueue::Named`]. Run a worker on that queue.
 //!
-//! With `autumn-harvest-plugin`, the plugin has the same three calls:
-//!
-//! ```ignore
-//! let plugin = HarvestPlugin::new()
-//!     .workflows(san_mateo_harvest::workflows())
-//!     .activities(san_mateo_harvest::activities())
-//!     .state(san);
-//! ```
+//! With `autumn-harvest-plugin`, call the same three methods on the plugin:
+//! `.workflows(san_mateo_harvest::workflows())`,
+//! `.activities(san_mateo_harvest::activities())` and `.state(san)`. This
+//! crate does not depend on the plugin, so no doc test shows it.
 //!
 //! # Activities
 //!
@@ -97,8 +93,8 @@ pub use failure::{
 };
 pub use proxy::{IDEMPOTENCY_KEY_HEADER, proxy_from_activity, proxy_with, san_mateo_from};
 pub use workflows::{
-    SyncLoopInput, SyncLoopOutput, san_mateo_refresh_sweep, san_mateo_refresh_sweep_info,
-    san_mateo_sync_loop, san_mateo_sync_loop_info, stops_sync_loop,
+    ActivityQueue, RefreshSweepInput, SyncLoopInput, SyncLoopOutput, san_mateo_refresh_sweep,
+    san_mateo_refresh_sweep_info, san_mateo_sync_loop, san_mateo_sync_loop_info, stops_sync_loop,
 };
 
 /// Returns all workflows of this crate, for `workflows(..)` on a harvest

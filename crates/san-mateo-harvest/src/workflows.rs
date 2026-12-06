@@ -40,6 +40,52 @@ pub const SYNC_WORKFLOW_ID_PREFIX: &str = "san-mateo-sync:";
 /// example a cancel.
 pub const WORKFLOW_ERROR: &str = "san_mateo.workflow";
 
+/// The queue that a workflow of this crate sends its activities to.
+///
+/// JSON: `"default"`, `"workflow"` or `{"named": "<queue>"}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityQueue {
+    /// The harvest default queue, `default`. An input with no
+    /// `activity_queue` uses it, as in the versions before this field.
+    #[default]
+    Default,
+    /// The queue of the workflow run (`ctx.queue_name()`).
+    Workflow,
+    /// This queue. An empty name fails with `san_mateo.invalid_input`.
+    Named(String),
+}
+
+impl ActivityQueue {
+    /// Returns `true` for [`ActivityQueue::Default`].
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Default)
+    }
+
+    /// Returns the queue override for `execute_activity_with_opts`. `None`
+    /// is the harvest default queue.
+    #[must_use]
+    pub fn resolve<'a>(&'a self, workflow_queue: &'a str) -> Option<&'a str> {
+        match self {
+            Self::Default => None,
+            Self::Workflow => Some(workflow_queue),
+            Self::Named(queue) => Some(queue),
+        }
+    }
+
+    fn check(&self) -> Result<(), WorkflowFailure> {
+        match self {
+            Self::Named(queue) if queue.trim().is_empty() => Err(WorkflowFailure::new(
+                INVALID_INPUT_ERROR,
+                "the activity queue has an empty name",
+            )
+            .non_retryable()),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// The input of [`san_mateo_sync_loop`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncLoopInput {
@@ -68,6 +114,10 @@ pub struct SyncLoopInput {
     /// Failed runs in earlier executions of this loop.
     #[serde(default)]
     pub total_failures: u64,
+    /// The queue of the `san_mateo_run_sync` activities. Default: the
+    /// harvest queue `default`.
+    #[serde(default, skip_serializing_if = "ActivityQueue::is_default")]
+    pub activity_queue: ActivityQueue,
 }
 
 impl SyncLoopInput {
@@ -89,6 +139,7 @@ impl SyncLoopInput {
             sync_key: String::new(),
             total_runs: 0,
             total_failures: 0,
+            activity_queue: ActivityQueue::Default,
         };
         input.sync_key = input.sync_key_of();
         input
@@ -98,6 +149,13 @@ impl SyncLoopInput {
     #[must_use]
     pub const fn iterations_before_continue(mut self, iterations: u32) -> Self {
         self.iterations_before_continue = Some(iterations);
+        self
+    }
+
+    /// Sets [`Self::activity_queue`].
+    #[must_use]
+    pub fn activity_queue(mut self, queue: ActivityQueue) -> Self {
+        self.activity_queue = queue;
         self
     }
 
@@ -160,7 +218,7 @@ impl SyncLoopInput {
                 .non_retryable());
             }
         }
-        Ok(())
+        self.activity_queue.check()
     }
 }
 
@@ -246,10 +304,21 @@ pub async fn san_mateo_sync_loop(
         .unwrap_or(DEFAULT_ITERATIONS_BEFORE_CONTINUE)
         .max(1);
     let run = state.run_input();
+    let queue = state
+        .activity_queue
+        .resolve(ctx.queue_name())
+        .map(str::to_owned);
     for i in 0..iterations {
         ctx.check_cancellation().map_err(|e| harvest_failure(&e))?;
-        let result: HarvestResult<SyncRunOutput> =
-            ctx.execute_activity(&san_mateo_run_sync_info(), &run).await;
+        let result: HarvestResult<SyncRunOutput> = ctx
+            .execute_activity_with_opts(
+                &san_mateo_run_sync_info(),
+                &run,
+                queue.as_deref(),
+                None,
+                None,
+            )
+            .await;
         match result {
             Ok(_) => state.total_runs = state.total_runs.saturating_add(1),
             Err(e) => {
@@ -280,20 +349,46 @@ pub async fn san_mateo_sync_loop(
     Ok(state.output(None))
 }
 
+/// The input of [`san_mateo_refresh_sweep`]: the input of the activity and
+/// its queue. The JSON of a [`RefreshDueInput`] is a valid input.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshSweepInput {
+    /// The input of `san_mateo_refresh_due`.
+    #[serde(flatten)]
+    pub due: RefreshDueInput,
+    /// The queue of the `san_mateo_refresh_due` activity. Default: the
+    /// harvest queue `default`.
+    #[serde(default, skip_serializing_if = "ActivityQueue::is_default")]
+    pub activity_queue: ActivityQueue,
+}
+
+impl From<RefreshDueInput> for RefreshSweepInput {
+    fn from(due: RefreshDueInput) -> Self {
+        Self {
+            due,
+            activity_queue: ActivityQueue::Default,
+        }
+    }
+}
+
 /// Runs one refresh sweep: `san_mateo_refresh_due`.
 ///
 /// Give this workflow one harvest schedule, for example every 5 minutes. A
-/// `null` input uses the defaults of [`RefreshDueInput`].
+/// `null` input uses the defaults of [`RefreshSweepInput`].
 ///
 /// # Errors
 ///
-/// A failure with the error type of the activity when the sweep fails.
+/// A failure with the error type of the activity when the sweep fails. A
+/// non-retryable `san_mateo.invalid_input` failure for an empty queue name.
 #[workflow]
 pub async fn san_mateo_refresh_sweep(
     ctx: &WorkflowContext,
-    input: Option<RefreshDueInput>,
+    input: Option<RefreshSweepInput>,
 ) -> Result<RefreshDueOutput, WorkflowFailure> {
-    ctx.execute_activity(&san_mateo_refresh_due_info(), input.unwrap_or_default())
+    let input = input.unwrap_or_default();
+    input.activity_queue.check()?;
+    let queue = input.activity_queue.resolve(ctx.queue_name());
+    ctx.execute_activity_with_opts(&san_mateo_refresh_due_info(), input.due, queue, None, None)
         .await
         .map_err(|e| harvest_failure(&e))
 }
@@ -413,6 +508,34 @@ mod tests {
             None
         );
         assert!(!stops_sync_loop(RUN_TIMEOUT_ERROR));
+    }
+
+    #[test]
+    fn activity_queue_json_and_resolve() {
+        for (queue, text) in [
+            (ActivityQueue::Default, json!("default")),
+            (ActivityQueue::Workflow, json!("workflow")),
+            (ActivityQueue::Named("q".into()), json!({"named": "q"})),
+        ] {
+            assert_eq!(serde_json::to_value(&queue).unwrap(), text);
+            assert_eq!(
+                serde_json::from_value::<ActivityQueue>(text).unwrap(),
+                queue
+            );
+        }
+        assert_eq!(ActivityQueue::Default.resolve("w"), None);
+        assert_eq!(ActivityQueue::Workflow.resolve("w"), Some("w"));
+        assert_eq!(ActivityQueue::Named("q".into()).resolve("w"), Some("q"));
+        assert!(ActivityQueue::Default.is_default());
+        assert!(!ActivityQueue::Workflow.is_default());
+        assert!(ActivityQueue::Named(" ".into()).check().is_err());
+        assert!(ActivityQueue::Named("q".into()).check().is_ok());
+        // The default is not written, so the JSON of a new input is the same
+        // as before the field.
+        let v = serde_json::to_value(input()).unwrap();
+        assert!(v.get("activity_queue").is_none());
+        let v = serde_json::to_value(input().activity_queue(ActivityQueue::Workflow)).unwrap();
+        assert_eq!(v["activity_queue"], json!("workflow"));
     }
 
     #[test]

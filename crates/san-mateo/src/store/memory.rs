@@ -25,7 +25,8 @@ struct Inner {
     integrations: BTreeMap<(String, String), IntegrationRow>,
     connections: BTreeMap<Uuid, ConnectionRow>,
     by_key: BTreeMap<(String, String, String), Uuid>,
-    leases: BTreeMap<String, (String, DateTime<Utc>)>,
+    // Name to owner and end (epoch ms).
+    leases: BTreeMap<String, (String, u64)>,
     connect_sessions: BTreeMap<Uuid, ConnectSessionRow>,
     oauth_sessions: BTreeMap<String, OAuthSessionRow>,
     records: BTreeMap<(Uuid, String, Uuid), RecordRow>,
@@ -302,16 +303,14 @@ impl Store for MemoryStore {
         ttl_ms: u64,
     ) -> Result<bool> {
         let mut g = self.lock();
-        if let Some((holder, until)) = g.leases.get(name)
-            && holder != owner
-            && *until > now
-        {
+        let now_ms = crate::clock::to_ms(now);
+        let free = g.leases.get(name).is_none_or(|(holder, until)| {
+            crate::policy::lease_free(true, holder == owner, *until, now_ms)
+        });
+        if !free {
             return Ok(false);
         }
-        let ttl = chrono::Duration::milliseconds(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
-        let until = now
-            .checked_add_signed(ttl)
-            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        let until = crate::policy::lease_until_ms(now_ms, ttl_ms);
         g.leases.insert(name.to_owned(), (owner.to_owned(), until));
         Ok(true)
     }
@@ -365,7 +364,8 @@ impl Store for MemoryStore {
         let before = g.connect_sessions.len() + g.oauth_sessions.len();
         g.connect_sessions.retain(|_, s| s.expires_at > now);
         g.oauth_sessions.retain(|_, s| s.expires_at > now);
-        g.leases.retain(|_, (_, until)| *until > now);
+        let now_ms = crate::clock::to_ms(now);
+        g.leases.retain(|_, (_, until)| *until > now_ms);
         let after = g.connect_sessions.len() + g.oauth_sessions.len();
         Ok(u64::try_from(before - after).unwrap_or(u64::MAX))
     }

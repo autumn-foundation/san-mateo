@@ -16,8 +16,14 @@ pub(crate) const NOT_STARTED: &str = "San Mateo has not started";
 /// Get it in a handler with [`SanMateoService::from_state`] or
 /// [`SanMateoService::require`], or as an extractor:
 ///
-/// ```rust,ignore
+/// ```rust,no_run
+/// use autumn_plugin_san_mateo::san_mateo::{ConnectionKey, ProxyRequest};
+/// use autumn_plugin_san_mateo::{SanMateoService, autumn_error};
+/// use autumn_web::prelude::*;
+///
+/// #[get("/contacts")]
 /// async fn contacts(san: SanMateoService) -> AutumnResult<String> {
+///     let key = ConnectionKey::new("hubspot", "acme");
 ///     let reply = san
 ///         .proxy("prod", &key, ProxyRequest::get("/v3/contacts"))
 ///         .await

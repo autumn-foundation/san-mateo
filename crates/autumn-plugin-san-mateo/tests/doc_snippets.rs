@@ -65,6 +65,53 @@ fn doc_snippets_are_current() {
     );
 }
 
+/// CLAUDE.md: a Rust doc block compiles. Use `no_run`, not `ignore`.
+#[test]
+fn rust_doc_blocks_are_not_ignored() {
+    let root = repo_root();
+    let mut problems = String::new();
+    for file in files(&root, &|p| p.extension().is_some_and(|e| e == "rs")) {
+        let rel = relative(&root, &file);
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        for (n, line) in ignored_doc_blocks(&text) {
+            let _ = writeln!(problems, "{rel}:{n}: {line}");
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "doc blocks with `ignore` (use `no_run`):\n{problems}"
+    );
+}
+
+/// Returns the line number and text of each doc comment fence with
+/// `ignore`.
+fn ignored_doc_blocks(text: &str) -> Vec<(usize, String)> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let t = line.trim_start();
+            let rest = t
+                .strip_prefix("///")
+                .or_else(|| t.strip_prefix("//!"))?
+                .trim_start();
+            let info = rest.strip_prefix("```")?;
+            info.split(',')
+                .any(|w| w.trim() == "ignore")
+                .then(|| (i + 1, t.to_owned()))
+        })
+        .collect()
+}
+
+#[test]
+fn the_ignore_guard_sees_doc_blocks() {
+    let text = "/// ```rust,ignore\n/// x\n/// ```\n//! ```ignore\n/// ```no_run\n// ```ignore\n";
+    let found: Vec<usize> = ignored_doc_blocks(text)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(found, vec![1, 4]);
+}
+
 #[test]
 fn doctested_files_are_included_by_rustdoc() {
     let root = repo_root();

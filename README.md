@@ -51,6 +51,7 @@ flowchart LR
   end
   ST --> MEM[MemoryStore]
   ST --> PG[(PgStore)]
+  ST --> SQ[(SqliteStore)]
   TR --> P[(Provider APIs)]
   WH -->|HMAC-SHA256| BE
   AUT[autumn-plugin-san-mateo] --> API
@@ -251,9 +252,9 @@ and the `SanMateo` service as harvest state.
 - When harvest runs the syncs, set `run_syncs = false` in the plugin. Else
   each sync runs two times.
 - `san_mateo_sync_loop` and `san_mateo_refresh_sweep` send their activities
-  to the queue `default`. Run a worker on `default`. Or write your own
-  workflow that sends activities to `ctx.queue_name()`, as the
-  `harvest_workflow` example does.
+  to the queue `default`. Set `activity_queue` in the input to change it:
+  `"workflow"` (the queue of the workflow run) or `{"named": "<queue>"}`.
+  Run a worker on that queue.
 - See [`san-mateo-harvest`](crates/san-mateo-harvest).
 
 ### rust-camel
@@ -274,10 +275,13 @@ san-mateo:hubspot?connectionId=acme&path=/crm/v3/objects/contacts&retries=2
   `harvest_camel` example calls this component from harvest activities with
   harvest-camel on camel 0.57.
 - harvest-camel retries a failed activity after a 5xx or a network error,
-  also for a `POST`. San Mateo cannot see that retry. So a route that sends
-  a `POST` must copy `HarvestIdempotencyKey` to
-  `SanMateoProxy-Idempotency-Key`, and the provider must support
-  `Idempotency-Key`. The `harvest_camel` example shows the step.
+  also for a `POST`. So a `POST` or `PATCH` with no
+  `SanMateoProxy-Idempotency-Key` gives a non-retryable `Config` error after
+  a 5xx, 408, 425 or a network error: the provider possibly did the call.
+  To keep the retry, copy `HarvestIdempotencyKey` to
+  `SanMateoProxy-Idempotency-Key` (the provider must support
+  `Idempotency-Key`), list the status in `retryOn`, or set
+  `retryNonIdempotent=true`. The `harvest_camel` example copies the key.
 - The `SanMateoConnectionId`, `SanMateoMethod` and `SanMateoPath` headers
   replace the URI options only with `allowHeaderOverrides=true`. The
   default is `false`. Do not set it on a route where an outside caller can
@@ -423,7 +427,8 @@ cargo llvm-cov --workspace --fail-under-lines 85
   The SQLite tests always run. They use files in a temporary directory.
 - `cargo test -p san-mateo-server --features sqlite` runs the server tests
   with SQLite. CI runs the server tests with and without the feature.
-- `verus/policy.rs` holds the policy proofs. The test
+- `verus/policy.rs` holds the proofs: retry, backoff, refresh gate, refresh
+  lease and fence, and the SSRF IP classes. The test
   `policy::verus_bodies_match` fails when `src/policy.rs` and the spec are
   not the same. CI runs Verus.
 - Set the git hooks: `git config core.hooksPath .githooks`.
