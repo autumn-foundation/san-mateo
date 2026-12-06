@@ -33,6 +33,10 @@ minor version.
   `SanMateoProxy-Idempotency-Key` gives a non-retryable `CamelError::Config`.
   So a camel redelivery does not send it again. To get the old behaviour,
   set `retryNonIdempotent=true` on the endpoint. (#17)
+- **`san-mateo-camel`: camel 0.72 and Rust 1.96.** The component moves from
+  rust-camel 0.57 to 0.72, and its `rust-version` is 1.96. Older camel pulls
+  `zip` 8, which has a critical advisory. An app that uses the component must
+  use camel 0.72 crates. (#28)
 - **`san-mateo-harvest`: activity queue type.** `SyncLoopInput::activity_queue`
   and the new `RefreshSweepInput` take an `ActivityQueue` (`"default"`,
   `"workflow"` or `{"named": "<queue>"}`). The JSON of existing inputs is
@@ -77,6 +81,10 @@ minor version.
 - Docs: new ADRs 0010 to 0013, and the README, `docs/plan.md`, `CLAUDE.md`
   and `docs/ac-evidence.md` describe the new features. (#25)
 
+- Dependency fixes for the Dependabot alerts: `zip` 9.9, and patch versions
+  of other crates. The `harvest_camel` example uses harvest-camel 0.6 from a
+  git pin until 0.6.0 is on crates.io. (#28)
+
 ### Known differences from Nango
 
 - When refresh attempts are used up, the error code is
@@ -90,5 +98,7 @@ minor version.
 2. If your app makes its own `PgStore` or `SqliteStore`, call `migrate()`.
 3. If you have your own `Store`, add the new methods and run
    `store::conformance` on it.
-4. If a camel route sends `POST` calls that are safe to send again, add an
+4. Move camel crates to 0.72 and Rust to 1.96 or later if you use
+   `san-mateo-camel`.
+5. If a camel route sends `POST` calls that are safe to send again, add an
    idempotency key or set `retryNonIdempotent=true`.
