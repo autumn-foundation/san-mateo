@@ -3,6 +3,10 @@
 //! Keep this file in step with `src/policy.rs`. The test
 //! `policy::verus_bodies_match` compares the function bodies.
 //! Run: `verus verus/policy.rs`.
+//!
+//! The ghost models `LeaseModel` and `RowModel` have no code in `src/`. They
+//! state the refresh lease and the version fence of
+//! `src/service/connections.rs` and the stores.
 
 use vstd::prelude::*;
 
@@ -390,15 +394,13 @@ pub fn backoff_ms(initial_ms: u64, attempt: u32, cap_ms: u64) -> (r: u64)
             b == spec_backoff(initial_ms as int, i as int, cap_ms as int),
         decreases attempt - i,
     {
-        if b == cap_ms {
+        if b == cap_ms || b == 0 {
             proof {
-                lemma_backoff_stays_at_cap(initial_ms as int, i as int, attempt as int, cap_ms as int);
-            }
-            return b;
-        }
-        if b == 0 {
-            proof {
-                lemma_backoff_stays_at_zero(initial_ms as int, i as int, attempt as int, cap_ms as int);
+                if b == cap_ms {
+                    lemma_backoff_stays_at_cap(initial_ms as int, i as int, attempt as int, cap_ms as int);
+                } else {
+                    lemma_backoff_stays_at_zero(initial_ms as int, i as int, attempt as int, cap_ms as int);
+                }
             }
             return b;
         }
@@ -407,7 +409,7 @@ pub fn backoff_ms(initial_ms: u64, attempt: u32, cap_ms: u64) -> (r: u64)
         } else {
             b * 2
         };
-        i = i + 1;
+        i += 1;
     }
     assert(attempt == 0 ==> spec_backoff(initial_ms as int, attempt as int, cap_ms as int)
         == spec_backoff(initial_ms as int, 1, cap_ms as int));
@@ -537,6 +539,424 @@ proof fn lemma_attempts_bounded(attempt: u32, max_attempts: u32)
     ensures
         attempt + 1 <= MAX_ATTEMPTS,
 {
+}
+
+// ------------------------------------------------------------ refresh lease
+
+/// Spec: `owner` can take the lease at `now`. A lease is free when no one
+/// holds it, when `owner` holds it, or when it ended at or before `now`.
+pub open spec fn spec_lease_free(held: bool, holder_is_owner: bool, until: int, now: int) -> bool {
+    !held || holder_is_owner || until <= now
+}
+
+/// Returns `true` when an owner can take a lease now.
+/// `held`: a lease row exists. `holder_is_owner`: the row has this owner.
+pub fn lease_free(held: bool, holder_is_owner: bool, until_ms: u64, now_ms: u64) -> (r: bool)
+    ensures
+        r == spec_lease_free(held, holder_is_owner, until_ms as int, now_ms as int),
+{
+    !held || holder_is_owner || until_ms <= now_ms
+}
+
+/// Returns the end of a lease taken at `now_ms` for `ttl_ms`. It saturates.
+pub fn lease_until_ms(now_ms: u64, ttl_ms: u64) -> (r: u64)
+    ensures
+        r == spec_min(now_ms + ttl_ms, u64::MAX as int),
+        r >= now_ms,
+{
+    if now_ms <= u64::MAX - ttl_ms {
+        now_ms + ttl_ms
+    } else {
+        u64::MAX
+    }
+}
+
+/// Returns the time limit of a token call in a lease of `ttl_ms`: 3/4 of
+/// the lease life, rounded up.
+pub fn token_call_limit_ms(ttl_ms: u64) -> (r: u64)
+    ensures
+        r <= ttl_ms,
+        4 * (r as int) >= 3 * (ttl_ms as int),
+        ttl_ms >= 4 ==> r < ttl_ms,
+{
+    ttl_ms - ttl_ms / 4
+}
+
+/// Ghost model of the lease row of one connection. Owners are numbers.
+pub struct LeaseModel {
+    pub holder: Option<int>,
+    pub until: int,
+}
+
+/// Spec: `try_lease`. Returns `true` and the new row, or `false` and the
+/// same row.
+pub open spec fn spec_acquire(l: LeaseModel, owner: int, now: int, ttl: int) -> (bool, LeaseModel) {
+    if spec_lease_free(l.holder is Some, l.holder == Some(owner), l.until, now) {
+        (true, LeaseModel { holder: Some(owner), until: now + ttl })
+    } else {
+        (false, l)
+    }
+}
+
+/// Spec: `release_lease`. Only the holder can give the lease back.
+pub open spec fn spec_release(l: LeaseModel, owner: int) -> LeaseModel {
+    if l.holder == Some(owner) {
+        LeaseModel { holder: None, until: l.until }
+    } else {
+        l
+    }
+}
+
+/// Mutual exclusion: while a lease of `a` has not ended, a different owner
+/// cannot take it.
+proof fn lemma_lease_exclusive(l: LeaseModel, a: int, b: int, t1: int, t2: int, ttl: int)
+    requires
+        spec_acquire(l, a, t1, ttl).0,
+        a != b,
+        t2 < t1 + ttl,
+    ensures
+        !spec_acquire(spec_acquire(l, a, t1, ttl).1, b, t2, ttl).0,
+        spec_acquire(spec_acquire(l, a, t1, ttl).1, b, t2, ttl).1 == spec_acquire(l, a, t1, ttl).1,
+{
+}
+
+/// Only the holder can give the lease back. The release of another owner
+/// does not change the row.
+proof fn lemma_release_needs_the_holder(l: LeaseModel, a: int, b: int)
+    requires
+        l.holder == Some(a),
+        a != b,
+    ensures
+        spec_release(l, b) == l,
+        spec_release(l, a).holder is None,
+{
+}
+
+/// A crashed holder blocks other owners for at most `ttl`: at `until` the
+/// lease is free for all owners.
+proof fn lemma_lease_ends(l: LeaseModel, a: int, b: int, t1: int, t2: int, ttl: int)
+    requires
+        spec_acquire(l, a, t1, ttl).0,
+        t2 >= t1 + ttl,
+    ensures
+        spec_acquire(spec_acquire(l, a, t1, ttl).1, b, t2, ttl).0,
+{
+}
+
+/// The holder can renew its lease at any time.
+proof fn lemma_holder_renews(l: LeaseModel, a: int, now: int, ttl: int)
+    requires
+        l.holder == Some(a),
+    ensures
+        spec_acquire(l, a, now, ttl).0,
+{
+}
+
+/// A token call that starts after the grant and stops at the time limit
+/// ends before the lease ends. So no other owner holds the lease while the
+/// call runs.
+proof fn lemma_token_call_inside_lease(grant: int, start: int, ttl: u64)
+    requires
+        ttl >= 4,
+        grant <= start <= grant + ttl as int - (ttl as int - ttl as int / 4),
+    ensures
+        start + (ttl as int - ttl as int / 4) <= grant + ttl as int,
+        grant + (ttl as int - ttl as int / 4) < grant + ttl as int,
+{
+}
+
+// ------------------------------------------------------------ refresh fence
+
+/// Ghost model of a connection row: its version and the generation of its
+/// sealed credentials. Each new set of credentials has a new generation.
+pub struct RowModel {
+    pub version: int,
+    pub creds: int,
+}
+
+/// The result of one refresh write.
+pub enum WriteModel {
+    /// The fence and the version check passed. The row has the result.
+    Stored,
+    /// Other credentials are stored (a reconnect or another refresh).
+    Superseded,
+    /// The version changed after the read. Read again and try again.
+    Lost,
+}
+
+/// One refresh write.
+pub struct WriteReq {
+    /// The credentials that the refresh started from.
+    pub from: int,
+    /// The row version that the write read.
+    pub read_version: int,
+    /// The new credentials.
+    pub fresh: int,
+}
+
+/// Spec: `try_write_refresh` and `update_connection`. First the fence
+/// (the stored credentials are `from`), then the compare and set of the
+/// version. A stored write adds one to the version.
+pub open spec fn spec_write(row: RowModel, w: WriteReq) -> (WriteModel, RowModel) {
+    if row.creds != w.from {
+        (WriteModel::Superseded, row)
+    } else if row.version != w.read_version {
+        (WriteModel::Lost, row)
+    } else {
+        (WriteModel::Stored, RowModel { version: row.version + 1, creds: w.fresh })
+    }
+}
+
+/// A write that is not stored does not change the row.
+proof fn lemma_failed_write_changes_nothing(row: RowModel, w: WriteReq)
+    requires
+        !(spec_write(row, w).0 is Stored),
+    ensures
+        spec_write(row, w).1 == row,
+{
+}
+
+/// A refresh never writes over credentials that it did not start from.
+/// So the newer credentials of a reconnect stay.
+proof fn lemma_fence_keeps_newer_credentials(row: RowModel, w: WriteReq)
+    requires
+        row.creds != w.from,
+    ensures
+        spec_write(row, w).0 is Superseded,
+        spec_write(row, w).1 == row,
+{
+}
+
+/// No lost update: two writes that read the same row cannot both be
+/// stored, when each write makes new credentials.
+proof fn lemma_one_of_two_writes(row: RowModel, w1: WriteReq, w2: WriteReq)
+    requires
+        w1.read_version == row.version,
+        w2.read_version == row.version,
+        w1.from == row.creds,
+        w2.from == row.creds,
+        w1.fresh != row.creds,
+    ensures
+        spec_write(row, w1).0 is Stored,
+        !(spec_write(spec_write(row, w1).1, w2).0 is Stored),
+{
+}
+
+/// Spec: apply writes in order.
+pub open spec fn spec_apply(row: RowModel, ws: Seq<WriteReq>) -> RowModel
+    decreases ws.len(),
+{
+    if ws.len() == 0 {
+        row
+    } else {
+        spec_write(spec_apply(row, ws.drop_last()), ws.last()).1
+    }
+}
+
+/// Spec: the number of stored writes.
+pub open spec fn spec_stored(row: RowModel, ws: Seq<WriteReq>) -> int
+    decreases ws.len(),
+{
+    if ws.len() == 0 {
+        0
+    } else {
+        let before = spec_apply(row, ws.drop_last());
+        spec_stored(row, ws.drop_last()) + if spec_write(before, ws.last()).0 is Stored {
+            1int
+        } else {
+            0int
+        }
+    }
+}
+
+/// The version counts the stored writes. So it never goes down, and a
+/// version that a write read identifies one row state.
+proof fn lemma_version_counts_writes(row: RowModel, ws: Seq<WriteReq>)
+    ensures
+        spec_apply(row, ws).version == row.version + spec_stored(row, ws),
+        spec_apply(row, ws).version >= row.version,
+    decreases ws.len(),
+{
+    if ws.len() > 0 {
+        lemma_version_counts_writes(row, ws.drop_last());
+    }
+}
+
+// --------------------------------------------------------------- SSRF check
+
+/// Spec: `x` is in the IPv4 network `net/len`.
+pub open spec fn spec_in_net4(x: u32, net: u32, len: u32) -> bool {
+    len == 0 || (x >> (32 - len) as u32) == (net >> (32 - len) as u32)
+}
+
+/// Spec: the internal IPv4 networks. They are not public unicast.
+pub open spec fn spec_internal4(x: u32) -> bool {
+    spec_in_net4(x, 0x0000_0000, 8)  // "this network"
+    || spec_in_net4(x, 0x0a00_0000, 8)  // private
+    || spec_in_net4(x, 0x6440_0000, 10)  // shared (CGNAT)
+    || spec_in_net4(x, 0x7f00_0000, 8)  // loopback
+    || spec_in_net4(x, 0xa9fe_0000, 16)  // link-local
+    || spec_in_net4(x, 0xac10_0000, 12)  // private
+    || spec_in_net4(x, 0xc0a8_0000, 16)  // private
+    || spec_in_net4(x, 0xc612_0000, 15)  // benchmark
+    || spec_in_net4(x, 0xe000_0000, 3)  // multicast, reserved, broadcast
+}
+
+/// Returns `true` for an IPv4 address (as `u32`) that is not public unicast.
+pub fn ipv4_internal(x: u32) -> (r: bool)
+    ensures
+        r == spec_internal4(x),
+{
+    proof {
+        assert(((x & 0xff00_0000u32) == 0x0000_0000u32) == ((x >> 24u32) == (0x0000_0000u32 >> 24u32))) by (bit_vector);
+        assert(((x & 0xff00_0000u32) == 0x0a00_0000u32) == ((x >> 24u32) == (0x0a00_0000u32 >> 24u32))) by (bit_vector);
+        assert(((x & 0xffc0_0000u32) == 0x6440_0000u32) == ((x >> 22u32) == (0x6440_0000u32 >> 22u32))) by (bit_vector);
+        assert(((x & 0xff00_0000u32) == 0x7f00_0000u32) == ((x >> 24u32) == (0x7f00_0000u32 >> 24u32))) by (bit_vector);
+        assert(((x & 0xffff_0000u32) == 0xa9fe_0000u32) == ((x >> 16u32) == (0xa9fe_0000u32 >> 16u32))) by (bit_vector);
+        assert(((x & 0xfff0_0000u32) == 0xac10_0000u32) == ((x >> 20u32) == (0xac10_0000u32 >> 20u32))) by (bit_vector);
+        assert(((x & 0xffff_0000u32) == 0xc0a8_0000u32) == ((x >> 16u32) == (0xc0a8_0000u32 >> 16u32))) by (bit_vector);
+        assert(((x & 0xfffe_0000u32) == 0xc612_0000u32) == ((x >> 17u32) == (0xc612_0000u32 >> 17u32))) by (bit_vector);
+        assert(((x & 0xe000_0000u32) == 0xe000_0000u32) == ((x >> 29u32) == (0xe000_0000u32 >> 29u32))) by (bit_vector);
+    }
+    (x & 0xff00_0000) == 0x0000_0000
+        || (x & 0xff00_0000) == 0x0a00_0000
+        || (x & 0xffc0_0000) == 0x6440_0000
+        || (x & 0xff00_0000) == 0x7f00_0000
+        || (x & 0xffff_0000) == 0xa9fe_0000
+        || (x & 0xfff0_0000) == 0xac10_0000
+        || (x & 0xffff_0000) == 0xc0a8_0000
+        || (x & 0xfffe_0000) == 0xc612_0000
+        || (x & 0xe000_0000) == 0xe000_0000
+}
+
+/// Spec: the IPv4 address in two IPv6 segments.
+pub open spec fn spec_v4_of(hi: u16, lo: u16) -> u32 {
+    ((hi as int) * 65536 + lo as int) as u32
+}
+
+/// Returns the IPv4 address in two IPv6 segments.
+pub fn ipv4_of_segments(hi: u16, lo: u16) -> (r: u32)
+    ensures
+        r == spec_v4_of(hi, lo),
+        r as int == (hi as int) * 65536 + lo as int,
+{
+    proof {
+        assert((((hi as u32) << 16u32) | (lo as u32)) == (hi as u32) * 65536u32 + (lo as u32)) by (bit_vector);
+    }
+    ((hi as u32) << 16) | (lo as u32)
+}
+
+/// Spec: `s` is in the network `net/len` of the first IPv6 segment.
+pub open spec fn spec_in_net16(s: u16, net: u16, len: u16) -> bool {
+    len == 0 || (s >> (16 - len) as u16) == (net >> (16 - len) as u16)
+}
+
+/// Spec: the IPv6 address has an IPv4 address in it. Mapped
+/// (`::ffff:0:0/96`), compatible (`::/96`), NAT64 (`64:ff9b::/96`) or 6to4
+/// (`2002::/16`). Returns the IPv4 address.
+pub open spec fn spec_embedded4(s: [u16; 8]) -> Option<u32> {
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && (s[5] == 0xffff || s[5] == 0) {
+        Some(spec_v4_of(s[6], s[7]))
+    } else if s[0] == 0x64 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        Some(spec_v4_of(s[6], s[7]))
+    } else if s[0] == 0x2002 {
+        Some(spec_v4_of(s[1], s[2]))
+    } else {
+        None
+    }
+}
+
+/// Spec: the internal IPv6 addresses. An address with an IPv4 address in it
+/// uses the IPv4 rule. `::` and `::1` are compatible forms of `0.0.0.0` and
+/// `0.0.0.1`, so they are internal.
+pub open spec fn spec_internal6(s: [u16; 8]) -> bool {
+    match spec_embedded4(s) {
+        Some(v4) => spec_internal4(v4),
+        None => (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1)  // local NAT64
+        || spec_in_net16(s[0], 0xfc00, 7)  // unique local
+        || spec_in_net16(s[0], 0xfe80, 10)  // link-local
+        || spec_in_net16(s[0], 0xfec0, 10)  // site-local
+        || spec_in_net16(s[0], 0xff00, 8),  // multicast
+    }
+}
+
+/// Returns `true` for an IPv6 address (as segments) that is not public unicast.
+pub fn ipv6_internal(s: [u16; 8]) -> (r: bool)
+    ensures
+        r == spec_internal6(s),
+{
+    let first = s[0];
+    proof {
+        assert(((first & 0xfe00u16) == 0xfc00u16) == ((first >> 9u16) == (0xfc00u16 >> 9u16))) by (bit_vector);
+        assert(((first & 0xffc0u16) == 0xfe80u16) == ((first >> 6u16) == (0xfe80u16 >> 6u16))) by (bit_vector);
+        assert(((first & 0xffc0u16) == 0xfec0u16) == ((first >> 6u16) == (0xfec0u16 >> 6u16))) by (bit_vector);
+        assert(((first & 0xff00u16) == 0xff00u16) == ((first >> 8u16) == (0xff00u16 >> 8u16))) by (bit_vector);
+    }
+    let zero = s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0;
+    if first == 0 && zero && (s[5] == 0xffff || s[5] == 0) {
+        return ipv4_internal(ipv4_of_segments(s[6], s[7]));
+    }
+    if first == 0x64 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        return ipv4_internal(ipv4_of_segments(s[6], s[7]));
+    }
+    if first == 0x2002 {
+        return ipv4_internal(ipv4_of_segments(s[1], s[2]));
+    }
+    (first == 0x64 && s[1] == 0xff9b && s[2] == 1)
+        || (first & 0xfe00) == 0xfc00
+        || (first & 0xffc0) == 0xfe80
+        || (first & 0xffc0) == 0xfec0
+        || (first & 0xff00) == 0xff00
+}
+
+/// No way around the IPv4 rule: each IPv6 form of an internal IPv4 address
+/// is internal.
+proof fn lemma_embedded_internal_is_internal(s: [u16; 8])
+    requires
+        spec_embedded4(s) is Some,
+        spec_internal4(spec_embedded4(s)->Some_0),
+    ensures
+        spec_internal6(s),
+{
+}
+
+/// No false positive for global unicast: an address in `2000::/3` that is
+/// not 6to4 is public.
+proof fn lemma_global_unicast_is_public(s: [u16; 8])
+    requires
+        spec_in_net16(s[0], 0x2000, 3),
+        s[0] != 0x2002,
+    ensures
+        !spec_internal6(s),
+{
+    let f = s[0];
+    assert(((f >> 13u16) == (0x2000u16 >> 13u16)) ==> !((f >> 9u16) == (0xfc00u16 >> 9u16))
+        && !((f >> 6u16) == (0xfe80u16 >> 6u16)) && !((f >> 6u16) == (0xfec0u16 >> 6u16))
+        && !((f >> 8u16) == (0xff00u16 >> 8u16)) && f != 0 && f != 0x64) by (bit_vector);
+}
+
+/// The public neighbours of the internal IPv4 networks are public.
+proof fn lemma_public_neighbours()
+    ensures
+        !spec_internal4(0x643f_ffffu32),  // 100.63.255.255
+        !spec_internal4(0x6480_0000u32),  // 100.128.0.0
+        !spec_internal4(0xac0f_ffffu32),  // 172.15.255.255
+        !spec_internal4(0xac20_0000u32),  // 172.32.0.0
+        !spec_internal4(0xc611_ffffu32),  // 198.17.255.255
+        !spec_internal4(0xc614_0000u32),  // 198.20.0.0
+        !spec_internal4(0xdfff_ffffu32),  // 223.255.255.255
+        !spec_internal4(0x0808_0808u32),  // 8.8.8.8
+        !spec_internal4(0x0100_0000u32),  // 1.0.0.0
+{
+    assert(!spec_internal4(0x643f_ffffu32)) by (compute);
+    assert(!spec_internal4(0x6480_0000u32)) by (compute);
+    assert(!spec_internal4(0xac0f_ffffu32)) by (compute);
+    assert(!spec_internal4(0xac20_0000u32)) by (compute);
+    assert(!spec_internal4(0xc611_ffffu32)) by (compute);
+    assert(!spec_internal4(0xc614_0000u32)) by (compute);
+    assert(!spec_internal4(0xdfff_ffffu32)) by (compute);
+    assert(!spec_internal4(0x0808_0808u32)) by (compute);
+    assert(!spec_internal4(0x0100_0000u32)) by (compute);
 }
 
 fn main() {

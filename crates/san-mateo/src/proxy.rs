@@ -210,52 +210,12 @@ pub fn add_query(url: &str, params: &[(String, String)]) -> Result<String> {
     Ok(format!("{url}{sep}{query}"))
 }
 
-/// Returns `true` for an IP that is not a public unicast address: private,
-/// loopback, link-local, unspecified, shared (CGNAT), benchmark, multicast or
-/// reserved. An IPv6 address with an IPv4 address in it (mapped, compatible,
-/// NAT64 or 6to4) uses the rule of that IPv4 address.
-fn is_internal_ip(ip: IpAddr) -> bool {
+/// Returns `true` for an IP that is not a public unicast address. The
+/// verified rules are `policy::ipv4_internal` and `policy::ipv6_internal`.
+const fn is_internal_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || a == 0
-                || a >= 240
-                || (a == 100 && (64..128).contains(&b))
-                || (a == 198 && (b == 18 || b == 19))
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            let embedded = |hi: u16, lo: u16| {
-                let [h1, h2] = hi.to_be_bytes();
-                let [l1, l2] = lo.to_be_bytes();
-                is_internal_ip(IpAddr::V4(std::net::Ipv4Addr::new(h1, h2, l1, l2)))
-            };
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_internal_ip(IpAddr::V4(mapped));
-            }
-            if v6.is_loopback() || v6.is_unspecified() {
-                return true;
-            }
-            match s {
-                // IPv4-compatible (::a.b.c.d), NAT64 (64:ff9b::/96) and 6to4
-                // (2002::/16).
-                [0, 0, 0, 0, 0, 0, hi, lo]
-                | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo]
-                | [0x2002, hi, lo, ..] => embedded(hi, lo),
-                // Local NAT64 (64:ff9b:1::/48).
-                [0x64, 0xff9b, 1, ..] => true,
-                [first, ..] => {
-                    (first & 0xfe00) == 0xfc00
-                        || (first & 0xffc0) == 0xfe80
-                        || (first & 0xffc0) == 0xfec0
-                        || (first & 0xff00) == 0xff00
-                }
-            }
-        }
+        IpAddr::V4(v4) => crate::policy::ipv4_internal(v4.to_bits()),
+        IpAddr::V6(v6) => crate::policy::ipv6_internal(v6.segments()),
     }
 }
 

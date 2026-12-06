@@ -7,7 +7,7 @@ Style for all docs and comments: ASD-STE100.
 
 | Path | Contents |
 |---|---|
-| `crates/san-mateo/src/policy.rs` | Verified core: token expiry, refresh gate, failure count, retry decision, backoff. Pure. |
+| `crates/san-mateo/src/policy.rs` | Verified core: token expiry, refresh gate, failure count, retry decision, backoff, refresh lease, SSRF IP classes. Pure. |
 | `verus/policy.rs` | Verus spec and proofs for `policy.rs`. Make the same change in both files. |
 | `crates/san-mateo/src/crypto.rs` | `KeyRing`: AES-256-GCM with row AAD, lookup HMAC. |
 | `crates/san-mateo/src/provider.rs`, `providers/` | Nango-format catalog and the built-in providers. |

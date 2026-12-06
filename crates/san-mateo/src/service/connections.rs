@@ -359,8 +359,7 @@ impl SanMateo {
             Gate::Cooldown => return Err(Error::RefreshCooldown),
             Gate::Exhausted => return Err(Error::RefreshExhausted),
         }
-        let ttl =
-            u64::try_from(self.inner.config.refresh_lease_ttl.as_millis()).unwrap_or(u64::MAX);
+        let ttl = self.lease_ttl_ms();
         if !self
             .inner
             .store
@@ -406,8 +405,12 @@ impl SanMateo {
 
     /// Returns the time limit of a token call: 3/4 of the lease life.
     fn token_call_limit(&self) -> Duration {
-        let ttl = self.inner.config.refresh_lease_ttl;
-        ttl.saturating_sub(ttl / 4)
+        Duration::from_millis(policy::token_call_limit_ms(self.lease_ttl_ms()))
+    }
+
+    /// Returns the refresh lease life in ms.
+    fn lease_ttl_ms(&self) -> u64 {
+        u64::try_from(self.inner.config.refresh_lease_ttl.as_millis()).unwrap_or(u64::MAX)
     }
 
     async fn current(

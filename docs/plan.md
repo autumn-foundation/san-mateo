@@ -147,7 +147,7 @@ flowchart LR
 
 ### 6.2 Core modules (`san-mateo`)
 
-- `policy`: pure functions. Token expiry, refresh gate, failure count, retry decision, backoff. Verified core. Same text as `verus/policy.rs`.
+- `policy`: pure functions. Token expiry, refresh gate, failure count, retry decision, backoff, refresh lease, SSRF IP classes. Verified core. A ghost model proves the refresh lease and the version fence. Same text as `verus/policy.rs`.
 - `clock`: `Clock` and `Entropy` seams. System and fixed versions.
 - `secret`: `Secret` string with a redacting `Debug`.
 - `crypto`: `KeyRing`. AES-256-GCM seal and open with AAD. Keyed hash for lookups.
