@@ -25,7 +25,7 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo-server` | The `san-mateo` binary. Env config. Feature `sqlite`. |
 | `crates/autumn-plugin-san-mateo` | autumn-web 0.11 plugin. |
 | `crates/san-mateo-harvest` | autumn-harvest 0.10 activities and workflows. |
-| `crates/san-mateo-camel` | rust-camel 0.57 `san-mateo:` component. |
+| `crates/san-mateo-camel` | rust-camel 0.72 `san-mateo:` component. |
 | `crates/*/examples/` | Runnable examples: `embedded`, `autumn_app`, `harvest_workflow`. |
 | `examples/harvest-camel` | The `harvest_camel` example. A separate workspace (ADR 0006). |
 | `scripts/smoke-autumn-example.sh` | Boots the `autumn_app` binary and checks it. CI runs it. |

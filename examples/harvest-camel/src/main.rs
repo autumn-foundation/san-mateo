@@ -33,7 +33,7 @@
 //!   cargo run --locked --manifest-path examples/harvest-camel/Cargo.toml
 //! ```
 
-// camel 0.57 `CamelError` is 168 bytes. The camel API returns it by value.
+// camel `CamelError` is large (168 bytes in 0.57). The camel API returns it by value.
 #![allow(clippy::result_large_err)]
 
 use std::sync::Arc;
