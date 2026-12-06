@@ -21,8 +21,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    ConnectSessionRow, ConnectionFilter, ConnectionRow, IntegrationRow, OAuthSessionRow,
-    RecordWrite, Store, SyncCounts, SyncStateRow, SyncStatus,
+    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
+    IntegrationRow, OAuthSessionRow, RecordWrite, Store, SyncCounts, SyncStateRow, SyncStatus,
 };
 use crate::error::Error;
 use crate::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization};
@@ -58,6 +58,8 @@ where
     sync_pause_is_its_own_write(make().await).await;
     sync_frequency_and_checkpoint_are_their_own_writes(make().await).await;
     record_prune_keeps_metadata_and_a_save_restores_data(make().await).await;
+    api_keys(make().await).await;
+    environment_state(make().await).await;
     record_purge_removes_one_model(make().await).await;
     environments_are_isolated(make().await).await;
 }
@@ -1304,4 +1306,87 @@ pub async fn environments_are_isolated(s: Arc<dyn Store>) {
     assert!(s.delete_integration(&e2, "gh").await.unwrap());
     assert!(s.get_connection(&e1, "gh", "c1").await.unwrap().is_some());
     assert_eq!(s.list_integrations(&e1).await.unwrap().len(), 1);
+}
+
+fn api_key(env: &str, name: &str, created: i64) -> ApiKeyRow {
+    ApiKeyRow {
+        id: Uuid::new_v4(),
+        environment: env.to_owned(),
+        display_name: name.to_owned(),
+        key_hash: format!("hash-{}", Uuid::new_v4().simple()),
+        scopes: vec![
+            "environment:connections:read".to_owned(),
+            "environment:proxy".to_owned(),
+        ],
+        created_at: t(created),
+        last_used_at: None,
+    }
+}
+
+pub async fn api_keys(s: Arc<dyn Store>) {
+    let e = env();
+    let other = env();
+    let a = api_key(&e, "CI deploy", 2);
+    let b = api_key(&e, "Backend", 1);
+    let c = api_key(&other, "CI deploy", 3);
+    for r in [a.clone(), b.clone(), c.clone()] {
+        s.insert_api_key(r).await.unwrap();
+    }
+    // Names are unique in an environment, hashes everywhere.
+    let mut dup = api_key(&e, "CI deploy", 4);
+    assert!(matches!(
+        s.insert_api_key(dup.clone()).await,
+        Err(Error::Conflict(_))
+    ));
+    "Other".clone_into(&mut dup.display_name);
+    dup.key_hash.clone_from(&a.key_hash);
+    assert!(matches!(
+        s.insert_api_key(dup).await,
+        Err(Error::Conflict(_))
+    ));
+
+    assert_eq!(
+        s.list_api_keys(&e).await.unwrap(),
+        vec![b.clone(), a.clone()]
+    );
+    assert_eq!(s.list_api_keys(&other).await.unwrap(), vec![c.clone()]);
+    assert_eq!(
+        s.get_api_key_by_hash(&a.key_hash).await.unwrap(),
+        Some(a.clone())
+    );
+    assert_eq!(s.get_api_key_by_hash("nope").await.unwrap(), None);
+
+    s.touch_api_key(a.id, t(50)).await.unwrap();
+    s.touch_api_key(Uuid::new_v4(), t(50)).await.unwrap();
+    let got = s.get_api_key_by_hash(&a.key_hash).await.unwrap().unwrap();
+    assert_eq!(got.last_used_at, Some(t(50)));
+
+    // A delete needs the right environment.
+    assert!(!s.delete_api_key(&other, a.id).await.unwrap());
+    assert!(s.delete_api_key(&e, a.id).await.unwrap());
+    assert!(!s.delete_api_key(&e, a.id).await.unwrap());
+    assert_eq!(s.get_api_key_by_hash(&a.key_hash).await.unwrap(), None);
+    assert_eq!(s.list_api_keys(&e).await.unwrap(), vec![b]);
+    // The name is free again.
+    s.insert_api_key(api_key(&e, "CI deploy", 9)).await.unwrap();
+}
+
+pub async fn environment_state(s: Arc<dyn Store>) {
+    let e = env();
+    assert_eq!(s.get_environment_state(&e).await.unwrap(), None);
+    let mut row = EnvironmentStateRow {
+        environment: e.clone(),
+        webhook_signing_key: Some("sm1.k.sealed".to_owned()),
+        updated_at: t(1),
+    };
+    s.put_environment_state(row.clone()).await.unwrap();
+    assert_eq!(
+        s.get_environment_state(&e).await.unwrap(),
+        Some(row.clone())
+    );
+    row.webhook_signing_key = Some("sm1.k.other".to_owned());
+    row.updated_at = t(2);
+    s.put_environment_state(row.clone()).await.unwrap();
+    assert_eq!(s.get_environment_state(&e).await.unwrap(), Some(row));
+    assert_eq!(s.get_environment_state(&env()).await.unwrap(), None);
 }

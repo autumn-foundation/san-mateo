@@ -72,6 +72,11 @@ fn the_security_of_each_operation_matches_the_route_list() {
                 .is_some_and(|a| a.iter().any(|req| req.get("bearerAuth").is_some()));
             assert_eq!(needs_key, r.secret_key, "{m} {path}");
             assert!(op["operationId"].is_string(), "{m} {path}: operationId");
+            assert_eq!(
+                op.get("x-scope").and_then(Value::as_str),
+                r.scope,
+                "{m} {path}: x-scope is the scope of the route"
+            );
         }
     }
 }

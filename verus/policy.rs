@@ -1098,6 +1098,88 @@ proof fn lemma_stale_stays_stale(t1: int, t2: int, at: int, tolerance: int)
 {
 }
 
+// ---------------------------------------------------------------- API key scopes
+
+/// The wildcard code: any resource or any action.
+pub const SCOPE_ANY: u8 = 0;
+/// Action `list`.
+pub const ACT_LIST: u8 = 1;
+/// Action `list_credentials`: `list` and the credentials.
+pub const ACT_LIST_CREDENTIALS: u8 = 2;
+/// Action `read`.
+pub const ACT_READ: u8 = 3;
+/// Action `read_credentials`: `read` and the credentials.
+pub const ACT_READ_CREDENTIALS: u8 = 4;
+
+/// Spec: a granted scope covers a required scope. The resource must match
+/// or be the wildcard. The action must match or be the wildcard, and a
+/// credentials action also covers its plain action.
+pub open spec fn spec_scope_grants(g_res: u8, g_act: u8, r_res: u8, r_act: u8) -> bool {
+    (g_res == SCOPE_ANY || g_res == r_res) && (g_act == SCOPE_ANY || g_act == r_act || (g_act
+        == ACT_READ_CREDENTIALS && r_act == ACT_READ) || (g_act == ACT_LIST_CREDENTIALS && r_act
+        == ACT_LIST))
+}
+
+/// Returns `true` when the granted scope (`g_res`, `g_act`) covers the
+/// required scope (`r_res`, `r_act`). Code 0 is the wildcard.
+pub fn scope_grants(g_res: u8, g_act: u8, r_res: u8, r_act: u8) -> (r: bool)
+    ensures
+        r == spec_scope_grants(g_res, g_act, r_res, r_act),
+{
+    (g_res == SCOPE_ANY || g_res == r_res) && (g_act == SCOPE_ANY || g_act == r_act || (g_act
+        == ACT_READ_CREDENTIALS && r_act == ACT_READ) || (g_act == ACT_LIST_CREDENTIALS && r_act
+        == ACT_LIST))
+}
+
+/// A scope for one resource never opens another resource.
+proof fn lemma_scope_stays_in_its_resource(g_res: u8, g_act: u8, r_res: u8, r_act: u8)
+    requires
+        spec_scope_grants(g_res, g_act, r_res, r_act),
+    ensures
+        g_res == SCOPE_ANY || g_res == r_res,
+{
+}
+
+/// Only a credentials scope (or the wildcard) shows credentials: a plain
+/// `read` or `list` scope never does.
+proof fn lemma_credentials_need_a_credentials_scope(g_res: u8, g_act: u8, r_res: u8, r_act: u8)
+    requires
+        r_act == ACT_READ_CREDENTIALS || r_act == ACT_LIST_CREDENTIALS,
+        spec_scope_grants(g_res, g_act, r_res, r_act),
+    ensures
+        g_act == SCOPE_ANY || g_act == r_act,
+{
+}
+
+/// Only full access (`environment:*`) covers a full-access requirement,
+/// for example the management of API keys.
+proof fn lemma_only_full_access_covers_full_access(g_res: u8, g_act: u8)
+    requires
+        spec_scope_grants(g_res, g_act, SCOPE_ANY, SCOPE_ANY),
+    ensures
+        g_res == SCOPE_ANY && g_act == SCOPE_ANY,
+{
+}
+
+/// Full access covers each scope.
+proof fn lemma_full_access_covers_all(r_res: u8, r_act: u8)
+    ensures
+        spec_scope_grants(SCOPE_ANY, SCOPE_ANY, r_res, r_act),
+{
+}
+
+/// The relation is transitive: a key never gets more by a chain of covers.
+proof fn lemma_scope_grants_is_transitive(a_r: u8, a_a: u8, b_r: u8, b_a: u8, c_r: u8, c_a: u8)
+    requires
+        spec_scope_grants(a_r, a_a, b_r, b_a),
+        spec_scope_grants(b_r, b_a, c_r, c_a),
+        b_a != SCOPE_ANY || a_a == SCOPE_ANY,
+        b_r != SCOPE_ANY || a_r == SCOPE_ANY,
+    ensures
+        spec_scope_grants(a_r, a_a, c_r, c_a),
+{
+}
+
 fn main() {
 }
 

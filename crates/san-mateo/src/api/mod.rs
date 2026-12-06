@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequestParts, Path, RawQuery, State};
+use axum::extract::{FromRequestParts, MatchedPath, Path, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
@@ -27,10 +27,10 @@ use crate::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization, Ta
 use crate::proxy::ProxyRequest;
 use crate::secret::Secret;
 use crate::service::{
-    CONNECT_TOKEN_PREFIX, ConnectOptions, ConnectSession, ConnectSessionCreated,
+    ApiKey, CONNECT_TOKEN_PREFIX, ConnectOptions, ConnectSession, ConnectSessionCreated,
     ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary, GetOptions,
-    ImportConnection, InboundReply, Integration, IntegrationPatch, NewIntegration, RecordsRequest,
-    SanMateo, SyncStatusEntry, TriggerOptions,
+    ImportConnection, InboundReply, Integration, IntegrationPatch, NewIntegration, Principal,
+    RecordsRequest, SanMateo, SyncStatusEntry, TriggerOptions,
 };
 use crate::store::ConnectionFilter;
 
@@ -45,60 +45,115 @@ pub struct RouteSpec {
     pub path: &'static str,
     /// `true` when the route needs the secret key.
     pub secret_key: bool,
+    /// The scope that the API key must have, in the Nango notation. `None`
+    /// for a route with no secret key.
+    pub scope: Option<&'static str>,
 }
 
-const fn r(method: &'static str, path: &'static str, secret_key: bool) -> RouteSpec {
+/// A route with no secret key.
+const fn open(method: &'static str, path: &'static str) -> RouteSpec {
     RouteSpec {
         method,
         path,
-        secret_key,
+        secret_key: false,
+        scope: None,
     }
 }
 
+/// A route that needs a secret key with `scope`.
+const fn r(method: &'static str, path: &'static str, scope: &'static str) -> RouteSpec {
+    RouteSpec {
+        method,
+        path,
+        secret_key: true,
+        scope: Some(scope),
+    }
+}
+
+const INTEGRATIONS_LIST: &str = "environment:integrations:list";
+const INTEGRATIONS_READ: &str = "environment:integrations:read";
+const CONNECTIONS_LIST: &str = "environment:connections:list";
+const CONNECTIONS_READ_CREDENTIALS: &str = "environment:connections:read_credentials";
+const CONNECTIONS_UPDATE: &str = "environment:connections:update";
+const CONNECTIONS_DELETE: &str = "environment:connections:delete";
+const CONNECT_SESSIONS: &str = "environment:connect_sessions:write";
+const SYNCS_EXECUTE: &str = "environment:syncs:execute";
+const TOOLS_CALL: &str = "environment:tools:call";
+const FULL: &str = crate::scopes::FULL_ACCESS;
+
 /// All routes of the API.
 pub const ROUTES: &[RouteSpec] = &[
-    r("GET", "/health", false),
-    r("GET", "/openapi.yaml", false),
-    r("GET", "/providers", true),
-    r("GET", "/providers/{name}", true),
-    r("GET", "/integrations", true),
-    r("POST", "/integrations", true),
-    r("GET", "/integrations/{key}", true),
-    r("PATCH", "/integrations/{key}", true),
-    r("DELETE", "/integrations/{key}", true),
-    r("POST", "/connect/sessions", true),
-    r("POST", "/connect/sessions/reconnect", true),
-    r("GET", "/connect/session", false),
-    r("DELETE", "/connect/session", false),
-    r("GET", "/connect", false),
-    r("GET", "/oauth/connect/{key}", false),
-    r("GET", "/oauth/callback", false),
-    r("POST", "/oauth2/auth/{key}", false),
-    r("POST", "/api-auth/api-key/{key}", false),
-    r("POST", "/api-auth/basic/{key}", false),
-    r("POST", "/auth/unauthenticated/{key}", false),
-    r("GET", "/connections", true),
-    r("POST", "/connections", true),
-    r("POST", "/connections/metadata", true),
-    r("PATCH", "/connections/metadata", true),
-    r("GET", "/connections/{id}", true),
-    r("PATCH", "/connections/{id}", true),
-    r("DELETE", "/connections/{id}", true),
-    r("GET", "/connection", true),
-    r("GET", "/connection/{id}", true),
-    r("DELETE", "/connection/{id}", true),
-    r("ANY", "/proxy/{*path}", true),
-    r("GET", "/records", true),
-    r("PATCH", "/records/prune", true),
-    r("POST", "/sync/trigger", true),
-    r("POST", "/sync/pause", true),
-    r("POST", "/sync/start", true),
-    r("GET", "/sync/status", true),
-    r("PUT", "/sync/update-connection-frequency", true),
-    r("POST", "/action/trigger", true),
-    r("POST", "/connections/{id}/tools/{name}/calls", true),
-    r("POST", "/webhook/{env}/{key}", false),
+    open("GET", "/health"),
+    open("GET", "/openapi.yaml"),
+    r("GET", "/providers", INTEGRATIONS_LIST),
+    r("GET", "/providers/{name}", INTEGRATIONS_READ),
+    r("GET", "/integrations", INTEGRATIONS_LIST),
+    r("POST", "/integrations", "environment:integrations:create"),
+    r("GET", "/integrations/{key}", INTEGRATIONS_READ),
+    r(
+        "PATCH",
+        "/integrations/{key}",
+        "environment:integrations:update",
+    ),
+    r(
+        "DELETE",
+        "/integrations/{key}",
+        "environment:integrations:delete",
+    ),
+    r("POST", "/connect/sessions", CONNECT_SESSIONS),
+    r("POST", "/connect/sessions/reconnect", CONNECT_SESSIONS),
+    open("GET", "/connect/session"),
+    open("DELETE", "/connect/session"),
+    open("GET", "/connect"),
+    open("GET", "/oauth/connect/{key}"),
+    open("GET", "/oauth/callback"),
+    open("POST", "/oauth2/auth/{key}"),
+    open("POST", "/api-auth/api-key/{key}"),
+    open("POST", "/api-auth/basic/{key}"),
+    open("POST", "/auth/unauthenticated/{key}"),
+    r("GET", "/connections", CONNECTIONS_LIST),
+    r("POST", "/connections", "environment:connections:create"),
+    r("POST", "/connections/metadata", CONNECTIONS_UPDATE),
+    r("PATCH", "/connections/metadata", CONNECTIONS_UPDATE),
+    r("GET", "/connections/{id}", CONNECTIONS_READ_CREDENTIALS),
+    r("PATCH", "/connections/{id}", CONNECTIONS_UPDATE),
+    r("DELETE", "/connections/{id}", CONNECTIONS_DELETE),
+    r("GET", "/connection", CONNECTIONS_LIST),
+    r("GET", "/connection/{id}", CONNECTIONS_READ_CREDENTIALS),
+    r("DELETE", "/connection/{id}", CONNECTIONS_DELETE),
+    r("ANY", "/proxy/{*path}", "environment:proxy"),
+    r("GET", "/records", "environment:records:read"),
+    r("PATCH", "/records/prune", "environment:records:write"),
+    r("POST", "/sync/trigger", SYNCS_EXECUTE),
+    r("POST", "/sync/pause", SYNCS_EXECUTE),
+    r("POST", "/sync/start", SYNCS_EXECUTE),
+    r("GET", "/sync/status", "environment:syncs:read"),
+    r(
+        "PUT",
+        "/sync/update-connection-frequency",
+        "environment:syncs:update",
+    ),
+    r("POST", "/action/trigger", TOOLS_CALL),
+    r("POST", "/connections/{id}/tools/{name}/calls", TOOLS_CALL),
+    open("POST", "/webhook/{env}/{key}"),
+    r(
+        "POST",
+        "/environment/webhook-signing-key/rotate",
+        "environment:webhook_signing_key:rotate",
+    ),
+    r("GET", "/environments/{env}/api-keys", FULL),
+    r("POST", "/environments/{env}/api-keys", FULL),
+    r("GET", "/environments/{env}/api-keys/{id}", FULL),
+    r("DELETE", "/environments/{env}/api-keys/{id}", FULL),
 ];
+
+/// Returns the scope of a route, by its method and its router path.
+fn route_scope(method: &Method, path: &str) -> Option<&'static str> {
+    ROUTES
+        .iter()
+        .find(|r| r.path == path && (r.method == "ANY" || r.method == method.as_str()))
+        .and_then(|r| r.scope)
+}
 
 /// Returns the API router.
 pub fn router(san: SanMateo) -> Router {
@@ -163,6 +218,18 @@ pub fn router(san: SanMateo) -> Router {
         .route("/action/trigger", post(trigger_action))
         .route("/connections/{id}/tools/{name}/calls", post(call_tool))
         .route("/webhook/{env}/{key}", post(receive_webhook))
+        .route(
+            "/environment/webhook-signing-key/rotate",
+            post(rotate_webhook_signing_key),
+        )
+        .route(
+            "/environments/{env}/api-keys",
+            get(list_api_keys).post(create_api_key),
+        )
+        .route(
+            "/environments/{env}/api-keys/{id}",
+            get(get_api_key).delete(delete_api_key),
+        )
         .with_state(san)
 }
 
@@ -243,10 +310,41 @@ pub(crate) struct Env(pub(crate) String);
 impl FromRequestParts<SanMateo> for Env {
     type Rejection = ApiError;
 
+    /// Finds the caller and checks the scope of the route. A route that is
+    /// not in [`ROUTES`] needs full access.
     async fn from_request_parts(parts: &mut Parts, san: &SanMateo) -> ApiResult<Self> {
-        let key = bearer(parts)
-            .ok_or_else(|| ApiError(Error::Unauthorized("a secret key is required".to_owned())))?;
-        Ok(Self(san.authenticate(key)?.id.clone()))
+        let principal = principal(parts, san).await?;
+        let path = parts
+            .extensions
+            .get::<MatchedPath>()
+            .map(MatchedPath::as_str)
+            .unwrap_or_default();
+        let scope = route_scope(&parts.method, path).unwrap_or(crate::scopes::FULL_ACCESS);
+        principal.scopes.require(scope)?;
+        Ok(Self(principal.environment))
+    }
+}
+
+async fn principal(parts: &mut Parts, san: &SanMateo) -> ApiResult<Principal> {
+    if let Some(p) = parts.extensions.get::<Principal>() {
+        return Ok(p.clone());
+    }
+    let key = bearer(parts)
+        .ok_or_else(|| ApiError(Error::Unauthorized("a secret key is required".to_owned())))?;
+    let p = san.authorize(key).await?;
+    parts.extensions.insert(p.clone());
+    Ok(p)
+}
+
+/// The caller of a request. Use it after [`Env`] for a check that depends
+/// on the request, for example `include=credentials`.
+pub(crate) struct Caller(pub(crate) Principal);
+
+impl FromRequestParts<SanMateo> for Caller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, san: &SanMateo) -> ApiResult<Self> {
+        Ok(Self(principal(parts, san).await?))
     }
 }
 
@@ -469,6 +567,113 @@ async fn receive_webhook(
     })
 }
 
+// ---------------------------------------------------------------- API keys
+
+fn api_key_json(k: &ApiKey) -> Value {
+    json!({
+        "id": k.id,
+        "display_name": k.display_name,
+        "scopes": k.scopes,
+        "created_at": rfc3339(k.created_at),
+        "last_used_at": k.last_used_at.map(rfc3339),
+    })
+}
+
+/// The `{env}` of a key route must be the environment of the caller.
+fn same_environment(caller: &str, path: &str) -> ApiResult<()> {
+    if caller == path {
+        Ok(())
+    } else {
+        Err(ApiError(Error::Forbidden(
+            "a key manages only the API keys of its own environment".to_owned(),
+        )))
+    }
+}
+
+fn api_key_id(id: &str) -> ApiResult<uuid::Uuid> {
+    uuid::Uuid::parse_str(id).map_err(|_| ApiError(Error::UnknownApiKey(id.to_owned())))
+}
+
+async fn list_api_keys(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(path_env): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    same_environment(&env, &path_env)?;
+    let keys: Vec<Value> = san
+        .list_api_keys(&env)
+        .await?
+        .iter()
+        .map(api_key_json)
+        .collect();
+    Ok(axum::Json(json!({ "data": keys })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateApiKeyBody {
+    display_name: String,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+}
+
+async fn create_api_key(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(path_env): Path<String>,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    same_environment(&env, &path_env)?;
+    let b: CreateApiKeyBody = body_json(&body)?;
+    let created = san.create_api_key(&env, &b.display_name, b.scopes).await?;
+    let mut v = api_key_json(&created.key);
+    v["secret"] = json!(created.secret.expose());
+    Ok(axum::Json(json!({ "data": v })))
+}
+
+async fn get_api_key(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path((path_env, id)): Path<(String, String)>,
+) -> ApiResult<axum::Json<Value>> {
+    same_environment(&env, &path_env)?;
+    let k = san.get_api_key(&env, api_key_id(&id)?).await?;
+    Ok(axum::Json(json!({ "data": api_key_json(&k) })))
+}
+
+async fn delete_api_key(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path((path_env, id)): Path<(String, String)>,
+) -> ApiResult<axum::Json<Value>> {
+    same_environment(&env, &path_env)?;
+    san.delete_api_key(&env, api_key_id(&id)?).await?;
+    Ok(axum::Json(json!({ "success": true })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RotateBody {
+    #[serde(default)]
+    webhook_signing_key: Option<String>,
+}
+
+async fn rotate_webhook_signing_key(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let b: Option<RotateBody> = body_json(&body)?;
+    let key = b
+        .unwrap_or_default()
+        .webhook_signing_key
+        .map(|k| k.to_ascii_lowercase());
+    let new = san.rotate_webhook_signing_key(&env, key.as_deref()).await?;
+    Ok(axum::Json(
+        json!({ "data": { "webhook_signing_key": new.expose() } }),
+    ))
+}
+
 async fn health() -> axum::Json<Value> {
     axum::Json(json!({"status": "ok"}))
 }
@@ -595,15 +800,21 @@ async fn create_integration(
 
 async fn get_integration(
     Env(env): Env,
+    Caller(caller): Caller,
     State(san): State<SanMateo>,
     Path(key): Path<String>,
     RawQuery(q): RawQuery,
 ) -> ApiResult<axum::Json<Value>> {
-    let i = san.get_integration(&env, &key).await?;
     let pairs = query_pairs(q.as_deref());
     let include = pairs
         .iter()
         .any(|(k, v)| k.starts_with("include") && v.split(',').any(|x| x == "credentials"));
+    if include {
+        caller
+            .scopes
+            .require("environment:integrations:read_credentials")?;
+    }
+    let i = san.get_integration(&env, &key).await?;
     Ok(axum::Json(
         json!({ "data": integration_json(&i, mode_of(&san, &i.provider).as_deref(), include) }),
     ))

@@ -34,8 +34,8 @@ use san_mateo::records::{
     next_write_time,
 };
 use san_mateo::store::{
-    ConnectSessionRow, ConnectionFilter, ConnectionRow, IntegrationRow, OAuthSessionRow, RecordRow,
-    RecordWrite, Store, SyncStateRow, Upserted,
+    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
+    IntegrationRow, OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
 };
 use san_mateo::{Error, Result};
 use serde_json::Value;
@@ -62,6 +62,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     (
         "20261206130000_integration_webhooks",
         include_str!("../migrations/20261206130000_integration_webhooks/up.sql"),
+    ),
+    (
+        "20261206140000_api_keys",
+        include_str!("../migrations/20261206140000_api_keys/up.sql"),
     ),
 ];
 
@@ -1084,6 +1088,106 @@ impl Store for PgStore {
             .into_iter()
             .map(|(n, d)| rows::sync_row(connection, n, d))
             .collect()
+    }
+    async fn insert_api_key(&self, row: ApiKeyRow) -> Result<()> {
+        use schema::sm_api_keys::dsl as k;
+        let mut c = self.conn().await?;
+        let n = diesel::insert_into(k::sm_api_keys)
+            .values(rows::ApiKeyDb::from_row(&row)?)
+            .on_conflict_do_nothing()
+            .execute(&mut c)
+            .await
+            .map_err(db)?;
+        if n == 0 {
+            return Err(Error::Conflict(format!(
+                "API key {} exists",
+                row.display_name
+            )));
+        }
+        Ok(())
+    }
+
+    async fn list_api_keys(&self, env: &str) -> Result<Vec<ApiKeyRow>> {
+        use schema::sm_api_keys::dsl as k;
+        let mut c = self.conn().await?;
+        let rows: Vec<rows::ApiKeyDb> = k::sm_api_keys
+            .filter(k::environment.eq(env))
+            .order((k::created_at.asc(), k::id.asc()))
+            .select(rows::ApiKeyDb::as_select())
+            .load(&mut c)
+            .await
+            .map_err(db)?;
+        rows.into_iter().map(rows::ApiKeyDb::into_row).collect()
+    }
+
+    async fn get_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKeyRow>> {
+        use schema::sm_api_keys::dsl as k;
+        let mut c = self.conn().await?;
+        k::sm_api_keys
+            .filter(k::key_hash.eq(key_hash))
+            .select(rows::ApiKeyDb::as_select())
+            .first(&mut c)
+            .await
+            .optional()
+            .map_err(db)?
+            .map(rows::ApiKeyDb::into_row)
+            .transpose()
+    }
+
+    async fn delete_api_key(&self, env: &str, id: Uuid) -> Result<bool> {
+        use schema::sm_api_keys::dsl as k;
+        let mut c = self.conn().await?;
+        let n = diesel::delete(
+            k::sm_api_keys
+                .filter(k::environment.eq(env))
+                .filter(k::id.eq(id)),
+        )
+        .execute(&mut c)
+        .await
+        .map_err(db)?;
+        Ok(n > 0)
+    }
+
+    async fn touch_api_key(&self, id: Uuid, at: DateTime<Utc>) -> Result<()> {
+        use schema::sm_api_keys::dsl as k;
+        let mut c = self.conn().await?;
+        diesel::update(k::sm_api_keys.filter(k::id.eq(id)))
+            .set(k::last_used_at.eq(Some(at)))
+            .execute(&mut c)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {
+        use schema::sm_environment_states::dsl as e;
+        let mut c = self.conn().await?;
+        Ok(e::sm_environment_states
+            .filter(e::environment.eq(env))
+            .select(rows::EnvironmentStateDb::as_select())
+            .first(&mut c)
+            .await
+            .optional()
+            .map_err(db)?
+            .map(rows::EnvironmentStateDb::into_row))
+    }
+
+    async fn put_environment_state(&self, row: EnvironmentStateRow) -> Result<()> {
+        use schema::sm_environment_states::dsl as e;
+        let mut c = self.conn().await?;
+        let new = rows::EnvironmentStateDb::from_row(&row);
+        diesel::insert_into(e::sm_environment_states)
+            .values(&new)
+            .on_conflict(e::environment)
+            .do_update()
+            .set((
+                e::webhook_signing_key.eq(&new.webhook_signing_key),
+                e::updated_at.eq(new.updated_at),
+            ))
+            .execute(&mut c)
+            .await
+            .map_err(db)?;
+        Ok(())
     }
 }
 

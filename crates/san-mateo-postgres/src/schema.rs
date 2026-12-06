@@ -106,6 +106,26 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    sm_api_keys (id) {
+        id -> Uuid,
+        environment -> Text,
+        display_name -> Text,
+        key_hash -> Text,
+        scopes -> Jsonb,
+        created_at -> Timestamptz,
+        last_used_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    sm_environment_states (environment) {
+        environment -> Text,
+        webhook_signing_key -> Nullable<Text>,
+        updated_at -> Timestamptz,
+    }
+}
+
 // Foreign keys: `ON DELETE CASCADE` from each table to `sm_connections`.
 diesel::joinable!(sm_records -> sm_connections (connection));
 diesel::joinable!(sm_sync_states -> sm_connections (connection));

@@ -22,7 +22,7 @@ repository = "https://github.com/autumn-foundation/san-mateo"
 [workspace.dependencies]
 san-mateo = { version = "0.1.0", path = "crates/san-mateo" }
 async-trait = "0.1"
-axum = { version = "0.8", default-features = false, features = ["json", "query", "form", "tokio", "http1", "http2"] }
+axum = { version = "0.8", default-features = false, features = ["json", "query", "form", "tokio", "http1", "http2", "matched-path"] }
 aes-gcm = "0.10"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }

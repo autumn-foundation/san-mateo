@@ -6,8 +6,8 @@ use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use san_mateo::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization, Tags};
 use san_mateo::store::{
-    ConnectSessionRow, ConnectionRow, IntegrationRow, OAuthSessionRow, RecordRow, SyncCounts,
-    SyncStateRow, SyncStatus,
+    ApiKeyRow, ConnectSessionRow, ConnectionRow, EnvironmentStateRow, IntegrationRow,
+    OAuthSessionRow, RecordRow, SyncCounts, SyncStateRow, SyncStatus,
 };
 use san_mateo::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::schema::{
-    sm_connect_sessions, sm_connections, sm_integrations, sm_oauth_sessions, sm_records,
+    sm_api_keys, sm_connect_sessions, sm_connections, sm_environment_states, sm_integrations,
+    sm_oauth_sessions, sm_records,
 };
 
 fn to_json<T: Serialize>(v: &T) -> Result<Value> {
@@ -394,4 +395,68 @@ pub fn sync_row(connection: Uuid, sync_name: String, data: Value) -> Result<Sync
         frequency_override_ms: d.frequency_override_ms,
         checkpoint: d.checkpoint,
     })
+}
+
+#[derive(Queryable, Selectable, Insertable)]
+#[diesel(table_name = sm_api_keys, check_for_backend(diesel::pg::Pg))]
+pub struct ApiKeyDb {
+    pub id: Uuid,
+    pub environment: String,
+    pub display_name: String,
+    pub key_hash: String,
+    pub scopes: Value,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+impl ApiKeyDb {
+    pub fn from_row(r: &ApiKeyRow) -> Result<Self> {
+        Ok(Self {
+            id: r.id,
+            environment: r.environment.clone(),
+            display_name: r.display_name.clone(),
+            key_hash: r.key_hash.clone(),
+            scopes: to_json(&r.scopes)?,
+            created_at: r.created_at,
+            last_used_at: r.last_used_at,
+        })
+    }
+
+    pub fn into_row(self) -> Result<ApiKeyRow> {
+        Ok(ApiKeyRow {
+            id: self.id,
+            environment: self.environment,
+            display_name: self.display_name,
+            key_hash: self.key_hash,
+            scopes: from_json(self.scopes)?,
+            created_at: self.created_at,
+            last_used_at: self.last_used_at,
+        })
+    }
+}
+
+#[derive(Queryable, Selectable, Insertable)]
+#[diesel(table_name = sm_environment_states, check_for_backend(diesel::pg::Pg))]
+pub struct EnvironmentStateDb {
+    pub environment: String,
+    pub webhook_signing_key: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl EnvironmentStateDb {
+    pub fn from_row(r: &EnvironmentStateRow) -> Self {
+        Self {
+            environment: r.environment.clone(),
+            webhook_signing_key: r.webhook_signing_key.clone(),
+            updated_at: r.updated_at,
+        }
+    }
+
+    pub fn into_row(self) -> EnvironmentStateRow {
+        EnvironmentStateRow {
+            environment: self.environment,
+            webhook_signing_key: self.webhook_signing_key,
+            updated_at: self.updated_at,
+        }
+    }
 }

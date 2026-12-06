@@ -351,8 +351,17 @@ items are different:
 - **Auth modes.** San Mateo supports `OAUTH2`, `OAUTH2_CC`, `API_KEY`,
   `BASIC` and `NONE`. The catalog reads all other modes. The service rejects
   them with `unsupported_auth_mode`.
-- **Environments and secret keys** come from the configuration, not from a
-  database. There is no dashboard.
+- **Environments** come from the configuration, not from a database. There
+  is no dashboard and no account key. The secret key of an environment in
+  the configuration has full access.
+- **API keys.** More keys (`smk_...`) live in the store, each with Nango
+  scopes, for example `environment:connections:read`. Manage them at
+  `/environments/{env}/api-keys` with a full-access key of that
+  environment (Nango uses an account key). The secret shows only in the
+  create reply, because the store keeps only its lookup hash. Each route
+  names its scope in `x-scope` in the OpenAPI document.
+  `POST /environment/webhook-signing-key/rotate` sets a new webhook signing
+  key.
 - **Connect UI.** A small server-side HTML page replaces the React Connect
   UI. Connect session tokens start with `smcs_`.
 - **Proxy headers.** San Mateo accepts `San-Mateo-Proxy-*` and
@@ -394,6 +403,11 @@ items are different:
   Set `SAN_MATEO_LOOKUP_KEY_ID` to the first key id: the lookup hashes of
   secret keys, tokens and records use it. The server and the autumn plugin
   do not start with old keys and no lookup key id.
+- **Scopes.** [`policy::scope_grants`](crates/san-mateo/src/policy.rs)
+  decides each scope check. The Verus spec proves that a scope stays in its
+  resource, that only a `*_credentials` scope shows credentials, and that
+  only `environment:*` manages API keys. A route that is not in the route
+  list needs full access.
 - **Lookups.** San Mateo finds secret keys, connect session tokens and
   OAuth state by their HMAC-SHA256 hash. The store keeps only the hashes of
   tokens and state. San Mateo compares secret keys in constant time.

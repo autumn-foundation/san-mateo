@@ -62,8 +62,8 @@ use san_mateo::records::{
     next_write_time,
 };
 use san_mateo::store::{
-    ConnectSessionRow, ConnectionFilter, ConnectionRow, IntegrationRow, OAuthSessionRow, RecordRow,
-    RecordWrite, Store, SyncStateRow, Upserted,
+    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
+    IntegrationRow, OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
 };
 use san_mateo::{Error, Result};
 use uuid::Uuid;
@@ -90,6 +90,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     (
         "20261206130000_integration_webhooks",
         include_str!("../migrations/20261206130000_integration_webhooks/up.sql"),
+    ),
+    (
+        "20261206140000_api_keys",
+        include_str!("../migrations/20261206140000_api_keys/up.sql"),
     ),
 ];
 
@@ -1468,6 +1472,131 @@ impl Store for SqliteStore {
         })
         .await
     }
+    async fn insert_api_key(&self, row: ApiKeyRow) -> Result<()> {
+        let scopes = rows::json(&row.scopes)?;
+        let name = row.display_name.clone();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "INSERT INTO sm_api_keys (id, environment, display_name, key_hash, scopes, \
+                     created_at, last_used_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                     ON CONFLICT DO NOTHING",
+                    params![
+                        row.id.to_string(),
+                        row.environment,
+                        row.display_name,
+                        row.key_hash,
+                        scopes,
+                        us(row.created_at),
+                        row.last_used_at.map(us),
+                    ],
+                )
+            })
+            .await?;
+        if n == 0 {
+            return Err(Error::Conflict(format!("API key {name} exists")));
+        }
+        Ok(())
+    }
+
+    async fn list_api_keys(&self, env: &str) -> Result<Vec<ApiKeyRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {API_KEY_COLUMNS} FROM sm_api_keys WHERE environment = ?1 \
+                 ORDER BY created_at, id"
+            ))?
+            .query_map([env], read_api_key)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn get_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKeyRow>> {
+        let hash = key_hash.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                &format!("SELECT {API_KEY_COLUMNS} FROM sm_api_keys WHERE key_hash = ?1"),
+                [hash],
+                read_api_key,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn delete_api_key(&self, env: &str, id: Uuid) -> Result<bool> {
+        let env = env.to_owned();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "DELETE FROM sm_api_keys WHERE environment = ?1 AND id = ?2",
+                    params![env, id.to_string()],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn touch_api_key(&self, id: Uuid, at: DateTime<Utc>) -> Result<()> {
+        self.write(move |c| {
+            c.execute(
+                "UPDATE sm_api_keys SET last_used_at = ?2 WHERE id = ?1",
+                params![id.to_string(), us(at)],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                "SELECT environment, webhook_signing_key, updated_at \
+                 FROM sm_environment_states WHERE environment = ?1",
+                [env],
+                |r| {
+                    Ok(EnvironmentStateRow {
+                        environment: r.get(0)?,
+                        webhook_signing_key: r.get(1)?,
+                        updated_at: get_time(r, 2)?,
+                    })
+                },
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn put_environment_state(&self, row: EnvironmentStateRow) -> Result<()> {
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO sm_environment_states (environment, webhook_signing_key, updated_at) \
+                 VALUES (?1, ?2, ?3) ON CONFLICT (environment) DO UPDATE SET \
+                 webhook_signing_key = excluded.webhook_signing_key, \
+                 updated_at = excluded.updated_at",
+                params![row.environment, row.webhook_signing_key, us(row.updated_at)],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+}
+
+const API_KEY_COLUMNS: &str =
+    "id, environment, display_name, key_hash, scopes, created_at, last_used_at";
+
+fn read_api_key(r: &Row<'_>) -> rusqlite::Result<ApiKeyRow> {
+    Ok(ApiKeyRow {
+        id: get_uuid(r, 0)?,
+        environment: r.get(1)?,
+        display_name: r.get(2)?,
+        key_hash: r.get(3)?,
+        scopes: get_json(r, 4)?,
+        created_at: get_time(r, 5)?,
+        last_used_at: get_opt_time(r, 6)?,
+    })
 }
 
 #[cfg(test)]

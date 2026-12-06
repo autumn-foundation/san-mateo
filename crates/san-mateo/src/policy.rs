@@ -373,6 +373,36 @@ pub const fn webhook_fresh(now_ms: u64, at_ms: u64, tolerance_ms: u64) -> bool {
     }
 }
 
+// ---------------------------------------------------------------- API key scopes
+
+/// The wildcard code: any resource or any action.
+pub const SCOPE_ANY: u8 = 0;
+/// Action `list`.
+pub const ACT_LIST: u8 = 1;
+/// Action `list_credentials`: `list` and the credentials.
+pub const ACT_LIST_CREDENTIALS: u8 = 2;
+/// Action `read`.
+pub const ACT_READ: u8 = 3;
+/// Action `read_credentials`: `read` and the credentials.
+pub const ACT_READ_CREDENTIALS: u8 = 4;
+
+/// Returns `true` when the granted scope (`g_res`, `g_act`) covers the
+/// required scope (`r_res`, `r_act`). Code 0 is the wildcard.
+///
+/// The resource must match or be the wildcard. The action must match or be
+/// the wildcard, and a credentials action also covers its plain action.
+/// The Verus spec proves that a scope stays in its resource, that only a
+/// credentials scope shows credentials, and that only full access covers
+/// a full-access requirement.
+#[must_use]
+pub const fn scope_grants(g_res: u8, g_act: u8, r_res: u8, r_act: u8) -> bool {
+    (g_res == SCOPE_ANY || g_res == r_res)
+        && (g_act == SCOPE_ANY
+            || g_act == r_act
+            || (g_act == ACT_READ_CREDENTIALS && r_act == ACT_READ)
+            || (g_act == ACT_LIST_CREDENTIALS && r_act == ACT_LIST))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,6 +554,30 @@ mod tests {
     }
 
     #[test]
+    fn scope_grant_rules() {
+        const CONN: u8 = 2;
+        const INTEG: u8 = 1;
+        const CREATE: u8 = 5;
+        // Same resource and action.
+        assert!(scope_grants(CONN, ACT_READ, CONN, ACT_READ));
+        // Credentials scopes cover the plain action, not the reverse.
+        assert!(scope_grants(CONN, ACT_READ_CREDENTIALS, CONN, ACT_READ));
+        assert!(!scope_grants(CONN, ACT_READ, CONN, ACT_READ_CREDENTIALS));
+        assert!(scope_grants(CONN, ACT_LIST_CREDENTIALS, CONN, ACT_LIST));
+        assert!(!scope_grants(CONN, ACT_LIST, CONN, ACT_LIST_CREDENTIALS));
+        assert!(!scope_grants(CONN, ACT_READ_CREDENTIALS, CONN, ACT_LIST));
+        // Another resource never.
+        assert!(!scope_grants(INTEG, ACT_READ, CONN, ACT_READ));
+        assert!(!scope_grants(INTEG, SCOPE_ANY, CONN, CREATE));
+        // Wildcards.
+        assert!(scope_grants(CONN, SCOPE_ANY, CONN, CREATE));
+        assert!(scope_grants(SCOPE_ANY, SCOPE_ANY, CONN, CREATE));
+        assert!(scope_grants(SCOPE_ANY, SCOPE_ANY, SCOPE_ANY, SCOPE_ANY));
+        assert!(!scope_grants(CONN, SCOPE_ANY, SCOPE_ANY, SCOPE_ANY));
+        assert!(!scope_grants(SCOPE_ANY, ACT_READ, SCOPE_ANY, SCOPE_ANY));
+    }
+
+    #[test]
     fn verus_bodies_match() {
         let spec = include_str!("../../../verus/policy.rs");
         let code = include_str!("policy.rs");
@@ -547,6 +601,7 @@ mod tests {
             "decide",
             "webhook_check",
             "webhook_fresh",
+            "scope_grants",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }
