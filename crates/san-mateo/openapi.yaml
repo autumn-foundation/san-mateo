@@ -24,6 +24,7 @@ tags:
   - name: Tools
   - name: Webhooks
   - name: Environments
+  - name: MCP
 paths:
   /health:
     get:
@@ -995,6 +996,45 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /mcp:
+    post:
+      tags: [MCP]
+      operationId: mcp
+      x-scope: "environment:mcp"
+      summary: The management MCP server (Streamable HTTP, JSON replies).
+      description: |
+        One JSON-RPC 2.0 message for each request: `initialize`, `ping`,
+        `tools/list` and `tools/call`. A notification gets 202 with no body.
+        The tools have the Nango Management MCP names for an environment
+        API key: providers_get, connect_session_create, integrations_list,
+        integrations_get, integrations_create, integrations_update,
+        integrations_delete, connections_list, connections_get,
+        actions_trigger, tools_call, syncs_set_state, syncs_trigger,
+        functions_list and proxy_request. Each tool needs the scope of its
+        REST route, and `tools/list` shows only the tools that the key can
+        call. A request with an `Origin` that is not the server URL gets 403.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jsonrpc, method]
+              properties:
+                jsonrpc: { type: string, const: "2.0" }
+                id: { type: [string, integer] }
+                method: { type: string }
+                params: { type: object }
+      responses:
+        "200":
+          description: The JSON-RPC reply.
+          content:
+            application/json:
+              schema: { type: object }
+        "202": { description: A notification was accepted. }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
   /environment/webhook-signing-key/rotate:
     post:
       tags: [Environments]

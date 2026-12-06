@@ -35,6 +35,7 @@ use crate::service::{
 use crate::store::ConnectionFilter;
 
 mod html;
+pub mod mcp;
 
 /// One route of the API, for route listings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +144,7 @@ pub const ROUTES: &[RouteSpec] = &[
         "/environment/webhook-signing-key/rotate",
         "environment:webhook_signing_key:rotate",
     ),
+    r("POST", "/mcp", "environment:mcp"),
     r("GET", "/environments/{env}/api-keys", FULL),
     r("POST", "/environments/{env}/api-keys", FULL),
     r("GET", "/environments/{env}/api-keys/{id}", FULL),
@@ -222,6 +224,7 @@ pub fn router(san: SanMateo) -> Router {
         .route("/action/trigger", post(trigger_action))
         .route("/connections/{id}/tools/{name}/calls", post(call_tool))
         .route("/webhook/{env}/{key}", post(receive_webhook))
+        .route("/mcp", post(mcp::post_mcp))
         .route(
             "/environment/webhook-signing-key/rotate",
             post(rotate_webhook_signing_key),
