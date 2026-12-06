@@ -254,8 +254,9 @@ or a CI step fail.
   network policy for names that resolve to private addresses.
 - The host check compares the last two host labels. A catalog URL such as
   `https://${x}.co.uk` passes. Catalog URLs must use a full domain.
-- The `harvest_camel` example uses harvest-camel 0.5 (camel 0.57,
-  autumn-harvest 0.11) from crates.io. To move it, change the version and run
+- The `harvest_camel` example uses harvest-camel 0.6 (camel 0.72,
+  autumn-harvest 0.11), pinned to a git rev until 0.6.0 is on crates.io. To
+  move it, change the version and run
   `cargo update --manifest-path examples/harvest-camel/Cargo.toml -p
   harvest-camel`.
 - A crashed process holds the refresh lease of its connections for up to
