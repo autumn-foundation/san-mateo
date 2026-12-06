@@ -959,6 +959,145 @@ proof fn lemma_public_neighbours()
     assert(!spec_internal4(0x0100_0000u32)) by (compute);
 }
 
+// ------------------------------------------------- inbound webhooks
+
+/// What San Mateo does with an inbound provider webhook.
+pub enum WebhookCheck {
+    /// The signature is present, the secret is set, and both match. Forward.
+    Verified,
+    /// No signature or no secret, and the integration allows unverified
+    /// webhooks. Forward with the unverified flag.
+    Unverified,
+    /// Refuse the webhook. Forward nothing.
+    Reject,
+}
+
+/// Spec: the webhook has a signature that San Mateo can check.
+pub open spec fn spec_checkable(secret_set: bool, signature_present: bool) -> bool {
+    secret_set && signature_present
+}
+
+/// Decides what to do with an inbound webhook. `signature_valid` and
+/// `fresh` have a meaning only when the signature is checkable.
+pub fn webhook_check(
+    secret_set: bool,
+    signature_present: bool,
+    signature_valid: bool,
+    fresh: bool,
+    allow_unverified: bool,
+) -> (r: WebhookCheck)
+    ensures
+        // Each value holds exactly in its case.
+        r is Verified <==> (spec_checkable(secret_set, signature_present) && signature_valid
+            && fresh),
+        r is Unverified <==> (!spec_checkable(secret_set, signature_present) && allow_unverified),
+        r is Reject <==> ((spec_checkable(secret_set, signature_present) && !(signature_valid
+            && fresh)) || (!spec_checkable(secret_set, signature_present) && !allow_unverified)),
+        r == spec_webhook_check(secret_set, signature_present, signature_valid, fresh, allow_unverified),
+{
+    if secret_set && signature_present {
+        if signature_valid && fresh {
+            WebhookCheck::Verified
+        } else {
+            WebhookCheck::Reject
+        }
+    } else if allow_unverified {
+        WebhookCheck::Unverified
+    } else {
+        WebhookCheck::Reject
+    }
+}
+
+/// Spec: the decision of [`webhook_check`].
+pub open spec fn spec_webhook_check(
+    secret_set: bool,
+    signature_present: bool,
+    signature_valid: bool,
+    fresh: bool,
+    allow_unverified: bool,
+) -> WebhookCheck {
+    if spec_checkable(secret_set, signature_present) {
+        if signature_valid && fresh {
+            WebhookCheck::Verified
+        } else {
+            WebhookCheck::Reject
+        }
+    } else if allow_unverified {
+        WebhookCheck::Unverified
+    } else {
+        WebhookCheck::Reject
+    }
+}
+
+/// The code and the spec give the same decision.
+proof fn lemma_check_is_the_spec(s: bool, p: bool, v: bool, f: bool, a: bool)
+    ensures
+        ({
+            let r = spec_webhook_check(s, p, v, f, a);
+            &&& (r is Verified <==> (spec_checkable(s, p) && v && f))
+            &&& (r is Unverified <==> (!spec_checkable(s, p) && a))
+        }),
+{
+}
+
+/// A wrong or stale signature is never forwarded, even when the integration
+/// allows unverified webhooks.
+proof fn lemma_bad_signature_is_never_forwarded(v: bool, f: bool, a: bool)
+    requires
+        !(v && f),
+    ensures
+        spec_webhook_check(true, true, v, f, a) is Reject,
+{
+}
+
+/// Without the setting, only a verified webhook is forwarded.
+proof fn lemma_default_forwards_only_verified(s: bool, p: bool, v: bool, f: bool)
+    ensures
+        !(spec_webhook_check(s, p, v, f, false) is Unverified),
+        spec_webhook_check(s, p, v, f, false) is Verified ==> (s && p && v && f),
+{
+}
+
+/// The setting never changes the decision for a checkable signature.
+proof fn lemma_setting_does_not_touch_checked(v: bool, f: bool)
+    ensures
+        spec_webhook_check(true, true, v, f, true) == spec_webhook_check(true, true, v, f, false),
+{
+}
+
+/// Spec: the distance between two instants is at most `tolerance`.
+pub open spec fn spec_fresh(now: int, at: int, tolerance: int) -> bool {
+    if now >= at {
+        now - at <= tolerance
+    } else {
+        at - now <= tolerance
+    }
+}
+
+/// Returns `true` when the timestamp `at_ms` of a webhook is at most
+/// `tolerance_ms` from `now_ms`, in the past or the future. No overflow.
+pub fn webhook_fresh(now_ms: u64, at_ms: u64, tolerance_ms: u64) -> (r: bool)
+    ensures
+        r == spec_fresh(now_ms as int, at_ms as int, tolerance_ms as int),
+{
+    if now_ms >= at_ms {
+        now_ms - at_ms <= tolerance_ms
+    } else {
+        at_ms - now_ms <= tolerance_ms
+    }
+}
+
+/// A replay with an old timestamp is stale: it stays stale as time goes on.
+proof fn lemma_stale_stays_stale(t1: int, t2: int, at: int, tolerance: int)
+    requires
+        t1 >= at,
+        t2 >= t1,
+        !spec_fresh(t1, at, tolerance),
+    ensures
+        !spec_fresh(t2, at, tolerance),
+{
+}
+
 fn main() {
 }
 

@@ -31,6 +31,9 @@ pub enum Error {
     /// The caller must give the integration.
     #[error("the connection id {0} is in more than one integration; send Provider-Config-Key")]
     AmbiguousConnection(String),
+    /// An inbound webhook failed its signature check.
+    #[error("the webhook signature is missing, not valid or too old")]
+    WebhookRejected,
     /// The input is not valid.
     #[error("invalid input: {0}")]
     Invalid(String),
@@ -103,6 +106,7 @@ impl Error {
             Self::UnknownIntegration(_) => "unknown_provider_config",
             Self::UnknownConnection(_) => "unknown_connection",
             Self::AmbiguousConnection(_) => "ambiguous_connection",
+            Self::WebhookRejected => "invalid_webhook_signature",
             Self::Invalid(_) => "invalid_body",
             Self::MissingField(_) => "missing_field",
             Self::UnsupportedAuthMode(_) => "unsupported_auth_mode",
@@ -127,7 +131,7 @@ impl Error {
     #[must_use]
     pub const fn status(&self) -> u16 {
         match self {
-            Self::Unauthorized(_) | Self::InvalidConnectSession => 401,
+            Self::Unauthorized(_) | Self::InvalidConnectSession | Self::WebhookRejected => 401,
             Self::InvalidOAuthState
             | Self::Invalid(_)
             | Self::AmbiguousConnection(_)
@@ -202,6 +206,7 @@ mod tests {
                 400,
             ),
             (Error::MissingField("x".into()), "missing_field", 400),
+            (Error::WebhookRejected, "invalid_webhook_signature", 401),
             (
                 Error::UnsupportedAuthMode("x".into()),
                 "unsupported_auth_mode",

@@ -207,30 +207,35 @@ impl Store for MemoryStore {
         filter: &ConnectionFilter,
     ) -> Result<Vec<ConnectionRow>> {
         let g = self.lock();
-        let mut rows: Vec<ConnectionRow> = g
-            .connections
-            .values()
-            .filter(|c| c.environment == env)
-            .filter(|c| {
-                filter
-                    .provider_config_key
-                    .as_ref()
-                    .is_none_or(|k| &c.provider_config_key == k)
-            })
-            .filter(|c| {
-                filter
-                    .connection_id
-                    .as_ref()
-                    .is_none_or(|k| &c.connection_id == k)
-            })
-            .filter(|c| {
-                filter
-                    .end_user_id
-                    .as_ref()
-                    .is_none_or(|u| c.end_user.as_ref().is_some_and(|e| &e.id == u))
-            })
-            .cloned()
-            .collect();
+        let mut rows: Vec<ConnectionRow> =
+            g.connections
+                .values()
+                .filter(|c| c.environment == env)
+                .filter(|c| {
+                    filter
+                        .provider_config_key
+                        .as_ref()
+                        .is_none_or(|k| &c.provider_config_key == k)
+                })
+                .filter(|c| {
+                    filter
+                        .connection_id
+                        .as_ref()
+                        .is_none_or(|k| &c.connection_id == k)
+                })
+                .filter(|c| {
+                    filter
+                        .end_user_id
+                        .as_ref()
+                        .is_none_or(|u| c.end_user.as_ref().is_some_and(|e| &e.id == u))
+                })
+                .filter(|c| {
+                    filter.connection_config.as_ref().is_none_or(|(k, v)| {
+                        super::config_value_matches(&c.connection_config, k, v)
+                    })
+                })
+                .cloned()
+                .collect();
         rows.sort_by_key(|a| (a.created_at, a.id));
         Ok(rows)
     }

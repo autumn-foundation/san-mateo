@@ -22,6 +22,7 @@ tags:
   - name: Records
   - name: Syncs
   - name: Tools
+  - name: Webhooks
 paths:
   /health:
     get:
@@ -115,6 +116,7 @@ paths:
                 display_name: { type: string }
                 credentials: { $ref: "#/components/schemas/IntegrationCredentials" }
                 custom: { type: object, additionalProperties: { type: string } }
+                allow_unverified_webhooks: { type: boolean, description: Forward provider webhooks that San Mateo cannot check. }
       responses:
         "200":
           description: The new integration.
@@ -165,6 +167,7 @@ paths:
                 display_name: { type: string }
                 credentials: { $ref: "#/components/schemas/IntegrationCredentials" }
                 custom: { type: object, additionalProperties: { type: string } }
+                allow_unverified_webhooks: { type: boolean, description: Forward provider webhooks that San Mateo cannot check. }
       responses:
         "200":
           description: The changed integration.
@@ -859,6 +862,60 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
+  /webhook/{env}/{key}:
+    post:
+      tags: [Webhooks]
+      operationId: receiveProviderWebhook
+      summary: Receives a webhook from a provider.
+      description: |
+        The provider sends its webhooks to this URL. There is no secret key:
+        the signature check is the auth. With a provider signature config,
+        San Mateo checks the HMAC with the webhook secret of the integration.
+        Else it checks the `webhookSecret` of the connection metadata, sent
+        in `X-Nango-Webhook-Secret` or the `nangoWebhookSecret` query
+        parameter. A wrong or stale signature is always refused. A webhook
+        with no signature or no secret goes through only when the
+        integration has `allow_unverified_webhooks`. San Mateo then sends a
+        `forward` event to the environment webhook URLs.
+      security: []
+      parameters:
+        - name: env
+          in: path
+          required: true
+          description: The environment id.
+          schema: { type: string }
+        - name: key
+          in: path
+          required: true
+          description: The integration key.
+          schema: { type: string }
+        - name: connectionId
+          in: query
+          description: The connection. `nangoConnectionId` is the same. Else the provider routing rules find the connections.
+          schema: { type: string }
+        - name: nangoWebhookSecret
+          in: query
+          description: The shared secret of the connection.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          "*/*":
+            schema: {}
+      responses:
+        "200":
+          description: The webhook was accepted, or the reply to a URL check of the provider (plain text).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+            text/plain:
+              schema: { type: string }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
     bearerAuth:
@@ -1006,12 +1063,18 @@ components:
         client_id: { type: string }
         client_secret: { type: string, writeOnly: true }
         scopes: { type: string, description: Comma-separated. }
+        webhook_secret:
+          type: string
+          writeOnly: true
+          description: The secret that the provider signs its webhooks with. An empty string removes it.
     Integration:
       type: object
       properties:
         unique_key: { type: string }
         provider: { type: string }
         display_name: { type: [string, "null"] }
+        webhook_url: { type: string, description: The URL for provider webhooks. }
+        allow_unverified_webhooks: { type: boolean }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
         credentials:
@@ -1020,6 +1083,7 @@ components:
             type: { type: [string, "null"] }
             client_id: { type: [string, "null"] }
             scopes: { type: string }
+            has_webhook_secret: { type: boolean }
     ConnectSessionInput:
       type: object
       properties:

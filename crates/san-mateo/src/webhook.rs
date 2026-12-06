@@ -39,6 +39,8 @@ pub struct WebhookSettings {
     pub send_auth: bool,
     /// Send `sync` events.
     pub send_sync: bool,
+    /// Send `forward` events: inbound provider webhooks.
+    pub send_forward: bool,
 }
 
 impl Default for WebhookSettings {
@@ -51,6 +53,7 @@ impl Default for WebhookSettings {
             initial_backoff_ms: 3_000,
             send_auth: true,
             send_sync: true,
+            send_forward: true,
         }
     }
 }
@@ -125,6 +128,27 @@ pub struct SyncEvent {
     pub error: Option<ErrorPayload>,
 }
 
+/// A `forward` event: a webhook from the provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardEvent {
+    /// The provider name.
+    pub provider: String,
+    /// The integration key.
+    pub provider_config_key: String,
+    /// The connection id, when San Mateo found the connection.
+    pub connection_id: Option<String>,
+    /// The provider body: JSON, or a string when the body is not JSON.
+    pub payload: Value,
+    /// `true` when San Mateo did not check a signature.
+    pub unverified: bool,
+}
+
+/// The header on a `forward` event that San Mateo did not check.
+pub const UNVERIFIED_HEADER: &str = "x-san-mateo-webhook-unverified";
+/// The Nango-compatible header on a `forward` event that San Mateo did not
+/// check.
+pub const NANGO_UNVERIFIED_HEADER: &str = "x-nango-webhook-unverified";
+
 /// An event for the product backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WebhookEvent {
@@ -132,6 +156,8 @@ pub enum WebhookEvent {
     Auth(AuthEvent),
     /// A sync event.
     Sync(SyncEvent),
+    /// A provider webhook.
+    Forward(ForwardEvent),
 }
 
 impl WebhookEvent {
@@ -188,11 +214,34 @@ impl WebhookEvent {
                 }
                 v
             }
+            Self::Forward(e) => {
+                let mut v = json!({
+                    "from": e.provider,
+                    "type": "forward",
+                    "providerConfigKey": e.provider_config_key,
+                    "connectionId": e.connection_id,
+                    "payload": e.payload,
+                });
+                if e.unverified {
+                    v["unverified"] = json!(true);
+                }
+                v
+            }
         };
         if let Value::Object(m) = &mut v {
             m.retain(|_, x| !x.is_null());
         }
         v
+    }
+
+    const fn unverified(&self) -> bool {
+        matches!(
+            self,
+            Self::Forward(ForwardEvent {
+                unverified: true,
+                ..
+            })
+        )
     }
 
     /// Returns the body bytes: JSON with sorted keys.
@@ -205,6 +254,7 @@ impl WebhookEvent {
         match self {
             Self::Auth(_) => settings.send_auth,
             Self::Sync(_) => settings.send_sync,
+            Self::Forward(_) => settings.send_forward,
         }
     }
 }
@@ -215,7 +265,7 @@ pub fn sign(secret: &str, body: &[u8]) -> String {
     hex::encode(hmac_sha256(secret.as_bytes(), body))
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     // HMAC accepts a key of any length.
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).unwrap_or_else(|_| unreachable!());
     mac.update(data);
@@ -293,6 +343,11 @@ impl WebhookSender {
             .header("content-type", "application/json")
             .header("user-agent", crate::oauth2::USER_AGENT)
             .body(body.clone());
+        if event.unverified() {
+            request = request
+                .header(UNVERIFIED_HEADER, "true")
+                .header(NANGO_UNVERIFIED_HEADER, "true");
+        }
         if let Some(secret) = settings.signing_secret.as_ref().filter(|s| !s.is_empty()) {
             let sig = sign(secret.expose(), &body);
             request = request
@@ -631,5 +686,68 @@ mod tests {
         );
         s.deliver(&unsigned, None, &auth()).await;
         assert_eq!(t.requests()[0].header_value(SIGNATURE_HEADER), None);
+    }
+
+    fn forward(unverified: bool, connection: Option<&str>) -> WebhookEvent {
+        WebhookEvent::Forward(ForwardEvent {
+            provider: "github".into(),
+            provider_config_key: "gh".into(),
+            connection_id: connection.map(str::to_owned),
+            payload: json!({"action": "opened"}),
+            unverified,
+        })
+    }
+
+    #[test]
+    fn forward_json_shape() {
+        assert_eq!(
+            forward(false, Some("c1")).to_json(),
+            json!({
+                "from": "github",
+                "type": "forward",
+                "providerConfigKey": "gh",
+                "connectionId": "c1",
+                "payload": {"action": "opened"}
+            })
+        );
+        assert_eq!(
+            forward(true, None).to_json(),
+            json!({
+                "from": "github",
+                "type": "forward",
+                "providerConfigKey": "gh",
+                "payload": {"action": "opened"},
+                "unverified": true
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_events_mark_unverified_and_can_be_turned_off() {
+        let t = MemoryTransport::new();
+        let url = "https://hooks.example.com/a";
+        t.reply("POST", url, HttpResponse::new(200, ""));
+        t.reply("POST", url, HttpResponse::new(200, ""));
+        let s = WebhookSender::new(Arc::new(t.clone()));
+        let one = WebhookSettings {
+            secondary_url: None,
+            ..settings()
+        };
+        s.deliver(&one, None, &forward(true, Some("c1"))).await;
+        s.deliver(&one, None, &forward(false, Some("c1"))).await;
+        let sent = t.requests_to(url);
+        assert_eq!(sent[0].header_value(UNVERIFIED_HEADER), Some("true"));
+        assert_eq!(sent[0].header_value(NANGO_UNVERIFIED_HEADER), Some("true"));
+        assert!(sent[0].header_value(SIGNATURE_HEADER).is_some());
+        assert_eq!(sent[1].header_value(UNVERIFIED_HEADER), None);
+        let off = WebhookSettings {
+            send_forward: false,
+            ..one
+        };
+        assert!(
+            s.deliver(&off, None, &forward(false, None))
+                .await
+                .is_empty()
+        );
     }
 }

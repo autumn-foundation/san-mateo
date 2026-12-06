@@ -110,6 +110,43 @@ impl SanMateo {
             .unwrap_or_else(|| Self::default_state(conn, sync)))
     }
 
+    /// Starts the webhook handler of `sync` for one connection in the
+    /// background. An error or a panic goes to the log only: the provider
+    /// has its reply already.
+    pub(super) async fn spawn_webhook_handler(
+        &self,
+        env: &str,
+        conn: &ConnectionRow,
+        sync: Arc<dyn SyncFunction>,
+        payload: Value,
+    ) -> Result<()> {
+        let state = self.state_of(conn.id, sync.as_ref()).await?;
+        let ctx = SyncContext {
+            san: self.clone(),
+            environment: env.to_owned(),
+            key: conn.key(),
+            connection: conn.id,
+            sync_name: sync.spec().name,
+            last_success_at: state.last_success_at,
+            outcome: Mutex::new(BatchOutcome::default()),
+            frequency_ms: frequency_ms(sync.as_ref()),
+        };
+        self.inner.tasks.spawn(async move {
+            let result = AssertUnwindSafe(sync.on_webhook(&ctx, payload))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(panic_text()));
+            if let Err(e) = result {
+                tracing::warn!(
+                    code = e.code(),
+                    sync = %ctx.sync_name,
+                    "a webhook handler failed"
+                );
+            }
+        });
+        Ok(())
+    }
+
     /// Runs one sync for one connection now, and waits for the end.
     ///
     /// # Errors

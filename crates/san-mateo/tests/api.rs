@@ -1281,3 +1281,110 @@ async fn bad_json_bodies_give_400_and_an_empty_body_is_null() {
     let (status, v) = send("").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
 }
+
+const SIGNED_CATALOG: &str = r"
+hub:
+    display_name: Hub
+    auth_mode: OAUTH2
+    authorization_url: https://hub.example.com/authorize
+    token_url: https://hub.example.com/token
+    inbound_webhook:
+        signature:
+            header: x-hub-signature-256
+            prefix: sha256=
+        challenge:
+            pointer: /type
+            equals: check
+            reply: /challenge
+";
+
+#[tokio::test]
+async fn provider_webhooks_come_in_with_no_secret_key() {
+    let h = harness_with_catalog(Registry::new(), SIGNED_CATALOG);
+    let r = call(
+        &h,
+        "POST",
+        "/integrations",
+        &[AUTH],
+        Some(json!({
+            "unique_key": "hub",
+            "provider": "hub",
+            "credentials": {"type": "OAUTH2", "client_id": "i", "client_secret": "s", "webhook_secret": "whk"}
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(
+        r.json()["data"]["webhook_url"],
+        format!("{SERVER}/webhook/dev/hub")
+    );
+    assert_eq!(r.json()["data"]["allow_unverified_webhooks"], false);
+    assert!(!r.text().contains("whk"), "the secret never comes back");
+    let r = call(
+        &h,
+        "GET",
+        "/integrations/hub?include=credentials",
+        &[AUTH],
+        None,
+    )
+    .await;
+    assert_eq!(r.json()["data"]["credentials"]["has_webhook_secret"], true);
+
+    let body = json!({"action": "opened"});
+    let sig = format!(
+        "sha256={}",
+        san_mateo::webhook::sign("whk", body.to_string().as_bytes())
+    );
+    let r = call(
+        &h,
+        "POST",
+        "/webhook/dev/hub",
+        &[("x-hub-signature-256", &sig)],
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json(), json!({"success": true}));
+    h.san.flush().await;
+    let sent = webhooks_sent(&h);
+    assert_eq!(sent.last().unwrap()["type"], "forward");
+    assert_eq!(sent.last().unwrap()["payload"], body);
+
+    // No signature: 401 until the integration allows unverified webhooks.
+    let r = call(&h, "POST", "/webhook/dev/hub", &[], Some(body.clone())).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text());
+    assert_eq!(r.json()["error"]["code"], "invalid_webhook_signature");
+    let r = call(
+        &h,
+        "PATCH",
+        "/integrations/hub",
+        &[AUTH],
+        Some(json!({"allow_unverified_webhooks": true})),
+    )
+    .await;
+    assert_eq!(r.json()["data"]["allow_unverified_webhooks"], true);
+    let r = call(&h, "POST", "/webhook/dev/hub", &[], Some(body.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    // A URL check gets its value back as plain text.
+    let check = json!({"type": "check", "challenge": "c-42"});
+    let sig = format!(
+        "sha256={}",
+        san_mateo::webhook::sign("whk", check.to_string().as_bytes())
+    );
+    let r = call(
+        &h,
+        "POST",
+        "/webhook/dev/hub",
+        &[("x-hub-signature-256", &sig)],
+        Some(check),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.text(), "c-42");
+    assert!(r.header("content-type").unwrap().starts_with("text/plain"));
+
+    // Unknown integration.
+    let r = call(&h, "POST", "/webhook/dev/nope", &[], Some(json!({}))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}

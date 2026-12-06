@@ -118,6 +118,8 @@ pub struct WebhookConfig {
     pub send_auth: bool,
     /// Send `sync` events.
     pub send_sync: bool,
+    /// Send `forward` events: inbound provider webhooks.
+    pub send_forward: bool,
 }
 
 /// Proxy settings.
@@ -198,6 +200,7 @@ impl Default for WebhookConfig {
             initial_backoff_ms: core.initial_backoff_ms,
             send_auth: core.send_auth,
             send_sync: core.send_sync,
+            send_forward: core.send_forward,
         }
     }
 }
@@ -552,6 +555,7 @@ impl SanMateoConfig {
                     initial_backoff_ms: hooks.initial_backoff_ms,
                     send_auth: hooks.send_auth,
                     send_sync: hooks.send_sync,
+                    send_forward: hooks.send_forward,
                 };
                 Ok(env)
             })

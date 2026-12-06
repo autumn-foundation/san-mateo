@@ -22,14 +22,15 @@ use serde_json::{Map, Value, json};
 
 use crate::credentials::Credentials;
 use crate::error::Error;
+use crate::inbound::InboundRequest;
 use crate::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization, Tags};
 use crate::proxy::ProxyRequest;
 use crate::secret::Secret;
 use crate::service::{
     CONNECT_TOKEN_PREFIX, ConnectOptions, ConnectSession, ConnectSessionCreated,
     ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary, GetOptions,
-    ImportConnection, Integration, IntegrationPatch, NewIntegration, RecordsRequest, SanMateo,
-    SyncStatusEntry, TriggerOptions,
+    ImportConnection, InboundReply, Integration, IntegrationPatch, NewIntegration, RecordsRequest,
+    SanMateo, SyncStatusEntry, TriggerOptions,
 };
 use crate::store::ConnectionFilter;
 
@@ -96,6 +97,7 @@ pub const ROUTES: &[RouteSpec] = &[
     r("PUT", "/sync/update-connection-frequency", true),
     r("POST", "/action/trigger", true),
     r("POST", "/connections/{id}/tools/{name}/calls", true),
+    r("POST", "/webhook/{env}/{key}", false),
 ];
 
 /// Returns the API router.
@@ -160,6 +162,7 @@ pub fn router(san: SanMateo) -> Router {
         )
         .route("/action/trigger", post(trigger_action))
         .route("/connections/{id}/tools/{name}/calls", post(call_tool))
+        .route("/webhook/{env}/{key}", post(receive_webhook))
         .with_state(san)
 }
 
@@ -327,6 +330,8 @@ fn integration_json(i: &Integration, provider_mode: Option<&str>, credentials: b
         "unique_key": i.unique_key,
         "provider": i.provider,
         "display_name": i.display_name,
+        "webhook_url": i.webhook_url,
+        "allow_unverified_webhooks": i.allow_unverified_webhooks,
         "created_at": rfc3339(i.created_at),
         "updated_at": rfc3339(i.updated_at),
     });
@@ -335,6 +340,7 @@ fn integration_json(i: &Integration, provider_mode: Option<&str>, credentials: b
             "type": provider_mode,
             "client_id": i.client_id,
             "scopes": i.scopes.join(","),
+            "has_webhook_secret": i.has_webhook_secret,
         });
     }
     v
@@ -432,6 +438,37 @@ async fn openapi() -> Response {
         .into_response()
 }
 
+/// A webhook from a provider. It has no secret key: the signature check
+/// of [`SanMateo::receive_webhook`] is the auth. The reply has no
+/// connection ids.
+async fn receive_webhook(
+    State(san): State<SanMateo>,
+    Path((env, key)): Path<(String, String)>,
+    RawQuery(q): RawQuery,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    if body.len() > MAX_JSON_BODY {
+        return Err(invalid(format!(
+            "the body is larger than {MAX_JSON_BODY} bytes"
+        )));
+    }
+    let request = InboundRequest {
+        headers: headers
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+            .collect(),
+        query: query_pairs(q.as_deref()).into_iter().collect(),
+        body: body.to_vec(),
+    };
+    Ok(match san.receive_webhook(&env, &key, request).await? {
+        InboundReply::Challenge(text) => {
+            ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+        }
+        InboundReply::Accepted(_) => axum::Json(json!({"success": true})).into_response(),
+    })
+}
+
 async fn health() -> axum::Json<Value> {
     axum::Json(json!({"status": "ok"}))
 }
@@ -473,6 +510,8 @@ struct IntegrationCredentials {
     client_secret: Option<Secret>,
     #[serde(default)]
     scopes: Option<String>,
+    #[serde(default)]
+    webhook_secret: Option<Secret>,
 }
 
 fn split_scopes(s: &str) -> Vec<String> {
@@ -493,6 +532,8 @@ struct CreateIntegrationBody {
     credentials: Option<IntegrationCredentials>,
     #[serde(default)]
     custom: BTreeMap<String, String>,
+    #[serde(default)]
+    allow_unverified_webhooks: bool,
 }
 
 fn mode_of(san: &SanMateo, provider: &str) -> Option<String> {
@@ -525,6 +566,7 @@ async fn create_integration(
         client_id: None,
         client_secret: None,
         scopes: None,
+        webhook_secret: None,
     });
     let i = san
         .create_integration(
@@ -541,6 +583,8 @@ async fn create_integration(
                     .map(split_scopes)
                     .unwrap_or_default(),
                 custom: b.custom,
+                webhook_secret: creds.webhook_secret,
+                allow_unverified_webhooks: b.allow_unverified_webhooks,
             },
         )
         .await?;
@@ -573,6 +617,8 @@ struct UpdateIntegrationBody {
     credentials: Option<IntegrationCredentials>,
     #[serde(default)]
     custom: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    allow_unverified_webhooks: Option<bool>,
 }
 
 async fn update_integration(
@@ -582,13 +628,14 @@ async fn update_integration(
     body: Bytes,
 ) -> ApiResult<axum::Json<Value>> {
     let b: UpdateIntegrationBody = body_json(&body)?;
-    let (client_id, client_secret, scopes) = match b.credentials {
+    let (client_id, client_secret, scopes, webhook_secret) = match b.credentials {
         Some(c) => (
             c.client_id,
             c.client_secret,
             c.scopes.as_deref().map(split_scopes),
+            c.webhook_secret,
         ),
-        None => (None, None, None),
+        None => (None, None, None, None),
     };
     let i = san
         .update_integration(
@@ -600,6 +647,8 @@ async fn update_integration(
                 client_secret,
                 scopes,
                 custom: b.custom,
+                webhook_secret,
+                allow_unverified_webhooks: b.allow_unverified_webhooks,
             },
         )
         .await?;
@@ -862,6 +911,7 @@ async fn list_connections(
         provider_config_key: get(&["integrationId", "provider_config_key"]),
         connection_id: get(&["connectionId", "connection_id"]),
         end_user_id: get(&["endUserId", "end_user_id"]),
+        connection_config: None,
     };
     let list: Vec<Value> = san
         .list_connections(&env, &filter)

@@ -27,6 +27,8 @@ use crate::webhook::{WebhookEvent, WebhookSender, WebhookSettings};
 mod connect;
 mod connections;
 mod functions;
+mod inbound;
+pub use inbound::{CONNECTION_QUERY, InboundReply, InboundReport};
 mod integrations;
 mod proxying;
 mod records;
@@ -114,6 +116,12 @@ pub struct Integration {
     pub scopes: Vec<String>,
     /// Free-form config.
     pub custom: BTreeMap<String, String>,
+    /// `true` when a webhook secret is set.
+    pub has_webhook_secret: bool,
+    /// `true` to forward inbound webhooks that San Mateo cannot check.
+    pub allow_unverified_webhooks: bool,
+    /// The URL for provider webhooks: `<server_url>/webhook/<env>/<key>`.
+    pub webhook_url: String,
     /// Creation time.
     pub created_at: DateTime<Utc>,
     /// Last change time.
@@ -137,6 +145,10 @@ pub struct NewIntegration {
     pub scopes: Vec<String>,
     /// Free-form config.
     pub custom: BTreeMap<String, String>,
+    /// The secret that the provider signs its webhooks with.
+    pub webhook_secret: Option<Secret>,
+    /// `true` to forward inbound webhooks that San Mateo cannot check.
+    pub allow_unverified_webhooks: bool,
 }
 
 /// Changes to an integration. `None` keeps the value.
@@ -152,6 +164,10 @@ pub struct IntegrationPatch {
     pub scopes: Option<Vec<String>>,
     /// Free-form config.
     pub custom: Option<BTreeMap<String, String>>,
+    /// The webhook secret. An empty secret removes it.
+    pub webhook_secret: Option<Secret>,
+    /// `true` to forward inbound webhooks that San Mateo cannot check.
+    pub allow_unverified_webhooks: Option<bool>,
 }
 
 /// Input for a connect session.

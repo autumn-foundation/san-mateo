@@ -42,6 +42,10 @@ pub struct IntegrationRow {
     pub scopes: Vec<String>,
     /// Free-form config.
     pub custom: BTreeMap<String, String>,
+    /// The sealed secret of inbound provider webhooks, if any.
+    pub webhook_secret: Option<String>,
+    /// Forward inbound webhooks that San Mateo cannot verify, with a flag.
+    pub allow_unverified_webhooks: bool,
     /// Creation time.
     pub created_at: DateTime<Utc>,
     /// Last change time.
@@ -119,6 +123,22 @@ pub struct ConnectionFilter {
     pub connection_id: Option<String>,
     /// Only this end user id.
     pub end_user_id: Option<String>,
+    /// Only connections with this (key, value) in the connection config.
+    /// The key is a top-level key: a dot in it is not a path. A string
+    /// value or the text of a number matches.
+    pub connection_config: Option<(String, String)>,
+}
+
+/// Returns `true` when the top-level `key` of `config` is the string
+/// `value` or a number with the text `value`. It is the rule of
+/// [`ConnectionFilter::connection_config`] for each store.
+#[must_use]
+pub fn config_value_matches(config: &Value, key: &str, value: &str) -> bool {
+    match config.get(key) {
+        Some(Value::String(s)) => s == value,
+        Some(Value::Number(n)) => n.to_string() == value,
+        _ => false,
+    }
 }
 
 /// A stored connect session.

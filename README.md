@@ -362,8 +362,17 @@ items are different:
   Mateo does not send the old `X-Nango-Signature` header.
 - **Records** have the Nango `_nango_metadata` key. San Mateo seals record
   data at rest.
-- **Not included:** OAuth 1.0a and the other auth modes above, provider
-  webhook routing scripts, TypeScript deploy, billing and KMS-wrapped keys.
+- **Provider webhooks.** `POST /webhook/{env}/{key}` takes webhooks from
+  providers. A provider `inbound_webhook` block (a San Mateo extension of
+  the Nango file format) sets the signature check, the routing rules, the
+  URL check and the event type. The built-in `github` and `slack`
+  providers have one. Routing rules replace the Nango TypeScript routing
+  scripts. A wrong or stale signature is always refused. An unsigned
+  webhook goes through only with `allow_unverified_webhooks`, and then has
+  `unverified: true`. Syncs take webhooks with `webhook_subscriptions` and
+  `on_webhook`.
+- **Not included:** OAuth 1.0a and the other auth modes above, TypeScript
+  deploy, billing and KMS-wrapped keys.
 
 ## Security
 
@@ -403,6 +412,14 @@ items are different:
   `client_secret`, `redirect_uri`, `state`, `scope`, `response_type` or the
   PKCE parameters. Session defaults can set them.
 - **Webhook overrides** must use HTTPS and a public host.
+- **Provider webhooks.** San Mateo seals the integration webhook secret
+  with the AAD of its row and compares signatures in constant time.
+  [`policy::webhook_check`](crates/san-mateo/src/policy.rs) makes the
+  accept decision. The Verus spec proves that a wrong or stale signature
+  never goes through and that the `allow_unverified_webhooks` setting
+  changes only webhooks that San Mateo cannot check. Without a provider
+  signature, an unknown `connectionId` gives the same 401 as a wrong
+  secret, so the route does not tell which connections exist.
 - **DNS.** The SSRF check reads IP literals. It does not resolve host names.
   Put a network policy in front of San Mateo if a provider host can resolve
   to a private address.

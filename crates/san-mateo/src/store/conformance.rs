@@ -40,6 +40,7 @@ where
     connection_compare_and_set(make().await).await;
     connection_touch_keeps_the_version(make().await).await;
     connection_list_filters(make().await).await;
+    connection_list_by_config_value(make().await).await;
     connection_delete_cascades(make().await).await;
     integration_delete_cascades(make().await).await;
     expiring_connections(make().await).await;
@@ -79,6 +80,8 @@ fn integration(env: &str, key: &str) -> IntegrationRow {
         client_secret: Some("sm1.k.sealed".to_owned()),
         scopes: vec!["repo".to_owned(), "user".to_owned()],
         custom: BTreeMap::from([("a".to_owned(), "b".to_owned())]),
+        webhook_secret: Some("sm1.k.wh".to_owned()),
+        allow_unverified_webhooks: false,
         created_at: t(0),
         updated_at: t(0),
     }
@@ -140,6 +143,8 @@ pub async fn integrations_crud(s: Arc<dyn Store>) {
     let mut changed = integration(&e, "gh");
     changed.scopes = vec!["read".to_owned()];
     changed.client_secret = None;
+    changed.webhook_secret = None;
+    changed.allow_unverified_webhooks = true;
     changed.updated_at = t(5);
     assert!(s.update_integration(changed.clone()).await.unwrap());
     assert_eq!(s.get_integration(&e, "gh").await.unwrap(), Some(changed));
@@ -283,6 +288,75 @@ pub async fn connection_list_filters(s: Arc<dyn Store>) {
     assert_eq!(
         ids(s.list_connections(&e, &by_id).await.unwrap()),
         vec!["c2"]
+    );
+}
+
+pub async fn connection_list_by_config_value(s: Arc<dyn Store>) {
+    let e = env();
+    let mut a = connection(&e, "slack", "c1");
+    a.created_at = t(1);
+    a.connection_config = json!({"team.id": "T1", "installation_id": 42, "x": {"y": "T1"}});
+    let mut b = connection(&e, "slack", "c2");
+    b.created_at = t(2);
+    b.connection_config = json!({"team.id": "T2", "installation_id": "42"});
+    let mut c = connection(&e, "other", "c3");
+    c.created_at = t(3);
+    c.connection_config = json!({"team.id": "T1"});
+    for r in [a, b, c] {
+        s.upsert_connection(r).await.unwrap();
+    }
+    let ids = |rows: Vec<ConnectionRow>| {
+        rows.into_iter()
+            .map(|r| r.connection_id)
+            .collect::<Vec<_>>()
+    };
+    let by = |key: &str, value: &str, integration: Option<&str>| ConnectionFilter {
+        provider_config_key: integration.map(str::to_owned),
+        connection_config: Some((key.to_owned(), value.to_owned())),
+        ..ConnectionFilter::default()
+    };
+    // A key with a dot is one key, not a path.
+    assert_eq!(
+        ids(s
+            .list_connections(&e, &by("team.id", "T1", None))
+            .await
+            .unwrap()),
+        vec!["c1", "c3"]
+    );
+    assert_eq!(
+        ids(s
+            .list_connections(&e, &by("team.id", "T1", Some("slack")))
+            .await
+            .unwrap()),
+        vec!["c1"]
+    );
+    // A number matches its text.
+    assert_eq!(
+        ids(s
+            .list_connections(&e, &by("installation_id", "42", None))
+            .await
+            .unwrap()),
+        vec!["c1", "c2"]
+    );
+    assert!(
+        s.list_connections(&e, &by("team.id", "T3", None))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // An object value never matches.
+    assert!(
+        s.list_connections(&e, &by("x", "T1", None))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Quotes and SQL text in the key or the value are only data.
+    assert!(
+        s.list_connections(&e, &by("a'\") OR 1=1 --", "T1' OR '1'='1", None))
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 
