@@ -37,6 +37,7 @@ pub mod policy;
 pub mod provider;
 pub mod proxy;
 pub mod records;
+pub mod scopes;
 pub mod secret;
 pub mod service;
 pub mod store;
@@ -57,11 +58,11 @@ pub use provider::{AuthMode, Catalog, Provider};
 pub use proxy::{ProxyRequest, ProxyResponse, ProxySettings};
 pub use secret::Secret;
 pub use service::{
-    Background, BackgroundSettings, Config, ConnectOptions, ConnectSession, ConnectSessionCreated,
-    ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary, EnvironmentConfig,
-    GetOptions, ImportConnection, InboundReply, InboundReport, Integration, IntegrationPatch,
-    NewIntegration, PruneOutcome, RecordPage, RecordsRequest, RefreshReport, SanMateo,
-    SanMateoBuilder, SyncRunReport, SyncStatusEntry, TriggerOptions,
+    ApiKey, ApiKeyCreated, Background, BackgroundSettings, Config, ConnectOptions, ConnectSession,
+    ConnectSessionCreated, ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary,
+    EnvironmentConfig, GetOptions, ImportConnection, InboundReply, InboundReport, Integration,
+    IntegrationPatch, NewIntegration, Principal, PruneOutcome, RecordPage, RecordsRequest,
+    RefreshReport, SanMateo, SanMateoBuilder, SyncRunReport, SyncStatusEntry, TriggerOptions,
 };
 pub use store::{MemoryStore, Store};
 pub use transport::{HttpTransport, KeyExchange, MemoryTransport, ReqwestTransport};

@@ -24,10 +24,12 @@ use crate::store::{MemoryStore, Store, SyncCounts, SyncStatus};
 use crate::transport::{HttpTransport, KeyExchange, ReqwestTransport, TransportConfig};
 use crate::webhook::{WebhookEvent, WebhookSender, WebhookSettings};
 
+mod api_keys;
 mod connect;
 mod connections;
 mod functions;
 mod inbound;
+pub use api_keys::{API_KEY_PREFIX, ApiKey, ApiKeyCreated, Principal};
 pub use inbound::{CONNECTION_QUERY, InboundReply, InboundReport};
 mod integrations;
 mod proxying;
@@ -845,11 +847,24 @@ impl SanMateo {
         url_override: Option<String>,
         event: WebhookEvent,
     ) {
-        let Ok(settings) = self.environment(env).map(|e| e.webhooks.clone()) else {
+        let Ok(mut settings) = self.environment(env).map(|e| e.webhooks.clone()) else {
             return;
         };
         let sender = self.inner.webhooks.clone();
+        let san = self.clone();
+        let env = env.to_owned();
         self.inner.tasks.spawn(async move {
+            // A rotated key replaces the key of the configuration.
+            match san.stored_signing_key(&env).await {
+                Ok(Some(key)) => settings.signing_secret = Some(key),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        code = e.code(),
+                        "the rotated webhook signing key was not read; the configured key signs"
+                    );
+                }
+            }
             sender
                 .deliver(&settings, url_override.as_deref(), &event)
                 .await;

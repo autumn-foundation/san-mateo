@@ -31,6 +31,12 @@ pub enum Error {
     /// The caller must give the integration.
     #[error("the connection id {0} is in more than one integration; send Provider-Config-Key")]
     AmbiguousConnection(String),
+    /// No API key has this id.
+    #[error("unknown API key: {0}")]
+    UnknownApiKey(String),
+    /// The API key does not have the scope for the route.
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     /// An inbound webhook failed its signature check.
     #[error("the webhook signature is missing, not valid or too old")]
     WebhookRejected,
@@ -107,6 +113,8 @@ impl Error {
             Self::UnknownConnection(_) => "unknown_connection",
             Self::AmbiguousConnection(_) => "ambiguous_connection",
             Self::WebhookRejected => "invalid_webhook_signature",
+            Self::Forbidden(_) => "forbidden",
+            Self::UnknownApiKey(_) => "unknown_api_key",
             Self::Invalid(_) => "invalid_body",
             Self::MissingField(_) => "missing_field",
             Self::UnsupportedAuthMode(_) => "unsupported_auth_mode",
@@ -138,7 +146,7 @@ impl Error {
             | Self::MissingField(_)
             | Self::UnsupportedAuthMode(_)
             | Self::Template(_) => 400,
-            Self::IntegrationNotAllowed(_) | Self::ForbiddenHost(_) => 403,
+            Self::IntegrationNotAllowed(_) | Self::ForbiddenHost(_) | Self::Forbidden(_) => 403,
             // As in Nango: a failed credential check is a client error.
             Self::Provider { code, .. } if matches!(code.as_bytes(), b"connection_test_failed") => {
                 400
@@ -146,6 +154,7 @@ impl Error {
             Self::UnknownProvider(_)
             | Self::UnknownIntegration(_)
             | Self::UnknownConnection(_)
+            | Self::UnknownApiKey(_)
             | Self::UnknownFunction(_) => 404,
             Self::Conflict(_) => 409,
             Self::RefreshExhausted | Self::RefreshCooldown => 424,
@@ -207,6 +216,8 @@ mod tests {
             ),
             (Error::MissingField("x".into()), "missing_field", 400),
             (Error::WebhookRejected, "invalid_webhook_signature", 401),
+            (Error::Forbidden("x".into()), "forbidden", 403),
+            (Error::UnknownApiKey("x".into()), "unknown_api_key", 404),
             (
                 Error::UnsupportedAuthMode("x".into()),
                 "unsupported_auth_mode",

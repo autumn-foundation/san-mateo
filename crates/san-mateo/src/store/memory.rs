@@ -12,8 +12,8 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::{
-    ConnectSessionRow, ConnectionFilter, ConnectionRow, IntegrationRow, OAuthSessionRow, RecordRow,
-    RecordWrite, Store, SyncStateRow, Upserted,
+    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
+    IntegrationRow, OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
 };
 use crate::error::{Error, Result};
 use crate::records::{
@@ -31,6 +31,8 @@ struct Inner {
     oauth_sessions: BTreeMap<String, OAuthSessionRow>,
     records: BTreeMap<(Uuid, String, Uuid), RecordRow>,
     sync_states: BTreeMap<(Uuid, String), SyncStateRow>,
+    api_keys: BTreeMap<Uuid, ApiKeyRow>,
+    environment_states: BTreeMap<String, EnvironmentStateRow>,
 }
 
 fn key_of(row: &ConnectionRow) -> (String, String, String) {
@@ -585,6 +587,70 @@ impl Store for MemoryStore {
             .filter(|((c, _), _)| *c == connection)
             .map(|(_, r)| r.clone())
             .collect())
+    }
+
+    async fn insert_api_key(&self, row: ApiKeyRow) -> Result<()> {
+        let mut g = self.lock();
+        if g.api_keys.values().any(|k| {
+            k.key_hash == row.key_hash
+                || (k.environment == row.environment && k.display_name == row.display_name)
+        }) {
+            return Err(Error::Conflict(format!(
+                "API key {} exists",
+                row.display_name
+            )));
+        }
+        g.api_keys.insert(row.id, row);
+        Ok(())
+    }
+
+    async fn list_api_keys(&self, env: &str) -> Result<Vec<ApiKeyRow>> {
+        let mut rows: Vec<ApiKeyRow> = self
+            .lock()
+            .api_keys
+            .values()
+            .filter(|k| k.environment == env)
+            .cloned()
+            .collect();
+        rows.sort_by_key(|k| (k.created_at, k.id));
+        Ok(rows)
+    }
+
+    async fn get_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKeyRow>> {
+        Ok(self
+            .lock()
+            .api_keys
+            .values()
+            .find(|k| k.key_hash == key_hash)
+            .cloned())
+    }
+
+    async fn delete_api_key(&self, env: &str, id: Uuid) -> Result<bool> {
+        let mut g = self.lock();
+        if g.api_keys.get(&id).is_some_and(|k| k.environment == env) {
+            g.api_keys.remove(&id);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn touch_api_key(&self, id: Uuid, at: DateTime<Utc>) -> Result<()> {
+        if let Some(k) = self.lock().api_keys.get_mut(&id) {
+            k.last_used_at = Some(at);
+        }
+        Ok(())
+    }
+
+    async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {
+        Ok(self.lock().environment_states.get(env).cloned())
+    }
+
+    async fn put_environment_state(&self, row: EnvironmentStateRow) -> Result<()> {
+        self.lock()
+            .environment_states
+            .insert(row.environment.clone(), row);
+        Ok(())
     }
 }
 

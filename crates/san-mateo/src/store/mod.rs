@@ -271,6 +271,38 @@ pub struct SyncCounts {
     pub deleted: u64,
 }
 
+/// A stored environment API key. The store keeps only the lookup hash of
+/// the secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiKeyRow {
+    /// The id.
+    pub id: Uuid,
+    /// The environment id.
+    pub environment: String,
+    /// The name to show. It is unique in the environment.
+    pub display_name: String,
+    /// The keyed lookup hash of the secret.
+    pub key_hash: String,
+    /// The scopes, in the Nango notation.
+    pub scopes: Vec<String>,
+    /// Creation time.
+    pub created_at: DateTime<Utc>,
+    /// The last time that a request used the key.
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+/// Stored settings of an environment that change at run time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvironmentStateRow {
+    /// The environment id.
+    pub environment: String,
+    /// The webhook signing key, sealed with the AAD of the environment.
+    /// `None`: the key from the configuration.
+    pub webhook_signing_key: Option<String>,
+    /// Last change time.
+    pub updated_at: DateTime<Utc>,
+}
+
 /// The state of one sync for one connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncStateRow {
@@ -459,4 +491,21 @@ pub trait Store: Send + Sync + 'static {
     ) -> Result<Option<SyncStateRow>>;
     /// Lists the sync states of a connection, sorted by name.
     async fn list_sync_states(&self, connection: Uuid) -> Result<Vec<SyncStateRow>>;
+
+    /// Adds an API key. [`crate::Error::Conflict`] when the environment has
+    /// a key with the same display name, or a key has the same hash.
+    async fn insert_api_key(&self, row: ApiKeyRow) -> Result<()>;
+    /// Lists the API keys of an environment, sorted by creation time and id.
+    async fn list_api_keys(&self, env: &str) -> Result<Vec<ApiKeyRow>>;
+    /// Finds an API key by the lookup hash of its secret.
+    async fn get_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKeyRow>>;
+    /// Deletes an API key of an environment. Returns `false` when it does
+    /// not exist.
+    async fn delete_api_key(&self, env: &str, id: Uuid) -> Result<bool>;
+    /// Sets `last_used_at` of an API key. A missing key is not an error.
+    async fn touch_api_key(&self, id: Uuid, at: DateTime<Utc>) -> Result<()>;
+    /// Reads the stored settings of an environment.
+    async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>>;
+    /// Adds or replaces the stored settings of an environment.
+    async fn put_environment_state(&self, row: EnvironmentStateRow) -> Result<()>;
 }
