@@ -263,6 +263,27 @@ impl Store for Flaky {
     async fn set_sync_paused(&self, row: SyncStateRow) -> Result<()> {
         self.inner.set_sync_paused(row).await
     }
+    async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
+        self.inner.set_sync_frequency(row).await
+    }
+    async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()> {
+        self.inner.set_sync_checkpoint(row).await
+    }
+    async fn prune_records(
+        &self,
+        connection: Uuid,
+        model: &str,
+        until: san_mateo::records::Cursor,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<(u64, bool)> {
+        self.inner
+            .prune_records(connection, model, until, limit, now)
+            .await
+    }
+    async fn purge_records(&self, connection: Uuid, model: &str) -> Result<u64> {
+        self.inner.purge_records(connection, model).await
+    }
     async fn get_sync_state(
         &self,
         connection: Uuid,

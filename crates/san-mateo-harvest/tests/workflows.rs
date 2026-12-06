@@ -149,6 +149,34 @@ async fn a_short_frequency_becomes_the_minimum() {
 }
 
 #[tokio::test]
+async fn the_frequency_of_the_connection_sets_the_wait() {
+    // A run reports the frequency of its connection; the next wait uses it.
+    let runs = std::sync::atomic::AtomicU32::new(0);
+    let outcome = WorkflowTestEnv::new()
+        .mock_activity(RUN_SYNC, move |_| {
+            let n = runs.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut out = ok_run(0);
+            match n {
+                1 => out["frequency_secs"] = json!(600),
+                2 => out["frequency_secs"] = json!(5),
+                _ => {}
+            }
+            Ok(out)
+        })
+        .run(
+            san_mateo_sync_loop_info().handler,
+            serde_json::to_value(loop_input(300, 3)).unwrap(),
+        )
+        .await;
+    assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    // 600 s, then the minimum, then the loop input (no value).
+    assert_eq!(timers(&outcome), vec![600, 30, 300]);
+    // The input of the next loop keeps the sync default.
+    assert_eq!(continued(&outcome).unwrap().frequency_secs, 300);
+    assert_replays(&outcome, san_mateo_sync_loop_info().handler).await;
+}
+
+#[tokio::test]
 async fn the_default_iteration_count_is_used() {
     let mut input = loop_input(60, 1);
     input.iterations_before_continue = None;

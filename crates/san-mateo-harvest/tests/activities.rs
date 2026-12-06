@@ -498,6 +498,7 @@ async fn run_sync_saves_records_and_returns_the_report() {
             },
             error: None,
             skipped: false,
+            frequency_secs: Some(3_600),
         }
     );
     assert_eq!(h.contacts_runs.load(Ordering::SeqCst), 1);

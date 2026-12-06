@@ -92,6 +92,7 @@ diesel::table! {
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
         deleted_at -> Nullable<Timestamptz>,
+        pruned_at -> Nullable<Timestamptz>,
     }
 }
 

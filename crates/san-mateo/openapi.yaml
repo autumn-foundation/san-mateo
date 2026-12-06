@@ -676,6 +676,74 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /records/prune:
+    patch:
+      tags: [Records]
+      operationId: pruneRecords
+      summary: Empties the data of records up to and with a cursor. The metadata stays.
+      description: |
+        A later save of the same data puts it back with no change event.
+        When `has_more` is true, send the same call again.
+      parameters:
+        - $ref: "#/components/parameters/ConnectionIdHeader"
+        - $ref: "#/components/parameters/ProviderConfigKeyHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model, until_cursor]
+              properties:
+                model: { type: string }
+                variant: { type: string, enum: [base] }
+                until_cursor: { type: string, description: A `_nango_metadata.cursor` value. }
+                limit: { type: integer, minimum: 1, maximum: 10000, default: 1000 }
+      responses:
+        "200":
+          description: The count of pruned records.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer }
+                  has_more: { type: boolean }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /sync/update-connection-frequency:
+    put:
+      tags: [Syncs]
+      operationId: updateConnectionFrequency
+      summary: Sets the frequency of a sync for one connection.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [provider_config_key, connection_id, sync_name, frequency]
+              properties:
+                provider_config_key: { type: string }
+                connection_id: { type: string }
+                sync_name: { type: string }
+                sync_variant: { type: string, enum: [base] }
+                frequency:
+                  type: [string, "null"]
+                  description: vercel/ms notation, for example `every hour`. 30 s or more. `null` goes back to the sync default.
+      responses:
+        "200":
+          description: The frequency that now applies.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  frequency: { type: string }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /sync/trigger:
     post:
       tags: [Syncs]
@@ -840,6 +908,12 @@ components:
             properties:
               provider_config_key: { type: string }
               connection_id: { type: string }
+              opts:
+                type: object
+                description: Only for `/sync/trigger`.
+                properties:
+                  reset: { type: boolean, description: Clear the checkpoint and the last sync date first. }
+                  emptyCache: { type: boolean, description: Also remove the records of the sync models. Needs reset. }
               syncs:
                 type: array
                 items:
@@ -1027,6 +1101,7 @@ components:
             last_modified_at: { type: string, format: date-time }
             last_action: { type: string, enum: [ADDED, UPDATED, DELETED] }
             deleted_at: { type: [string, "null"], format: date-time }
+            pruned_at: { type: [string, "null"], format: date-time }
             cursor: { type: string }
       additionalProperties: true
     SyncStatus:

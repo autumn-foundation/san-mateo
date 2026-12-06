@@ -361,6 +361,8 @@ async fn the_schema_cascades_connection_deletes() {
         last_success_at: None,
         last_error: None,
         last_counts: san_mateo::store::SyncCounts::default(),
+        frequency_override_ms: None,
+        checkpoint: None,
     })
     .await
     .unwrap();

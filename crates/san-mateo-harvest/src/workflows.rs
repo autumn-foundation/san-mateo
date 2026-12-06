@@ -319,8 +319,15 @@ pub async fn san_mateo_sync_loop(
                 None,
             )
             .await;
+        // The frequency of the connection, when the run reports one.
+        let mut wait = every;
         match result {
-            Ok(_) => state.total_runs = state.total_runs.saturating_add(1),
+            Ok(out) => {
+                state.total_runs = state.total_runs.saturating_add(1);
+                if let Some(f) = out.frequency_secs {
+                    wait = f.max(MIN_FREQUENCY_SECS);
+                }
+            }
             Err(e) => {
                 let Some(error_type) = run_failure_type(&e) else {
                     return Err(harvest_failure(&e));
@@ -333,7 +340,7 @@ pub async fn san_mateo_sync_loop(
                 ctx.log_warn(&format!("a sync run failed: {error_type}"));
             }
         }
-        ctx.timer(&format!("san-mateo-sync-wait-{i}"), every)
+        ctx.timer(&format!("san-mateo-sync-wait-{i}"), wait)
             .await
             .map_err(|e| harvest_failure(&e))?;
         // Harvest asks for a new run when the history or the run time is large.

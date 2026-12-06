@@ -15,7 +15,7 @@ use axum::extract::{FromRequestParts, Path, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get, patch, post, put};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -29,7 +29,7 @@ use crate::service::{
     CONNECT_TOKEN_PREFIX, ConnectOptions, ConnectSession, ConnectSessionCreated,
     ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary, GetOptions,
     ImportConnection, Integration, IntegrationPatch, NewIntegration, RecordsRequest, SanMateo,
-    SyncStatusEntry,
+    SyncStatusEntry, TriggerOptions,
 };
 use crate::store::ConnectionFilter;
 
@@ -88,10 +88,12 @@ pub const ROUTES: &[RouteSpec] = &[
     r("DELETE", "/connection/{id}", true),
     r("ANY", "/proxy/{*path}", true),
     r("GET", "/records", true),
+    r("PATCH", "/records/prune", true),
     r("POST", "/sync/trigger", true),
     r("POST", "/sync/pause", true),
     r("POST", "/sync/start", true),
     r("GET", "/sync/status", true),
+    r("PUT", "/sync/update-connection-frequency", true),
     r("POST", "/action/trigger", true),
     r("POST", "/connections/{id}/tools/{name}/calls", true),
 ];
@@ -147,10 +149,15 @@ pub fn router(san: SanMateo) -> Router {
         )
         .route("/proxy/{*path}", any(proxy))
         .route("/records", get(list_records))
+        .route("/records/prune", patch(prune_records))
         .route("/sync/trigger", post(trigger_syncs))
         .route("/sync/pause", post(pause_syncs))
         .route("/sync/start", post(start_syncs))
         .route("/sync/status", get(sync_status))
+        .route(
+            "/sync/update-connection-frequency",
+            put(update_connection_frequency),
+        )
         .route("/action/trigger", post(trigger_action))
         .route("/connections/{id}/tools/{name}/calls", post(call_tool))
         .with_state(san)
@@ -1186,6 +1193,18 @@ struct SyncsBody {
     provider_config_key: String,
     #[serde(default)]
     connection_id: Option<String>,
+    #[serde(default)]
+    opts: TriggerOpts,
+}
+
+/// The Nango `opts` of a sync trigger.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct TriggerOpts {
+    #[serde(default)]
+    reset: bool,
+    #[serde(default)]
+    empty_cache: bool,
 }
 
 impl SyncsBody {
@@ -1211,11 +1230,15 @@ async fn trigger_syncs(
     body: Bytes,
 ) -> ApiResult<axum::Json<Value>> {
     let b: SyncsBody = body_json(&body)?;
-    san.trigger_syncs(
+    san.trigger_syncs_with(
         &env,
         &b.provider_config_key,
         b.connection_id.as_deref(),
         &b.names()?,
+        TriggerOptions {
+            reset: b.opts.reset,
+            empty_cache: b.opts.empty_cache,
+        },
     )
     .await?;
     Ok(axum::Json(json!({"success": true})))
@@ -1253,6 +1276,76 @@ async fn start_syncs(
     )
     .await?;
     Ok(axum::Json(json!({"success": true})))
+}
+
+/// The body of `PUT /sync/update-connection-frequency`. `frequency` is
+/// required and can be `null`.
+#[derive(Deserialize)]
+struct FrequencyBody {
+    provider_config_key: String,
+    connection_id: String,
+    sync_name: String,
+    #[serde(default)]
+    sync_variant: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    #[allow(clippy::option_option)]
+    frequency: Option<Option<String>>,
+}
+
+/// San Mateo has one variant of each sync: `base`.
+fn check_variant(v: Option<&str>) -> ApiResult<()> {
+    match v {
+        None | Some("base") => Ok(()),
+        Some(_) => Err(invalid("San Mateo has only the base variant")),
+    }
+}
+
+async fn update_connection_frequency(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let b: FrequencyBody = body_json(&body)?;
+    check_variant(b.sync_variant.as_deref())?;
+    let Some(frequency) = b.frequency else {
+        return Err(ApiError(Error::MissingField("frequency".to_owned())));
+    };
+    let frequency = frequency
+        .as_deref()
+        .map(crate::functions::parse_frequency)
+        .transpose()?;
+    let key = ConnectionKey::new(b.provider_config_key, b.connection_id);
+    let now = san
+        .set_sync_frequency(&env, &key, &b.sync_name, frequency)
+        .await?;
+    Ok(axum::Json(json!({"frequency": frequency_text(now)})))
+}
+
+#[derive(Deserialize)]
+struct PruneBody {
+    model: String,
+    #[serde(default)]
+    variant: Option<String>,
+    until_cursor: String,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+async fn prune_records(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let key = connection_from_headers(&headers)?;
+    let b: PruneBody = body_json(&body)?;
+    check_variant(b.variant.as_deref())?;
+    let out = san
+        .prune_records(&env, &key, &b.model, &b.until_cursor, b.limit)
+        .await?;
+    Ok(axum::Json(
+        json!({"count": out.count, "has_more": out.has_more}),
+    ))
 }
 
 fn frequency_text(d: std::time::Duration) -> String {

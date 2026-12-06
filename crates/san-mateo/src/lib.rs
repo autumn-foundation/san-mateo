@@ -48,7 +48,7 @@ pub use crypto::KeyRing;
 pub use error::{Error, Result};
 pub use functions::{
     ActionContext, ActionFunction, ActionSpec, PaginateOptions, Registry, SyncContext,
-    SyncFunction, SyncSpec,
+    SyncFunction, SyncSpec, parse_frequency,
 };
 pub use model::{ConnectionKey, EndUser, IntegrationDefaults, Organization, Tags};
 pub use provider::{AuthMode, Catalog, Provider};
@@ -57,8 +57,9 @@ pub use secret::Secret;
 pub use service::{
     Background, BackgroundSettings, Config, ConnectOptions, ConnectSession, ConnectSessionCreated,
     ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary, EnvironmentConfig,
-    GetOptions, ImportConnection, Integration, IntegrationPatch, NewIntegration, RecordPage,
-    RecordsRequest, RefreshReport, SanMateo, SanMateoBuilder, SyncRunReport, SyncStatusEntry,
+    GetOptions, ImportConnection, Integration, IntegrationPatch, NewIntegration, PruneOutcome,
+    RecordPage, RecordsRequest, RefreshReport, SanMateo, SanMateoBuilder, SyncRunReport,
+    SyncStatusEntry, TriggerOptions,
 };
 pub use store::{MemoryStore, Store};
 pub use transport::{HttpTransport, KeyExchange, MemoryTransport, ReqwestTransport};

@@ -58,7 +58,8 @@ use rusqlite::config::DbConfig;
 use rusqlite::types::{ToSql, Type};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use san_mateo::records::{
-    Change, LastAction, RecordQuery, RecordState, classify_delete, classify_upsert, next_write_time,
+    Change, Cursor, LastAction, RecordQuery, RecordState, classify_delete, classify_upsert,
+    next_write_time,
 };
 use san_mateo::store::{
     ConnectSessionRow, ConnectionFilter, ConnectionRow, IntegrationRow, OAuthSessionRow, RecordRow,
@@ -77,10 +78,16 @@ pub use rusqlite;
 use rows::{ConnectionDb, SessionData, SyncData};
 
 /// The embedded migrations: (version, SQL), in order.
-pub const MIGRATIONS: &[(&str, &str)] = &[(
-    "20261106200622_san_mateo_init",
-    include_str!("../migrations/20261106200622_san_mateo_init/up.sql"),
-)];
+pub const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "20261106200622_san_mateo_init",
+        include_str!("../migrations/20261106200622_san_mateo_init/up.sql"),
+    ),
+    (
+        "20261206120000_record_pruned_at",
+        include_str!("../migrations/20261206120000_record_pruned_at/up.sql"),
+    ),
+];
 
 /// The longest wait for the write lock of the file.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -162,7 +169,8 @@ const CONNECTION_COLUMNS: &str = "id, environment, provider_config_key, connecti
      last_refresh_success, last_refresh_failure, refresh_attempts, refresh_exhausted, version";
 
 /// The columns of `sm_records`, in the order of [`read_record`].
-const RECORD_COLUMNS: &str = "id, external_id, data, data_hash, created_at, updated_at, deleted_at";
+const RECORD_COLUMNS: &str =
+    "id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at";
 
 /// The columns of `sm_oauth_sessions`, in the order of [`read_oauth`].
 const OAUTH_COLUMNS: &str = "state_hash, environment, provider_config_key, connection_id, \
@@ -316,6 +324,7 @@ fn read_record(r: &Row<'_>) -> rusqlite::Result<RecordRow> {
         created_at: get_time(r, 4)?,
         updated_at: get_time(r, 5)?,
         deleted_at: get_opt_time(r, 6)?,
+        pruned_at: get_opt_time(r, 7)?,
     })
 }
 
@@ -656,7 +665,7 @@ fn upsert_record(
         (Change::Added, Some(_)) => {
             c.execute(
                 "UPDATE sm_records SET external_id = ?4, data = ?5, data_hash = ?6, \
-                 created_at = ?7, updated_at = ?7, deleted_at = NULL \
+                 created_at = ?7, updated_at = ?7, deleted_at = NULL, pruned_at = NULL \
                  WHERE connection = ?1 AND model = ?2 AND id = ?3",
                 params![
                     connection,
@@ -671,9 +680,17 @@ fn upsert_record(
         }
         (Change::Updated, _) => {
             c.execute(
-                "UPDATE sm_records SET data = ?4, data_hash = ?5, updated_at = ?6 \
+                "UPDATE sm_records SET data = ?4, data_hash = ?5, updated_at = ?6, pruned_at = NULL \
                  WHERE connection = ?1 AND model = ?2 AND id = ?3",
                 params![connection, model, id, w.data, w.data_hash, at],
+            )?;
+        }
+        // Pruned data comes back. The time does not change.
+        (Change::Unchanged, _) => {
+            c.execute(
+                "UPDATE sm_records SET data = ?4, pruned_at = NULL \
+                 WHERE connection = ?1 AND model = ?2 AND id = ?3 AND data = ''",
+                params![connection, model, id, w.data],
             )?;
         }
         _ => {}
@@ -1205,6 +1222,69 @@ impl Store for SqliteStore {
         .ok_or_else(|| unknown_connection(connection))
     }
 
+    async fn prune_records(
+        &self,
+        connection: Uuid,
+        model: &str,
+        until: Cursor,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<(u64, bool)> {
+        let model = model.to_owned();
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            if !connection_exists(&tx, connection)? {
+                return Ok(None);
+            }
+            let conn = connection.to_string();
+            let id = until.id.to_string();
+            // The same `(updated_at, id)` order as `list_records`.
+            let due = "connection = ?1 AND model = ?2 AND data <> '' \
+                       AND (updated_at < ?3 OR (updated_at = ?3 AND id <= ?4))";
+            let n = tx.execute(
+                &format!(
+                    "UPDATE sm_records SET data = '', pruned_at = ?6 WHERE rowid IN \
+                     (SELECT rowid FROM sm_records WHERE {due} ORDER BY updated_at, id LIMIT ?5)"
+                ),
+                params![
+                    conn,
+                    model,
+                    until.updated_at_us,
+                    id,
+                    i64::from(limit),
+                    us(now)
+                ],
+            )?;
+            let more: bool = tx.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM sm_records WHERE {due})"),
+                params![conn, model, until.updated_at_us, id],
+                |r| r.get(0),
+            )?;
+            tx.commit()?;
+            Ok(Some((u64::try_from(n).unwrap_or(u64::MAX), more)))
+        })
+        .await?
+        .ok_or_else(|| unknown_connection(connection))
+    }
+
+    async fn purge_records(&self, connection: Uuid, model: &str) -> Result<u64> {
+        let model = model.to_owned();
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            if !connection_exists(&tx, connection)? {
+                return Ok(None);
+            }
+            let n = tx.execute(
+                "DELETE FROM sm_records WHERE connection = ?1 AND model = ?2",
+                params![connection.to_string(), model],
+            )?;
+            tx.commit()?;
+            Ok(Some(u64::try_from(n).unwrap_or(u64::MAX)))
+        })
+        .await?
+        .ok_or_else(|| unknown_connection(connection))
+    }
+
     async fn list_records(&self, connection: Uuid, query: &RecordQuery) -> Result<Vec<RecordRow>> {
         let mut sql =
             format!("SELECT {RECORD_COLUMNS} FROM sm_records WHERE connection = ? AND model = ?");
@@ -1263,9 +1343,12 @@ impl Store for SqliteStore {
         let id = row.connection;
         let written = self
             .write(move |c| {
-                // `paused` belongs to `set_sync_paused`: keep the stored value.
+                // `paused`, `frequency_override_ms` and `checkpoint` have
+                // their own writes: keep the stored values.
                 write_sync_state(c, &row, |old| SyncData {
                     paused: old.paused,
+                    frequency_override_ms: old.frequency_override_ms,
+                    checkpoint: old.checkpoint,
                     ..SyncData::of(&row)
                 })
             })
@@ -1283,6 +1366,42 @@ impl Store for SqliteStore {
             .write(move |c| {
                 let paused = row.paused;
                 write_sync_state(c, &row, |old| SyncData { paused, ..old })
+            })
+            .await?;
+        if written {
+            Ok(())
+        } else {
+            Err(unknown_connection(id))
+        }
+    }
+
+    async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
+        let id = row.connection;
+        let written = self
+            .write(move |c| {
+                let f = row.frequency_override_ms;
+                write_sync_state(c, &row, |old| SyncData {
+                    frequency_override_ms: f,
+                    ..old
+                })
+            })
+            .await?;
+        if written {
+            Ok(())
+        } else {
+            Err(unknown_connection(id))
+        }
+    }
+
+    async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()> {
+        let id = row.connection;
+        let written = self
+            .write(move |c| {
+                let cp = row.checkpoint.clone();
+                write_sync_state(c, &row, |old| SyncData {
+                    checkpoint: cp,
+                    ..old
+                })
             })
             .await?;
         if written {

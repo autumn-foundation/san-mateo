@@ -205,6 +205,9 @@ pub struct RecordRow {
     pub updated_at: DateTime<Utc>,
     /// Delete time.
     pub deleted_at: Option<DateTime<Utc>>,
+    /// When [`Store::prune_records`] emptied the data. A save of the data
+    /// sets it back to `None`.
+    pub pruned_at: Option<DateTime<Utc>>,
 }
 
 impl RecordRow {
@@ -271,6 +274,12 @@ pub struct SyncStateRow {
     pub last_error: Option<String>,
     /// Counts of the last run.
     pub last_counts: SyncCounts,
+    /// A frequency for this connection, in ms, in place of the sync
+    /// default. Only [`Store::set_sync_frequency`] changes it.
+    pub frequency_override_ms: Option<u64>,
+    /// The sealed checkpoint of the sync. Only
+    /// [`Store::set_sync_checkpoint`] changes it.
+    pub checkpoint: Option<String>,
 }
 
 /// Storage for San Mateo.
@@ -360,7 +369,8 @@ pub trait Store: Send + Sync + 'static {
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64>;
 
     /// Writes records. Each row is compared with the stored row. Returns the
-    /// change for each external id, in input order.
+    /// change for each external id, in input order. An unchanged row with
+    /// pruned (empty) data gets the data again, with no change of time.
     ///
     /// The write time is [`crate::records::next_write_time`] of `now`, so
     /// times of one (connection, model) only go up. Batches of one
@@ -382,18 +392,45 @@ pub trait Store: Send + Sync + 'static {
         ids: Vec<(Uuid, String)>,
         now: DateTime<Utc>,
     ) -> Result<Vec<(String, Change)>>;
+    /// Empties the data of at most `limit` records of a model at or before
+    /// `until`, in `(updated_at, id)` order, and sets `pruned_at` to `now`.
+    /// The other times, the hash and the delete mark stay, so a later save of the same data is
+    /// [`crate::records::Change::Unchanged`] and puts the data back. Returns
+    /// the count and `true` when more records at or before `until` have
+    /// data. [`crate::Error::UnknownConnection`] when the connection does
+    /// not exist.
+    async fn prune_records(
+        &self,
+        connection: Uuid,
+        model: &str,
+        until: crate::records::Cursor,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<(u64, bool)>;
+    /// Removes all records of a model, with their metadata. Returns the
+    /// count. The errors are as for [`Store::prune_records`].
+    async fn purge_records(&self, connection: Uuid, model: &str) -> Result<u64>;
     /// Lists records sorted by `(updated_at, id)`. Returns up to
     /// `query.limit + 1` rows, so the caller can tell if a next page exists.
     async fn list_records(&self, connection: Uuid, query: &RecordQuery) -> Result<Vec<RecordRow>>;
 
-    /// Writes the state of a sync. It keeps the stored `paused` value: only
-    /// [`Store::set_sync_paused`] changes it. A new state takes `row.paused`.
+    /// Writes the state of a sync. It keeps the stored `paused`,
+    /// `frequency_override_ms` and `checkpoint` values: only their own
+    /// methods change them. A new state takes the values of `row`.
     /// [`crate::Error::UnknownConnection`] when the connection does not exist.
     async fn put_sync_state(&self, row: SyncStateRow) -> Result<()>;
     /// Sets `paused` of a sync state to `row.paused`. It changes no other
     /// field. When no state is stored, it adds `row`. The errors are as for
     /// [`Store::put_sync_state`].
     async fn set_sync_paused(&self, row: SyncStateRow) -> Result<()>;
+    /// Sets `frequency_override_ms` of a sync state to the value of `row`.
+    /// It changes no other field. When no state is stored, it adds `row`.
+    /// The errors are as for [`Store::put_sync_state`].
+    async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()>;
+    /// Sets `checkpoint` of a sync state to the value of `row`. It changes
+    /// no other field. When no state is stored, it adds `row`. The errors
+    /// are as for [`Store::put_sync_state`].
+    async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()>;
     /// Reads the state of a sync.
     async fn get_sync_state(
         &self,
