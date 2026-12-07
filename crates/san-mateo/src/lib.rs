@@ -28,6 +28,7 @@
 //! you can run.
 
 pub mod api;
+pub mod caller;
 pub mod clock;
 pub mod credentials;
 pub mod crypto;
@@ -45,6 +46,7 @@ pub mod records;
 pub mod scopes;
 pub mod secret;
 pub mod service;
+pub mod settings;
 pub mod store;
 pub mod template;
 pub mod tokens;
@@ -66,12 +68,13 @@ pub use secret::Secret;
 pub use service::{
     ApiKey, ApiKeyCreated, Background, BackgroundSettings, Config, ConnectOptions, ConnectSession,
     ConnectSessionCreated, ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary,
-    EnvironmentConfig, GRANT_TOKEN_PREFIX, GetOptions, Grant, GrantCreated, GrantSpec,
-    ImportConnection, InboundReply, InboundReport, Integration, IntegrationPatch, MAX_GRANT_CALLS,
-    MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, NarrowSpec, NewIntegration, Principal, PruneOutcome,
-    RecordPage, RecordsRequest, RefreshReport, SanMateo, SanMateoBuilder, SyncRunReport,
-    SyncStatusEntry, TriggerOptions,
+    EnvironmentConfig, GRANT_TOKEN_PREFIX, GetOptions, Grant, GrantCreated, GrantIntegrationView,
+    GrantSpec, GrantView, ImportConnection, InboundReply, InboundReport, Integration,
+    IntegrationPatch, MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, NarrowSpec,
+    NewIntegration, Principal, PruneOutcome, RecordPage, RecordsRequest, RefreshReport, SanMateo,
+    SanMateoBuilder, SyncRunReport, SyncStatusEntry, TriggerOptions,
 };
+pub use settings::{Applied, IntegrationSettings, RemoteSettings, Settings};
 pub use store::{MemoryStore, Store};
 pub use transport::{HttpTransport, KeyExchange, MemoryTransport, ReqwestTransport};
 pub use webhook::WebhookSettings;

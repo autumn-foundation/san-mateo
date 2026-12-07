@@ -1,0 +1,368 @@
+//! Calls to a provider for the end user of a grant, in the same way for an
+//! embedded and a hosted San Mateo.
+//!
+//! An agent holds a grant token (`smg_...`). It calls a provider through a
+//! [`ProviderCaller`]:
+//!
+//! - [`GrantCaller`] calls a [`SanMateo`] in the same process. An app that
+//!   embeds San Mateo uses it.
+//! - [`RemoteClient`] calls the `/grant/proxy` route of a hosted San Mateo.
+//!   A client of a server uses it.
+//!
+//! Both callers send the call through the same grant check and the same
+//! call log. A reply of the provider is an `Ok`, also with a 4xx or a 5xx
+//! status. A refusal of San Mateo is an `Err` with the same [`Error`] kind
+//! from each caller, so the agent code does not change when the app moves
+//! from embedded to hosted.
+
+use std::fmt;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+
+use crate::error::{Error, Result};
+use crate::policy;
+use crate::proxy::{ProxyRequest, ProxyResponse};
+use crate::secret::Secret;
+use crate::service::{NarrowSpec, SanMateo};
+use crate::settings::RemoteSettings;
+use crate::store::GrantIntegration;
+use crate::transport::{HttpRequest, HttpTransport};
+
+/// The response header that marks a refusal of San Mateo. Its value is the
+/// error code. A provider reply never has it.
+pub const ERROR_HEADER: &str = "san-mateo-error";
+
+/// The prefix of a header that the grant proxy sends to the provider.
+const FORWARD_PREFIX: &str = "san-mateo-proxy-";
+
+/// Calls a provider for the end user of one grant.
+#[async_trait]
+pub trait ProviderCaller: Send + Sync {
+    /// Calls `integration` with `request`.
+    ///
+    /// # Errors
+    ///
+    /// A refusal of San Mateo: [`Error::GrantRefused`],
+    /// [`Error::UnknownGrant`], [`Error::Unauthorized`],
+    /// [`Error::RefreshExhausted`], [`Error::Invalid`] and others. A network
+    /// failure to the provider or to the remote is [`Error::Upstream`].
+    async fn call(&self, integration: &str, request: ProxyRequest) -> Result<ProxyResponse>;
+
+    /// Makes a child grant that narrows this grant, and returns a caller
+    /// that uses the child token. Give the child caller to a sub-agent.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`SanMateo::narrow_grant`].
+    async fn narrow(&self, spec: NarrowSpec) -> Result<Arc<dyn ProviderCaller>>;
+
+    /// The grant token. Give it to a process that makes its own caller.
+    fn token(&self) -> &Secret;
+}
+
+/// A [`ProviderCaller`] for a [`SanMateo`] in the same process.
+#[derive(Clone)]
+pub struct GrantCaller {
+    san: SanMateo,
+    token: Secret,
+}
+
+impl GrantCaller {
+    /// Makes a caller for the grant with `token`.
+    #[must_use]
+    pub const fn new(san: SanMateo, token: Secret) -> Self {
+        Self { san, token }
+    }
+}
+
+impl fmt::Debug for GrantCaller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GrantCaller")
+            .field("token", &self.token)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl ProviderCaller for GrantCaller {
+    async fn call(&self, integration: &str, request: ProxyRequest) -> Result<ProxyResponse> {
+        if request.base_url_override.is_some() {
+            return Err(no_override());
+        }
+        self.san
+            .grant_proxy(self.token.expose(), integration, request)
+            .await
+    }
+
+    async fn narrow(&self, spec: NarrowSpec) -> Result<Arc<dyn ProviderCaller>> {
+        let child = self.san.narrow_grant(self.token.expose(), spec).await?;
+        Ok(Arc::new(Self::new(self.san.clone(), child.token)))
+    }
+
+    fn token(&self) -> &Secret {
+        &self.token
+    }
+}
+
+/// A [`ProviderCaller`] for a hosted San Mateo. It sends each call to
+/// `<url>/grant/proxy/<integration><endpoint>` with the grant token.
+#[derive(Clone)]
+pub struct RemoteClient {
+    base: String,
+    token: Secret,
+    transport: Arc<dyn HttpTransport>,
+}
+
+impl fmt::Debug for RemoteClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteClient")
+            .field("base", &self.base)
+            .field("token", &self.token)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteClient {
+    /// Makes a client for the San Mateo API at `url`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when `url` is not an `https` URL with a host, or
+    /// has a user, a password, a query or a fragment.
+    pub fn new(url: &str, token: Secret, transport: Arc<dyn HttpTransport>) -> Result<Self> {
+        RemoteSettings {
+            url: url.to_owned(),
+            token_env: "TOKEN".to_owned(),
+        }
+        .validate()?;
+        Ok(Self {
+            base: url.trim_end_matches('/').to_owned(),
+            token,
+            transport,
+        })
+    }
+
+    /// Makes a client from the `remote` settings. `get` reads the variable
+    /// of the token, for example `|k| std::env::var(k).ok()`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] that names the variable when it is unset or empty,
+    /// and the errors of [`RemoteClient::new`].
+    pub fn from_settings(
+        settings: &RemoteSettings,
+        get: impl Fn(&str) -> Option<String>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Result<Self> {
+        settings.validate()?;
+        let token = get(&settings.token_env)
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "san_mateo.remote: the variable {} is unset",
+                    settings.token_env
+                ))
+            })?;
+        Self::new(&settings.url, Secret::new(token), transport)
+    }
+
+    async fn send(&self, request: HttpRequest) -> Result<ProxyResponse> {
+        let reply = self
+            .transport
+            .send(request)
+            .await
+            .map_err(|e| Error::Upstream(format!("san mateo remote: {e}")))?;
+        let refusal = reply
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(ERROR_HEADER))
+            .map(|(_, v)| v.clone());
+        match refusal {
+            Some(code) => Err(remote_error(reply.status, &code, &reply.body)),
+            None => Ok(ProxyResponse {
+                status: reply.status,
+                headers: reply.headers,
+                body: reply.body,
+            }),
+        }
+    }
+
+    fn bearer(&self) -> (String, String) {
+        (
+            "authorization".to_owned(),
+            format!("Bearer {}", self.token.expose()),
+        )
+    }
+}
+
+#[async_trait]
+impl ProviderCaller for RemoteClient {
+    async fn call(&self, integration: &str, request: ProxyRequest) -> Result<ProxyResponse> {
+        if request.base_url_override.is_some() {
+            return Err(no_override());
+        }
+        if !is_key(integration) {
+            return Err(Error::Invalid(
+                "the integration key must be 1 to 100 of A-Z a-z 0-9 . _ -".to_owned(),
+            ));
+        }
+        if !request.endpoint.starts_with('/') || request.endpoint.starts_with("//") {
+            return Err(Error::Invalid(
+                "the endpoint must be a path that starts with one /".to_owned(),
+            ));
+        }
+        let url = crate::proxy::add_query(
+            &format!(
+                "{}/grant/proxy/{integration}{}",
+                self.base, request.endpoint
+            ),
+            &request.params,
+        )?;
+        let mut headers = vec![self.bearer()];
+        for (k, v) in request.headers {
+            let k = k.to_ascii_lowercase();
+            if k == "content-type" {
+                headers.push((k, v));
+            } else {
+                headers.push((format!("{FORWARD_PREFIX}{k}"), v));
+            }
+        }
+        if request.retries > 0 {
+            headers.push(("retries".to_owned(), request.retries.to_string()));
+        }
+        if !request.retry_on.is_empty() {
+            let list: Vec<String> = request.retry_on.iter().map(u16::to_string).collect();
+            headers.push(("retry-on".to_owned(), list.join(",")));
+        }
+        self.send(HttpRequest {
+            method: request.method.to_ascii_uppercase(),
+            url,
+            headers,
+            body: request.body,
+        })
+        .await
+    }
+
+    async fn narrow(&self, spec: NarrowSpec) -> Result<Arc<dyn ProviderCaller>> {
+        #[derive(Deserialize)]
+        struct Created {
+            data: CreatedData,
+        }
+        #[derive(Deserialize)]
+        struct CreatedData {
+            token: String,
+        }
+        let body = serde_json::json!({
+            "display_name": spec.display_name,
+            "integrations": spec.integrations.map(|list| list
+                .into_iter()
+                .map(|GrantIntegration { key, write }| serde_json::json!({"key": key, "write": write}))
+                .collect::<Vec<_>>()),
+            "expires_in_ms": spec.expires_in_ms,
+            "max_uses": spec.max_uses,
+        });
+        let reply = self
+            .send(HttpRequest {
+                method: "POST".to_owned(),
+                url: format!("{}/grants/narrow", self.base),
+                headers: vec![
+                    self.bearer(),
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                ],
+                body: body.to_string().into_bytes(),
+            })
+            .await?;
+        if reply.status != 200 {
+            return Err(Error::Upstream(format!(
+                "san mateo remote: /grants/narrow gave {}",
+                reply.status
+            )));
+        }
+        let created: Created = reply.json()?;
+        Ok(Arc::new(Self {
+            base: self.base.clone(),
+            token: Secret::new(created.data.token),
+            transport: self.transport.clone(),
+        }))
+    }
+
+    fn token(&self) -> &Secret {
+        &self.token
+    }
+}
+
+fn no_override() -> Error {
+    Error::Invalid("a grant call cannot set Base-Url-Override".to_owned())
+}
+
+fn is_key(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Makes the [`Error`] of a refusal from a remote San Mateo. The kinds that
+/// an agent acts on come back as the same variant as from a local caller.
+fn remote_error(status: u16, code: &str, body: &[u8]) -> Error {
+    #[derive(Deserialize)]
+    struct Body {
+        error: Inner,
+    }
+    #[derive(Deserialize)]
+    struct Inner {
+        #[serde(default)]
+        message: String,
+    }
+    let message = serde_json::from_slice::<Body>(body)
+        .map(|b| b.error.message)
+        .unwrap_or_default();
+    match code {
+        "grant_revoked" => Error::GrantRefused(policy::GRANT_REVOKED),
+        "grant_expired" => Error::GrantRefused(policy::GRANT_EXPIRED),
+        "grant_read_only" => Error::GrantRefused(policy::GRANT_READ_ONLY),
+        "grant_exhausted" => Error::GrantRefused(policy::GRANT_EXHAUSTED),
+        // The proxy gives this code for a missing integration and for
+        // another end user, and a grant call gets only this code.
+        "unknown_provider_config" => Error::GrantRefused(policy::GRANT_NO_INTEGRATION),
+        "unknown_grant" => Error::UnknownGrant(message),
+        "unauthorized" => Error::Unauthorized(message),
+        "forbidden_host" => Error::ForbiddenHost(message),
+        "connection_refresh_exhausted" => Error::RefreshExhausted,
+        "connection_refresh_backoff" => Error::RefreshCooldown,
+        "upstream_body_too_large" => Error::UpstreamTooLarge,
+        "invalid_body" | "missing_field" => Error::Invalid(message),
+        other => Error::Upstream(format!("san mateo remote: {status} {other}: {message}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_codes_keep_their_code() {
+        for code in [
+            "grant_revoked",
+            "grant_expired",
+            "grant_read_only",
+            "grant_exhausted",
+            "unknown_provider_config",
+            "unknown_grant",
+            "unauthorized",
+            "forbidden_host",
+            "connection_refresh_exhausted",
+            "connection_refresh_backoff",
+            "upstream_body_too_large",
+            "invalid_body",
+        ] {
+            let body = format!(r#"{{"error":{{"code":"{code}","message":"m"}}}}"#);
+            assert_eq!(remote_error(400, code, body.as_bytes()).code(), code);
+        }
+        let e = remote_error(500, "server_error", b"not json");
+        assert!(matches!(e, Error::Upstream(ref m) if m.contains("500 server_error")));
+    }
+}

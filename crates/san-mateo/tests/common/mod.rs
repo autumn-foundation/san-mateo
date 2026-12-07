@@ -23,6 +23,8 @@ pub const PROD_SECRET: &str = "sk_test_prod_0123456789";
 pub const SERVER: &str = "https://sm.example.com";
 pub const HOOK: &str = "https://hooks.example.com/sm";
 pub const WHSEC: &str = "whsec_test";
+/// The page of the app where an end user connects an account for a grant.
+pub const GRANT_CONNECT: &str = "https://app.example.com/grant-connect";
 
 pub const CATALOG: &str = r"
 crm:
@@ -155,6 +157,7 @@ pub fn builder_with_catalog(
 ) -> SanMateoBuilder {
     let mut dev = EnvironmentConfig::new("dev", SECRET);
     dev.webhooks = webhooks();
+    dev.grant_connect_url = Some(GRANT_CONNECT.to_owned());
     SanMateo::builder()
         .server_url(SERVER)
         .environment(dev)

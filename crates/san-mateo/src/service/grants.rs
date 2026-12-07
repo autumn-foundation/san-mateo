@@ -101,6 +101,31 @@ pub struct Grant {
     pub last_used_at: Option<DateTime<Utc>>,
 }
 
+/// What the holder of a grant sees: the grant, and for each integration
+/// whether its end user has a working connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantView {
+    /// The grant.
+    pub grant: Grant,
+    /// One entry for each integration of the grant, in its order.
+    pub integrations: Vec<GrantIntegrationView>,
+}
+
+/// One integration of a [`GrantView`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantIntegrationView {
+    /// The integration key.
+    pub key: String,
+    /// `true`: every method. `false`: `GET`, `HEAD` and `OPTIONS` only.
+    pub write: bool,
+    /// `true` when the end user has a connection that is not exhausted.
+    pub connected: bool,
+    /// The page where the end user connects an account. Only for an
+    /// integration with no connection, a grant chain that is not revoked
+    /// or expired, and an environment with a grant connect URL.
+    pub connect_url: Option<String>,
+}
+
 /// A new grant and its token. The token shows only this one time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantCreated {
@@ -403,6 +428,61 @@ impl SanMateo {
             .ok_or_else(deny)?;
         self.environment(&row.environment).map_err(|_| deny())?;
         Ok(row)
+    }
+
+    /// The grant of `token`, as its holder sees it. A revoked or expired
+    /// grant still shows, with no connect link.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unauthorized`] for a token that is not valid.
+    pub async fn grant_view(&self, token: &str) -> Result<GrantView> {
+        let row = self.grant_by_token(token).await?;
+        let chain = self.grant_chain(&row).await?;
+        let now = self.now();
+        let active = chain
+            .iter()
+            .all(|g| g.revoked_at.is_none() && g.expires_at > now);
+        let env = row.environment.clone();
+        let page = self.environment(&env)?.grant_connect_url.clone();
+        let mut integrations = Vec::with_capacity(row.integrations.len());
+        for i in &row.integrations {
+            let filter = ConnectionFilter {
+                provider_config_key: Some(i.key.clone()),
+                end_user_id: Some(row.end_user_id.clone()),
+                ..ConnectionFilter::default()
+            };
+            let connected = self
+                .inner
+                .store
+                .list_connections(&env, &filter)
+                .await?
+                .iter()
+                .any(|c| {
+                    !c.refresh_exhausted
+                        && c.end_user.as_ref().is_some_and(|u| u.id == row.end_user_id)
+                });
+            let connect_url = match &page {
+                Some(page) if active && !connected => Some(crate::proxy::add_query(
+                    page,
+                    &[
+                        ("integration".to_owned(), i.key.clone()),
+                        ("grant_id".to_owned(), row.id.to_string()),
+                    ],
+                )?),
+                _ => None,
+            };
+            integrations.push(GrantIntegrationView {
+                key: i.key.clone(),
+                write: i.write,
+                connected,
+                connect_url,
+            });
+        }
+        Ok(GrantView {
+            grant: to_grant(row),
+            integrations,
+        })
     }
 
     /// The chain of `grant`, root first, `grant` last.

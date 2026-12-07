@@ -447,3 +447,127 @@ fn init_tracing_can_run_twice() {
     san_mateo_server::init_tracing();
     san_mateo_server::init_tracing();
 }
+
+/// Writes `text` to a new file in the temp dir and returns its path.
+fn temp_file(name: &str, text: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("sm-server-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("san-mateo.toml");
+    std::fs::write(&path, text).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+const CONFIG_FILE: &str = r#"
+[san_mateo]
+bind = "127.0.0.1:4004"
+
+[[san_mateo.integration]]
+key = "gh"
+provider = "github"
+client_id = "Iv1.abc"
+client_secret_env = "GH_CLIENT_SECRET"
+scopes = ["repo"]
+"#;
+
+#[tokio::test]
+async fn the_config_file_adds_integrations_at_build() {
+    let path = temp_file("apply", CONFIG_FILE);
+    let mut e = base();
+    e.extend([
+        ("SAN_MATEO_CONFIG", path.as_str()),
+        ("GH_CLIENT_SECRET", "gh-secret-value"),
+    ]);
+    let c = ServerConfig::from_env(env(&e)).unwrap();
+    assert_eq!(c.bind.to_string(), "127.0.0.1:4004");
+    assert!(!format!("{c:?}").contains("gh-secret-value"));
+    let san = build(&c).await.unwrap();
+    let gh = san.get_integration("dev", "gh").await.unwrap();
+    assert_eq!(gh.client_id.as_deref(), Some("Iv1.abc"));
+    assert!(gh.has_client_secret);
+    assert_eq!(gh.scopes, vec!["repo"]);
+    // A second start updates and does not fail on the existing row.
+    build(&c).await.unwrap();
+
+    // SAN_MATEO_BIND wins over the file.
+    e.push(("SAN_MATEO_BIND", "127.0.0.1:5005"));
+    let c = ServerConfig::from_env(env(&e)).unwrap();
+    assert_eq!(c.bind.to_string(), "127.0.0.1:5005");
+}
+
+#[test]
+fn a_bad_config_file_names_the_variable_or_key() {
+    let cases = [
+        (None, "SAN_MATEO_CONFIG"),
+        (
+            Some(CONFIG_FILE.replace("client_id", "nope_key")),
+            "unknown field",
+        ),
+        (Some("[other]\na = 1\n".to_owned()), "[san_mateo]"),
+        (Some(CONFIG_FILE.to_owned()), "GH_CLIENT_SECRET"),
+        (
+            Some(
+                "[san_mateo]\nremote = { url = \"https://sm.example.com\", token_env = \"T\" }\n"
+                    .to_owned(),
+            ),
+            "remote",
+        ),
+        (
+            Some("[san_mateo]\nenvironment = \"prod\"\n".to_owned()),
+            "san_mateo.environment",
+        ),
+    ];
+    for (i, (text, needle)) in cases.into_iter().enumerate() {
+        let path = text.map_or_else(
+            || "/nonexistent/san-mateo.toml".to_owned(),
+            |t| temp_file(&format!("bad{i}"), &t),
+        );
+        let mut e = base();
+        e.push(("SAN_MATEO_CONFIG", path.as_str()));
+        let err = ServerConfig::from_env(env(&e)).unwrap_err().to_string();
+        assert!(err.contains(needle), "{needle}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn the_config_file_catalog_is_relative_to_the_file() {
+    let path = temp_file(
+        "catalog",
+        "[san_mateo]\ncatalog = \"extra.yaml\"\n\n[[san_mateo.integration]]\nkey = \"x\"\nprovider = \"extra-api\"\n",
+    );
+    let dir = std::path::Path::new(&path).parent().unwrap();
+    std::fs::write(
+        dir.join("extra.yaml"),
+        "extra-api:\n    display_name: Extra\n    auth_mode: API_KEY\n    proxy:\n        base_url: https://api.extra.example.com\n",
+    )
+    .unwrap();
+    let mut e = base();
+    e.push(("SAN_MATEO_CONFIG", path.as_str()));
+    let san = build(&ServerConfig::from_env(env(&e)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        san.get_integration("dev", "x").await.unwrap().provider,
+        "extra-api"
+    );
+}
+
+#[tokio::test]
+async fn an_environment_can_have_a_grant_connect_page() {
+    let mut e = base();
+    e.push((
+        "SAN_MATEO_DEV_GRANT_CONNECT_URL",
+        "https://app.example.com/connect",
+    ));
+    let c = ServerConfig::from_env(env(&e)).unwrap();
+    assert_eq!(
+        c.service.environments[0].grant_connect_url.as_deref(),
+        Some("https://app.example.com/connect")
+    );
+    build(&c).await.unwrap();
+    let mut bad = base();
+    bad.push(("SAN_MATEO_DEV_GRANT_CONNECT_URL", "not a url"));
+    let e = build(&ServerConfig::from_env(env(&bad)).unwrap())
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("grant connect URL"), "{e}");
+}

@@ -34,6 +34,7 @@ use crate::service::{
 };
 use crate::store::ConnectionFilter;
 
+mod grant_mcp;
 mod grants;
 mod html;
 pub mod mcp;
@@ -157,6 +158,8 @@ pub const ROUTES: &[RouteSpec] = &[
     r("GET", "/grants/{id}/calls", "environment:grants:read"),
     open("POST", "/grants/narrow"),
     open("ANY", "/grant/proxy/{key}/{*path}"),
+    open("GET", "/grant"),
+    open("POST", "/grant/mcp"),
 ];
 
 /// Returns the scope of a route, by its method and its router path.
@@ -256,6 +259,8 @@ pub fn router(san: SanMateo) -> Router {
         )
         .route("/grants/{id}/calls", get(grants::grant_calls))
         .route("/grant/proxy/{key}/{*path}", any(grants::grant_proxy))
+        .route("/grant", get(grants::view_grant))
+        .route("/grant/mcp", post(grant_mcp::post_grant_mcp))
         .with_state(san)
 }
 
@@ -284,6 +289,7 @@ impl IntoResponse for ApiError {
         };
         (
             status,
+            [(crate::caller::ERROR_HEADER, self.0.code())],
             axum::Json(json!({"error": {"code": self.0.code(), "message": message}})),
         )
             .into_response()
@@ -1512,6 +1518,10 @@ fn proxy_response(reply: crate::proxy::ProxyResponse) -> Response {
     let mut res = Response::new(Body::from(reply.body));
     *res.status_mut() = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
     for (k, v) in reply.headers {
+        // Only San Mateo sets this header. A provider cannot fake a refusal.
+        if k.eq_ignore_ascii_case(crate::caller::ERROR_HEADER) {
+            continue;
+        }
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(k.as_bytes()),
             HeaderValue::from_str(&v),

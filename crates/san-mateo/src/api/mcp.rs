@@ -23,7 +23,7 @@ use crate::service::{Principal, SanMateo};
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// The largest REST reply that a tool returns.
-const MAX_TOOL_REPLY: usize = 4 * 1024 * 1024;
+pub(super) const MAX_TOOL_REPLY: usize = 4 * 1024 * 1024;
 
 /// The scope of `functions_list`, which has no REST route.
 const FUNCTIONS_LIST_SCOPE: &str = "environment:integrations:list";
@@ -43,7 +43,7 @@ const SEGMENT: &AsciiSet = &CONTROLS
     .add(b'{')
     .add(b'}');
 
-fn seg(s: &str) -> String {
+pub(super) fn seg(s: &str) -> String {
     utf8_percent_encode(s, SEGMENT).to_string()
 }
 
@@ -283,30 +283,30 @@ pub fn tool_scope(tool: &Tool) -> &'static str {
 }
 
 /// A JSON-RPC error.
-struct RpcError {
-    code: i64,
-    message: String,
+pub(super) struct RpcError {
+    pub(super) code: i64,
+    pub(super) message: String,
 }
 
-fn rpc_error(code: i64, message: impl Into<String>) -> RpcError {
+pub(super) fn rpc_error(code: i64, message: impl Into<String>) -> RpcError {
     RpcError {
         code,
         message: message.into(),
     }
 }
 
-fn bad_params(message: impl Into<String>) -> RpcError {
+pub(super) fn bad_params(message: impl Into<String>) -> RpcError {
     rpc_error(-32602, message)
 }
 
-fn str_arg<'a>(args: &'a Map<String, Value>, name: &str) -> Result<&'a str, RpcError> {
+pub(super) fn str_arg<'a>(args: &'a Map<String, Value>, name: &str) -> Result<&'a str, RpcError> {
     args.get(name)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| bad_params(format!("the argument {name} is required")))
 }
 
-fn opt_str<'a>(args: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
+pub(super) fn opt_str<'a>(args: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
     args.get(name)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
@@ -660,7 +660,7 @@ async fn call_tool(
 
 /// An MCP tool result. A REST error is a tool error (`isError`), not a
 /// protocol error, so that the model can read it.
-fn tool_result(status: u16, value: &Value) -> Value {
+pub(super) fn tool_result(status: u16, value: &Value) -> Value {
     let text = match value {
         Value::String(s) => s.clone(),
         v => v.to_string(),
@@ -699,7 +699,7 @@ fn list_tools(principal: &Principal) -> Value {
 
 /// Checks the `Origin` header, as the MCP spec tells. A browser request from
 /// a page on another origin is refused (DNS rebinding).
-fn origin_allowed(headers: &HeaderMap, server_url: &str) -> bool {
+pub(super) fn origin_allowed(headers: &HeaderMap, server_url: &str) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
@@ -713,7 +713,7 @@ fn origin_allowed(headers: &HeaderMap, server_url: &str) -> bool {
         .is_some_and(|(o, ours)| o == ours)
 }
 
-fn rpc_reply(id: &Value, result: Result<Value, RpcError>) -> Response {
+pub(super) fn rpc_reply(id: &Value, result: Result<Value, RpcError>) -> Response {
     let body = match result {
         Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
         Err(e) => {
