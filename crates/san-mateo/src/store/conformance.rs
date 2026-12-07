@@ -67,6 +67,7 @@ where
     mcp_auth_purge(make().await).await;
     mcp_refresh_rotation(make().await).await;
     mcp_refresh_reuse_revokes_the_family(make().await).await;
+    mcp_refresh_rotation_checks_reuse_first(make().await).await;
     mcp_refresh_revoke_and_purge(make().await).await;
     grants(make().await).await;
     grant_charges_are_all_or_nothing(make().await).await;
@@ -1639,6 +1640,91 @@ pub async fn mcp_refresh_reuse_revokes_the_family(s: Arc<dyn Store>) {
         McpRefreshRotation::Reused(got) => assert_eq!(got.revoked_at, Some(t(20))),
         other => panic!("{other:?}"),
     }
+}
+
+/// Pins the order of the checks of an MCP refresh rotation.
+///
+/// Clone class "MCP refresh rotation": `MemoryStore`, `PgStore` and
+/// `SqliteStore` each write the same decision (ADR 0018, OAuth 2.1 section
+/// 4.3.1). This case fails if the three copies drift: (1) a used token
+/// revokes its family, also when the family is expired or revoked; (2) a
+/// revoked or expired family gives `Unknown`; (3) a current token rotates.
+/// A new token that exists is an error, and the old token stays current.
+/// The kind of that error is different: `MemoryStore` gives `Conflict`, the
+/// database stores give `Store`. The trait does not specify it.
+pub async fn mcp_refresh_rotation_checks_reuse_first(s: Arc<dyn Store>) {
+    let e = env();
+
+    // A reuse after the expiry still revokes the family.
+    let f = family(&e, 1, 100);
+    let (first, second) = (refresh_hash(), refresh_hash());
+    s.insert_mcp_refresh_family(f.clone(), &first)
+        .await
+        .unwrap();
+    // One tick before the expiry, the token rotates.
+    assert!(matches!(
+        s.rotate_mcp_refresh_token(&e, &first, &second, t(100))
+            .await
+            .unwrap(),
+        McpRefreshRotation::Rotated(_)
+    ));
+    match s
+        .rotate_mcp_refresh_token(&e, &first, &refresh_hash(), t(500))
+        .await
+        .unwrap()
+    {
+        McpRefreshRotation::Reused(got) => {
+            assert_eq!(got.id, f.id);
+            assert_eq!(got.revoked_at, Some(t(500)));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // A reuse after a revoke keeps the time of the revoke.
+    let g = family(&e, 1, 1_000);
+    let (first, second) = (refresh_hash(), refresh_hash());
+    s.insert_mcp_refresh_family(g.clone(), &first)
+        .await
+        .unwrap();
+    s.rotate_mcp_refresh_token(&e, &first, &second, t(10))
+        .await
+        .unwrap();
+    s.revoke_mcp_refresh_family(&e, &second, t(20))
+        .await
+        .unwrap()
+        .unwrap();
+    match s
+        .rotate_mcp_refresh_token(&e, &first, &refresh_hash(), t(30))
+        .await
+        .unwrap()
+    {
+        McpRefreshRotation::Reused(got) => {
+            assert_eq!(got.id, g.id);
+            assert_eq!(got.revoked_at, Some(t(20)));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // A new token that exists is an error. The old token stays current.
+    let h = family(&e, 1, 1_000);
+    let (first, taken) = (refresh_hash(), refresh_hash());
+    s.insert_mcp_refresh_family(h.clone(), &first)
+        .await
+        .unwrap();
+    s.insert_mcp_refresh_family(family(&e, 1, 1_000), &taken)
+        .await
+        .unwrap();
+    assert!(
+        s.rotate_mcp_refresh_token(&e, &first, &taken, t(10))
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        s.rotate_mcp_refresh_token(&e, &first, &refresh_hash(), t(11))
+            .await
+            .unwrap(),
+        McpRefreshRotation::Rotated(_)
+    ));
 }
 
 pub async fn mcp_refresh_revoke_and_purge(s: Arc<dyn Store>) {

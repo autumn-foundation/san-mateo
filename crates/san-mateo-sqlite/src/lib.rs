@@ -1369,6 +1369,11 @@ impl Store for SqliteStore {
             let Some(mut row) = fam else {
                 return Ok(McpRefreshRotation::Unknown);
             };
+            // Clone class "MCP refresh rotation" (ADR 0018). The same decision is in
+            // `MemoryStore`, `PgStore` and `SqliteStore`: a used token revokes its
+            // family first, then a revoked or expired family gives `Unknown`, then a
+            // current token rotates. Change all three together. The conformance case
+            // `mcp_refresh_rotation_checks_reuse_first` fails if they drift.
             if used.is_some() {
                 if row.revoked_at.is_none() {
                     tx.execute(
