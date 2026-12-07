@@ -323,7 +323,7 @@ let sub = caller.narrow(NarrowSpec { max_uses: Some(10), ..Default::default() })
 
 A refusal of San Mateo has the `San-Mateo-Error` response header with the
 error code. A provider reply never has it. See
-[ADR 0015](docs/adr/0015-shared-settings-and-remote-caller.md).
+[ADR 0017](docs/adr/0017-shared-settings-and-remote-caller.md).
 
 ## Use from the ecosystem
 
@@ -491,8 +491,11 @@ items are different:
   tools have the Nango Management MCP names for an API key, for example
   `connections_get`, `tools_call` and `proxy_request`. Each tool needs the
   scope of its REST route, and `tools/list` shows only the tools that the
-  key can call. There is no MCP OAuth, no `environments_list` and no docs,
-  logs or deploy tools.
+  key can call. It speaks MCP 2026-07-28 (no handshake: `_meta` and the
+  `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers on each
+  request, `server/discover`) and the older handshake versions 2025-06-18,
+  2025-03-26 and 2024-11-05. There is no MCP OAuth, no `environments_list`
+  and no docs, logs or deploy tools.
 - **Connect UI.** A small server-side HTML page replaces the React Connect
   UI. Connect session tokens start with `smcs_`.
 - **Proxy headers.** San Mateo accepts `San-Mateo-Proxy-*` and

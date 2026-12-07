@@ -38,6 +38,7 @@ mod grant_mcp;
 mod grants;
 mod html;
 pub mod mcp;
+mod mcp_protocol;
 
 /// One route of the API, for route listings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -15,7 +15,7 @@ version change can break the API.
 - **Integrations in TOML.** `san_mateo::settings` reads the `[san_mateo]`
   table that apps, clients and the server share.
   `SanMateo::apply_integrations` creates or updates its integrations.
-  `san-mateo-server` reads the file of `SAN_MATEO_CONFIG`. See ADR 0015.
+  `san-mateo-server` reads the file of `SAN_MATEO_CONFIG`. See ADR 0017.
 - **One caller for embedded and hosted.** `caller::ProviderCaller`, with
   `GrantCaller` (same process) and `RemoteClient` (a hosted San Mateo).
 - **The grant MCP server.** `POST /grant/mcp` with a grant token: the tools
@@ -27,11 +27,19 @@ version change can break the API.
   integrations are connected, and the connect links.
 - **`EnvironmentConfig::grant_connect_url`** and the server variable
   `SAN_MATEO_<ENV>_GRANT_CONNECT_URL`.
+- **MCP 2026-07-28.** `/mcp` and `/grant/mcp` speak the stateless
+  version: `server/discover`, `_meta` on each request, the
+  `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` header checks,
+  `resultType`, and cache hints. The handshake versions still work. A URL
+  elicitation has no `elicitationId`, as that version says.
 - **`San-Mateo-Error` header.** Each API error response has it, with the
   error code. A provider reply through the proxy never has it.
 
 ### Breaking changes
 
+- An MCP request with an unknown `MCP-Protocol-Version` now gets a
+  JSON-RPC error (`-32022`) with the supported versions, not the REST
+  error body. The status is still 400.
 - `san_mateo_server::ServerConfig` has the new fields `settings` and
   `integration_secrets`, and `EnvironmentConfig` has the new field
   `grant_connect_url`. Code that builds them with a struct literal must

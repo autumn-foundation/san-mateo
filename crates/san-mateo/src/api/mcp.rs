@@ -8,13 +8,13 @@
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{HeaderMap, Method, Request, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, Method, Request, header};
+use axum::response::Response;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 
-use super::{ApiResult, Caller, Env, body_json, route_scope, router};
+use super::{ApiResult, Caller, Env, mcp_protocol, route_scope, router};
 use crate::error::Error;
 use crate::service::{Principal, SanMateo};
 
@@ -286,12 +286,14 @@ pub fn tool_scope(tool: &Tool) -> &'static str {
 pub(super) struct RpcError {
     pub(super) code: i64,
     pub(super) message: String,
+    pub(super) data: Option<Value>,
 }
 
 pub(super) fn rpc_error(code: i64, message: impl Into<String>) -> RpcError {
     RpcError {
         code,
         message: message.into(),
+        data: None,
     }
 }
 
@@ -675,6 +677,8 @@ pub(super) fn tool_result(status: u16, value: &Value) -> Value {
     r
 }
 
+const INSTRUCTIONS: &str = "Manage the San Mateo integrations, connections, syncs and tools of one environment. Each tool needs the scope of its REST route.";
+
 fn initialize(params: &Value) -> Value {
     let asked = params.get("protocolVersion").and_then(Value::as_str);
     let version = asked
@@ -684,7 +688,7 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": {"tools": {"listChanged": false}},
         "serverInfo": {"name": "san-mateo", "version": env!("CARGO_PKG_VERSION")},
-        "instructions": "Manage the San Mateo integrations, connections, syncs and tools of one environment. Each tool needs the scope of its REST route.",
+        "instructions": INSTRUCTIONS,
     })
 }
 
@@ -713,16 +717,6 @@ pub(super) fn origin_allowed(headers: &HeaderMap, server_url: &str) -> bool {
         .is_some_and(|(o, ours)| o == ours)
 }
 
-pub(super) fn rpc_reply(id: &Value, result: Result<Value, RpcError>) -> Response {
-    let body = match result {
-        Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
-        Err(e) => {
-            json!({"jsonrpc": "2.0", "id": id, "error": {"code": e.code, "message": e.message}})
-        }
-    };
-    (StatusCode::OK, axum::Json(body)).into_response()
-}
-
 /// `POST /mcp`.
 pub(super) async fn post_mcp(
     Env(_env): Env,
@@ -736,41 +730,19 @@ pub(super) async fn post_mcp(
             "the Origin is not allowed".to_owned(),
         )));
     }
-    if let Some(v) = headers.get("mcp-protocol-version")
-        && !v.to_str().is_ok_and(|v| PROTOCOL_VERSIONS.contains(&v))
-    {
-        return Err(super::invalid("the MCP-Protocol-Version is not supported"));
-    }
-    let Ok(msg) = body_json::<Value>(&body) else {
-        return Ok(rpc_reply(
-            &Value::Null,
-            Err(rpc_error(-32700, "parse error")),
-        ));
+    let env = match mcp_protocol::parse(&headers, &body) {
+        mcp_protocol::Parsed::Done(reply) => return Ok(reply),
+        mcp_protocol::Parsed::Request(env) => env,
     };
-    let Some(method) = msg.get("method").and_then(Value::as_str) else {
-        // A reply or a batch from the client. San Mateo sends no requests.
-        return Ok(rpc_reply(
-            &Value::Null,
-            Err(rpc_error(-32600, "invalid request")),
-        ));
+    let result = match (env.method.as_str(), env.modern) {
+        ("initialize", false) => Ok(initialize(&env.params)),
+        ("ping", false) => Ok(json!({})),
+        ("server/discover", _) => Ok(mcp_protocol::discover(INSTRUCTIONS)),
+        ("tools/list", _) => Ok(list_tools(&principal)),
+        ("tools/call", _) => call_tool(&san, &principal, &env.params).await,
+        (other, _) => Err(mcp_protocol::unknown_method(other)),
     };
-    let Some(id) = msg
-        .get("id")
-        .cloned()
-        .filter(|i| i.is_string() || i.is_number())
-    else {
-        // A notification: no reply.
-        return Ok(StatusCode::ACCEPTED.into_response());
-    };
-    let params = msg.get("params").cloned().unwrap_or(Value::Null);
-    let result = match method {
-        "initialize" => Ok(initialize(&params)),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(list_tools(&principal)),
-        "tools/call" => call_tool(&san, &principal, &params).await,
-        other => Err(rpc_error(-32601, format!("unknown method {other}"))),
-    };
-    Ok(rpc_reply(&id, result))
+    Ok(mcp_protocol::finish(&env, "san-mateo", result))
 }
 
 #[cfg(test)]

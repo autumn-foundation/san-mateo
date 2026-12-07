@@ -15,8 +15,8 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo/src/scopes.rs` | Nango scope parse and `ScopeSet` over `policy::scope_grants`. ADR 0011. |
 | `crates/san-mateo/src/inbound.rs` | Provider webhook signature facts, shared secrets, challenge, event type. ADR 0010. |
 | `crates/san-mateo/src/transport.rs`, `transport/tls.rs` | `HttpTransport`, `ReqwestTransport`, `MemoryTransport` (fake). `KeyExchange`: ML-KEM TLS with `aws-lc-rs`. ADR 0009. |
-| `crates/san-mateo/src/settings.rs` | The shared `[san_mateo]` TOML table and `apply_integrations`. ADR 0015. |
-| `crates/san-mateo/src/caller.rs` | `ProviderCaller`: `GrantCaller` (same process) and `RemoteClient` (hosted). ADR 0015. |
+| `crates/san-mateo/src/settings.rs` | The shared `[san_mateo]` TOML table and `apply_integrations`. ADR 0017. |
+| `crates/san-mateo/src/caller.rs` | `ProviderCaller`: `GrantCaller` (same process) and `RemoteClient` (hosted). ADR 0017. |
 | `crates/san-mateo/src/proxy.rs` | Upstream URL, auth headers, header rules, SSRF checks. |
 | `crates/san-mateo/src/store/` | `Store` trait, `MemoryStore`, `conformance` suite. |
 | `crates/san-mateo/src/service/` | `SanMateo` facade: connect, auth modes (`modes.rs`), integrations, connections and refresh, proxy, records, functions, inbound webhooks, API keys. |

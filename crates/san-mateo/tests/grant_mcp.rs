@@ -26,10 +26,21 @@ async fn send(
     body: Option<Value>,
 ) -> (StatusCode, Value) {
     let app = san_mateo::api::router(h.san.clone());
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method(method)
         .uri(uri)
         .header("authorization", format!("Bearer {token}"));
+    // A modern message mirrors its version, method and name in headers.
+    if let Some(b) = &body
+        && b["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] == MODERN
+    {
+        req = req
+            .header("mcp-protocol-version", MODERN)
+            .header("mcp-method", b["method"].as_str().unwrap());
+        if let Some(name) = b["params"]["name"].as_str() {
+            req = req.header("mcp-name", name);
+        }
+    }
     let req = match body {
         Some(b) => req
             .header("content-type", "application/json")
@@ -309,7 +320,8 @@ async fn a_missing_connection_asks_the_user_to_connect_by_url() {
             .unwrap()
             .starts_with(GRANT_CONNECT)
     );
-    assert!(ask["params"]["elicitationId"].is_string());
+    // MCP 2026-07-28 has no elicitationId.
+    assert!(ask["params"].get("elicitationId").is_none());
     assert!(res.get("requestState").is_none());
 
     // A client with no URL elicitation gets a tool error with the link.

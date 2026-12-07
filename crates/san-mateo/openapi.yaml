@@ -1004,8 +1004,15 @@ paths:
       x-scope: "environment:mcp"
       summary: The management MCP server (Streamable HTTP, JSON replies).
       description: |
-        One JSON-RPC 2.0 message for each request: `initialize`, `ping`,
-        `tools/list` and `tools/call`. A notification gets 202 with no body.
+        One JSON-RPC 2.0 message for each request. MCP 2026-07-28 has no
+        handshake: each request carries `_meta` with its protocol version and
+        client capabilities, and the headers `MCP-Protocol-Version`,
+        `Mcp-Method` and `Mcp-Name` (on `tools/call`) mirror the body. A
+        header that does not match gets 400 with code -32020. An unknown
+        version gets 400 with code -32022 and the supported versions. The
+        methods are `server/discover`, `tools/list` and `tools/call`. The
+        handshake versions also have `initialize` and `ping`. A notification
+        gets 202 with no body.
         The tools have the Nango Management MCP names for an environment
         API key: providers_get, connect_session_create, integrations_list,
         integrations_get, integrations_create, integrations_update,

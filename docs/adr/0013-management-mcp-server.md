@@ -30,6 +30,13 @@ An MCP tool must not give more access than the key of the caller has.
   read it. A bad call is a JSON-RPC error.
 - A request with an `Origin` that is not the origin of the server URL gets
   403 (DNS rebinding). An unknown `MCP-Protocol-Version` gets 400.
+- Update (2026-12-07): the server also speaks MCP 2026-07-28. That
+  version has no handshake. Each request carries `_meta`, and the headers
+  `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` must match the body
+  (else 400, `-32020`). An unknown version gets 400, `-32022`, with the
+  supported versions. `initialize` and `ping` are not in that version. Each
+  result has `resultType` and the server identity in `_meta`.
+  `server/discover` and `tools/list` have `ttlMs` and `cacheScope`.
 
 ## Reasons
 
