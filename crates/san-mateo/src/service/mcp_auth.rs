@@ -50,6 +50,8 @@ pub(crate) struct ClientDoc {
     client_id: String,
     client_name: String,
     redirect_uris: Vec<String>,
+    #[serde(default)]
+    grant_types: Vec<String>,
 }
 
 /// The MCP endpoint of a sign-in.
@@ -446,6 +448,11 @@ impl SanMateo {
         let Some(resource) = request.resource.filter(|r| self.endpoint_of(r).is_some()) else {
             return back("invalid_target");
         };
+        let client_refresh = doc.grant_types.iter().any(|g| g == "refresh_token")
+            || request
+                .scope
+                .as_deref()
+                .is_some_and(|s| s.split(' ').any(|x| x == "offline_access"));
         let now = self.now();
         let row = McpAuthRequestRow {
             id: self.inner.entropy.uuid(),
@@ -464,6 +471,7 @@ impl SanMateo {
             code_hash: None,
             code_expires_at: None,
             code_used_at: None,
+            client_refresh,
         };
         let id = row.id.to_string();
         self.inner.store.insert_mcp_auth_request(row).await?;

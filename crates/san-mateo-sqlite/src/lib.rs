@@ -63,8 +63,9 @@ use san_mateo::records::{
 };
 use san_mateo::store::{
     ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, OAuthSessionRow,
-    RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
+    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
+    McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, Store,
+    SyncStateRow, Upserted,
 };
 use san_mateo::{Error, Result};
 use uuid::Uuid;
@@ -103,6 +104,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     (
         "20261207014123_mcp_auth",
         include_str!("../migrations/20261207014123_mcp_auth/up.sql"),
+    ),
+    (
+        "20261207141434_mcp_refresh",
+        include_str!("../migrations/20261207141434_mcp_refresh/up.sql"),
     ),
 ];
 
@@ -1183,7 +1188,7 @@ impl Store for SqliteStore {
                 c.execute(
                     &format!(
                         "INSERT INTO sm_mcp_auth_requests ({MCP_AUTH_COLUMNS}) VALUES (?1, ?2, \
-                         ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+                         ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) \
                          ON CONFLICT DO NOTHING"
                     ),
                     params![
@@ -1203,6 +1208,7 @@ impl Store for SqliteStore {
                         row.code_hash,
                         row.code_expires_at.map(us),
                         row.code_used_at.map(us),
+                        row.client_refresh,
                     ],
                 )
             })
@@ -1280,6 +1286,152 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn insert_mcp_refresh_family(
+        &self,
+        row: McpRefreshFamilyRow,
+        token_hash: &str,
+    ) -> Result<()> {
+        let approval = rows::json(&row.approval)?;
+        let hash = token_hash.to_owned();
+        let done = self
+            .write(move |c| {
+                let tx = write_tx(c)?;
+                let a = tx.execute(
+                    &format!(
+                        "INSERT INTO sm_mcp_refresh_families ({FAMILY_COLUMNS}) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING"
+                    ),
+                    params![
+                        row.id.to_string(),
+                        row.environment,
+                        row.client_id,
+                        row.client_name,
+                        row.resource,
+                        approval,
+                        row.access_id.map(|a| a.to_string()),
+                        us(row.created_at),
+                        us(row.expires_at),
+                        row.revoked_at.map(us),
+                    ],
+                )?;
+                let b = tx.execute(
+                    "INSERT INTO sm_mcp_refresh_tokens (token_hash, family_id, created_at) \
+                     VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                    params![hash, row.id.to_string(), us(row.created_at)],
+                )?;
+                if a == 0 || b == 0 {
+                    // The transaction rolls back when it drops.
+                    return Ok(false);
+                }
+                tx.commit()?;
+                Ok(true)
+            })
+            .await?;
+        if done {
+            Ok(())
+        } else {
+            Err(Error::Conflict(
+                "the refresh token family exists".to_owned(),
+            ))
+        }
+    }
+
+    async fn rotate_mcp_refresh_token(
+        &self,
+        env: &str,
+        old_hash: &str,
+        new_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<McpRefreshRotation> {
+        let (env, old_hash, new_hash) = (env.to_owned(), old_hash.to_owned(), new_hash.to_owned());
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            let found: Option<(String, Option<i64>)> = tx
+                .query_row(
+                    "SELECT family_id, used_at FROM sm_mcp_refresh_tokens WHERE token_hash = ?1",
+                    [&old_hash],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((family, used)) = found else {
+                return Ok(McpRefreshRotation::Unknown);
+            };
+            let fam = tx
+                .query_row(
+                    &format!(
+                        "SELECT {FAMILY_COLUMNS} FROM sm_mcp_refresh_families \
+                         WHERE id = ?1 AND environment = ?2"
+                    ),
+                    params![family, env],
+                    read_family,
+                )
+                .optional()?;
+            let Some(mut row) = fam else {
+                return Ok(McpRefreshRotation::Unknown);
+            };
+            if used.is_some() {
+                if row.revoked_at.is_none() {
+                    tx.execute(
+                        "UPDATE sm_mcp_refresh_families SET revoked_at = ?2 WHERE id = ?1",
+                        params![family, us(at)],
+                    )?;
+                    tx.commit()?;
+                    row.revoked_at = Some(at);
+                }
+                return Ok(McpRefreshRotation::Reused(row));
+            }
+            if row.revoked_at.is_some() || row.expires_at <= at {
+                return Ok(McpRefreshRotation::Unknown);
+            }
+            tx.execute(
+                "UPDATE sm_mcp_refresh_tokens SET used_at = ?2 WHERE token_hash = ?1",
+                params![old_hash, us(at)],
+            )?;
+            tx.execute(
+                "INSERT INTO sm_mcp_refresh_tokens (token_hash, family_id, created_at) \
+                 VALUES (?1, ?2, ?3)",
+                params![new_hash, family, us(at)],
+            )?;
+            tx.commit()?;
+            Ok(McpRefreshRotation::Rotated(row))
+        })
+        .await
+    }
+
+    async fn set_mcp_refresh_access(&self, family: Uuid, access_id: Uuid) -> Result<()> {
+        self.write(move |c| {
+            c.execute(
+                "UPDATE sm_mcp_refresh_families SET access_id = ?2 WHERE id = ?1",
+                params![family.to_string(), access_id.to_string()],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn revoke_mcp_refresh_family(
+        &self,
+        env: &str,
+        token_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<McpRefreshFamilyRow>> {
+        let (env, hash) = (env.to_owned(), token_hash.to_owned());
+        self.write(move |c| {
+            c.query_row(
+                &format!(
+                    "UPDATE sm_mcp_refresh_families SET revoked_at = ?3 \
+                     WHERE id IN (SELECT family_id FROM sm_mcp_refresh_tokens \
+                     WHERE token_hash = ?1) AND environment = ?2 AND revoked_at IS NULL \
+                     RETURNING {FAMILY_COLUMNS}"
+                ),
+                params![hash, env, us(at)],
+                read_family,
+            )
+            .optional()
+        })
+        .await
+    }
+
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64> {
         let n = self
             .write(move |c| {
@@ -1298,9 +1450,14 @@ impl Store for SqliteStore {
                      AND (code_expires_at IS NULL OR code_expires_at <= ?1)",
                     [now],
                 )?;
+                // The tokens of a family go with it (`ON DELETE CASCADE`).
+                let e = tx.execute(
+                    "DELETE FROM sm_mcp_refresh_families WHERE expires_at <= ?1",
+                    [now],
+                )?;
                 tx.execute("DELETE FROM sm_leases WHERE until <= ?1", [now])?;
                 tx.commit()?;
-                Ok(a + b + d)
+                Ok(a + b + d + e)
             })
             .await?;
         Ok(u64::try_from(n).unwrap_or(u64::MAX))
@@ -1959,7 +2116,7 @@ fn read_api_key(r: &Row<'_>) -> rusqlite::Result<ApiKeyRow> {
 
 const MCP_AUTH_COLUMNS: &str = "id, environment, client_id, client_name, redirect_uri, \
      code_challenge, resource, scope, state, created_at, expires_at, decided_at, approval, \
-     code_hash, code_expires_at, code_used_at";
+     code_hash, code_expires_at, code_used_at, client_refresh";
 
 fn read_mcp_auth(r: &Row<'_>) -> rusqlite::Result<McpAuthRequestRow> {
     Ok(McpAuthRequestRow {
@@ -1979,6 +2136,26 @@ fn read_mcp_auth(r: &Row<'_>) -> rusqlite::Result<McpAuthRequestRow> {
         code_hash: r.get(13)?,
         code_expires_at: get_opt_time(r, 14)?,
         code_used_at: get_opt_time(r, 15)?,
+        client_refresh: r.get(16)?,
+    })
+}
+
+const FAMILY_COLUMNS: &str = "id, environment, client_id, client_name, resource, approval, \
+     access_id, created_at, expires_at, revoked_at";
+
+fn read_family(r: &Row<'_>) -> rusqlite::Result<McpRefreshFamilyRow> {
+    let access: Option<String> = r.get(6)?;
+    Ok(McpRefreshFamilyRow {
+        id: get_uuid(r, 0)?,
+        environment: r.get(1)?,
+        client_id: r.get(2)?,
+        client_name: r.get(3)?,
+        resource: r.get(4)?,
+        approval: get_json(r, 5)?,
+        access_id: access.map(|a| uuid_of(6, &a)).transpose()?,
+        created_at: get_time(r, 7)?,
+        expires_at: get_time(r, 8)?,
+        revoked_at: get_opt_time(r, 9)?,
     })
 }
 

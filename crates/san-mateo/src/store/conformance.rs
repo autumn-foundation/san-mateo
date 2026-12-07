@@ -23,7 +23,8 @@ use uuid::Uuid;
 use super::{
     ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
     GrantCallRow, GrantIntegration, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
-    OAuthSessionRow, RecordWrite, Store, SyncCounts, SyncStateRow, SyncStatus,
+    McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordWrite, Store, SyncCounts,
+    SyncStateRow, SyncStatus,
 };
 use crate::error::Error;
 use crate::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization};
@@ -64,6 +65,9 @@ where
     mcp_auth_requests(make().await).await;
     mcp_auth_codes_are_single_use(make().await).await;
     mcp_auth_purge(make().await).await;
+    mcp_refresh_rotation(make().await).await;
+    mcp_refresh_reuse_revokes_the_family(make().await).await;
+    mcp_refresh_revoke_and_purge(make().await).await;
     grants(make().await).await;
     grant_charges_are_all_or_nothing(make().await).await;
     grant_calls(make().await).await;
@@ -1511,7 +1515,206 @@ fn mcp_request(env: &str, created: i64) -> McpAuthRequestRow {
         code_hash: None,
         code_expires_at: None,
         code_used_at: None,
+        client_refresh: true,
     }
+}
+
+fn family(env: &str, created: i64, life: i64) -> McpRefreshFamilyRow {
+    McpRefreshFamilyRow {
+        id: Uuid::new_v4(),
+        environment: env.to_owned(),
+        client_id: "https://client.example/meta.json".to_owned(),
+        client_name: "Example client".to_owned(),
+        resource: "https://sm.example/mcp".to_owned(),
+        approval: json!({"kind": "mcp", "scopes": ["environment:mcp"], "expires_in_ms": 60_000}),
+        access_id: None,
+        created_at: t(created),
+        expires_at: t(created + life),
+        revoked_at: None,
+    }
+}
+
+fn refresh_hash() -> String {
+    format!("rt-{}", Uuid::new_v4().simple())
+}
+
+pub async fn mcp_refresh_rotation(s: Arc<dyn Store>) {
+    let e = env();
+    let other = env();
+    let f = family(&e, 1, 1_000);
+    let first = refresh_hash();
+    s.insert_mcp_refresh_family(f.clone(), &first)
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.insert_mcp_refresh_family(f.clone(), &refresh_hash())
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        s.insert_mcp_refresh_family(family(&e, 1, 1_000), &first)
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    let access = Uuid::new_v4();
+    s.set_mcp_refresh_access(f.id, access).await.unwrap();
+    s.set_mcp_refresh_access(Uuid::new_v4(), access)
+        .await
+        .unwrap();
+
+    // Another environment does not see the token.
+    let second = refresh_hash();
+    assert_eq!(
+        s.rotate_mcp_refresh_token(&other, &first, &second, t(10))
+            .await
+            .unwrap(),
+        McpRefreshRotation::Unknown
+    );
+    assert_eq!(
+        s.rotate_mcp_refresh_token(&e, "nope", &second, t(10))
+            .await
+            .unwrap(),
+        McpRefreshRotation::Unknown
+    );
+    let mut want = f.clone();
+    want.access_id = Some(access);
+    assert_eq!(
+        s.rotate_mcp_refresh_token(&e, &first, &second, t(10))
+            .await
+            .unwrap(),
+        McpRefreshRotation::Rotated(want.clone())
+    );
+    let third = refresh_hash();
+    assert_eq!(
+        s.rotate_mcp_refresh_token(&e, &second, &third, t(20))
+            .await
+            .unwrap(),
+        McpRefreshRotation::Rotated(want)
+    );
+    // The family ends at its expiry.
+    assert_eq!(
+        s.rotate_mcp_refresh_token(&e, &third, &refresh_hash(), t(1_001))
+            .await
+            .unwrap(),
+        McpRefreshRotation::Unknown
+    );
+}
+
+pub async fn mcp_refresh_reuse_revokes_the_family(s: Arc<dyn Store>) {
+    let e = env();
+    let f = family(&e, 1, 1_000);
+    let first = refresh_hash();
+    let second = refresh_hash();
+    s.insert_mcp_refresh_family(f.clone(), &first)
+        .await
+        .unwrap();
+    s.rotate_mcp_refresh_token(&e, &first, &second, t(10))
+        .await
+        .unwrap();
+    // A second use of the first token revokes the family.
+    match s
+        .rotate_mcp_refresh_token(&e, &first, &refresh_hash(), t(20))
+        .await
+        .unwrap()
+    {
+        McpRefreshRotation::Reused(got) => {
+            assert_eq!(got.id, f.id);
+            assert_eq!(got.revoked_at, Some(t(20)));
+        }
+        other => panic!("{other:?}"),
+    }
+    // The current token is dead too.
+    assert_eq!(
+        s.rotate_mcp_refresh_token(&e, &second, &refresh_hash(), t(21))
+            .await
+            .unwrap(),
+        McpRefreshRotation::Unknown
+    );
+    // A later reuse keeps the first revocation time.
+    match s
+        .rotate_mcp_refresh_token(&e, &first, &refresh_hash(), t(30))
+        .await
+        .unwrap()
+    {
+        McpRefreshRotation::Reused(got) => assert_eq!(got.revoked_at, Some(t(20))),
+        other => panic!("{other:?}"),
+    }
+}
+
+pub async fn mcp_refresh_revoke_and_purge(s: Arc<dyn Store>) {
+    let e = env();
+    let other = env();
+    let f = family(&e, 1, 1_000);
+    let first = refresh_hash();
+    let second = refresh_hash();
+    s.insert_mcp_refresh_family(f.clone(), &first)
+        .await
+        .unwrap();
+    s.rotate_mcp_refresh_token(&e, &first, &second, t(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.revoke_mcp_refresh_family(&other, &first, t(20))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        s.revoke_mcp_refresh_family(&e, "nope", t(20))
+            .await
+            .unwrap(),
+        None
+    );
+    // A used token revokes the family too.
+    let got = s
+        .revoke_mcp_refresh_family(&e, &first, t(20))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.id, f.id);
+    assert_eq!(got.revoked_at, Some(t(20)));
+    assert_eq!(
+        s.revoke_mcp_refresh_family(&e, &second, t(30))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        s.rotate_mcp_refresh_token(&e, &second, &refresh_hash(), t(31))
+            .await
+            .unwrap(),
+        McpRefreshRotation::Unknown
+    );
+
+    // The purge deletes an expired family, and keeps a live one.
+    let old = family(&e, 1, 100);
+    let old_token = refresh_hash();
+    let live = family(&e, 1, 1_000_000);
+    let live_token = refresh_hash();
+    s.insert_mcp_refresh_family(old.clone(), &old_token)
+        .await
+        .unwrap();
+    s.insert_mcp_refresh_family(live.clone(), &live_token)
+        .await
+        .unwrap();
+    let n = s.purge_expired(t(5_000)).await.unwrap();
+    assert!(n >= 1, "{n}");
+    assert_eq!(
+        s.revoke_mcp_refresh_family(&e, &old_token, t(5_001))
+            .await
+            .unwrap(),
+        None
+    );
+    // The hash of a purged token is free again.
+    s.insert_mcp_refresh_family(family(&e, 6_000, 100), &old_token)
+        .await
+        .unwrap();
+    assert!(
+        s.revoke_mcp_refresh_family(&e, &live_token, t(5_001))
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 fn approve(code_hash: &str, until: i64) -> McpAuthDecision {
@@ -1537,6 +1740,7 @@ pub async fn mcp_auth_requests(s: Arc<dyn Store>) {
     let mut no_extras = mcp_request(&e, 2);
     no_extras.scope = None;
     no_extras.state = None;
+    no_extras.client_refresh = false;
     s.insert_mcp_auth_request(r.clone()).await.unwrap();
     s.insert_mcp_auth_request(no_extras.clone()).await.unwrap();
     assert!(matches!(

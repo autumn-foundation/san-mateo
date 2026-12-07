@@ -18,8 +18,9 @@ use san_mateo::credentials::OAuth2Credentials;
 use san_mateo::records::{Change, RecordQuery};
 use san_mateo::store::{
     ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, OAuthSessionRow,
-    RecordRow, RecordWrite, SyncStateRow, Upserted,
+    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
+    McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, SyncStateRow,
+    Upserted,
 };
 use san_mateo::transport::{HttpRequest, HttpResponse, TransportError};
 use san_mateo::{
@@ -259,6 +260,41 @@ impl Store for Flaky {
         at: DateTime<Utc>,
     ) -> Result<Option<McpAuthRequestRow>> {
         self.inner.take_mcp_auth_code(code_hash, at).await
+    }
+    async fn insert_mcp_refresh_family(
+        &self,
+        row: McpRefreshFamilyRow,
+        token_hash: &str,
+    ) -> Result<()> {
+        self.inner.insert_mcp_refresh_family(row, token_hash).await
+    }
+    async fn rotate_mcp_refresh_token(
+        &self,
+        env: &str,
+        old_hash: &str,
+        new_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<McpRefreshRotation> {
+        self.inner
+            .rotate_mcp_refresh_token(env, old_hash, new_hash, at)
+            .await
+    }
+    async fn set_mcp_refresh_access(
+        &self,
+        family: uuid::Uuid,
+        access_id: uuid::Uuid,
+    ) -> Result<()> {
+        self.inner.set_mcp_refresh_access(family, access_id).await
+    }
+    async fn revoke_mcp_refresh_family(
+        &self,
+        env: &str,
+        token_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<McpRefreshFamilyRow>> {
+        self.inner
+            .revoke_mcp_refresh_family(env, token_hash, at)
+            .await
     }
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64> {
         self.inner.purge_expired(now).await

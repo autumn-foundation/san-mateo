@@ -63,9 +63,22 @@ signs in the person and approves each request.
   code works one time and for 60 seconds. For `/mcp` the access token is
   an API key with the approved scopes and an expiry. For `/grant/mcp` it is
   a grant token. So the audience is the token type: a grant token works
-  only on the grant routes. No refresh token in this version.
+  only on the grant routes.
+- **Refresh tokens.** The approval can name `refresh_for_ms`: the life of
+  the whole sign-in. San Mateo issues a refresh token only when the app
+  sets it and the client can use one: its metadata document lists
+  `refresh_token` in `grant_types`, or it asked for `offline_access`
+  (MCP SEP-2207). Each access token then lives `expires_in_ms`, but never
+  past the end of the sign-in. A refresh rotates the refresh token, and
+  removes the old access token: the old API key is deleted, or the old
+  grant is revoked. A second use of a used refresh token revokes the
+  sign-in and its access token (OAuth 2.1, section 4.3.1). The store keeps
+  only the lookup hash of each refresh token.
+  `POST /oauth2/<env>/revoke` (RFC 7009) revokes a sign-in by its refresh
+  token.
 - **Storage.** One new store table for pending requests. The store keeps
-  the lookup hash of each code. API keys get an optional expiry.
+  the lookup hash of each code. API keys get an optional expiry. Two more
+  tables keep each refresh token family and the hashes of its tokens.
 
 ## Consequences
 
@@ -77,4 +90,6 @@ signs in the person and approves each request.
   its scopes. The scopes are the limit, as for a pasted key.
 - A server with more than one sign-in environment lists each issuer. A
   client that takes the first issuer reaches the first environment.
-- Refresh tokens and `private_key_jwt` clients are later work.
+- A client with a refresh token keeps access until the end of the
+  sign-in, with no new consent. The app chooses that end.
+- `private_key_jwt` clients and narrower scopes on refresh are later work.

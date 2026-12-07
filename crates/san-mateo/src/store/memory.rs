@@ -13,8 +13,9 @@ use uuid::Uuid;
 
 use super::{
     ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, OAuthSessionRow,
-    RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
+    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
+    McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, Store,
+    SyncStateRow, Upserted,
 };
 use crate::error::{Error, Result};
 use crate::records::{
@@ -36,6 +37,9 @@ struct Inner {
     grants: BTreeMap<Uuid, GrantRow>,
     grant_calls: Vec<GrantCallRow>,
     mcp_auth_requests: BTreeMap<Uuid, McpAuthRequestRow>,
+    mcp_refresh_families: BTreeMap<Uuid, McpRefreshFamilyRow>,
+    // Token hash to family and use time.
+    mcp_refresh_tokens: BTreeMap<String, (Uuid, Option<DateTime<Utc>>)>,
     environment_states: BTreeMap<String, EnvironmentStateRow>,
 }
 
@@ -429,16 +433,109 @@ impl Store for MemoryStore {
         }))
     }
 
+    async fn insert_mcp_refresh_family(
+        &self,
+        row: McpRefreshFamilyRow,
+        token_hash: &str,
+    ) -> Result<()> {
+        let mut g = self.lock();
+        if g.mcp_refresh_families.contains_key(&row.id)
+            || g.mcp_refresh_tokens.contains_key(token_hash)
+        {
+            return Err(Error::Conflict(
+                "the refresh token family exists".to_owned(),
+            ));
+        }
+        g.mcp_refresh_tokens
+            .insert(token_hash.to_owned(), (row.id, None));
+        g.mcp_refresh_families.insert(row.id, row);
+        Ok(())
+    }
+
+    async fn rotate_mcp_refresh_token(
+        &self,
+        env: &str,
+        old_hash: &str,
+        new_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<McpRefreshRotation> {
+        let mut g = self.lock();
+        let Some((family, used)) = g.mcp_refresh_tokens.get(old_hash).cloned() else {
+            return Ok(McpRefreshRotation::Unknown);
+        };
+        let Some(f) = g
+            .mcp_refresh_families
+            .get_mut(&family)
+            .filter(|f| f.environment == env)
+        else {
+            return Ok(McpRefreshRotation::Unknown);
+        };
+        if used.is_some() {
+            f.revoked_at.get_or_insert(at);
+            return Ok(McpRefreshRotation::Reused(f.clone()));
+        }
+        if f.revoked_at.is_some() || f.expires_at <= at {
+            return Ok(McpRefreshRotation::Unknown);
+        }
+        let row = f.clone();
+        if g.mcp_refresh_tokens.contains_key(new_hash) {
+            return Err(Error::Conflict("the refresh token exists".to_owned()));
+        }
+        g.mcp_refresh_tokens
+            .insert(old_hash.to_owned(), (family, Some(at)));
+        g.mcp_refresh_tokens
+            .insert(new_hash.to_owned(), (family, None));
+        Ok(McpRefreshRotation::Rotated(row))
+    }
+
+    async fn set_mcp_refresh_access(&self, family: Uuid, access_id: Uuid) -> Result<()> {
+        if let Some(f) = self.lock().mcp_refresh_families.get_mut(&family) {
+            f.access_id = Some(access_id);
+        }
+        Ok(())
+    }
+
+    async fn revoke_mcp_refresh_family(
+        &self,
+        env: &str,
+        token_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<McpRefreshFamilyRow>> {
+        let mut g = self.lock();
+        let Some((family, _)) = g.mcp_refresh_tokens.get(token_hash).cloned() else {
+            return Ok(None);
+        };
+        Ok(g.mcp_refresh_families
+            .get_mut(&family)
+            .filter(|f| f.environment == env && f.revoked_at.is_none())
+            .map(|f| {
+                f.revoked_at = Some(at);
+                f.clone()
+            }))
+    }
+
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64> {
         let mut g = self.lock();
-        let before = g.connect_sessions.len() + g.oauth_sessions.len() + g.mcp_auth_requests.len();
+        let count = |g: &Inner| {
+            g.connect_sessions.len()
+                + g.oauth_sessions.len()
+                + g.mcp_auth_requests.len()
+                + g.mcp_refresh_families.len()
+        };
+        let before = count(&g);
         g.connect_sessions.retain(|_, s| s.expires_at > now);
         g.oauth_sessions.retain(|_, s| s.expires_at > now);
         g.mcp_auth_requests
             .retain(|_, r| r.expires_at > now || r.code_expires_at.is_some_and(|c| c > now));
+        g.mcp_refresh_families.retain(|_, f| f.expires_at > now);
+        let inner = &mut *g;
+        let families = &inner.mcp_refresh_families;
+        inner
+            .mcp_refresh_tokens
+            .retain(|_, (f, _)| families.contains_key(f));
         let now_ms = crate::clock::to_ms(now);
         g.leases.retain(|_, (_, until)| *until > now_ms);
-        let after = g.connect_sessions.len() + g.oauth_sessions.len() + g.mcp_auth_requests.len();
+        let after = count(&g);
         Ok(u64::try_from(before - after).unwrap_or(u64::MAX))
     }
 

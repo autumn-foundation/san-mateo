@@ -137,6 +137,31 @@ diesel::table! {
         code_hash -> Nullable<Text>,
         code_expires_at -> Nullable<Timestamptz>,
         code_used_at -> Nullable<Timestamptz>,
+        client_refresh -> Bool,
+    }
+}
+
+diesel::table! {
+    sm_mcp_refresh_families (id) {
+        id -> Uuid,
+        environment -> Text,
+        client_id -> Text,
+        client_name -> Text,
+        resource -> Text,
+        approval -> Jsonb,
+        access_id -> Nullable<Uuid>,
+        created_at -> Timestamptz,
+        expires_at -> Timestamptz,
+        revoked_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    sm_mcp_refresh_tokens (token_hash) {
+        token_hash -> Text,
+        family_id -> Uuid,
+        created_at -> Timestamptz,
+        used_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -184,3 +209,5 @@ diesel::table! {
 // Foreign keys: `ON DELETE CASCADE` from each table to `sm_connections`.
 diesel::joinable!(sm_records -> sm_connections (connection));
 diesel::joinable!(sm_sync_states -> sm_connections (connection));
+diesel::joinable!(sm_mcp_refresh_tokens -> sm_mcp_refresh_families (family_id));
+diesel::allow_tables_to_appear_in_same_query!(sm_mcp_refresh_families, sm_mcp_refresh_tokens);
