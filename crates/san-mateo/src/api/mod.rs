@@ -284,6 +284,7 @@ impl IntoResponse for ApiError {
         };
         (
             status,
+            [(crate::caller::ERROR_HEADER, self.0.code())],
             axum::Json(json!({"error": {"code": self.0.code(), "message": message}})),
         )
             .into_response()
@@ -1512,6 +1513,10 @@ fn proxy_response(reply: crate::proxy::ProxyResponse) -> Response {
     let mut res = Response::new(Body::from(reply.body));
     *res.status_mut() = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
     for (k, v) in reply.headers {
+        // Only San Mateo sets this header. A provider cannot fake a refusal.
+        if k.eq_ignore_ascii_case(crate::caller::ERROR_HEADER) {
+            continue;
+        }
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(k.as_bytes()),
             HeaderValue::from_str(&v),

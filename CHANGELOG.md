@@ -4,6 +4,29 @@ All notable changes to the San Mateo crates are in this file. The crates
 use [Semantic Versioning](https://semver.org/). Before 1.0, a minor
 version change can break the API.
 
+## Unreleased
+
+### Added
+
+- **Grants for agents.** Grants that narrow, expire and can be revoked:
+  `/grants`, `/grants/narrow`, `/grants/{id}/calls` and
+  `/grant/proxy/{integration}/{path}`, with the `environment:grants:*`
+  scopes. Verus proofs for the grant check. See ADR 0014. (#29)
+- **Integrations in TOML.** `san_mateo::settings` reads the `[san_mateo]`
+  table that apps, clients and the server share.
+  `SanMateo::apply_integrations` creates or updates its integrations.
+  `san-mateo-server` reads the file of `SAN_MATEO_CONFIG`. See ADR 0015.
+- **One caller for embedded and hosted.** `caller::ProviderCaller`, with
+  `GrantCaller` (same process) and `RemoteClient` (a hosted San Mateo).
+- **`San-Mateo-Error` header.** Each API error response has it, with the
+  error code. A provider reply through the proxy never has it.
+
+### Breaking changes
+
+- `san_mateo_server::ServerConfig` has the new fields `settings` and
+  `integration_secrets`. Code that builds it with a struct literal must
+  set them.
+
 ## 2026-12 release
 
 | Crate | Version |

@@ -28,6 +28,7 @@
 //! you can run.
 
 pub mod api;
+pub mod caller;
 pub mod clock;
 pub mod credentials;
 pub mod crypto;

@@ -216,7 +216,12 @@ impl Settings {
 }
 
 impl RemoteSettings {
-    fn validate(&self) -> Result<()> {
+    /// Checks the URL and the variable name.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] that names the key that is wrong.
+    pub fn validate(&self) -> Result<()> {
         let url = url::Url::parse(&self.url)
             .map_err(|_| invalid("remote.url", "must be a URL such as https://sm.example.com"))?;
         if url.scheme() != "https" || url.host_str().is_none() {

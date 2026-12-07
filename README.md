@@ -178,6 +178,7 @@ The server reads these variables:
 | `SAN_MATEO_ALLOW_PRIVATE_HOSTS`, `SAN_MATEO_ALLOW_PLAIN_HTTP` | Development only. Default `false`. |
 | `SAN_MATEO_BACKGROUND` | Run the refresh sweep, the sync scheduler and the session purge. Default `true`. |
 | `SAN_MATEO_TICK_SECS` | Seconds between background ticks. Default `30`. |
+| `SAN_MATEO_CONFIG` | A TOML file with a `[san_mateo]` table. See [Integrations in TOML](#integrations-in-toml). |
 | `SAN_MATEO_TLS_KEY_EXCHANGE` | Outbound TLS key exchange: `prefer-post-quantum` (default), `post-quantum-only` or `cnsa2`. See [ADR 0009](docs/adr/0009-post-quantum-tls.md). |
 | `RUST_LOG` | Log level. Default `info`. |
 
@@ -230,6 +231,98 @@ An action is also a tool: `POST /connections/{id}/tools/{name}/calls` with
 
 The [`embedded`](crates/san-mateo/examples/embedded.rs) example is a full
 app that you can run. See [Examples](#examples).
+
+## Integrations in TOML
+
+An app that embeds San Mateo, the server, and a client of the server
+declare integrations with the same `[san_mateo]` table. A secret never
+sits in the file: a `*_env` key names the variable that holds it.
+
+```toml
+[san_mateo]
+environment = "dev"
+catalog = "providers.yaml"
+
+[[san_mateo.integration]]
+key = "github"
+provider = "github"
+client_id = "Iv1.0123456789abcdef"
+client_secret_env = "GITHUB_CLIENT_SECRET"
+scopes = ["repo"]
+```
+
+`apply_integrations` adds the new integrations and updates the others. It
+never deletes one. It reads every variable first, so a missing variable
+changes nothing.
+
+```rust,no_run
+use san_mateo::{SanMateo, Settings};
+
+# async fn demo(san: SanMateo, file: &str) -> san_mateo::Result<()> {
+let settings = Settings::from_document_str(file)?;
+san.apply_integrations(settings.environment(), &settings.integrations, |var| {
+    std::env::var(var).ok()
+})
+.await?;
+# Ok(())
+# }
+```
+
+The server reads the file of `SAN_MATEO_CONFIG` at each start.
+`SAN_MATEO_BIND` wins over `bind`, and a relative `catalog` path starts at
+the directory of the file.
+
+A client of a hosted San Mateo names the remote. The remote keeps the
+client secrets, so the client file has no `client_id`, `client_secret_env`,
+`scopes`, `bind` or `catalog`:
+
+```toml
+[san_mateo]
+remote = { url = "https://sm.example.com", token_env = "SM_GRANT_TOKEN" }
+
+[[san_mateo.integration]]
+key = "github"
+provider = "github"
+```
+
+## Call providers from an agent
+
+An agent calls a provider through a `ProviderCaller` with a grant token.
+`GrantCaller` calls a `SanMateo` in the same process. `RemoteClient` calls
+the `/grant/proxy` route of a hosted San Mateo. Both go through the same
+grant check and call log, and both give the same `Error` kinds, so the
+agent code does not change between embedded and hosted.
+
+```rust,no_run
+use std::sync::Arc;
+use san_mateo::caller::{ProviderCaller, RemoteClient};
+use san_mateo::{NarrowSpec, ProxyRequest, ReqwestTransport, Settings};
+
+# async fn demo(file: &str) -> san_mateo::Result<()> {
+let settings = Settings::from_document_str(file)?;
+let remote = settings.remote.as_ref().ok_or_else(|| {
+    san_mateo::Error::Invalid("no remote".into())
+})?;
+let transport = Arc::new(
+    ReqwestTransport::new(Default::default())
+        .map_err(|e| san_mateo::Error::Internal(e.to_string()))?,
+);
+let caller = RemoteClient::from_settings(remote, |v| std::env::var(v).ok(), transport)?;
+let issues = caller
+    .call("github", ProxyRequest::get("/repos/acme/app/issues"))
+    .await?;
+// A provider error is a reply. A refusal of San Mateo is an `Err`.
+println!("{}", issues.status);
+// A sub-agent gets a narrower grant.
+let sub = caller.narrow(NarrowSpec { max_uses: Some(10), ..Default::default() }).await?;
+# let _ = sub;
+# Ok(())
+# }
+```
+
+A refusal of San Mateo has the `San-Mateo-Error` response header with the
+error code. A provider reply never has it. See
+[ADR 0015](docs/adr/0015-shared-settings-and-remote-caller.md).
 
 ## Use from the ecosystem
 
