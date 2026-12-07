@@ -154,7 +154,9 @@ curl -s localhost:3003/environments/dev/api-keys \
 
 7. Point an MCP client at `http://localhost:3003/mcp` with
    `Authorization: Bearer <smk_ secret>`. `tools/list` shows only the
-   tools that the scopes of the key allow.
+   tools that the scopes of the key allow. With MCP sign-in, the client
+   gets a key through OAuth instead (see
+   [Sign in from an MCP client](#sign-in-from-an-mcp-client)).
 
 The server reads these variables:
 
@@ -173,6 +175,7 @@ The server reads these variables:
 | `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. |
 | `SAN_MATEO_<ENV>_WEBHOOK_URL`, `..._WEBHOOK_URL_SECONDARY` | Webhook URLs. |
 | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. See [Grants for agents](#grants-for-agents). |
+| `SAN_MATEO_<ENV>_OAUTH_LOGIN_URL` | The login page of the app for MCP sign-in. See [Sign in from an MCP client](#sign-in-from-an-mcp-client). |
 | `SAN_MATEO_<ENV>_WEBHOOK_SECRET` | Webhook signing secret. A key set with `POST /environment/webhook-signing-key/rotate` replaces it. |
 | `SAN_MATEO_PROVIDERS_FILE` | A Nango-format YAML file. It adds to the built-in catalog. |
 | `SAN_MATEO_ALLOWED_HOSTS` | Extra hosts for `Base-Url-Override` and end-user host values, comma separated. |
@@ -582,6 +585,48 @@ signs in the end user, reads the grant with `GET /grants/{grant_id}`,
 checks that the grant is for that end user, and makes a connect session.
 With no connect page, an agent gets no link. See
 [ADR 0016](docs/adr/0016-grant-mcp-and-url-connect.md).
+
+### Sign in from an MCP client
+
+An MCP client can sign in with OAuth, with no pasted key. San Mateo is the
+authorization server of `/mcp` and `/grant/mcp`. It has no user accounts,
+so the app signs in the person and approves each request.
+
+1. Set `oauth_login_url` on the environment
+   (`SAN_MATEO_<ENV>_OAUTH_LOGIN_URL` on the server). The issuer of the
+   environment is `<server_url>/oauth2/<env>`.
+2. A 401 of an MCP endpoint has `WWW-Authenticate` with
+   `resource_metadata`. The client reads
+   `/.well-known/oauth-protected-resource/mcp` (or `/grant/mcp`) and
+   `/.well-known/oauth-authorization-server/oauth2/<env>`.
+3. The client sends the browser to `/oauth2/<env>/authorize`. Its
+   `client_id` is the https URL of its Client ID Metadata Document. San
+   Mateo fetches the document with the SSRF checks of the proxy and no
+   redirect, and checks `client_id` and `redirect_uri`. PKCE S256 and
+   `resource` are required. San Mateo sends the browser to the login page
+   with `request_id` only.
+4. The login page signs in the person and reads the request with
+   `GET /oauth2/requests/{id}` (scope `environment:mcp_sign_ins:read`). It
+   shows `client_name` and `redirect_host`. Then it calls
+   `POST /oauth2/requests/{id}/approve` or `/deny` (scope
+   `environment:mcp_sign_ins:write`), and sends the browser to
+   `redirect_to`.
+   - For `/mcp`, the approval is `{"scopes": [...], "expires_in_ms": n}`.
+     The scopes must include `environment:mcp`, and the caller must have
+     each one.
+   - For `/grant/mcp`, it is the input of a root grant with no name:
+     `end_user_id`, `integrations`, `expires_in_ms` and `max_uses`. The
+     caller needs `environment:grants:create`.
+5. The client posts the code to `/oauth2/<env>/token` with its
+   `code_verifier`. A code works one time and for 60 seconds. For `/mcp`
+   the token is an API key with an expiry. For `/grant/mcp` it is a grant
+   token. There is no refresh token: the client signs in again.
+
+A server with more than one sign-in environment lists each issuer in the
+resource metadata, in the order of the configuration. Many clients use the
+first one. With a `server_url` that has a path, route `/.well-known/` of
+the host to San Mateo. See
+[ADR 0018](docs/adr/0018-mcp-authorization-server.md).
 
 ## Security
 

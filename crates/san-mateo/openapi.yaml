@@ -26,6 +26,7 @@ tags:
   - name: Environments
   - name: MCP
   - name: Grants
+  - name: MCP sign-in
 paths:
   /health:
     get:
@@ -1013,6 +1014,8 @@ paths:
         methods are `server/discover`, `tools/list` and `tools/call`. The
         handshake versions also have `initialize` and `ping`. A notification
         gets 202 with no body.
+        With MCP sign-in (ADR 0018), a 401 has `WWW-Authenticate` with
+        `resource_metadata`, so a client can sign in with OAuth.
         The tools have the Nango Management MCP names for an environment
         API key: providers_get, connect_session_create, integrations_list,
         integrations_get, integrations_create, integrations_update,
@@ -1292,7 +1295,8 @@ paths:
         token of the caller. When the end user has no connection, a client
         that declares URL elicitation in its `_meta` client capabilities
         (MCP 2026-07-28) gets an `InputRequiredResult` with the connect page.
-        Another client gets a tool error with the link.
+        Another client gets a tool error with the link. With MCP sign-in, a
+        401 has `WWW-Authenticate` with `resource_metadata` (ADR 0018).
       requestBody:
         required: true
         content:
@@ -1533,6 +1537,207 @@ paths:
         "404": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
         "502": { $ref: "#/components/responses/Error" }
+  /.well-known/oauth-protected-resource/mcp:
+    get:
+      tags: [MCP sign-in]
+      operationId: mcpResourceMetadata
+      security: []
+      summary: The protected resource metadata of `/mcp` (RFC 9728).
+      description: |
+        It lists the issuer of each environment with an `oauth_login_url`,
+        in the order of the configuration. A 401 of `/mcp` points here in
+        `WWW-Authenticate`. ADR 0018.
+      responses:
+        "200":
+          description: The metadata.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProtectedResourceMetadata" }
+        "404": { $ref: "#/components/responses/Error" }
+  /.well-known/oauth-protected-resource/grant/mcp:
+    get:
+      tags: [MCP sign-in]
+      operationId: grantResourceMetadata
+      security: []
+      summary: The protected resource metadata of `/grant/mcp` (RFC 9728).
+      responses:
+        "200":
+          description: The metadata.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProtectedResourceMetadata" }
+        "404": { $ref: "#/components/responses/Error" }
+  /.well-known/oauth-authorization-server/oauth2/{env}:
+    parameters:
+      - { name: env, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [MCP sign-in]
+      operationId: authorizationServerMetadata
+      security: []
+      summary: The authorization server metadata of one environment (RFC 8414).
+      description: |
+        The issuer is `<server_url>/oauth2/{env}`. Only Client ID Metadata
+        Documents, public clients and PKCE S256. The authorization response
+        has `iss` (RFC 9207).
+      responses:
+        "200":
+          description: The metadata.
+          content:
+            application/json:
+              schema: { type: object }
+        "404": { $ref: "#/components/responses/Error" }
+  /oauth2/{env}/authorize:
+    parameters:
+      - { name: env, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [MCP sign-in]
+      operationId: mcpAuthorize
+      security: []
+      summary: Starts the sign-in of an MCP client.
+      description: |
+        `client_id` is the https URL of a client metadata document. San
+        Mateo fetches it with the SSRF checks of the proxy and no redirect.
+        The document must name the same `client_id` and list `redirect_uri`.
+        A bad client or redirect URI gives 400. Another bad parameter sends
+        the browser back to the client with `error`, `state` and `iss`. A
+        good request goes to the login page of the app with `request_id`.
+      parameters:
+        - { name: response_type, in: query, required: true, schema: { type: string, const: code } }
+        - { name: client_id, in: query, required: true, schema: { type: string, format: uri } }
+        - { name: redirect_uri, in: query, required: true, schema: { type: string, format: uri } }
+        - { name: code_challenge, in: query, required: true, schema: { type: string } }
+        - { name: code_challenge_method, in: query, required: true, schema: { type: string, const: S256 } }
+        - name: resource
+          in: query
+          required: true
+          description: "`<server_url>/mcp` or `<server_url>/grant/mcp` (RFC 8707)."
+          schema: { type: string, format: uri }
+        - { name: scope, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+      responses:
+        "303": { description: "To the login page of the app, or back to the client with an error." }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /oauth2/{env}/token:
+    parameters:
+      - { name: env, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [MCP sign-in]
+      operationId: mcpToken
+      security: []
+      summary: Changes an authorization code for a token.
+      description: |
+        A code works one time and for 60 seconds. For `/mcp` the token is
+        an API key with the approved scopes and an expiry. For `/grant/mcp`
+        it is a grant token. No refresh token.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type, code, code_verifier, client_id, redirect_uri]
+              properties:
+                grant_type: { type: string, const: authorization_code }
+                code: { type: string }
+                code_verifier: { type: string }
+                client_id: { type: string }
+                redirect_uri: { type: string }
+                resource: { type: string }
+      responses:
+        "200":
+          description: The token.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  access_token: { type: string }
+                  token_type: { type: string, const: Bearer }
+                  expires_in: { type: integer }
+                  scope: { type: string }
+        "400":
+          description: An OAuth error (RFC 6749, section 5.2).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: { type: string }
+                  error_description: { type: string }
+        "404": { $ref: "#/components/responses/Error" }
+  /oauth2/requests/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      tags: [MCP sign-in]
+      operationId: getMcpSignIn
+      x-scope: "environment:mcp_sign_ins:read"
+      summary: Returns an MCP sign-in, for the consent page of the app.
+      responses:
+        "200":
+          description: The sign-in.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/McpSignIn" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /oauth2/requests/{id}/approve:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [MCP sign-in]
+      operationId: approveMcpSignIn
+      x-scope: "environment:mcp_sign_ins:write"
+      summary: Approves an MCP sign-in. Send the browser to `redirect_to`.
+      description: |
+        For a `mcp` request: `scopes` and `expires_in_ms`. The scopes must
+        include `environment:mcp`, and the caller must have each one. For a
+        `grant` request: the input of a root grant, with no name. The
+        caller needs `environment:grants:create`. One decision only, before
+        `expires_at`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [scopes, expires_in_ms]
+                  properties:
+                    scopes: { type: array, items: { type: string } }
+                    expires_in_ms: { type: integer, minimum: 1 }
+                - type: object
+                  additionalProperties: false
+                  required: [end_user_id, integrations, expires_in_ms]
+                  properties:
+                    end_user_id: { type: string }
+                    integrations: { type: array, items: { $ref: "#/components/schemas/GrantIntegration" } }
+                    expires_in_ms: { type: integer, minimum: 1 }
+                    max_uses: { type: [integer, "null"] }
+      responses:
+        "200": { $ref: "#/components/responses/SignInRedirect" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /oauth2/requests/{id}/deny:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [MCP sign-in]
+      operationId: denyMcpSignIn
+      x-scope: "environment:mcp_sign_ins:write"
+      summary: Denies an MCP sign-in. Send the browser to `redirect_to`.
+      responses:
+        "200": { $ref: "#/components/responses/SignInRedirect" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
     bearerAuth:
@@ -1602,6 +1807,14 @@ components:
                     - { type: string }
                     - { type: object, properties: { name: { type: string }, variant: { type: string } } }
   responses:
+    SignInRedirect:
+      description: The redirect URI of the client, with `code` or `error`, `state` and `iss`.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              redirect_to: { type: string, format: uri }
     Error:
       description: An error.
       content:
@@ -1720,6 +1933,27 @@ components:
           type: string
           enum: [allow, revoked, expired, other_end_user, no_integration, read_only, exhausted]
         at: { type: string, format: date-time }
+    ProtectedResourceMetadata:
+      type: object
+      properties:
+        resource: { type: string, format: uri }
+        authorization_servers: { type: array, items: { type: string, format: uri } }
+        bearer_methods_supported: { type: array, items: { type: string } }
+        resource_name: { type: string }
+    McpSignIn:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        client_id: { type: string, format: uri }
+        client_name: { type: string }
+        redirect_uri: { type: string }
+        redirect_host: { type: string }
+        resource: { type: string, format: uri }
+        kind: { type: string, enum: [mcp, grant] }
+        scope: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        status: { type: string, enum: [pending, approved, denied, expired] }
     ApiKey:
       type: object
       properties:
@@ -1728,6 +1962,10 @@ components:
         scopes: { type: array, items: { type: string } }
         created_at: { type: string, format: date-time }
         last_used_at: { type: [string, "null"], format: date-time }
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+          description: The key works only before this time. A key from an MCP sign-in has one.
     IntegrationCredentials:
       type: object
       properties:

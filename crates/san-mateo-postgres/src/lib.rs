@@ -35,8 +35,8 @@ use san_mateo::records::{
 };
 use san_mateo::store::{
     ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    GrantCallRow, GrantRow, IntegrationRow, OAuthSessionRow, RecordRow, RecordWrite, Store,
-    SyncStateRow, Upserted,
+    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, OAuthSessionRow,
+    RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
 };
 use san_mateo::{Error, Result};
 use serde_json::Value;
@@ -71,6 +71,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     (
         "20261206150000_grants",
         include_str!("../migrations/20261206150000_grants/up.sql"),
+    ),
+    (
+        "20261207014123_mcp_auth",
+        include_str!("../migrations/20261207014123_mcp_auth/up.sql"),
     ),
 ];
 
@@ -813,9 +817,89 @@ impl Store for PgStore {
         Ok(row.map(rows::OAuthDb::into_row))
     }
 
+    async fn insert_mcp_auth_request(&self, row: McpAuthRequestRow) -> Result<()> {
+        use schema::sm_mcp_auth_requests::dsl as m;
+        let mut c = self.conn().await?;
+        let n = diesel::insert_into(m::sm_mcp_auth_requests)
+            .values(rows::McpAuthDb::from_row(row))
+            .on_conflict_do_nothing()
+            .execute(&mut c)
+            .await
+            .map_err(db)?;
+        if n == 0 {
+            return Err(Error::Conflict("the sign-in exists".to_owned()));
+        }
+        Ok(())
+    }
+
+    async fn get_mcp_auth_request(&self, env: &str, id: Uuid) -> Result<Option<McpAuthRequestRow>> {
+        use schema::sm_mcp_auth_requests::dsl as m;
+        let mut c = self.conn().await?;
+        let row: Option<rows::McpAuthDb> = m::sm_mcp_auth_requests
+            .filter(m::id.eq(id))
+            .filter(m::environment.eq(env))
+            .select(rows::McpAuthDb::as_select())
+            .first(&mut c)
+            .await
+            .optional()
+            .map_err(db)?;
+        Ok(row.map(rows::McpAuthDb::into_row))
+    }
+
+    async fn decide_mcp_auth_request(
+        &self,
+        env: &str,
+        id: Uuid,
+        decision: McpAuthDecision,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        use schema::sm_mcp_auth_requests::dsl as m;
+        let mut c = self.conn().await?;
+        let n = diesel::update(
+            m::sm_mcp_auth_requests
+                .filter(m::id.eq(id))
+                .filter(m::environment.eq(env))
+                .filter(m::decided_at.is_null())
+                .filter(m::expires_at.gt(at)),
+        )
+        .set((
+            m::decided_at.eq(Some(at)),
+            m::approval.eq(decision.approval),
+            m::code_hash.eq(decision.code_hash),
+            m::code_expires_at.eq(decision.code_expires_at),
+        ))
+        .execute(&mut c)
+        .await
+        .map_err(db)?;
+        Ok(n > 0)
+    }
+
+    async fn take_mcp_auth_code(
+        &self,
+        code_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<McpAuthRequestRow>> {
+        use schema::sm_mcp_auth_requests::dsl as m;
+        let mut c = self.conn().await?;
+        let row: Option<rows::McpAuthDb> = diesel::update(
+            m::sm_mcp_auth_requests
+                .filter(m::code_hash.eq(code_hash))
+                .filter(m::code_used_at.is_null())
+                .filter(m::code_expires_at.gt(at)),
+        )
+        .set(m::code_used_at.eq(Some(at)))
+        .returning(rows::McpAuthDb::as_returning())
+        .get_result(&mut c)
+        .await
+        .optional()
+        .map_err(db)?;
+        Ok(row.map(rows::McpAuthDb::into_row))
+    }
+
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64> {
         use schema::{
-            sm_connect_sessions::dsl as s, sm_leases::dsl as l, sm_oauth_sessions::dsl as o,
+            sm_connect_sessions::dsl as s, sm_leases::dsl as l, sm_mcp_auth_requests::dsl as m,
+            sm_oauth_sessions::dsl as o,
         };
         let mut c = self.conn().await?;
         let a = diesel::delete(s::sm_connect_sessions.filter(s::expires_at.le(now)))
@@ -826,11 +910,19 @@ impl Store for PgStore {
             .execute(&mut c)
             .await
             .map_err(db)?;
+        let d = diesel::delete(
+            m::sm_mcp_auth_requests
+                .filter(m::expires_at.le(now))
+                .filter(m::code_expires_at.is_null().or(m::code_expires_at.le(now))),
+        )
+        .execute(&mut c)
+        .await
+        .map_err(db)?;
         diesel::delete(l::sm_leases.filter(l::until.le(now)))
             .execute(&mut c)
             .await
             .map_err(db)?;
-        Ok(u64::try_from(a + b).unwrap_or(u64::MAX))
+        Ok(u64::try_from(a + b + d).unwrap_or(u64::MAX))
     }
 
     async fn upsert_records(

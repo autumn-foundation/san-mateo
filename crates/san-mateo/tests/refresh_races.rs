@@ -18,8 +18,8 @@ use san_mateo::credentials::OAuth2Credentials;
 use san_mateo::records::{Change, RecordQuery};
 use san_mateo::store::{
     ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    GrantCallRow, GrantRow, IntegrationRow, OAuthSessionRow, RecordRow, RecordWrite, SyncStateRow,
-    Upserted,
+    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, OAuthSessionRow,
+    RecordRow, RecordWrite, SyncStateRow, Upserted,
 };
 use san_mateo::transport::{HttpRequest, HttpResponse, TransportError};
 use san_mateo::{
@@ -231,6 +231,34 @@ impl Store for Flaky {
     }
     async fn take_oauth_session(&self, state_hash: &str) -> Result<Option<OAuthSessionRow>> {
         self.inner.take_oauth_session(state_hash).await
+    }
+    async fn insert_mcp_auth_request(&self, row: McpAuthRequestRow) -> Result<()> {
+        self.inner.insert_mcp_auth_request(row).await
+    }
+    async fn get_mcp_auth_request(
+        &self,
+        env: &str,
+        id: uuid::Uuid,
+    ) -> Result<Option<McpAuthRequestRow>> {
+        self.inner.get_mcp_auth_request(env, id).await
+    }
+    async fn decide_mcp_auth_request(
+        &self,
+        env: &str,
+        id: uuid::Uuid,
+        decision: McpAuthDecision,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.inner
+            .decide_mcp_auth_request(env, id, decision, at)
+            .await
+    }
+    async fn take_mcp_auth_code(
+        &self,
+        code_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<McpAuthRequestRow>> {
+        self.inner.take_mcp_auth_code(code_hash, at).await
     }
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64> {
         self.inner.purge_expired(now).await

@@ -34,6 +34,17 @@ version change can break the API.
   elicitation has no `elicitationId`, as that version says.
 - **`San-Mateo-Error` header.** Each API error response has it, with the
   error code. A provider reply through the proxy never has it.
+- **MCP sign-in.** San Mateo is the OAuth server of `/mcp` and
+  `/grant/mcp`: protected resource metadata (RFC 9728), server metadata
+  (RFC 8414), Client ID Metadata Documents, PKCE S256, `resource`
+  (RFC 8707) and `iss` (RFC 9207). The app approves each request on its
+  own login page (`EnvironmentConfig::oauth_login_url`,
+  `SAN_MATEO_<ENV>_OAUTH_LOGIN_URL`) through `/oauth2/requests/{id}`, with
+  the new scopes `environment:mcp_sign_ins:read` and `:write`. A token for
+  `/mcp` is an API key with an expiry. A token for `/grant/mcp` is a grant
+  token. See ADR 0018.
+- **API key expiry.** `ApiKey::expires_at` and `expires_at` in the API
+  key JSON. An expired key does not authorize.
 
 ### Breaking changes
 
@@ -43,7 +54,15 @@ version change can break the API.
 - `san_mateo_server::ServerConfig` has the new fields `settings` and
   `integration_secrets`, and `EnvironmentConfig` has the new field
   `grant_connect_url`. Code that builds them with a struct literal must
-  set them. `EnvironmentConfig::new` sets it to `None`.
+  set them. `EnvironmentConfig::new` sets it to `None`. The same applies
+  to the new field `oauth_login_url`.
+- The `Store` trait has the new methods `insert_mcp_auth_request`,
+  `get_mcp_auth_request`, `decide_mcp_auth_request` and
+  `take_mcp_auth_code`. `ApiKeyRow` has the new field `expires_at`.
+  `purge_expired` also deletes expired MCP sign-ins. The Postgres and
+  SQLite stores add the migration `20261207014123_mcp_auth`.
+- `ApiKey` has the new field `expires_at`, and `Error` has the new variant
+  `UnknownSignIn` (404, `unknown_mcp_sign_in`).
 
 ## 2026-12 release
 

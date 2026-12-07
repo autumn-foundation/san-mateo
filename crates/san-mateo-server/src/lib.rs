@@ -19,6 +19,7 @@
 //! | `SAN_MATEO_<ENV>_WEBHOOK_URL`, `..._WEBHOOK_URL_SECONDARY` | Webhook URLs. |
 //! | `SAN_MATEO_<ENV>_WEBHOOK_SECRET` | Webhook signing secret. |
 //! | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. |
+//! | `SAN_MATEO_<ENV>_OAUTH_LOGIN_URL` | The login page of the app for MCP sign-in (ADR 0018). |
 //! | `SAN_MATEO_PROVIDERS_FILE` | A Nango-format YAML file. It adds to the built-in catalog. |
 //! | `SAN_MATEO_ALLOWED_HOSTS` | Extra hosts for `Base-Url-Override` and end-user host values, comma separated. |
 //! | `SAN_MATEO_ALLOW_PRIVATE_HOSTS`, `SAN_MATEO_ALLOW_PLAIN_HTTP` | Development only. Default `false`. |
@@ -197,6 +198,7 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
                 let mut env = EnvironmentConfig::new(id, self.required(&format!("{p}SECRET_KEY"))?);
                 env.callback_url = self.get(&format!("{p}CALLBACK_URL"));
                 env.grant_connect_url = self.get(&format!("{p}GRANT_CONNECT_URL"));
+                env.oauth_login_url = self.get(&format!("{p}OAUTH_LOGIN_URL"));
                 env.webhooks = WebhookSettings {
                     primary_url: self.get(&format!("{p}WEBHOOK_URL")),
                     secondary_url: self.get(&format!("{p}WEBHOOK_URL_SECONDARY")),

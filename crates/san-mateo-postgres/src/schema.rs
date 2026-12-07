@@ -115,6 +115,28 @@ diesel::table! {
         scopes -> Jsonb,
         created_at -> Timestamptz,
         last_used_at -> Nullable<Timestamptz>,
+        expires_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    sm_mcp_auth_requests (id) {
+        id -> Uuid,
+        environment -> Text,
+        client_id -> Text,
+        client_name -> Text,
+        redirect_uri -> Text,
+        code_challenge -> Text,
+        resource -> Text,
+        scope -> Nullable<Text>,
+        state -> Nullable<Text>,
+        created_at -> Timestamptz,
+        expires_at -> Timestamptz,
+        decided_at -> Nullable<Timestamptz>,
+        approval -> Nullable<Jsonb>,
+        code_hash -> Nullable<Text>,
+        code_expires_at -> Nullable<Timestamptz>,
+        code_used_at -> Nullable<Timestamptz>,
     }
 }
 

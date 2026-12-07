@@ -1234,6 +1234,7 @@ async fn the_route_list_matches_the_router() {
         let path = spec
             .path
             .replace("{key}", "crm")
+            .replace("{env}", "dev")
             .replace("{id}", "c1")
             .replace("{name}", "crm")
             .replace("{*path}", "x");

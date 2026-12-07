@@ -39,6 +39,11 @@ pub enum Error {
     #[error("unknown grant: {0}")]
     UnknownGrant(String),
 
+    /// No MCP sign-in has this id in the environment, or the environment
+    /// has no MCP sign-in.
+    #[error("unknown MCP sign-in: {0}")]
+    UnknownSignIn(String),
+
     /// The grant refuses the call. The value is a `GRANT_*` verdict of
     /// [`crate::policy::grant_check`].
     #[error("the grant refuses the call ({})", grant_reason(*.0))]
@@ -159,6 +164,7 @@ impl Error {
             Self::Forbidden(_) => "forbidden",
             Self::UnknownApiKey(_) => "unknown_api_key",
             Self::UnknownGrant(_) => "unknown_grant",
+            Self::UnknownSignIn(_) => "unknown_mcp_sign_in",
             Self::GrantRefused(v) => grant_code(*v),
             Self::Invalid(_) => "invalid_body",
             Self::MissingField(_) => "missing_field",
@@ -201,6 +207,7 @@ impl Error {
             | Self::UnknownConnection(_)
             | Self::UnknownApiKey(_)
             | Self::UnknownGrant(_)
+            | Self::UnknownSignIn(_)
             | Self::UnknownFunction(_) => 404,
             Self::GrantRefused(v) => grant_status(*v),
             Self::Conflict(_) => 409,
@@ -256,6 +263,7 @@ mod tests {
                 404,
             ),
             (Error::Invalid("x".into()), "invalid_body", 400),
+            (Error::UnknownSignIn("x".into()), "unknown_mcp_sign_in", 404),
             (
                 Error::AmbiguousConnection("x".into()),
                 "ambiguous_connection",

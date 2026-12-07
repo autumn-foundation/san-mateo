@@ -38,6 +38,7 @@ mod grant_mcp;
 mod grants;
 mod html;
 pub mod mcp;
+mod mcp_oauth;
 mod mcp_protocol;
 
 /// One route of the API, for route listings.
@@ -161,6 +162,29 @@ pub const ROUTES: &[RouteSpec] = &[
     open("ANY", "/grant/proxy/{key}/{*path}"),
     open("GET", "/grant"),
     open("POST", "/grant/mcp"),
+    open("GET", "/.well-known/oauth-protected-resource/mcp"),
+    open("GET", "/.well-known/oauth-protected-resource/grant/mcp"),
+    open(
+        "GET",
+        "/.well-known/oauth-authorization-server/oauth2/{env}",
+    ),
+    open("GET", "/oauth2/{env}/authorize"),
+    open("POST", "/oauth2/{env}/token"),
+    r(
+        "GET",
+        "/oauth2/requests/{id}",
+        "environment:mcp_sign_ins:read",
+    ),
+    r(
+        "POST",
+        "/oauth2/requests/{id}/approve",
+        "environment:mcp_sign_ins:write",
+    ),
+    r(
+        "POST",
+        "/oauth2/requests/{id}/deny",
+        "environment:mcp_sign_ins:write",
+    ),
 ];
 
 /// Returns the scope of a route, by its method and its router path.
@@ -236,7 +260,6 @@ pub fn router(san: SanMateo) -> Router {
         .route("/action/trigger", post(trigger_action))
         .route("/connections/{id}/tools/{name}/calls", post(call_tool))
         .route("/webhook/{env}/{key}", post(receive_webhook))
-        .route("/mcp", post(mcp::post_mcp))
         .route(
             "/environment/webhook-signing-key/rotate",
             post(rotate_webhook_signing_key),
@@ -261,7 +284,7 @@ pub fn router(san: SanMateo) -> Router {
         .route("/grants/{id}/calls", get(grants::grant_calls))
         .route("/grant/proxy/{key}/{*path}", any(grants::grant_proxy))
         .route("/grant", get(grants::view_grant))
-        .route("/grant/mcp", post(grant_mcp::post_grant_mcp))
+        .merge(mcp_oauth::routes(&san))
         .with_state(san)
 }
 
@@ -609,6 +632,7 @@ fn api_key_json(k: &ApiKey) -> Value {
         "scopes": k.scopes,
         "created_at": rfc3339(k.created_at),
         "last_used_at": k.last_used_at.map(rfc3339),
+        "expires_at": k.expires_at.map(rfc3339),
     })
 }
 

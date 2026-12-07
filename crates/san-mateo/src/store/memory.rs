@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use super::{
     ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    GrantCallRow, GrantRow, IntegrationRow, OAuthSessionRow, RecordRow, RecordWrite, Store,
-    SyncStateRow, Upserted,
+    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, OAuthSessionRow,
+    RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
 };
 use crate::error::{Error, Result};
 use crate::records::{
@@ -35,6 +35,7 @@ struct Inner {
     api_keys: BTreeMap<Uuid, ApiKeyRow>,
     grants: BTreeMap<Uuid, GrantRow>,
     grant_calls: Vec<GrantCallRow>,
+    mcp_auth_requests: BTreeMap<Uuid, McpAuthRequestRow>,
     environment_states: BTreeMap<String, EnvironmentStateRow>,
 }
 
@@ -369,14 +370,75 @@ impl Store for MemoryStore {
         Ok(self.lock().oauth_sessions.remove(state_hash))
     }
 
+    async fn insert_mcp_auth_request(&self, row: McpAuthRequestRow) -> Result<()> {
+        let mut g = self.lock();
+        if g.mcp_auth_requests.contains_key(&row.id) {
+            return Err(Error::Conflict(format!("sign-in {} exists", row.id)));
+        }
+        g.mcp_auth_requests.insert(row.id, row);
+        Ok(())
+    }
+
+    async fn get_mcp_auth_request(&self, env: &str, id: Uuid) -> Result<Option<McpAuthRequestRow>> {
+        Ok(self
+            .lock()
+            .mcp_auth_requests
+            .get(&id)
+            .filter(|r| r.environment == env)
+            .cloned())
+    }
+
+    async fn decide_mcp_auth_request(
+        &self,
+        env: &str,
+        id: Uuid,
+        decision: McpAuthDecision,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let mut g = self.lock();
+        match g
+            .mcp_auth_requests
+            .get_mut(&id)
+            .filter(|r| r.environment == env && r.decided_at.is_none() && r.expires_at > at)
+        {
+            Some(r) => {
+                r.decided_at = Some(at);
+                r.approval = decision.approval;
+                r.code_hash = decision.code_hash;
+                r.code_expires_at = decision.code_expires_at;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn take_mcp_auth_code(
+        &self,
+        code_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<McpAuthRequestRow>> {
+        let mut g = self.lock();
+        let found = g.mcp_auth_requests.values_mut().find(|r| {
+            r.code_hash.as_deref() == Some(code_hash)
+                && r.code_used_at.is_none()
+                && r.code_expires_at.is_some_and(|c| c > at)
+        });
+        Ok(found.map(|r| {
+            r.code_used_at = Some(at);
+            r.clone()
+        }))
+    }
+
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64> {
         let mut g = self.lock();
-        let before = g.connect_sessions.len() + g.oauth_sessions.len();
+        let before = g.connect_sessions.len() + g.oauth_sessions.len() + g.mcp_auth_requests.len();
         g.connect_sessions.retain(|_, s| s.expires_at > now);
         g.oauth_sessions.retain(|_, s| s.expires_at > now);
+        g.mcp_auth_requests
+            .retain(|_, r| r.expires_at > now || r.code_expires_at.is_some_and(|c| c > now));
         let now_ms = crate::clock::to_ms(now);
         g.leases.retain(|_, (_, until)| *until > now_ms);
-        let after = g.connect_sessions.len() + g.oauth_sessions.len();
+        let after = g.connect_sessions.len() + g.oauth_sessions.len() + g.mcp_auth_requests.len();
         Ok(u64::try_from(before - after).unwrap_or(u64::MAX))
     }
 

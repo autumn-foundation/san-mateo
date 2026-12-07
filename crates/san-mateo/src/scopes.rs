@@ -29,6 +29,7 @@ const RESOURCES: &[(&str, u8)] = &[
     ("mcp", 13),
     ("agent_sessions", 14),
     ("grants", 15),
+    ("mcp_sign_ins", 16),
 ];
 
 const ACTIONS: &[(&str, u8)] = &[
@@ -105,6 +106,8 @@ const VALID: &[(&str, &[&str])] = &[
     ("webhook_signing_key", &["rotate"]),
     // A San Mateo resource. Nango has no grants.
     ("grants", &["list", "read", "create", "delete"]),
+    // A San Mateo resource: the app reads and decides MCP sign-ins.
+    ("mcp_sign_ins", &["read", "write"]),
 ];
 
 /// Resources with no action: the scope is the resource only.
