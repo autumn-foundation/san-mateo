@@ -1,0 +1,30 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "san-mateo"
+description = "San Mateo for Python: grants, provider callers and an embedded SQLite store for agents"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dynamic = ["version"]
+keywords = ["oauth", "integration", "agents", "grants", "nango"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: 3",
+    "Framework :: AsyncIO",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/autumn-foundation/san-mateo"
+Documentation = "https://github.com/autumn-foundation/san-mateo/tree/main/crates/san-mateo-python"
+
+[tool.maturin]
+# The Python package is in `python/san_mateo`. The native module is
+# `san_mateo._native`.
+python-source = "python"
+module-name = "san_mateo._native"
+# The version comes from Cargo.toml. `cargo xtask python` builds the wheels.
