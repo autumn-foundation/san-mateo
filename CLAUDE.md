@@ -26,7 +26,7 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo-sqlite` | `SqliteStore` (rusqlite, bundled) and SQL migrations. ADR 0007. `with_connector`: a new connection from the app for each operation. ADR 0008. |
 | `crates/san-mateo-server` | The `san-mateo` binary. Env config and the `SAN_MATEO_CONFIG` file. Feature `sqlite`. |
 | `crates/autumn-plugin-san-mateo` | autumn-web 0.11 plugin. |
-| `crates/san-mateo-harvest` | autumn-harvest 0.10 activities and workflows. |
+| `crates/san-mateo-harvest` | autumn-harvest 0.11 activities and workflows. Feature `agent`: the harvest-agent grant tool and its connect wait (`agent.rs`, ADR 0020). |
 | `crates/san-mateo-camel` | rust-camel 0.72 `san-mateo:` component. |
 | `crates/san-mateo-python` | PyO3 bindings: the `san-mateo` wheel on PyPI. Python package in `python/san_mateo`, pytest tests in `tests/`. ADR 0019. |
 | `crates/*/examples/` | Runnable examples: `embedded`, `autumn_app`, `harvest_workflow`. |

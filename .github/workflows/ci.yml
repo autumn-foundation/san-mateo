@@ -77,9 +77,10 @@ jobs:
       - name: Get the Nango catalog
         run: cargo xtask nango-catalog
       # The SQLite store tests need no service. The server runs with its
-      # `sqlite` feature here and without it in the next step.
+      # `sqlite` feature here and without it in the next step. The `agent`
+      # feature of san-mateo-harvest turns on its grant tool tests.
       - name: Test with coverage (fail under 85% lines)
-        run: cargo llvm-cov --workspace --exclude xtask --all-targets --features san-mateo-server/sqlite --fail-under-lines 85 --lcov --output-path lcov.info
+        run: cargo llvm-cov --workspace --exclude xtask --all-targets --features san-mateo-server/sqlite,san-mateo-harvest/agent --fail-under-lines 85 --lcov --output-path lcov.info
       # xtask drives tools, so the coverage bound leaves it out. Its tests
       # still run here: they hold the repository guards (ADR 0015).
       - name: xtask tests

@@ -407,6 +407,19 @@ and the `SanMateo` service as harvest state.
   Run a worker on that queue.
 - See [`san-mateo-harvest`](crates/san-mateo-harvest).
 
+#### Agents: call for the end user, and wait while the user connects
+
+With the `agent` feature, `san_mateo_harvest::agent::GrantTool` is a
+harvest-agent tool. A run that acts for an end user calls providers through
+the grant of that user. When the user has no connection, the tool asks for
+one with the grant connect link, and the call waits durably. After the user
+connects, `answer_connected` resumes each wait of that user.
+
+`AgentTask::principal` names the user of a run. The module docs of
+`san_mateo_harvest::agent` show the setup.
+
+See [ADR 0020](docs/adr/0020-agent-connect-wait.md).
+
 ### rust-camel
 
 Register `SanMateoComponent::new(san)` with the camel context. Then send

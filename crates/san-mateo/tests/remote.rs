@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::Request;
 use common::*;
-use san_mateo::caller::{GrantCaller, ProviderCaller, RemoteClient};
+use san_mateo::caller::{GrantCaller, ProviderCaller, RemoteClient, needs_connection};
 use san_mateo::store::GrantIntegration;
 use san_mateo::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError};
 use san_mateo::{Error, GrantSpec, NarrowSpec, ProxyRequest, RemoteSettings, Secret};
@@ -306,4 +306,85 @@ async fn a_transport_failure_is_an_upstream_error() {
     let client = RemoteClient::new(REMOTE, Secret::new("smg_x"), net).unwrap();
     let e = client.call("crm", read_notes()).await.unwrap_err();
     assert!(matches!(e, Error::Upstream(_)), "{e}");
+}
+
+/// A grant for `crm` before the end user connects an account.
+async fn grant_before_connect(h: &Harness) -> Secret {
+    add_integrations(h).await;
+    h.san
+        .create_grant(
+            "dev",
+            GrantSpec {
+                display_name: "agent".into(),
+                end_user_id: end_user().id,
+                integrations: vec![GrantIntegration {
+                    key: "crm".into(),
+                    write: false,
+                }],
+                expires_in_ms: DAY_MS,
+                max_uses: None,
+            },
+        )
+        .await
+        .unwrap()
+        .token
+}
+
+/// Runs the connect checks on a local and a remote caller.
+async fn same_connect_links(h: &Harness, caller: &dyn ProviderCaller) {
+    let refused = caller.call("crm", read_notes()).await.unwrap_err();
+    assert!(needs_connection(&refused), "{refused:?}");
+    let link = caller.connect_link("crm").await.unwrap().expect("a link");
+    assert!(link.starts_with(GRANT_CONNECT), "{link}");
+    assert!(link.contains("integration=crm"), "{link}");
+    assert!(link.contains("grant_id="), "{link}");
+    assert_eq!(
+        caller.connect_link("billing").await.unwrap(),
+        None,
+        "an integration that the grant does not list has no link"
+    );
+
+    connect_crm(h, "at-1", None, None).await;
+    assert_eq!(caller.connect_link("crm").await.unwrap(), None);
+    h.http.reply(
+        "GET",
+        &format!("{NOTES}?limit=5"),
+        HttpResponse::json(200, &json!([])),
+    );
+    assert_eq!(caller.call("crm", read_notes()).await.unwrap().status, 200);
+}
+
+#[tokio::test]
+async fn a_grant_caller_gives_the_connect_link_of_a_missing_connection() {
+    let h = harness();
+    let token = grant_before_connect(&h).await;
+    let caller = GrantCaller::new(h.san.clone(), token);
+    same_connect_links(&h, &caller).await;
+}
+
+#[tokio::test]
+async fn a_remote_client_gives_the_same_connect_link() {
+    let h = harness();
+    let token = grant_before_connect(&h).await;
+    let client = RemoteClient::new(REMOTE, token, in_process(&h)).unwrap();
+    same_connect_links(&h, &client).await;
+}
+
+#[test]
+fn only_the_missing_integration_code_needs_a_connection() {
+    use san_mateo::policy;
+    assert!(needs_connection(&Error::GrantRefused(
+        policy::GRANT_OTHER_END_USER
+    )));
+    assert!(needs_connection(&Error::GrantRefused(
+        policy::GRANT_NO_INTEGRATION
+    )));
+    assert!(!needs_connection(&Error::GrantRefused(
+        policy::GRANT_REVOKED
+    )));
+    assert!(!needs_connection(&Error::GrantRefused(
+        policy::GRANT_READ_ONLY
+    )));
+    assert!(!needs_connection(&Error::UnknownIntegration("crm".into())));
+    assert!(!needs_connection(&Error::RefreshExhausted));
 }

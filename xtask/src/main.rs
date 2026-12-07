@@ -89,8 +89,14 @@ const CLIPPY: &[&str] = &[
     "warnings",
 ];
 
-/// The arguments of the test run.
-const TEST: &[&str] = &["test", "--workspace"];
+/// The arguments of the test run. The `agent` feature turns on the grant
+/// tool tests of san-mateo-harvest, as in CI.
+const TEST: &[&str] = &[
+    "test",
+    "--workspace",
+    "--features",
+    "san-mateo-harvest/agent",
+];
 
 fn run(command: Command) -> Result<()> {
     let root = repo_root();

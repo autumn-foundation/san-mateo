@@ -8,6 +8,17 @@ version change can break the API.
 
 ### Added
 
+- **An agent tool that waits for a connection.** The `agent` feature of
+  `san-mateo-harvest` adds `agent::GrantTool`, a harvest-agent tool that
+  calls providers through the grant of the end user of the run. When the
+  user has no connection, it returns `authorization_required` with the
+  grant connect link, so the agent loop waits durably. `answer_connected`
+  resumes each wait of a user after a connection. See ADR 0020.
+- **`ProviderCaller::connect_link`** and **`caller::needs_connection`**: the
+  connect page of an integration that the end user of a grant has not
+  connected, from `GrantCaller` and `RemoteClient` alike. A custom
+  `ProviderCaller` must add the method.
+
 - **Python bindings.** `crates/san-mateo-python`, published to PyPI as
   `san-mateo`: an abi3 wheel for CPython 3.10 and later, built with PyO3
   and maturin. `SanMateo` (embedded, SQLite or memory store), grants and

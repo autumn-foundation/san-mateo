@@ -161,21 +161,53 @@ fn in_venv(cmd: sh::CommandBuilder, py: &Path) -> Result<sh::CommandBuilder> {
 
 /// Makes or reuses the virtual environment `name` under `target/python`,
 /// with `packages` installed. Returns its interpreter.
+///
+/// The CI cache restores `target`, and a restored environment can miss
+/// files: the interpreter, or the `METADATA` of a `.dist-info`. pip then
+/// fails on the `.dist-info` it cannot read. So an environment with no
+/// interpreter is removed before it is made, and when an install into a
+/// reused environment fails, the environment is made again once.
 fn venv(root: &Path, python: &str, name: &str, packages: &[&str]) -> Result<PathBuf> {
     let dir = root
         .join("target")
         .join("python")
         .join(venv_name(name, python));
     let py = venv_python(&dir);
-    if !py.is_file() {
-        sh::cmd(python)
-            .args(["-m", "venv"])
-            .arg(&dir)
-            .echo()
-            .run()
-            .with_context(|| format!("make the virtual environment with {python}"))?;
+    let reused = py.is_file();
+    if !reused {
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
+        }
+        make_venv(python, &dir)?;
     }
-    sh::cmd(&py)
+    match pip_install(&py, packages) {
+        Err(err) if reused => {
+            eprintln!(
+                "the reused environment {} failed ({err:#}); making it again",
+                dir.display()
+            );
+            std::fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
+            make_venv(python, &dir)?;
+            pip_install(&py, packages)?;
+        }
+        other => other?,
+    }
+    Ok(py)
+}
+
+/// Makes a virtual environment at `dir` with the interpreter `python`.
+fn make_venv(python: &str, dir: &Path) -> Result<()> {
+    sh::cmd(python)
+        .args(["-m", "venv"])
+        .arg(dir)
+        .echo()
+        .run()
+        .with_context(|| format!("make the virtual environment with {python}"))
+}
+
+/// Installs `packages` with the pip of `py`.
+fn pip_install(py: &Path, packages: &[&str]) -> Result<()> {
+    sh::cmd(py)
         .args([
             "-m",
             "pip",
@@ -186,7 +218,7 @@ fn venv(root: &Path, python: &str, name: &str, packages: &[&str]) -> Result<Path
         .args(packages)
         .echo()
         .run()?;
-    Ok(py)
+    Ok(())
 }
 
 fn test(root: &Path, args: &TestArgs) -> Result<()> {
