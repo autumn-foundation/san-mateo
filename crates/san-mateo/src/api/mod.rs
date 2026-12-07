@@ -170,6 +170,7 @@ pub const ROUTES: &[RouteSpec] = &[
     ),
     open("GET", "/oauth2/{env}/authorize"),
     open("POST", "/oauth2/{env}/token"),
+    open("POST", "/oauth2/{env}/revoke"),
     r(
         "GET",
         "/oauth2/requests/{id}",

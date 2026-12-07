@@ -460,7 +460,7 @@ impl Store for MemoryStore {
         at: DateTime<Utc>,
     ) -> Result<McpRefreshRotation> {
         let mut g = self.lock();
-        let Some((family, used)) = g.mcp_refresh_tokens.get(old_hash).cloned() else {
+        let Some((family, used)) = g.mcp_refresh_tokens.get(old_hash).copied() else {
             return Ok(McpRefreshRotation::Unknown);
         };
         let Some(f) = g
@@ -502,7 +502,7 @@ impl Store for MemoryStore {
         at: DateTime<Utc>,
     ) -> Result<Option<McpRefreshFamilyRow>> {
         let mut g = self.lock();
-        let Some((family, _)) = g.mcp_refresh_tokens.get(token_hash).cloned() else {
+        let Some((family, _)) = g.mcp_refresh_tokens.get(token_hash).copied() else {
             return Ok(None);
         };
         Ok(g.mcp_refresh_families

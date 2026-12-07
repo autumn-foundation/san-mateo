@@ -636,7 +636,15 @@ so the app signs in the person and approves each request.
 5. The client posts the code to `/oauth2/<env>/token` with its
    `code_verifier`. A code works one time and for 60 seconds. For `/mcp`
    the token is an API key with an expiry. For `/grant/mcp` it is a grant
-   token. There is no refresh token: the client signs in again.
+   token.
+6. For a refresh token, add `refresh_for_ms` to the approval: the life of
+   the whole sign-in. The client gets one only when it lists
+   `refresh_token` in the `grant_types` of its metadata document, or asks
+   for `offline_access` (`refresh` in `GET /oauth2/requests/{id}` shows
+   it). Each access token lives `expires_in_ms`, but never past the end of
+   the sign-in. A refresh rotates the refresh token and removes the old
+   access token. A used refresh token that comes back revokes the
+   sign-in. The client revokes a sign-in with `/oauth2/<env>/revoke`.
 
 A server with more than one sign-in environment lists each issuer in the
 resource metadata, in the order of the configuration. Many clients use the

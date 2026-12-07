@@ -1066,7 +1066,7 @@ impl Store for PgStore {
         .execute(&mut c)
         .await
         .map_err(db)?;
-        let e = diesel::delete(f::sm_mcp_refresh_families.filter(f::expires_at.le(now)))
+        let families = diesel::delete(f::sm_mcp_refresh_families.filter(f::expires_at.le(now)))
             .execute(&mut c)
             .await
             .map_err(db)?;
@@ -1074,7 +1074,7 @@ impl Store for PgStore {
             .execute(&mut c)
             .await
             .map_err(db)?;
-        Ok(u64::try_from(a + b + d + e).unwrap_or(u64::MAX))
+        Ok(u64::try_from(a + b + d + families).unwrap_or(u64::MAX))
     }
 
     async fn upsert_records(

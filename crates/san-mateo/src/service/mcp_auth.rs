@@ -23,11 +23,16 @@ use super::{API_KEY_PREFIX, GrantSpec, Principal, SanMateo, invalid};
 use crate::crypto::constant_time_eq;
 use crate::error::{Error, Result};
 use crate::scopes::ScopeSet;
-use crate::store::{ApiKeyRow, GrantIntegration, McpAuthDecision, McpAuthRequestRow};
+use crate::store::{
+    ApiKeyRow, GrantIntegration, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow,
+    McpRefreshRotation,
+};
 use crate::transport::HttpRequest;
 
 /// The prefix of an authorization code.
 pub const MCP_CODE_PREFIX: &str = "smc_";
+/// The prefix of a refresh token.
+pub const MCP_REFRESH_PREFIX: &str = "smr_";
 /// The time that the app has to decide a request: 10 minutes.
 pub const MCP_REQUEST_TTL_MS: i64 = 10 * 60 * 1000;
 /// The life of an authorization code: 60 seconds.
@@ -164,6 +169,9 @@ pub struct McpSignIn {
     pub expires_at: DateTime<Utc>,
     /// The state.
     pub status: McpSignInStatus,
+    /// `true` when the client can use a refresh token. The approval then
+    /// can name `refresh_for_ms`.
+    pub refresh: bool,
 }
 
 /// The approval of the app.
@@ -177,6 +185,10 @@ pub enum McpApproval {
         scopes: Vec<String>,
         /// The life of the key, in milliseconds.
         expires_in_ms: u64,
+        /// The life of the whole sign-in, in milliseconds. `None`: no
+        /// refresh token.
+        #[serde(default)]
+        refresh_for_ms: Option<u64>,
     },
     /// For `/grant/mcp`: a root grant. The approver needs
     /// `environment:grants:create`.
@@ -189,10 +201,28 @@ pub enum McpApproval {
         expires_in_ms: u64,
         /// The most calls. `None`: no limit.
         max_uses: Option<u64>,
+        /// The life of the whole sign-in, in milliseconds. `None`: no
+        /// refresh token.
+        #[serde(default)]
+        refresh_for_ms: Option<u64>,
     },
 }
 
 impl McpApproval {
+    const fn expires_in_ms(&self) -> u64 {
+        match self {
+            Self::Mcp { expires_in_ms, .. } | Self::Grant { expires_in_ms, .. } => *expires_in_ms,
+        }
+    }
+
+    const fn refresh_for_ms(&self) -> Option<u64> {
+        match self {
+            Self::Mcp { refresh_for_ms, .. } | Self::Grant { refresh_for_ms, .. } => {
+                *refresh_for_ms
+            }
+        }
+    }
+
     const fn endpoint(&self) -> McpEndpoint {
         match self {
             Self::Mcp { .. } => McpEndpoint::Management,
@@ -224,8 +254,12 @@ pub struct McpToken {
     pub access_token: crate::Secret,
     /// The life of the token, in seconds.
     pub expires_in: u64,
+    /// The id of the access token: an API key id or a grant id.
+    pub access_id: Uuid,
     /// The scopes of an API key, with spaces between them.
     pub scope: Option<String>,
+    /// The refresh token, when the sign-in has one.
+    pub refresh_token: Option<crate::Secret>,
 }
 
 /// The parameters of a token request, as the client sent them.
@@ -243,6 +277,8 @@ pub struct McpTokenRequest {
     pub redirect_uri: Option<String>,
     /// `resource`.
     pub resource: Option<String>,
+    /// `refresh_token`, for `grant_type=refresh_token`.
+    pub refresh_token: Option<String>,
 }
 
 /// Returns `true` for a PKCE value: 43 to 128 characters of
@@ -516,6 +552,7 @@ impl SanMateo {
             created_at: row.created_at,
             expires_at: row.expires_at,
             status,
+            refresh: row.client_refresh,
         })
     }
 
@@ -532,10 +569,16 @@ impl SanMateo {
                 row.resource
             )));
         }
+        if let Some(ms) = approval.refresh_for_ms()
+            && (ms == 0 || ms > super::MAX_GRANT_TTL_MS)
+        {
+            return Err(invalid("refresh_for_ms must be 1 to 31622400000"));
+        }
         match approval {
             McpApproval::Mcp {
                 scopes,
                 expires_in_ms,
+                ..
             } => {
                 check_ttl(*expires_in_ms)?;
                 if scopes.is_empty() {
@@ -676,11 +719,15 @@ impl SanMateo {
         request: McpTokenRequest,
     ) -> Result<std::result::Result<McpToken, McpTokenError>> {
         self.require_mcp_sign_in(env)?;
-        if request.grant_type.as_deref() != Some("authorization_code") {
-            return Ok(Err(token_error(
-                "unsupported_grant_type",
-                "only authorization_code is supported",
-            )));
+        match request.grant_type.as_deref() {
+            Some("authorization_code") => {}
+            Some("refresh_token") => return self.mcp_refresh(env, request).await,
+            _ => {
+                return Ok(Err(token_error(
+                    "unsupported_grant_type",
+                    "only authorization_code and refresh_token are supported",
+                )));
+            }
         }
         let (Some(code), Some(verifier), Some(client_id), Some(redirect_uri)) = (
             request.code,
@@ -730,37 +777,200 @@ impl SanMateo {
         else {
             return grant_error();
         };
-        self.mint(&row, approval, now).await.map(Ok)
+        let refresh_for = approval.refresh_for_ms().filter(|_| row.client_refresh);
+        // An access token never outlives the sign-in.
+        let full = approval.expires_in_ms();
+        let access_life = refresh_for.map_or(full, |r| full.min(r));
+        let mut token = self
+            .mint(
+                &row.environment,
+                &row.client_name,
+                &approval,
+                access_life,
+                now,
+            )
+            .await?;
+        if let Some(life) = refresh_for {
+            let refresh = format!("{MCP_REFRESH_PREFIX}{}", self.random_token(32));
+            let family = McpRefreshFamilyRow {
+                id: self.inner.entropy.uuid(),
+                environment: row.environment.clone(),
+                client_id: row.client_id.clone(),
+                client_name: row.client_name.clone(),
+                resource: row.resource.clone(),
+                approval: row.approval.clone().unwrap_or_default(),
+                access_id: Some(token.access_id),
+                created_at: now,
+                expires_at: now + Duration::milliseconds(i64::try_from(life).unwrap_or(i64::MAX)),
+                revoked_at: None,
+            };
+            self.inner
+                .store
+                .insert_mcp_refresh_family(family, &self.inner.keys.lookup_hash(&refresh))
+                .await?;
+            token.refresh_token = Some(crate::Secret::new(refresh));
+        }
+        Ok(Ok(token))
     }
 
+    /// Removes the current access token of a family: deletes the API key,
+    /// or revokes the grant.
+    async fn drop_access(&self, family: &McpRefreshFamilyRow, now: DateTime<Utc>) -> Result<()> {
+        let Some(id) = family.access_id else {
+            return Ok(());
+        };
+        match self.endpoint_of(&family.resource) {
+            Some(McpEndpoint::Management) => {
+                self.inner
+                    .store
+                    .delete_api_key(&family.environment, id)
+                    .await?;
+            }
+            Some(McpEndpoint::Grant) => {
+                self.inner
+                    .store
+                    .revoke_grant(&family.environment, id, now)
+                    .await?;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Changes a refresh token for new tokens (`grant_type=refresh_token`).
+    /// The refresh token rotates. A used token, another client or another
+    /// resource revokes the sign-in.
+    ///
+    /// # Errors
+    ///
+    /// Store errors. An OAuth error is the inner error.
+    async fn mcp_refresh(
+        &self,
+        env: &str,
+        request: McpTokenRequest,
+    ) -> Result<std::result::Result<McpToken, McpTokenError>> {
+        let (Some(old), Some(client_id)) = (request.refresh_token, request.client_id) else {
+            return Ok(Err(token_error(
+                "invalid_request",
+                "refresh_token and client_id are required",
+            )));
+        };
+        let bad = || {
+            Ok(Err(token_error(
+                "invalid_grant",
+                "the refresh token is not valid",
+            )))
+        };
+        let now = self.now();
+        let new = format!("{MCP_REFRESH_PREFIX}{}", self.random_token(32));
+        let new_hash = self.inner.keys.lookup_hash(&new);
+        let rotation = self
+            .inner
+            .store
+            .rotate_mcp_refresh_token(env, &self.inner.keys.lookup_hash(&old), &new_hash, now)
+            .await?;
+        let family = match rotation {
+            McpRefreshRotation::Unknown => return bad(),
+            McpRefreshRotation::Reused(f) => {
+                tracing::warn!(family = %f.id, "a used MCP refresh token came back: the sign-in is revoked");
+                self.drop_access(&f, now).await?;
+                return bad();
+            }
+            McpRefreshRotation::Rotated(f) => f,
+        };
+        let wrong_client = family.client_id != client_id;
+        let wrong_resource = request
+            .resource
+            .as_ref()
+            .is_some_and(|r| *r != family.resource);
+        let approval = serde_json::from_value::<McpApproval>(family.approval.clone()).ok();
+        let (false, false, Some(approval)) = (wrong_client, wrong_resource, approval) else {
+            self.inner
+                .store
+                .revoke_mcp_refresh_family(env, &new_hash, now)
+                .await?;
+            self.drop_access(&family, now).await?;
+            if wrong_resource && !wrong_client {
+                return Ok(Err(token_error(
+                    "invalid_target",
+                    "resource is not the resource of the sign-in",
+                )));
+            }
+            return bad();
+        };
+        let left = u64::try_from((family.expires_at - now).num_milliseconds()).unwrap_or(0);
+        let life = approval.expires_in_ms().min(left).max(1);
+        self.drop_access(&family, now).await?;
+        let mut token = self
+            .mint(env, &family.client_name, &approval, life, now)
+            .await?;
+        self.inner
+            .store
+            .set_mcp_refresh_access(family.id, token.access_id)
+            .await?;
+        token.refresh_token = Some(crate::Secret::new(new));
+        Ok(Ok(token))
+    }
+
+    /// Revokes a sign-in by one of its refresh tokens
+    /// (`POST /oauth2/{env}/revoke`, RFC 7009). An unknown token is not an
+    /// error.
+    ///
+    /// # Errors
+    ///
+    /// The outer error: [`Error::UnknownSignIn`] when the environment has
+    /// no MCP sign-in, or a store error. The inner error: an OAuth error
+    /// for the client.
+    pub async fn mcp_revoke(
+        &self,
+        env: &str,
+        token: Option<String>,
+    ) -> Result<std::result::Result<(), McpTokenError>> {
+        self.require_mcp_sign_in(env)?;
+        let Some(token) = token.filter(|t| !t.is_empty()) else {
+            return Ok(Err(token_error("invalid_request", "token is required")));
+        };
+        let now = self.now();
+        if let Some(family) = self
+            .inner
+            .store
+            .revoke_mcp_refresh_family(env, &self.inner.keys.lookup_hash(&token), now)
+            .await?
+        {
+            self.drop_access(&family, now).await?;
+        }
+        Ok(Ok(()))
+    }
+
+    /// Makes an access token: an API key for `/mcp`, a root grant for
+    /// `/grant/mcp`. It lives `life_ms`.
     async fn mint(
         &self,
-        row: &McpAuthRequestRow,
-        approval: McpApproval,
+        env: &str,
+        client_name: &str,
+        approval: &McpApproval,
+        life_ms: u64,
         now: DateTime<Utc>,
     ) -> Result<McpToken> {
         match approval {
-            McpApproval::Mcp {
-                scopes,
-                expires_in_ms,
-            } => {
-                let ttl = i64::try_from(expires_in_ms).unwrap_or(i64::MAX);
+            McpApproval::Mcp { scopes, .. } => {
+                let ttl = i64::try_from(life_ms).unwrap_or(i64::MAX);
                 let secret = format!("{API_KEY_PREFIX}{}", self.inner.entropy.hex(32));
-                let short = row.id.simple().to_string();
+                let id = self.inner.entropy.uuid();
+                let short = id.simple().to_string();
                 let name = format!(
                     "MCP sign-in: {} ({})",
-                    cut(&row.client_name, 200),
+                    cut(client_name, 200),
                     short.get(..8).unwrap_or_default()
                 );
-                let scope = scopes.join(" ");
                 self.inner
                     .store
                     .insert_api_key(ApiKeyRow {
-                        id: self.inner.entropy.uuid(),
-                        environment: row.environment.clone(),
+                        id,
+                        environment: env.to_owned(),
                         display_name: name,
                         key_hash: self.inner.keys.lookup_hash(&secret),
-                        scopes,
+                        scopes: scopes.clone(),
                         created_at: now,
                         last_used_at: None,
                         expires_at: Some(now + Duration::milliseconds(ttl)),
@@ -768,32 +978,36 @@ impl SanMateo {
                     .await?;
                 Ok(McpToken {
                     access_token: crate::Secret::new(secret),
-                    expires_in: expires_in_ms / 1000,
-                    scope: Some(scope),
+                    access_id: id,
+                    expires_in: life_ms / 1000,
+                    scope: Some(scopes.join(" ")),
+                    refresh_token: None,
                 })
             }
             McpApproval::Grant {
                 end_user_id,
                 integrations,
-                expires_in_ms,
                 max_uses,
+                ..
             } => {
                 let created = self
                     .create_grant(
-                        &row.environment,
+                        env,
                         GrantSpec {
-                            display_name: row.client_name.clone(),
-                            end_user_id,
-                            integrations,
-                            expires_in_ms,
-                            max_uses,
+                            display_name: client_name.to_owned(),
+                            end_user_id: end_user_id.clone(),
+                            integrations: integrations.clone(),
+                            expires_in_ms: life_ms,
+                            max_uses: *max_uses,
                         },
                     )
                     .await?;
                 Ok(McpToken {
                     access_token: created.token,
-                    expires_in: expires_in_ms / 1000,
+                    access_id: created.grant.id,
+                    expires_in: life_ms / 1000,
                     scope: None,
+                    refresh_token: None,
                 })
             }
         }
@@ -818,6 +1032,7 @@ mod tests {
         let a = McpApproval::Mcp {
             scopes: vec!["environment:mcp".to_owned()],
             expires_in_ms: 5,
+            refresh_for_ms: Some(10),
         };
         let v = serde_json::to_value(&a).unwrap_or_default();
         assert_eq!(v["kind"], "mcp");
