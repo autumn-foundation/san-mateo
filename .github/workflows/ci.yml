@@ -26,7 +26,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt
-      - run: cargo fmt --all --check
+      - run: cargo xtask fmt
 
   clippy:
     needs: fmt
@@ -38,7 +38,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo xtask clippy
       - name: Docs build with no warnings
         run: cargo doc --workspace --no-deps --lib --examples
         env:
@@ -64,9 +64,6 @@ jobs:
     env:
       # The Postgres tests run only when this is set.
       SAN_MATEO_TEST_DATABASE_URL: postgres://sm:sm@127.0.0.1:5432/sm_test
-      # The full Nango catalog at a fixed commit, for the AC1 parse test. CI
-      # reads it. The repo does not hold a copy (ADR 0001).
-      NANGO_REV: bd2d9111d640c799cce54e2768dc3b1ef14a00a9
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -75,15 +72,18 @@ jobs:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-llvm-cov
+      # The full Nango catalog at a fixed commit, for the AC1 parse test.
+      # The repo does not hold a copy (ADR 0001).
       - name: Get the Nango catalog
-        run: |
-          curl -fsSL --retry 4 -o "$RUNNER_TEMP/nango-providers.yaml" \
-            "https://raw.githubusercontent.com/NangoHQ/nango/$NANGO_REV/packages/providers/providers.yaml"
-          echo "SAN_MATEO_NANGO_PROVIDERS=$RUNNER_TEMP/nango-providers.yaml" >> "$GITHUB_ENV"
+        run: cargo xtask nango-catalog
       # The SQLite store tests need no service. The server runs with its
       # `sqlite` feature here and without it in the next step.
       - name: Test with coverage (fail under 85% lines)
-        run: cargo llvm-cov --workspace --all-targets --features san-mateo-server/sqlite --fail-under-lines 85 --lcov --output-path lcov.info
+        run: cargo llvm-cov --workspace --exclude xtask --all-targets --features san-mateo-server/sqlite --fail-under-lines 85 --lcov --output-path lcov.info
+      # xtask drives tools, so the coverage bound leaves it out. Its tests
+      # still run here: they hold the repository guards (ADR 0015).
+      - name: xtask tests
+        run: cargo test --locked -p xtask
       - name: Server tests without the sqlite feature
         run: cargo test -p san-mateo-server --all-targets
       - name: Doc tests
@@ -130,20 +130,11 @@ jobs:
       - name: "example: embedded"
         run: cargo run --locked -p san-mateo --example embedded
       - name: "example: autumn_app (boot, dev and prod, SIGTERM)"
-        run: bash scripts/smoke-autumn-example.sh
+        run: cargo xtask smoke-autumn-app
       - name: "example: harvest_workflow"
         run: cargo run --locked -p san-mateo-harvest --example harvest_workflow
       - name: "example: harvest_workflow, two runs at the same time"
-        run: |
-          bin=target/debug/examples/harvest_workflow
-          "$bin" > a.log 2>&1 & a=$!
-          "$bin" > b.log 2>&1 & b=$!
-          ra=0; wait "$a" || ra=$?
-          rb=0; wait "$b" || rb=$?
-          cat a.log b.log
-          test "$ra" -eq 0 && test "$rb" -eq 0
-      - name: Shell scripts
-        run: shellcheck scripts/*.sh
+        run: cargo xtask harvest-workflow-twice
 
   # The harvest-camel example is a separate workspace (ADR 0006). The root
   # jobs do not see it, so this job has its own gates.
@@ -188,26 +179,14 @@ jobs:
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: cargo update --manifest-path "$MANIFEST"
       - name: The lock file is up to date
-        run: |
-          if ! err=$(cargo metadata --locked --format-version 1 --manifest-path "$MANIFEST" 2>&1 > /dev/null); then
-            printf '%s\n' "$err" >&2
-            if printf '%s' "$err" | grep -q "needs to be updated"; then
-              echo "::error::examples/harvest-camel/Cargo.lock is out of date. Run: cargo update --manifest-path $MANIFEST -p san-mateo -p san-mateo-camel"
-            fi
-            exit 1
-          fi
+        run: cargo xtask camel lock
       - run: cargo fmt --manifest-path "$MANIFEST" --check
       - run: cargo clippy --locked --manifest-path "$MANIFEST" --all-targets -- -D warnings
       - run: cargo test --locked --manifest-path examples/harvest-camel/Cargo.toml
       - name: "example: harvest_camel"
         run: cargo run --locked --manifest-path examples/harvest-camel/Cargo.toml
       - name: One version each of camel and autumn-harvest
-        run: |
-          out=$(cargo tree --locked -e normal -d --manifest-path "$MANIFEST")
-          if printf '%s\n' "$out" | grep -E '^(camel-core|camel-api|camel-component-api|autumn-harvest) v'; then
-            echo "::error::two versions of a crate above: the types do not match"
-            exit 1
-          fi
+        run: cargo xtask camel one-version
       - name: MSRV 1.97
         run: cargo +1.97.0 check --locked --manifest-path "$MANIFEST" --all-targets
 
@@ -234,32 +213,18 @@ jobs:
 
   verus:
     runs-on: ubuntu-latest
-    env:
-      # Same build as local: Verus from source at a pinned commit, z3 from PyPI.
-      VERUS_REV: 2c9bf54cfa6391ee3769f23d8d173b96a0b70560
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      # The key holds the Verus commit pin, so a new pin builds afresh.
       - uses: actions/cache@v4
         with:
           path: ~/verus-src/source/target-verus
-          key: verus-${{ env.VERUS_REV }}
-      # Build Verus outside the repo: in the repo, cargo takes it as a
-      # member of the San Mateo workspace.
-      - name: Build Verus
-        run: |
-          set -eu
-          mkdir -p "$HOME/verus-src" && cd "$HOME/verus-src"
-          git init -q
-          git fetch -q --depth 1 https://github.com/verus-lang/verus "$VERUS_REV"
-          git checkout -q FETCH_HEAD
-          pip download -q --no-deps z3-solver==4.16.0.0 -d /tmp/z3
-          python3 -m zipfile -e /tmp/z3/*.whl /tmp/z3/x
-          cp /tmp/z3/x/z3_solver-4.16.0.0.data/data/bin/z3 source/z3
-          chmod +x source/z3
-          cd source
-          rustup toolchain install
-          bash -c 'source ../tools/activate && vargo build --release'
+          key: verus-${{ hashFiles('xtask/src/verus.rs') }}
+      # Verus builds from source at the commit that xtask pins, outside the
+      # repo. In the repo, cargo takes it as a member of the workspace.
       - name: Verify the policy spec
-        run: |
-          VERUS_Z3_PATH="$HOME/verus-src/source/z3" \
-            "$HOME/verus-src/source/target-verus/release/verus" verus/policy.rs
+        run: cargo xtask verus

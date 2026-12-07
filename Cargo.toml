@@ -7,6 +7,7 @@ members = [
     "crates/autumn-plugin-san-mateo",
     "crates/san-mateo-harvest",
     "crates/san-mateo-camel",
+    "xtask",
 ]
 # The harvest-camel example is its own workspace. See ADR 0006.
 exclude = ["examples/harvest-camel"]

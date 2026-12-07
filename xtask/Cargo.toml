@@ -1,0 +1,19 @@
+[package]
+name = "xtask"
+description = "Repository automation for San Mateo. Run it with `cargo xtask`."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# smop: the scripting crate. `archive` opens the z3 wheel for Verus, `hash`
+# checks its SHA-256 and `http` reads PyPI and crates.io.
+smop = { version = "0.4.0", default-features = false, features = ["sh", "fs", "path", "cli", "json", "http", "hash", "archive", "script"] }
+base64.workspace = true
+hex.workspace = true
+rand.workspace = true
+
+[lints]
+workspace = true

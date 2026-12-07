@@ -1,6 +1,4 @@
 #!/bin/sh
 # Enable: git config core.hooksPath .githooks
-set -e
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace
+# The gate lives in xtask (docs/xtask.md).
+exec cargo xtask pre-commit

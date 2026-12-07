@@ -30,22 +30,23 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo-camel` | rust-camel 0.72 `san-mateo:` component. |
 | `crates/*/examples/` | Runnable examples: `embedded`, `autumn_app`, `harvest_workflow`. |
 | `examples/harvest-camel` | The `harvest_camel` example. A separate workspace (ADR 0006). |
-| `scripts/smoke-autumn-example.sh` | Boots the `autumn_app` binary and checks it. CI runs it. |
+| `xtask/` | `cargo xtask`: every CI step with logic, the pre-commit gate and the manual release. Built on smop. ADR 0015, `docs/xtask.md`. |
 | `CHANGELOG.md` | Release notes: versions, breaking changes, upgrade steps. |
 | `docs/` | `plan.md`, `examples-plan.md`, `sqlite-connector-plan.md`, `ac-evidence.md`, ADRs. |
 
 ## Commands
 
 ```bash
-git config core.hooksPath .githooks   # pre-commit: fmt, clippy, test
+git config core.hooksPath .githooks   # pre-commit: cargo xtask pre-commit
+cargo xtask pre-commit                # fmt, clippy, test
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo test --workspace
 cargo test -p san-mateo-server --features sqlite
 cargo llvm-cov --workspace --summary-only
-verus verus/policy.rs
+cargo xtask verus                     # or: verus verus/policy.rs
 cargo run --locked -p san-mateo --example embedded
-bash scripts/smoke-autumn-example.sh
+cargo xtask smoke-autumn-app
 DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo run --locked -p san-mateo-harvest --example harvest_workflow
 DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo run --locked --manifest-path examples/harvest-camel/Cargo.toml
 # The separate workspace: the root commands do not see it.
@@ -56,6 +57,12 @@ SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo test --lock
 
 ## Rules
 
+- A task that repeats, and each CI step with logic, is a `cargo xtask`
+  command built on smop. Do not add a shell or Python script, or a
+  multi-line `run: |` step. The xtask tests fail on one. A one-off can stay
+  a script outside the repo. ADR 0015.
+- A release is `cargo xtask release`, run by hand. Never add a release or
+  publish job, or a publish token, to CI.
 - README Rust snippets are doctests. Make them compile; use `no_run`, not `ignore`.
   `tests/doc_snippets.rs` checks the TOML snippets and the version pins in the docs.
 - Write the test first. See it fail. Then write the code.
