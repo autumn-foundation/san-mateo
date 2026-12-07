@@ -172,6 +172,7 @@ The server reads these variables:
 | `SAN_MATEO_<ENV>_SECRET_KEY` | Secret key of each environment. Required. |
 | `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. |
 | `SAN_MATEO_<ENV>_WEBHOOK_URL`, `..._WEBHOOK_URL_SECONDARY` | Webhook URLs. |
+| `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. See [Grants for agents](#grants-for-agents). |
 | `SAN_MATEO_<ENV>_WEBHOOK_SECRET` | Webhook signing secret. A key set with `POST /environment/webhook-signing-key/rotate` replaces it. |
 | `SAN_MATEO_PROVIDERS_FILE` | A Nango-format YAML file. It adds to the built-in catalog. |
 | `SAN_MATEO_ALLOWED_HOSTS` | Extra hosts for `Base-Url-Override` and end-user host values, comma separated. |
@@ -556,6 +557,28 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
 
 API keys use the scopes `environment:grants:list`, `:read`, `:create` and
 `:delete`. See [ADR 0014](docs/adr/0014-grants.md).
+
+### The grant MCP server
+
+An agent can use its grant through MCP: `POST /grant/mcp` with
+`Authorization: Bearer <grant token>`. The tools are `grant_get`
+(`GET /grant`), `proxy` (`/grant/proxy`) and `grant_narrow`
+(`POST /grants/narrow`). Each tool calls its route with the same token, so
+a tool can do only what the grant allows.
+
+When the end user has no connection for an integration of the grant, the
+`proxy` tool asks the user to connect one. A client that declares URL
+elicitation (MCP 2026-07-28) gets an `InputRequiredResult` that opens the
+connect page. It retries after the user connects. Another client gets a
+tool error with the link.
+
+The connect page belongs to the app: set `grant_connect_url` on the
+environment (`SAN_MATEO_<ENV>_GRANT_CONNECT_URL` on the server). San Mateo
+adds `integration` and `grant_id` to its query, and nothing else. The page
+signs in the end user, reads the grant with `GET /grants/{grant_id}`,
+checks that the grant is for that end user, and makes a connect session.
+With no connect page, an agent gets no link. See
+[ADR 0016](docs/adr/0016-grant-mcp-and-url-connect.md).
 
 ## Security
 

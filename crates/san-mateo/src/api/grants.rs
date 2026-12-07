@@ -80,7 +80,7 @@ fn grant_id(id: &str) -> ApiResult<Uuid> {
 }
 
 /// The grant token of the caller, from `Authorization: Bearer`.
-fn grant_token(headers: &HeaderMap) -> ApiResult<&str> {
+pub(super) fn grant_token(headers: &HeaderMap) -> ApiResult<&str> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -181,6 +181,31 @@ pub(super) async fn grant_calls(
     };
     let calls = san.grant_calls(&env, grant_id(&id)?, limit).await?;
     let data: Vec<Value> = calls.iter().map(call_json).collect();
+    Ok(axum::Json(json!({ "data": data })))
+}
+
+/// `GET /grant`: the holder of a grant token reads its grant, which
+/// integrations its end user has connected, and where the end user can
+/// connect the others. It needs no secret key, only the grant token.
+pub(super) async fn view_grant(
+    State(san): State<SanMateo>,
+    headers: HeaderMap,
+) -> ApiResult<axum::Json<Value>> {
+    let token = grant_token(&headers)?;
+    let view = san.grant_view(token).await?;
+    let mut data = grant_json(&view.grant);
+    data["integrations"] = view
+        .integrations
+        .iter()
+        .map(|i| {
+            json!({
+                "key": i.key,
+                "write": i.write,
+                "connected": i.connected,
+                "connect_url": i.connect_url,
+            })
+        })
+        .collect();
     Ok(axum::Json(json!({ "data": data })))
 }
 

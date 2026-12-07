@@ -34,6 +34,7 @@ use crate::service::{
 };
 use crate::store::ConnectionFilter;
 
+mod grant_mcp;
 mod grants;
 mod html;
 pub mod mcp;
@@ -157,6 +158,8 @@ pub const ROUTES: &[RouteSpec] = &[
     r("GET", "/grants/{id}/calls", "environment:grants:read"),
     open("POST", "/grants/narrow"),
     open("ANY", "/grant/proxy/{key}/{*path}"),
+    open("GET", "/grant"),
+    open("POST", "/grant/mcp"),
 ];
 
 /// Returns the scope of a route, by its method and its router path.
@@ -256,6 +259,8 @@ pub fn router(san: SanMateo) -> Router {
         )
         .route("/grants/{id}/calls", get(grants::grant_calls))
         .route("/grant/proxy/{key}/{*path}", any(grants::grant_proxy))
+        .route("/grant", get(grants::view_grant))
+        .route("/grant/mcp", post(grant_mcp::post_grant_mcp))
         .with_state(san)
 }
 

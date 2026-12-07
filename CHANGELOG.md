@@ -18,14 +18,24 @@ version change can break the API.
   `san-mateo-server` reads the file of `SAN_MATEO_CONFIG`. See ADR 0015.
 - **One caller for embedded and hosted.** `caller::ProviderCaller`, with
   `GrantCaller` (same process) and `RemoteClient` (a hosted San Mateo).
+- **The grant MCP server.** `POST /grant/mcp` with a grant token: the tools
+  `grant_get`, `proxy` and `grant_narrow`. When the end user has no
+  connection, a client with URL elicitation (MCP 2026-07-28) gets an
+  `InputRequiredResult` that opens the connect page of the app. See
+  ADR 0016.
+- **`GET /grant`.** The holder of a grant token reads its grant, which
+  integrations are connected, and the connect links.
+- **`EnvironmentConfig::grant_connect_url`** and the server variable
+  `SAN_MATEO_<ENV>_GRANT_CONNECT_URL`.
 - **`San-Mateo-Error` header.** Each API error response has it, with the
   error code. A provider reply through the proxy never has it.
 
 ### Breaking changes
 
 - `san_mateo_server::ServerConfig` has the new fields `settings` and
-  `integration_secrets`. Code that builds it with a struct literal must
-  set them.
+  `integration_secrets`, and `EnvironmentConfig` has the new field
+  `grant_connect_url`. Code that builds them with a struct literal must
+  set them. `EnvironmentConfig::new` sets it to `None`.
 
 ## 2026-12 release
 

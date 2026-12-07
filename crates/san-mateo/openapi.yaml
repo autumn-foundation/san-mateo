@@ -1233,6 +1233,80 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
+  /grant:
+    get:
+      tags: [Grants]
+      operationId: viewGrant
+      security: [{ grantToken: [] }]
+      summary: Returns the grant of the caller, with no token.
+      description: |
+        Each integration shows its access, whether the end user of the grant
+        has a working connection, and `connect_url`: the connect page of the
+        environment for an integration with no connection. The link is there
+        only when the environment has a grant connect URL and the grant chain
+        is not revoked or expired. It holds the integration key and the grant
+        id only. The page must sign in the end user.
+      responses:
+        "200":
+          description: The grant.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id: { type: string, format: uuid }
+                      end_user_id: { type: string }
+                      expires_at: { type: string, format: date-time }
+                      revoked_at: { type: [string, "null"], format: date-time }
+                      integrations:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            key: { type: string }
+                            write: { type: boolean }
+                            connected: { type: boolean }
+                            connect_url: { type: [string, "null"] }
+        "401": { $ref: "#/components/responses/Error" }
+  /grant/mcp:
+    post:
+      tags: [MCP]
+      operationId: grantMcp
+      security: [{ grantToken: [] }]
+      summary: The grant MCP server (Streamable HTTP, JSON replies, no session).
+      description: |
+        One JSON-RPC 2.0 message for each request: `initialize`,
+        `server/discover`, `ping`, `tools/list` and `tools/call`. The tools
+        are grant_get (`GET /grant`), proxy (`/grant/proxy`) and grant_narrow
+        (`POST /grants/narrow`). Each tool calls its route with the grant
+        token of the caller. When the end user has no connection, a client
+        that declares URL elicitation in its `_meta` client capabilities
+        (MCP 2026-07-28) gets an `InputRequiredResult` with the connect page.
+        Another client gets a tool error with the link.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jsonrpc, method]
+              properties:
+                jsonrpc: { type: string, const: "2.0" }
+                id: { type: [string, integer] }
+                method: { type: string }
+                params: { type: object }
+      responses:
+        "200":
+          description: A JSON-RPC reply.
+          content:
+            application/json:
+              schema: { type: object }
+        "202": { description: A notification. No body. }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
   /grants/narrow:
     post:
       tags: [Grants]
@@ -1464,7 +1538,7 @@ components:
     grantToken:
       type: http
       scheme: bearer
-      description: A grant token (`smg_...`). It reaches only `/grants/narrow` and `/grant/proxy`.
+      description: A grant token (`smg_...`). It reaches only `/grant`, `/grant/mcp`, `/grants/narrow` and `/grant/proxy`.
     connectSession:
       type: apiKey
       in: query

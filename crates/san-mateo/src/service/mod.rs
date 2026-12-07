@@ -32,8 +32,8 @@ mod grants;
 mod inbound;
 pub use api_keys::{API_KEY_PREFIX, ApiKey, ApiKeyCreated, Principal};
 pub use grants::{
-    GRANT_TOKEN_PREFIX, Grant, GrantCreated, GrantSpec, MAX_GRANT_CALLS, MAX_GRANT_DEPTH,
-    MAX_GRANT_TTL_MS, NarrowSpec, method_needs_write,
+    GRANT_TOKEN_PREFIX, Grant, GrantCreated, GrantIntegrationView, GrantSpec, GrantView,
+    MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, NarrowSpec, method_needs_write,
 };
 pub use inbound::{CONNECTION_QUERY, InboundReply, InboundReport};
 mod integrations;
@@ -57,6 +57,12 @@ pub struct EnvironmentConfig {
     pub callback_url: Option<String>,
     /// Webhook settings.
     pub webhooks: WebhookSettings,
+    /// The page of the app where an end user connects an account for a
+    /// grant. San Mateo adds `integration` and `grant_id` to its query. The
+    /// page must sign in the end user and check that the grant is for that
+    /// end user before it makes a connect session. `None`: a grant gives
+    /// no connect link.
+    pub grant_connect_url: Option<String>,
 }
 
 impl EnvironmentConfig {
@@ -68,6 +74,7 @@ impl EnvironmentConfig {
             secret_key: secret_key.into(),
             callback_url: None,
             webhooks: WebhookSettings::default(),
+            grant_connect_url: None,
         }
     }
 }
@@ -602,6 +609,7 @@ impl SanMateoBuilder {
     ///
     /// - there is no key ring or no environment,
     /// - an environment id or a secret key is empty or repeats,
+    /// - a grant connect URL is not valid,
     /// - the server URL is not valid.
     pub fn build(self) -> Result<SanMateo> {
         let keys = self.keys.ok_or_else(|| invalid("a key ring is required"))?;
@@ -618,6 +626,18 @@ impl SanMateoBuilder {
             }
             if env.secret_key.is_empty() {
                 return Err(invalid("each environment needs a secret key"));
+            }
+            if let Some(page) = &env.grant_connect_url {
+                let ok = url::Url::parse(page).is_ok_and(|u| {
+                    matches!(u.scheme(), "https" | "http")
+                        && u.host_str().is_some()
+                        && u.username().is_empty()
+                        && u.password().is_none()
+                        && u.fragment().is_none()
+                });
+                if !ok {
+                    return Err(invalid("the grant connect URL is not a valid http(s) URL"));
+                }
             }
             if env_by_hash
                 .insert(keys.lookup_hash(env.secret_key.expose()), i)

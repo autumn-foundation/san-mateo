@@ -1,0 +1,368 @@
+//! The grant view (`GET /grant`) and the grant MCP server
+//! (`POST /grant/mcp`).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use common::*;
+use san_mateo::store::GrantIntegration;
+use san_mateo::transport::HttpResponse;
+use san_mateo::{GrantSpec, NewIntegration};
+use serde_json::{Value, json};
+use tower::ServiceExt as _;
+
+const NOTES: &str = "https://api.crm.example.com/v3/notes";
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+const MODERN: &str = "2026-07-28";
+
+async fn send(
+    h: &Harness,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let app = san_mateo::api::router(h.san.clone());
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    let req = match body {
+        Some(b) => req
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string()))
+            .unwrap(),
+        None => req.body(Body::empty()).unwrap(),
+    };
+    let res = app.oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, value)
+}
+
+async fn grant_in(h: &Harness, env: &str, integrations: &[(&str, bool)]) -> String {
+    h.san
+        .create_grant(
+            env,
+            GrantSpec {
+                display_name: "agent".into(),
+                end_user_id: end_user().id,
+                integrations: integrations
+                    .iter()
+                    .map(|(k, w)| GrantIntegration {
+                        key: (*k).into(),
+                        write: *w,
+                    })
+                    .collect(),
+                expires_in_ms: DAY_MS,
+                max_uses: None,
+            },
+        )
+        .await
+        .unwrap()
+        .token
+        .expose()
+        .to_owned()
+}
+
+async fn rpc(h: &Harness, token: &str, method: &str, params: Value) -> Value {
+    let (status, body) = send(
+        h,
+        "POST",
+        "/grant/mcp",
+        token,
+        Some(json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], 7);
+    body
+}
+
+fn modern_meta(url: bool) -> Value {
+    let elicitation = if url { json!({"url": {}}) } else { json!({}) };
+    json!({
+        "io.modelcontextprotocol/protocolVersion": MODERN,
+        "io.modelcontextprotocol/clientCapabilities": {"elicitation": elicitation},
+    })
+}
+
+fn proxy_args() -> Value {
+    json!({"integration": "crm", "method": "GET", "endpoint": "/v3/notes", "query": {"limit": "5"}})
+}
+
+#[tokio::test]
+async fn the_grant_view_shows_access_connections_and_connect_links() {
+    let h = ready().await;
+    let token = grant_in(&h, "dev", &[("crm", false), ("zen", true)]).await;
+    connect_crm(&h, "at-1", None, None).await;
+
+    let (status, body) = send(&h, "GET", "/grant", &token, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let d = &body["data"];
+    assert!(d.get("token").is_none());
+    assert_eq!(d["end_user_id"], "user-1");
+    let list = d["integrations"].as_array().unwrap();
+    assert_eq!(list[0]["key"], "crm");
+    assert_eq!(list[0]["write"], false);
+    assert_eq!(list[0]["connected"], true);
+    assert!(list[0].get("connect_url").is_none_or(Value::is_null));
+    assert_eq!(list[1]["key"], "zen");
+    assert_eq!(list[1]["connected"], false);
+    let url = list[1]["connect_url"].as_str().unwrap();
+    assert!(url.starts_with(&format!("{GRANT_CONNECT}?")), "{url}");
+    assert!(url.contains("integration=zen"));
+    assert!(url.contains(&format!("grant_id={}", d["id"].as_str().unwrap())));
+    // The link holds no token and no end user data.
+    assert!(!url.contains("smg_") && !url.contains("user-1"));
+
+    // A revoked grant shows no connect link.
+    let id = d["id"].as_str().unwrap().parse().unwrap();
+    h.san.revoke_grant("dev", id).await.unwrap();
+    let (_, body) = send(&h, "GET", "/grant", &token, None).await;
+    assert!(body["data"]["revoked_at"].is_string());
+    assert!(body["data"]["integrations"][1]["connect_url"].is_null());
+
+    // Only a grant token opens the view.
+    let (status, body) = send(&h, "GET", "/grant", SECRET, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let (status, _) = send(&h, "GET", "/grant", "smg_wrong", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_environment_with_no_connect_page_gives_no_link() {
+    let h = ready().await;
+    h.san
+        .create_integration(
+            "prod",
+            NewIntegration {
+                unique_key: "crm".into(),
+                provider: "crm".into(),
+                ..NewIntegration::default()
+            },
+        )
+        .await
+        .unwrap();
+    let token = grant_in(&h, "prod", &[("crm", false)]).await;
+    let (_, body) = send(&h, "GET", "/grant", &token, None).await;
+    assert_eq!(body["data"]["integrations"][0]["connected"], false);
+    assert!(body["data"]["integrations"][0]["connect_url"].is_null());
+
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "proxy", "arguments": proxy_args(), "_meta": modern_meta(true)}),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    assert_eq!(r["result"]["resultType"], "complete");
+}
+
+#[tokio::test]
+async fn the_grant_mcp_server_lists_its_tools_and_needs_a_grant_token() {
+    let h = ready().await;
+    let token = grant_in(&h, "dev", &[("crm", false)]).await;
+    let r = rpc(
+        &h,
+        &token,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    )
+    .await;
+    assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
+    let r = rpc(
+        &h,
+        &token,
+        "server/discover",
+        json!({"_meta": modern_meta(false)}),
+    )
+    .await;
+    assert!(
+        r["result"]["supportedVersions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(MODERN)),
+        "{r}"
+    );
+    let r = rpc(&h, &token, "tools/list", json!({})).await;
+    let names: Vec<&str> = r["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["grant_get", "proxy", "grant_narrow"]);
+
+    let (status, _) = send(
+        &h,
+        "POST",
+        "/grant/mcp",
+        SECRET,
+        Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_proxy_tool_calls_through_the_grant_and_keeps_its_limits() {
+    let h = ready().await;
+    let token = grant_in(&h, "dev", &[("crm", false)]).await;
+    connect_crm(&h, "at-1", None, None).await;
+    h.http.reply(
+        "GET",
+        &format!("{NOTES}?limit=5"),
+        HttpResponse::json(200, &json!([{"id": 1}])),
+    );
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "proxy", "arguments": proxy_args()}),
+    )
+    .await;
+    let res = &r["result"];
+    assert_eq!(res["isError"], false, "{r}");
+    assert_eq!(res["structuredContent"]["status"], 200);
+    assert_eq!(res["structuredContent"]["body"], json!([{"id": 1}]));
+
+    // A read grant does not write.
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "proxy", "arguments": {"integration": "crm", "method": "POST", "endpoint": "/v3/notes", "body": {"text": "x"}}}),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], true);
+    assert!(
+        r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("grant_read_only")
+    );
+    assert!(h.http.requests_to(NOTES).iter().all(|q| q.method == "GET"));
+
+    // The tool cannot pick the host.
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "proxy", "arguments": {"integration": "crm", "method": "GET", "endpoint": "//evil.example.com/x"}}),
+    )
+    .await;
+    assert!(
+        r.get("error").is_some() || r["result"]["isError"] == true,
+        "{r}"
+    );
+
+    // The narrow tool gives a child token.
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "grant_narrow", "arguments": {"max_uses": 1}}),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    assert!(
+        r["result"]["structuredContent"]["data"]["token"]
+            .as_str()
+            .unwrap()
+            .starts_with("smg_")
+    );
+}
+
+#[tokio::test]
+async fn a_missing_connection_asks_the_user_to_connect_by_url() {
+    let h = ready().await;
+    let token = grant_in(&h, "dev", &[("crm", false)]).await;
+
+    // A client that declares URL elicitation gets an input request.
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "proxy", "arguments": proxy_args(), "_meta": modern_meta(true)}),
+    )
+    .await;
+    let res = &r["result"];
+    assert_eq!(res["resultType"], "input_required", "{r}");
+    let ask = &res["inputRequests"]["connect_crm"];
+    assert_eq!(ask["method"], "elicitation/create");
+    assert_eq!(ask["params"]["mode"], "url");
+    assert!(
+        ask["params"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with(GRANT_CONNECT)
+    );
+    assert!(ask["params"]["elicitationId"].is_string());
+    assert!(res.get("requestState").is_none());
+
+    // A client with no URL elicitation gets a tool error with the link.
+    for meta in [Some(modern_meta(false)), None] {
+        let mut params = json!({"name": "proxy", "arguments": proxy_args()});
+        if let Some(m) = meta {
+            params["_meta"] = m;
+        }
+        let r = rpc(&h, &token, "tools/call", params).await;
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert!(
+            r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(GRANT_CONNECT)
+        );
+    }
+
+    // The user connects. The retry with the answer calls the provider.
+    connect_crm(&h, "at-1", None, None).await;
+    h.http.reply(
+        "GET",
+        &format!("{NOTES}?limit=5"),
+        HttpResponse::json(200, &json!([])),
+    );
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({
+            "name": "proxy",
+            "arguments": proxy_args(),
+            "inputResponses": {"connect_crm": {"action": "accept"}},
+            "_meta": modern_meta(true),
+        }),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    assert_eq!(r["result"]["structuredContent"]["status"], 200);
+}
+
+#[tokio::test]
+async fn an_integration_outside_the_grant_never_asks_to_connect() {
+    let h = ready().await;
+    let token = grant_in(&h, "dev", &[("crm", false)]).await;
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "proxy", "arguments": {"integration": "zen", "method": "GET", "endpoint": "/x"}, "_meta": modern_meta(true)}),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    assert_eq!(r["result"]["resultType"], "complete");
+    assert!(!r.to_string().contains(GRANT_CONNECT));
+}

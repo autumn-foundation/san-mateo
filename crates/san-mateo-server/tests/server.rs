@@ -550,3 +550,24 @@ async fn the_config_file_catalog_is_relative_to_the_file() {
         "extra-api"
     );
 }
+
+#[tokio::test]
+async fn an_environment_can_have_a_grant_connect_page() {
+    let mut e = base();
+    e.push((
+        "SAN_MATEO_DEV_GRANT_CONNECT_URL",
+        "https://app.example.com/connect",
+    ));
+    let c = ServerConfig::from_env(env(&e)).unwrap();
+    assert_eq!(
+        c.service.environments[0].grant_connect_url.as_deref(),
+        Some("https://app.example.com/connect")
+    );
+    build(&c).await.unwrap();
+    let mut bad = base();
+    bad.push(("SAN_MATEO_DEV_GRANT_CONNECT_URL", "not a url"));
+    let e = build(&ServerConfig::from_env(env(&bad)).unwrap())
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("grant connect URL"), "{e}");
+}
