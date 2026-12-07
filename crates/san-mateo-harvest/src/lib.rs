@@ -72,8 +72,17 @@
 //! for each (connection, sync) with the id from
 //! [`SyncLoopInput::workflow_id`]. [`san_mateo_refresh_sweep`] runs one
 //! refresh sweep. Give it one harvest schedule.
+//!
+//! # Agents
+//!
+//! The `agent` feature adds `agent::GrantTool`, a harvest-agent tool that
+//! calls providers for the end user of the run. When the user has no
+//! connection, the call waits durably until the user connects. See the
+//! module docs and ADR 0020.
 
 pub mod activities;
+#[cfg(feature = "agent")]
+pub mod agent;
 pub mod failure;
 pub mod proxy;
 pub mod workflows;

@@ -60,6 +60,32 @@ pub trait ProviderCaller: Send + Sync {
 
     /// The grant token. Give it to a process that makes its own caller.
     fn token(&self) -> &Secret;
+
+    /// The page where the end user of the grant connects `integration`.
+    ///
+    /// It is `Some` only when the grant lists `integration`, the end user
+    /// has no working connection to it, the grant chain is active, and the
+    /// environment has a grant connect URL. A call to such an integration
+    /// fails with the code `unknown_provider_config`. Show the page to the
+    /// end user, then call again. See [`needs_connection`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unauthorized`] for a token that is not valid. A network
+    /// failure to the remote is [`Error::Upstream`].
+    async fn connect_link(&self, integration: &str) -> Result<Option<String>>;
+}
+
+/// Whether `error` from [`ProviderCaller::call`] can mean a missing
+/// connection.
+///
+/// The grant check gives one code for a missing
+/// integration and for a missing connection, so a caller cannot learn which
+/// connections exist. Ask [`ProviderCaller::connect_link`] to tell them
+/// apart.
+#[must_use]
+pub fn needs_connection(error: &Error) -> bool {
+    matches!(error, Error::GrantRefused(_)) && error.code() == "unknown_provider_config"
 }
 
 /// A [`ProviderCaller`] for a [`SanMateo`] in the same process.
@@ -103,6 +129,15 @@ impl ProviderCaller for GrantCaller {
 
     fn token(&self) -> &Secret {
         &self.token
+    }
+
+    async fn connect_link(&self, integration: &str) -> Result<Option<String>> {
+        let view = self.san.grant_view(self.token.expose()).await?;
+        Ok(view
+            .integrations
+            .into_iter()
+            .find(|i| i.key == integration && !i.connected)
+            .and_then(|i| i.connect_url))
     }
 }
 
@@ -291,6 +326,45 @@ impl ProviderCaller for RemoteClient {
 
     fn token(&self) -> &Secret {
         &self.token
+    }
+
+    async fn connect_link(&self, integration: &str) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct View {
+            data: ViewData,
+        }
+        #[derive(Deserialize)]
+        struct ViewData {
+            #[serde(default)]
+            integrations: Vec<ViewIntegration>,
+        }
+        #[derive(Deserialize)]
+        struct ViewIntegration {
+            key: String,
+            connected: bool,
+            connect_url: Option<String>,
+        }
+        let reply = self
+            .send(HttpRequest {
+                method: "GET".to_owned(),
+                url: format!("{}/grant", self.base),
+                headers: vec![self.bearer()],
+                body: Vec::new(),
+            })
+            .await?;
+        if reply.status != 200 {
+            return Err(Error::Upstream(format!(
+                "san mateo remote: /grant gave {}",
+                reply.status
+            )));
+        }
+        let view: View = reply.json()?;
+        Ok(view
+            .data
+            .integrations
+            .into_iter()
+            .find(|i| i.key == integration && !i.connected)
+            .and_then(|i| i.connect_url))
     }
 }
 
