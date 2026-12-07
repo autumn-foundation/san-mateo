@@ -163,9 +163,10 @@ fn in_venv(cmd: sh::CommandBuilder, py: &Path) -> Result<sh::CommandBuilder> {
 /// with `packages` installed. Returns its interpreter.
 ///
 /// The CI cache restores `target`, and a restored environment can miss
-/// files: pip then fails on a `.dist-info` it cannot read. So when an
-/// install into a reused environment fails, the environment is made again
-/// once.
+/// files: the interpreter, or the `METADATA` of a `.dist-info`. pip then
+/// fails on the `.dist-info` it cannot read. So an environment with no
+/// interpreter is removed before it is made, and when an install into a
+/// reused environment fails, the environment is made again once.
 fn venv(root: &Path, python: &str, name: &str, packages: &[&str]) -> Result<PathBuf> {
     let dir = root
         .join("target")
@@ -174,6 +175,9 @@ fn venv(root: &Path, python: &str, name: &str, packages: &[&str]) -> Result<Path
     let py = venv_python(&dir);
     let reused = py.is_file();
     if !reused {
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
+        }
         make_venv(python, &dir)?;
     }
     match pip_install(&py, packages) {
