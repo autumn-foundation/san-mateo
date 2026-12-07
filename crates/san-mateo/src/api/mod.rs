@@ -609,6 +609,7 @@ fn api_key_json(k: &ApiKey) -> Value {
         "scopes": k.scopes,
         "created_at": rfc3339(k.created_at),
         "last_used_at": k.last_used_at.map(rfc3339),
+        "expires_at": k.expires_at.map(rfc3339),
     })
 }
 

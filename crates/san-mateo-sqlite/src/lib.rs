@@ -63,8 +63,8 @@ use san_mateo::records::{
 };
 use san_mateo::store::{
     ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    GrantCallRow, GrantRow, IntegrationRow, OAuthSessionRow, RecordRow, RecordWrite, Store,
-    SyncStateRow, Upserted,
+    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, OAuthSessionRow,
+    RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
 };
 use san_mateo::{Error, Result};
 use uuid::Uuid;
@@ -99,6 +99,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     (
         "20261206150000_grants",
         include_str!("../migrations/20261206150000_grants/up.sql"),
+    ),
+    (
+        "20261207014123_mcp_auth",
+        include_str!("../migrations/20261207014123_mcp_auth/up.sql"),
     ),
 ];
 
@@ -1172,6 +1176,110 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn insert_mcp_auth_request(&self, row: McpAuthRequestRow) -> Result<()> {
+        let approval = row.approval.as_ref().map(rows::json).transpose()?;
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    &format!(
+                        "INSERT INTO sm_mcp_auth_requests ({MCP_AUTH_COLUMNS}) VALUES (?1, ?2, \
+                         ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+                         ON CONFLICT DO NOTHING"
+                    ),
+                    params![
+                        row.id.to_string(),
+                        row.environment,
+                        row.client_id,
+                        row.client_name,
+                        row.redirect_uri,
+                        row.code_challenge,
+                        row.resource,
+                        row.scope,
+                        row.state,
+                        us(row.created_at),
+                        us(row.expires_at),
+                        row.decided_at.map(us),
+                        approval,
+                        row.code_hash,
+                        row.code_expires_at.map(us),
+                        row.code_used_at.map(us),
+                    ],
+                )
+            })
+            .await?;
+        if n == 0 {
+            return Err(Error::Conflict("the sign-in exists".to_owned()));
+        }
+        Ok(())
+    }
+
+    async fn get_mcp_auth_request(&self, env: &str, id: Uuid) -> Result<Option<McpAuthRequestRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                &format!(
+                    "SELECT {MCP_AUTH_COLUMNS} FROM sm_mcp_auth_requests \
+                     WHERE id = ?1 AND environment = ?2"
+                ),
+                params![id.to_string(), env],
+                read_mcp_auth,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn decide_mcp_auth_request(
+        &self,
+        env: &str,
+        id: Uuid,
+        decision: McpAuthDecision,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let env = env.to_owned();
+        let approval = decision.approval.as_ref().map(rows::json).transpose()?;
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sm_mcp_auth_requests SET decided_at = ?3, approval = ?4, \
+                     code_hash = ?5, code_expires_at = ?6 \
+                     WHERE id = ?1 AND environment = ?2 AND decided_at IS NULL \
+                     AND expires_at > ?3",
+                    params![
+                        id.to_string(),
+                        env,
+                        us(at),
+                        approval,
+                        decision.code_hash,
+                        decision.code_expires_at.map(us),
+                    ],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn take_mcp_auth_code(
+        &self,
+        code_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<McpAuthRequestRow>> {
+        let hash = code_hash.to_owned();
+        self.write(move |c| {
+            c.query_row(
+                &format!(
+                    "UPDATE sm_mcp_auth_requests SET code_used_at = ?2 \
+                     WHERE code_hash = ?1 AND code_used_at IS NULL AND code_expires_at > ?2 \
+                     RETURNING {MCP_AUTH_COLUMNS}"
+                ),
+                params![hash, us(at)],
+                read_mcp_auth,
+            )
+            .optional()
+        })
+        .await
+    }
+
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64> {
         let n = self
             .write(move |c| {
@@ -1185,9 +1293,14 @@ impl Store for SqliteStore {
                     "DELETE FROM sm_oauth_sessions WHERE expires_at <= ?1",
                     [now],
                 )?;
+                let d = tx.execute(
+                    "DELETE FROM sm_mcp_auth_requests WHERE expires_at <= ?1 \
+                     AND (code_expires_at IS NULL OR code_expires_at <= ?1)",
+                    [now],
+                )?;
                 tx.execute("DELETE FROM sm_leases WHERE until <= ?1", [now])?;
                 tx.commit()?;
-                Ok(a + b)
+                Ok(a + b + d)
             })
             .await?;
         Ok(u64::try_from(n).unwrap_or(u64::MAX))
@@ -1484,7 +1597,7 @@ impl Store for SqliteStore {
             .write(move |c| {
                 c.execute(
                     "INSERT INTO sm_api_keys (id, environment, display_name, key_hash, scopes, \
-                     created_at, last_used_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                     created_at, last_used_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
                      ON CONFLICT DO NOTHING",
                     params![
                         row.id.to_string(),
@@ -1494,6 +1607,7 @@ impl Store for SqliteStore {
                         scopes,
                         us(row.created_at),
                         row.last_used_at.map(us),
+                        row.expires_at.map(us),
                     ],
                 )
             })
@@ -1828,7 +1942,7 @@ fn read_grant(r: &Row<'_>) -> rusqlite::Result<GrantRow> {
 }
 
 const API_KEY_COLUMNS: &str =
-    "id, environment, display_name, key_hash, scopes, created_at, last_used_at";
+    "id, environment, display_name, key_hash, scopes, created_at, last_used_at, expires_at";
 
 fn read_api_key(r: &Row<'_>) -> rusqlite::Result<ApiKeyRow> {
     Ok(ApiKeyRow {
@@ -1839,6 +1953,32 @@ fn read_api_key(r: &Row<'_>) -> rusqlite::Result<ApiKeyRow> {
         scopes: get_json(r, 4)?,
         created_at: get_time(r, 5)?,
         last_used_at: get_opt_time(r, 6)?,
+        expires_at: get_opt_time(r, 7)?,
+    })
+}
+
+const MCP_AUTH_COLUMNS: &str = "id, environment, client_id, client_name, redirect_uri, \
+     code_challenge, resource, scope, state, created_at, expires_at, decided_at, approval, \
+     code_hash, code_expires_at, code_used_at";
+
+fn read_mcp_auth(r: &Row<'_>) -> rusqlite::Result<McpAuthRequestRow> {
+    Ok(McpAuthRequestRow {
+        id: get_uuid(r, 0)?,
+        environment: r.get(1)?,
+        client_id: r.get(2)?,
+        client_name: r.get(3)?,
+        redirect_uri: r.get(4)?,
+        code_challenge: r.get(5)?,
+        resource: r.get(6)?,
+        scope: r.get(7)?,
+        state: r.get(8)?,
+        created_at: get_time(r, 9)?,
+        expires_at: get_time(r, 10)?,
+        decided_at: get_opt_time(r, 11)?,
+        approval: get_opt_json(r, 12)?,
+        code_hash: r.get(13)?,
+        code_expires_at: get_opt_time(r, 14)?,
+        code_used_at: get_opt_time(r, 15)?,
     })
 }
 

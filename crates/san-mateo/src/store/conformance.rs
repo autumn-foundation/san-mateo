@@ -22,8 +22,8 @@ use uuid::Uuid;
 
 use super::{
     ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    GrantCallRow, GrantIntegration, GrantRow, IntegrationRow, OAuthSessionRow, RecordWrite, Store,
-    SyncCounts, SyncStateRow, SyncStatus,
+    GrantCallRow, GrantIntegration, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
+    OAuthSessionRow, RecordWrite, Store, SyncCounts, SyncStateRow, SyncStatus,
 };
 use crate::error::Error;
 use crate::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization};
@@ -60,6 +60,10 @@ where
     sync_frequency_and_checkpoint_are_their_own_writes(make().await).await;
     record_prune_keeps_metadata_and_a_save_restores_data(make().await).await;
     api_keys(make().await).await;
+    api_key_expiry(make().await).await;
+    mcp_auth_requests(make().await).await;
+    mcp_auth_codes_are_single_use(make().await).await;
+    mcp_auth_purge(make().await).await;
     grants(make().await).await;
     grant_charges_are_all_or_nothing(make().await).await;
     grant_calls(make().await).await;
@@ -1473,7 +1477,188 @@ fn api_key(env: &str, name: &str, created: i64) -> ApiKeyRow {
         ],
         created_at: t(created),
         last_used_at: None,
+        expires_at: None,
     }
+}
+
+pub async fn api_key_expiry(s: Arc<dyn Store>) {
+    let e = env();
+    let mut k = api_key(&e, "Signed in", 1);
+    k.expires_at = Some(t(3_600));
+    s.insert_api_key(k.clone()).await.unwrap();
+    assert_eq!(
+        s.get_api_key_by_hash(&k.key_hash).await.unwrap(),
+        Some(k.clone())
+    );
+    assert_eq!(s.list_api_keys(&e).await.unwrap(), vec![k]);
+}
+
+fn mcp_request(env: &str, created: i64) -> McpAuthRequestRow {
+    McpAuthRequestRow {
+        id: Uuid::new_v4(),
+        environment: env.to_owned(),
+        client_id: "https://client.example/meta.json".to_owned(),
+        client_name: "Example client".to_owned(),
+        redirect_uri: "http://127.0.0.1:3000/cb".to_owned(),
+        code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".to_owned(),
+        resource: "https://sm.example/mcp".to_owned(),
+        scope: Some("mcp".to_owned()),
+        state: Some("st".to_owned()),
+        created_at: t(created),
+        expires_at: t(created + 600),
+        decided_at: None,
+        approval: None,
+        code_hash: None,
+        code_expires_at: None,
+        code_used_at: None,
+    }
+}
+
+fn approve(code_hash: &str, until: i64) -> McpAuthDecision {
+    McpAuthDecision {
+        approval: Some(json!({"scopes": ["environment:connections:read"], "ttl": 3600})),
+        code_hash: Some(code_hash.to_owned()),
+        code_expires_at: Some(t(until)),
+    }
+}
+
+fn deny() -> McpAuthDecision {
+    McpAuthDecision {
+        approval: None,
+        code_hash: None,
+        code_expires_at: None,
+    }
+}
+
+pub async fn mcp_auth_requests(s: Arc<dyn Store>) {
+    let e = env();
+    let other = env();
+    let r = mcp_request(&e, 1);
+    let mut no_extras = mcp_request(&e, 2);
+    no_extras.scope = None;
+    no_extras.state = None;
+    s.insert_mcp_auth_request(r.clone()).await.unwrap();
+    s.insert_mcp_auth_request(no_extras.clone()).await.unwrap();
+    assert!(matches!(
+        s.insert_mcp_auth_request(r.clone()).await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        s.get_mcp_auth_request(&e, r.id).await.unwrap(),
+        Some(r.clone())
+    );
+    assert_eq!(
+        s.get_mcp_auth_request(&e, no_extras.id).await.unwrap(),
+        Some(no_extras.clone())
+    );
+    assert_eq!(s.get_mcp_auth_request(&other, r.id).await.unwrap(), None);
+    assert_eq!(
+        s.get_mcp_auth_request(&e, Uuid::new_v4()).await.unwrap(),
+        None
+    );
+
+    // A decision needs the right environment and must come in time.
+    let hash = format!("code-{}", Uuid::new_v4().simple());
+    assert!(
+        !s.decide_mcp_auth_request(&other, r.id, approve(&hash, 70), t(10))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.decide_mcp_auth_request(&e, r.id, approve(&hash, 700), t(601))
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.decide_mcp_auth_request(&e, r.id, approve(&hash, 70), t(10))
+            .await
+            .unwrap()
+    );
+    // One decision only.
+    assert!(
+        !s.decide_mcp_auth_request(&e, r.id, deny(), t(11))
+            .await
+            .unwrap()
+    );
+    let got = s.get_mcp_auth_request(&e, r.id).await.unwrap().unwrap();
+    assert_eq!(got.decided_at, Some(t(10)));
+    assert_eq!(got.approval, approve(&hash, 70).approval);
+    assert_eq!(got.code_hash.as_deref(), Some(hash.as_str()));
+    assert_eq!(got.code_expires_at, Some(t(70)));
+    assert_eq!(got.code_used_at, None);
+
+    assert!(
+        s.decide_mcp_auth_request(&e, no_extras.id, deny(), t(12))
+            .await
+            .unwrap()
+    );
+    let got = s
+        .get_mcp_auth_request(&e, no_extras.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.decided_at, Some(t(12)));
+    assert_eq!(got.approval, None);
+    assert_eq!(got.code_hash, None);
+}
+
+pub async fn mcp_auth_codes_are_single_use(s: Arc<dyn Store>) {
+    let e = env();
+    let r = mcp_request(&e, 1);
+    let late = mcp_request(&e, 1);
+    s.insert_mcp_auth_request(r.clone()).await.unwrap();
+    s.insert_mcp_auth_request(late.clone()).await.unwrap();
+    let hash = format!("code-{}", Uuid::new_v4().simple());
+    let late_hash = format!("code-{}", Uuid::new_v4().simple());
+    assert_eq!(s.take_mcp_auth_code(&hash, t(20)).await.unwrap(), None);
+    s.decide_mcp_auth_request(&e, r.id, approve(&hash, 70), t(10))
+        .await
+        .unwrap();
+    s.decide_mcp_auth_request(&e, late.id, approve(&late_hash, 70), t(10))
+        .await
+        .unwrap();
+
+    let got = s.take_mcp_auth_code(&hash, t(20)).await.unwrap().unwrap();
+    assert_eq!(got.id, r.id);
+    assert_eq!(got.code_used_at, Some(t(20)));
+    assert_eq!(s.take_mcp_auth_code(&hash, t(21)).await.unwrap(), None);
+    assert_eq!(s.take_mcp_auth_code("nope", t(21)).await.unwrap(), None);
+    // An expired code does not work, and stays unused.
+    assert_eq!(s.take_mcp_auth_code(&late_hash, t(70)).await.unwrap(), None);
+    let got = s.get_mcp_auth_request(&e, late.id).await.unwrap().unwrap();
+    assert_eq!(got.code_used_at, None);
+}
+
+pub async fn mcp_auth_purge(s: Arc<dyn Store>) {
+    let e = env();
+    let old = mcp_request(&e, 1);
+    let fresh = mcp_request(&e, 1_000_000);
+    let coded = mcp_request(&e, 1);
+    for r in [old.clone(), fresh.clone(), coded.clone()] {
+        s.insert_mcp_auth_request(r).await.unwrap();
+    }
+    let hash = format!("code-{}", Uuid::new_v4().simple());
+    // The code lives past the request.
+    s.decide_mcp_auth_request(&e, coded.id, approve(&hash, 2_000), t(590))
+        .await
+        .unwrap();
+    let n = s.purge_expired(t(1_000)).await.unwrap();
+    assert!(n >= 1, "{n}");
+    assert_eq!(s.get_mcp_auth_request(&e, old.id).await.unwrap(), None);
+    assert!(
+        s.get_mcp_auth_request(&e, fresh.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        s.get_mcp_auth_request(&e, coded.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    s.purge_expired(t(2_000)).await.unwrap();
+    assert_eq!(s.get_mcp_auth_request(&e, coded.id).await.unwrap(), None);
 }
 
 pub async fn api_keys(s: Arc<dyn Store>) {

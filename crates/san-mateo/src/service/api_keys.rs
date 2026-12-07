@@ -45,6 +45,8 @@ pub struct ApiKey {
     pub created_at: DateTime<Utc>,
     /// The last time that a request used the key, to the minute.
     pub last_used_at: Option<DateTime<Utc>>,
+    /// The key works only before this time. `None`: no expiry.
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// A new API key and its secret. The secret shows only this one time.
@@ -63,6 +65,7 @@ fn to_api_key(row: ApiKeyRow) -> ApiKey {
         scopes: row.scopes,
         created_at: row.created_at,
         last_used_at: row.last_used_at,
+        expires_at: row.expires_at,
     }
 }
 
@@ -100,10 +103,13 @@ impl SanMateo {
         // A key of an environment that the configuration no longer has
         // does not work.
         self.environment(&row.environment).map_err(|_| deny())?;
+        let now = self.now();
+        if row.expires_at.is_some_and(|end| end <= now) {
+            return Err(deny());
+        }
         // The create call checks the scopes, so a parse error means a
         // changed row: the key then gets no scope.
         let scopes = ScopeSet::parse(&row.scopes).unwrap_or_else(|_| ScopeSet::none());
-        let now = self.now();
         let stale = row
             .last_used_at
             .is_none_or(|t| (now - t).num_milliseconds() >= LAST_USED_RESOLUTION_MS);
@@ -149,6 +155,7 @@ impl SanMateo {
             scopes,
             created_at: self.now(),
             last_used_at: None,
+            expires_at: None,
         };
         self.inner.store.insert_api_key(row.clone()).await?;
         Ok(ApiKeyCreated {

@@ -289,6 +289,57 @@ pub struct ApiKeyRow {
     pub created_at: DateTime<Utc>,
     /// The last time that a request used the key.
     pub last_used_at: Option<DateTime<Utc>>,
+    /// The key works only before this time. `None`: no expiry.
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// A pending sign-in of an MCP client (ADR 0018). The store keeps only the
+/// lookup hash of the authorization code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpAuthRequestRow {
+    /// The id. The app gets it as `request_id`.
+    pub id: Uuid,
+    /// The environment id.
+    pub environment: String,
+    /// The client id: the URL of the client metadata document.
+    pub client_id: String,
+    /// The `client_name` of the client metadata document.
+    pub client_name: String,
+    /// The redirect URI of the request.
+    pub redirect_uri: String,
+    /// The PKCE S256 challenge.
+    pub code_challenge: String,
+    /// The MCP endpoint that the token is for (RFC 8707).
+    pub resource: String,
+    /// The `scope` of the request, if any.
+    pub scope: Option<String>,
+    /// The `state` of the request, if any. The redirect gives it back.
+    pub state: Option<String>,
+    /// Creation time.
+    pub created_at: DateTime<Utc>,
+    /// The app must decide before this time.
+    pub expires_at: DateTime<Utc>,
+    /// The time of the decision. `None`: no decision yet.
+    pub decided_at: Option<DateTime<Utc>>,
+    /// The approval. `None` with a decision: the app denied the request.
+    pub approval: Option<serde_json::Value>,
+    /// The keyed lookup hash of the authorization code.
+    pub code_hash: Option<String>,
+    /// The code works only before this time.
+    pub code_expires_at: Option<DateTime<Utc>>,
+    /// The time that a token request used the code.
+    pub code_used_at: Option<DateTime<Utc>>,
+}
+
+/// The decision of the app about an [`McpAuthRequestRow`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpAuthDecision {
+    /// The approval. `None`: the app denied the request.
+    pub approval: Option<serde_json::Value>,
+    /// The lookup hash of the code, for an approval.
+    pub code_hash: Option<String>,
+    /// The end of the code, for an approval.
+    pub code_expires_at: Option<DateTime<Utc>>,
 }
 
 /// One integration that a grant lists, with its access class.
@@ -485,8 +536,31 @@ pub trait Store: Send + Sync + 'static {
     /// Reads and deletes an OAuth session. A second call gives `None`.
     async fn take_oauth_session(&self, state_hash: &str) -> Result<Option<OAuthSessionRow>>;
 
-    /// Deletes expired connect sessions, OAuth sessions and leases. Returns
-    /// the number of deleted sessions.
+    /// Adds a pending MCP sign-in. [`crate::Error::Conflict`] when the id
+    /// exists.
+    async fn insert_mcp_auth_request(&self, row: McpAuthRequestRow) -> Result<()>;
+    /// Reads a pending MCP sign-in of an environment. It can be expired.
+    async fn get_mcp_auth_request(&self, env: &str, id: Uuid) -> Result<Option<McpAuthRequestRow>>;
+    /// Records the decision of the app. Only one decision, and only before
+    /// `expires_at`. Returns `false` and changes nothing otherwise.
+    async fn decide_mcp_auth_request(
+        &self,
+        env: &str,
+        id: Uuid,
+        decision: McpAuthDecision,
+        at: DateTime<Utc>,
+    ) -> Result<bool>;
+    /// Uses an authorization code. Only once, and only before
+    /// `code_expires_at`. Returns the request, or `None` and changes
+    /// nothing.
+    async fn take_mcp_auth_code(
+        &self,
+        code_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<McpAuthRequestRow>>;
+
+    /// Deletes expired connect sessions, OAuth sessions, MCP sign-ins and
+    /// leases. Returns the number of deleted sessions and sign-ins.
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64>;
 
     /// Writes records. Each row is compared with the stored row. Returns the

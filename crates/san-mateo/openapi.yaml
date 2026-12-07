@@ -1728,6 +1728,10 @@ components:
         scopes: { type: array, items: { type: string } }
         created_at: { type: string, format: date-time }
         last_used_at: { type: [string, "null"], format: date-time }
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+          description: The key works only before this time. A key from an MCP sign-in has one.
     IntegrationCredentials:
       type: object
       properties:

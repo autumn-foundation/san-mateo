@@ -7,7 +7,8 @@ use diesel::prelude::*;
 use san_mateo::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization, Tags};
 use san_mateo::store::{
     ApiKeyRow, ConnectSessionRow, ConnectionRow, EnvironmentStateRow, GrantCallRow, GrantRow,
-    IntegrationRow, OAuthSessionRow, RecordRow, SyncCounts, SyncStateRow, SyncStatus,
+    IntegrationRow, McpAuthRequestRow, OAuthSessionRow, RecordRow, SyncCounts, SyncStateRow,
+    SyncStatus,
 };
 use san_mateo::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use uuid::Uuid;
 
 use crate::schema::{
     sm_api_keys, sm_connect_sessions, sm_connections, sm_environment_states, sm_grant_calls,
-    sm_grants, sm_integrations, sm_oauth_sessions, sm_records,
+    sm_grants, sm_integrations, sm_mcp_auth_requests, sm_oauth_sessions, sm_records,
 };
 
 fn to_json<T: Serialize>(v: &T) -> Result<Value> {
@@ -407,6 +408,7 @@ pub struct ApiKeyDb {
     pub scopes: Value,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 impl ApiKeyDb {
@@ -419,6 +421,7 @@ impl ApiKeyDb {
             scopes: to_json(&r.scopes)?,
             created_at: r.created_at,
             last_used_at: r.last_used_at,
+            expires_at: r.expires_at,
         })
     }
 
@@ -431,7 +434,73 @@ impl ApiKeyDb {
             scopes: from_json(self.scopes)?,
             created_at: self.created_at,
             last_used_at: self.last_used_at,
+            expires_at: self.expires_at,
         })
+    }
+}
+
+#[derive(Queryable, Selectable, Insertable)]
+#[diesel(table_name = sm_mcp_auth_requests, check_for_backend(diesel::pg::Pg))]
+pub struct McpAuthDb {
+    pub id: Uuid,
+    pub environment: String,
+    pub client_id: String,
+    pub client_name: String,
+    pub redirect_uri: String,
+    pub code_challenge: String,
+    pub resource: String,
+    pub scope: Option<String>,
+    pub state: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub decided_at: Option<DateTime<Utc>>,
+    pub approval: Option<Value>,
+    pub code_hash: Option<String>,
+    pub code_expires_at: Option<DateTime<Utc>>,
+    pub code_used_at: Option<DateTime<Utc>>,
+}
+
+impl McpAuthDb {
+    pub fn from_row(r: McpAuthRequestRow) -> Self {
+        Self {
+            id: r.id,
+            environment: r.environment,
+            client_id: r.client_id,
+            client_name: r.client_name,
+            redirect_uri: r.redirect_uri,
+            code_challenge: r.code_challenge,
+            resource: r.resource,
+            scope: r.scope,
+            state: r.state,
+            created_at: r.created_at,
+            expires_at: r.expires_at,
+            decided_at: r.decided_at,
+            approval: r.approval,
+            code_hash: r.code_hash,
+            code_expires_at: r.code_expires_at,
+            code_used_at: r.code_used_at,
+        }
+    }
+
+    pub fn into_row(self) -> McpAuthRequestRow {
+        McpAuthRequestRow {
+            id: self.id,
+            environment: self.environment,
+            client_id: self.client_id,
+            client_name: self.client_name,
+            redirect_uri: self.redirect_uri,
+            code_challenge: self.code_challenge,
+            resource: self.resource,
+            scope: self.scope,
+            state: self.state,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            decided_at: self.decided_at,
+            approval: self.approval,
+            code_hash: self.code_hash,
+            code_expires_at: self.code_expires_at,
+            code_used_at: self.code_used_at,
+        }
     }
 }
 
