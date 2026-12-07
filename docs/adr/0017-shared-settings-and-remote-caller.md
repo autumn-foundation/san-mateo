@@ -1,4 +1,4 @@
-# ADR 0015: Shared TOML settings and one caller for embedded and hosted
+# ADR 0017: Shared TOML settings and one caller for embedded and hosted
 
 - Status: Accepted
 - Date: 2026-12-07

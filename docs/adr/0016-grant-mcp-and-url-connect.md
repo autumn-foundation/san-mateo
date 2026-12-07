@@ -52,5 +52,6 @@ who made the call.
   operator still connects accounts with a connect session.
 - A link shows only for an active grant chain and an integration that the
   grant lists, so the agent cannot learn about other integrations.
-- The management MCP server (`/mcp`) does not get the 2026-07-28 changes
-  in this ADR. That is separate work.
+- Both MCP servers share one envelope module (`api/mcp_protocol.rs`): the
+  2026-07-28 header checks, `server/discover`, `resultType`, the server
+  identity and the cache hints. The older handshake versions still work.

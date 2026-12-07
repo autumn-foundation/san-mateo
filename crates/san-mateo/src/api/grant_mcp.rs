@@ -16,29 +16,20 @@
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{HeaderMap, Request, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, Request, header};
+use axum::response::Response;
 use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 
 use super::mcp::{
     MAX_TOOL_REPLY, PROTOCOL_VERSIONS, RpcError, bad_params, opt_str, origin_allowed, rpc_error,
-    rpc_reply, seg, str_arg, tool_result,
+    seg, str_arg, tool_result,
 };
-use super::{ApiResult, body_json, grants::grant_token, router};
+use super::mcp_protocol::{self, Envelope};
+use super::{ApiResult, grants::grant_token, router};
 use crate::caller::ERROR_HEADER;
 use crate::error::Error;
 use crate::service::SanMateo;
-
-/// The protocol version that has `_meta` client capabilities and
-/// `InputRequiredResult`.
-pub const MODERN_VERSION: &str = "2026-07-28";
-
-/// The `_meta` key of the protocol version of a modern request.
-const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
-
-/// The `_meta` key of the client capabilities of a modern request.
-const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 
 fn tools() -> Value {
     json!({ "tools": [
@@ -215,27 +206,6 @@ fn proxy_call(args: &Map<String, Value>) -> Result<(String, Call), RpcError> {
     ))
 }
 
-/// Whether a modern request declares URL elicitation.
-fn declares_url_elicitation(params: &Value) -> bool {
-    params
-        .get("_meta")
-        .and_then(|m| m.get(META_CLIENT_CAPABILITIES))
-        .and_then(|c| c.get("elicitation"))
-        .and_then(Value::as_object)
-        .is_some_and(|e| e.contains_key("url"))
-}
-
-fn is_modern(headers: &HeaderMap, params: &Value) -> bool {
-    headers
-        .get("mcp-protocol-version")
-        .is_some_and(|v| v.as_bytes() == MODERN_VERSION.as_bytes())
-        || params
-            .get("_meta")
-            .and_then(|m| m.get(META_PROTOCOL_VERSION))
-            .and_then(Value::as_str)
-            == Some(MODERN_VERSION)
-}
-
 /// The connect link for `key` when the grant lists it, the end user has no
 /// connection, and the environment has a connect page.
 async fn connect_link(san: &SanMateo, token: &str, key: &str) -> Result<Option<String>, RpcError> {
@@ -262,7 +232,7 @@ async fn proxy_tool(
     san: &SanMateo,
     token: &str,
     args: &Map<String, Value>,
-    params: &Value,
+    env: &Envelope,
 ) -> Result<Value, RpcError> {
     let (key, call) = proxy_call(args)?;
     let reply = run(san, token, call).await?;
@@ -270,8 +240,7 @@ async fn proxy_tool(
         && let Some(url) = connect_link(san, token, &key).await?
     {
         let message = format!("Connect your account for {key}, then retry.");
-        if declares_url_elicitation(params) {
-            let id = format!("connect-{key}");
+        if env.url_elicitation() {
             return Ok(json!({
                 "resultType": "input_required",
                 "inputRequests": {
@@ -279,7 +248,6 @@ async fn proxy_tool(
                         "method": "elicitation/create",
                         "params": {
                             "mode": "url",
-                            "elicitationId": id,
                             "message": message,
                             "url": url,
                         },
@@ -303,7 +271,8 @@ async fn proxy_tool(
     ))
 }
 
-async fn call_tool(san: &SanMateo, token: &str, params: &Value) -> Result<Value, RpcError> {
+async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value, RpcError> {
+    let params = &env.params;
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -314,7 +283,7 @@ async fn call_tool(san: &SanMateo, token: &str, params: &Value) -> Result<Value,
         Some(_) => return Err(bad_params("params.arguments must be an object")),
     };
     let call = match name {
-        "proxy" => return proxy_tool(san, token, &args, params).await,
+        "proxy" => return proxy_tool(san, token, &args, env).await,
         "grant_get" => Call {
             method: "GET".to_owned(),
             uri: "/grant".to_owned(),
@@ -348,14 +317,6 @@ fn initialize(params: &Value) -> Value {
 
 const INSTRUCTIONS: &str = "Call the provider APIs of one end user through a San Mateo grant. The grant sets which integrations you can call and which of them you can write to.";
 
-fn discover() -> Value {
-    json!({
-        "supportedVersions": [MODERN_VERSION],
-        "capabilities": {"tools": {"listChanged": false}},
-        "instructions": INSTRUCTIONS,
-    })
-}
-
 /// `POST /grant/mcp`.
 pub(super) async fn post_grant_mcp(
     State(san): State<SanMateo>,
@@ -367,51 +328,22 @@ pub(super) async fn post_grant_mcp(
             "the Origin is not allowed".to_owned(),
         )));
     }
-    if let Some(v) = headers.get("mcp-protocol-version")
-        && !v
-            .to_str()
-            .is_ok_and(|v| v == MODERN_VERSION || PROTOCOL_VERSIONS.contains(&v))
-    {
-        return Err(super::invalid("the MCP-Protocol-Version is not supported"));
-    }
     let token = grant_token(&headers)?;
     // Check the token before any method, so that a wrong token gets 401.
     san.grant_view(token).await?;
-    let Ok(msg) = body_json::<Value>(&body) else {
-        return Ok(rpc_reply(
-            &Value::Null,
-            Err(rpc_error(-32700, "parse error")),
-        ));
+    let env = match mcp_protocol::parse(&headers, &body) {
+        mcp_protocol::Parsed::Done(reply) => return Ok(reply),
+        mcp_protocol::Parsed::Request(env) => env,
     };
-    let Some(method) = msg.get("method").and_then(Value::as_str) else {
-        return Ok(rpc_reply(
-            &Value::Null,
-            Err(rpc_error(-32600, "invalid request")),
-        ));
+    let result = match (env.method.as_str(), env.modern) {
+        ("initialize", false) => Ok(initialize(&env.params)),
+        ("ping", false) => Ok(json!({})),
+        ("server/discover", _) => Ok(mcp_protocol::discover(INSTRUCTIONS)),
+        ("tools/list", _) => Ok(tools()),
+        ("tools/call", _) => call_tool(&san, token, &env).await,
+        (other, _) => Err(mcp_protocol::unknown_method(other)),
     };
-    let Some(id) = msg
-        .get("id")
-        .cloned()
-        .filter(|i| i.is_string() || i.is_number())
-    else {
-        return Ok(StatusCode::ACCEPTED.into_response());
-    };
-    let params = msg.get("params").cloned().unwrap_or(Value::Null);
-    let result = match method {
-        "initialize" => Ok(initialize(&params)),
-        "server/discover" => Ok(discover()),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(tools()),
-        "tools/call" => call_tool(&san, token, &params).await,
-        other => Err(rpc_error(-32601, format!("unknown method {other}"))),
-    };
-    let result = result.map(|mut r| {
-        if is_modern(&headers, &params) && r.get("resultType").is_none() {
-            r["resultType"] = json!("complete");
-        }
-        r
-    });
-    Ok(rpc_reply(&id, result))
+    Ok(mcp_protocol::finish(&env, "san-mateo-grant", result))
 }
 
 #[cfg(test)]
@@ -469,19 +401,5 @@ mod tests {
         ] {
             assert!(proxy_call(&args(&bad)).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn modern_requests_and_url_capability() {
-        let meta = json!({"_meta": {
-            META_PROTOCOL_VERSION: MODERN_VERSION,
-            META_CLIENT_CAPABILITIES: {"elicitation": {"url": {}}},
-        }});
-        assert!(is_modern(&HeaderMap::new(), &meta));
-        assert!(declares_url_elicitation(&meta));
-        assert!(!is_modern(&HeaderMap::new(), &json!({})));
-        assert!(!declares_url_elicitation(&json!({"_meta": {
-            META_CLIENT_CAPABILITIES: {"elicitation": {}},
-        }})));
     }
 }
