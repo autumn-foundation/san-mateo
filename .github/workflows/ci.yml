@@ -190,6 +190,56 @@ jobs:
       - name: MSRV 1.97
         run: cargo +1.97.0 check --locked --manifest-path "$MANIFEST" --all-targets
 
+  # The Python wheel (ADR 0019). Each OS builds its abi3 wheel and tests
+  # the installed wheel on Python 3.10, the oldest that the wheel supports.
+  # The wheels are artifacts. CI never uploads them: `cargo xtask python
+  # publish` runs by hand and holds the only PyPI token.
+  wheels:
+    needs: fmt
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            wheel: --manylinux 2_28 --sdist
+            targets: ""
+          - os: macos-latest
+            wheel: --target universal2-apple-darwin
+            targets: aarch64-apple-darwin, x86_64-apple-darwin
+          - os: windows-latest
+            wheel: ""
+            targets: ""
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      # aws-lc-sys uses its prebuilt NASM objects on Windows x86_64.
+      AWS_LC_SYS_PREBUILT_NASM: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.targets }}
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+        if: matrix.os == 'ubuntu-latest'
+      - name: Python tests with coverage (fail under 85% of the binding lines)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo xtask python test --coverage 85
+      - name: Build the wheel
+        run: cargo xtask python wheel ${{ matrix.wheel }}
+      - name: Python tests on the installed wheel
+        run: cargo xtask python test --wheels target/wheels
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}
+          path: target/wheels/
+          if-no-files-found: error
+
   msrv:
     needs: fmt
     runs-on: ubuntu-latest

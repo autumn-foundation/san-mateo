@@ -1,0 +1,41 @@
+[package]
+name = "san-mateo-python"
+description = "Python bindings of San Mateo: grants, callers, TOML settings and the SQLite store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# The bindings go to PyPI as the `san-mateo` wheel, never to crates.io.
+# See ADR 0019.
+publish = false
+
+[lib]
+# The native module of the wheel is `san_mateo._native`. The crate has no
+# Rust tests: an extension module does not link libpython, so a test
+# binary cannot link. The Python tests in `tests/` cover it, and
+# `cargo xtask python test --coverage` measures the Rust lines they run.
+name = "_native"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+san-mateo.workspace = true
+san-mateo-sqlite = { version = "0.3.0", path = "../san-mateo-sqlite" }
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+# One wheel per platform serves CPython 3.10 and later (abi3). With
+# `extension-module`, a workspace build does not link libpython, so CI and
+# a laptop need no Python development files.
+pyo3 = { version = "0.30", features = ["abi3-py310", "chrono", "extension-module"] }
+# Each method that waits on San Mateo gives an asyncio awaitable.
+pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
+
+[lints]
+workspace = true

@@ -14,6 +14,7 @@ use smop::prelude::*;
 mod camel;
 mod http1;
 mod nango;
+mod python;
 mod release;
 mod repo;
 mod smoke;
@@ -58,6 +59,9 @@ enum Command {
     /// Tag a release commit, draft its GitHub release and publish the
     /// crates. A manual local command: it refuses to run in CI.
     Release(release::Args),
+    /// Build and test the Python wheel, or upload it to PyPI by hand.
+    #[command(subcommand)]
+    Python(python::Command),
 }
 
 /// The repository root: the parent of this crate's manifest directory.
@@ -105,6 +109,7 @@ fn run(command: Command) -> Result<()> {
         Command::NangoCatalog(args) => nango::run(&args),
         Command::Verus(args) => verus::run(&root, &args),
         Command::Release(args) => release::run(&root, &args),
+        Command::Python(command) => python::run(&root, command),
     }
 }
 

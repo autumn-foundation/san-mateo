@@ -18,6 +18,9 @@ runs it with `--locked`.
 | `cargo xtask nango-catalog [--out FILE]` | Downloads the Nango `providers.yaml` at the pinned commit for the AC1 parse test. In GitHub Actions it sets `SAN_MATEO_NANGO_PROVIDERS` through `GITHUB_ENV`. Elsewhere it prints the `export` line. |
 | `cargo xtask verus [--src DIR]` | Builds Verus at the pinned commit in `~/verus-src` (z3 from the pinned PyPI wheel, SHA-256 checked) and verifies `verus/policy.rs`. Set `VERUS` and `VERUS_Z3_PATH` to use a local build, or `VERUS_Z3_WHEEL` to use a wheel on disk. |
 | `cargo xtask release --rev SHA --notes FILE [--title T] [--no-github-release] [--execute]` | Manual only. See below. |
+| `cargo xtask python test [--python EXE] [--coverage PERCENT \| --wheels DIR]` | Builds the Python bindings into `target/python/dev` with `maturin develop` and runs the Python tests. `--coverage` builds with `cargo llvm-cov` instrumentation and fails under that percent of the binding lines. `--wheels` installs the wheel of this platform from `DIR` instead. See ADR 0019. |
+| `cargo xtask python wheel [--manylinux 2_28] [--target T] [--sdist] [--out DIR]` | Builds the abi3 release wheel into `target/wheels`. `--manylinux` links with zig for that glibc (Linux only). `--sdist` adds the source distribution. |
+| `cargo xtask python publish (--run ID \| --dir DIR) [--repository NAME] [--execute]` | Manual only. See below. |
 
 ## Release
 
@@ -45,12 +48,32 @@ Each step skips work that is done: a tag at the same commit, a release that
 exists, a version that crates.io has. So after a failure, run the same
 command again. A tag at another commit stops the run.
 
+## Python release
+
+`cargo xtask python publish` runs on a maintainer machine. Like
+`cargo xtask release`, it refuses to run in CI. CI builds and tests the
+wheels and keeps them as the `wheels-*` artifacts of the run.
+
+```sh
+cargo xtask python publish --run 1234567890            # the plan
+cargo xtask python publish --run 1234567890 --execute  # the upload
+```
+
+It downloads the artifacts of the run with `gh`, checks that each file has
+the version of `san-mateo-python` and that each wheel is abi3, and needs
+one sdist. Then `maturin upload --skip-existing` sends them. maturin reads
+the token from `MATURIN_PYPI_TOKEN`, `~/.pypirc` or a prompt. Use
+`--repository testpypi` for a trial.
+
 ## Repository guards
 
 The tests of the `xtask` crate (`cargo test -p xtask`, a CI step) check that:
 
-- the repository tracks no `.sh`, `.bash` or `.py` file;
+- the repository tracks no `.sh`, `.bash` or `.py` file, except the
+  `.py` files of the Python package and its tests in
+  `crates/san-mateo-python` (ADR 0019);
 - each git hook is one `exec cargo xtask ...` line;
 - no workflow runs a script, has a multi-line `run: |` step, or holds a
-  release step, a publish token or a secret;
+  release step, a publish token, a secret, maturin, twine or
+  `id-token: write`;
 - this page lists each command.

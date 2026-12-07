@@ -33,6 +33,7 @@ workflows, or from rust-camel routes.
 | [`autumn-plugin-san-mateo`](crates/autumn-plugin-san-mateo) | Mount San Mateo in an autumn-web app. |
 | [`san-mateo-harvest`](crates/san-mateo-harvest) | Call San Mateo from durable harvest workflows. |
 | [`san-mateo-camel`](crates/san-mateo-camel) | Call provider APIs from camel routes (`san-mateo:` URIs). |
+| [`san-mateo-python`](crates/san-mateo-python) | Use San Mateo from Python agents: the `san-mateo` wheel on PyPI. |
 
 ## Design
 
@@ -327,6 +328,21 @@ let sub = caller.narrow(NarrowSpec { max_uses: Some(10), ..Default::default() })
 A refusal of San Mateo has the `San-Mateo-Error` response header with the
 error code. A provider reply never has it. See
 [ADR 0017](docs/adr/0017-shared-settings-and-remote-caller.md).
+
+### From Python
+
+`pip install san-mateo` gives the same surface to a Python agent: an
+embedded `SanMateo` with the SQLite store, grants, `GrantCaller`,
+`RemoteClient` and `Settings`. Each wait is an asyncio awaitable.
+
+```python
+caller = san.caller(grant_token)  # or san_mateo.RemoteClient.from_settings(settings)
+reply = await caller.call("github", "GET", "/repos/acme/app/issues")
+helper = await caller.narrow(integrations={"github": "read"}, max_uses=10)
+```
+
+See [the package README](crates/san-mateo-python/README.md) and
+[ADR 0019](docs/adr/0019-python-bindings.md).
 
 ## Use from the ecosystem
 

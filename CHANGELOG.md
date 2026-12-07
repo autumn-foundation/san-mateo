@@ -8,6 +8,13 @@ version change can break the API.
 
 ### Added
 
+- **Python bindings.** `crates/san-mateo-python`, published to PyPI as
+  `san-mateo`: an abi3 wheel for CPython 3.10 and later, built with PyO3
+  and maturin. `SanMateo` (embedded, SQLite or memory store), grants and
+  narrowing, `GrantCaller` and `RemoteClient`, `Settings` for the
+  `[san_mateo]` table, and `FakeTransport` for tests. Each wait is an
+  asyncio awaitable. `cargo xtask python test`, `wheel` and `publish`
+  (manual only). See ADR 0019.
 - **Grants for agents.** Grants that narrow, expire and can be revoked:
   `/grants`, `/grants/narrow`, `/grants/{id}/calls` and
   `/grant/proxy/{integration}/{path}`, with the `environment:grants:*`

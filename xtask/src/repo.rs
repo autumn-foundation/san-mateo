@@ -16,6 +16,21 @@ mod tests {
     /// Extensions of script files that the repository must not hold.
     const SCRIPT_EXTENSIONS: &[&str] = &["sh", "bash", "py"];
 
+    /// Directories whose `.py` files are the Python package of the
+    /// bindings and its tests, not tool scripts (ADR 0019).
+    const PYTHON_PACKAGE_DIRS: &[&str] = &[
+        "crates/san-mateo-python/python/",
+        "crates/san-mateo-python/tests/",
+    ];
+
+    /// Text that a workflow may hold although it names Python: the xtask
+    /// command of the wheel and the action that installs an interpreter.
+    const ALLOWED_IN_CI: &[&str] = &[
+        "cargo xtask python",
+        "actions/setup-python",
+        "python-version",
+    ];
+
     /// Text that a workflow must not hold: a script run, a release step or
     /// a publish token.
     const FORBIDDEN_IN_CI: &[&str] = &[
@@ -28,6 +43,11 @@ mod tests {
         "xtask release",
         "gh release",
         "CARGO_REGISTRY_TOKEN",
+        "maturin",
+        "twine",
+        "PYPI",
+        "pypi",
+        "id-token: write",
         "secrets.",
         "contents: write",
     ];
@@ -63,8 +83,30 @@ mod tests {
                 p.extension()
                     .is_some_and(|e| SCRIPT_EXTENSIONS.iter().any(|s| e == *s))
             })
+            .filter(|p| !is_python_package(p))
             .collect();
         assert!(scripts.is_empty(), "add a cargo xtask command: {scripts:?}");
+    }
+
+    /// Whether `path` is a file of the Python package or its tests.
+    fn is_python_package(path: &Path) -> bool {
+        let text = path.to_string_lossy().replace('\\', "/");
+        PYTHON_PACKAGE_DIRS.iter().any(|d| text.starts_with(d))
+            && path.extension().is_some_and(|e| e == "py")
+    }
+
+    #[test]
+    fn only_the_python_package_may_hold_py_files() {
+        assert!(is_python_package(Path::new(
+            "crates/san-mateo-python/python/san_mateo/__init__.py"
+        )));
+        assert!(is_python_package(Path::new(
+            "crates/san-mateo-python/tests/test_grants.py"
+        )));
+        assert!(!is_python_package(Path::new("scripts/release.py")));
+        assert!(!is_python_package(Path::new(
+            "crates/san-mateo-python/build.sh"
+        )));
     }
 
     #[test]
@@ -95,6 +137,9 @@ mod tests {
         assert!(!found.is_empty());
         for (path, text) in found {
             for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+                let line = ALLOWED_IN_CI
+                    .iter()
+                    .fold(line.to_owned(), |l, ok| l.replace(ok, ""));
                 for bad in FORBIDDEN_IN_CI {
                     assert!(
                         !line.contains(bad),
