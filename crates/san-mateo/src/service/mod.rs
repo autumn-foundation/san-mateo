@@ -39,9 +39,9 @@ pub use inbound::{CONNECTION_QUERY, InboundReply, InboundReport};
 mod integrations;
 mod mcp_auth;
 pub use mcp_auth::{
-    CLIENT_DOC_TTL_MS, MAX_CLIENT_DOC_BYTES, MCP_CODE_PREFIX, MCP_CODE_TTL_MS, MCP_REQUEST_TTL_MS,
-    McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest, McpEndpoint, McpSignIn, McpSignInStatus,
-    McpToken, McpTokenError, McpTokenRequest,
+    CLIENT_DOC_TTL_MS, MAX_CLIENT_DOC_BYTES, MCP_CODE_PREFIX, MCP_CODE_TTL_MS, MCP_REFRESH_PREFIX,
+    MCP_REQUEST_TTL_MS, McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest, McpEndpoint,
+    McpSignIn, McpSignInStatus, McpToken, McpTokenError, McpTokenRequest,
 };
 mod modes;
 

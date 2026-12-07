@@ -222,7 +222,10 @@ async fn discovery_names_the_server_of_each_endpoint() {
     assert_eq!(m["authorization_endpoint"], format!("{ISSUER}/authorize"));
     assert_eq!(m["token_endpoint"], format!("{ISSUER}/token"));
     assert_eq!(m["response_types_supported"], json!(["code"]));
-    assert_eq!(m["grant_types_supported"], json!(["authorization_code"]));
+    assert_eq!(
+        m["grant_types_supported"],
+        json!(["authorization_code", "refresh_token"])
+    );
     assert_eq!(m["code_challenge_methods_supported"], json!(["S256"]));
     assert_eq!(m["token_endpoint_auth_methods_supported"], json!(["none"]));
     assert_eq!(m["client_id_metadata_document_supported"], true);
@@ -680,7 +683,7 @@ async fn the_token_request_must_match_the_code() {
         ("resource", grant.clone(), "invalid_target"),
         (
             "grant_type",
-            "refresh_token".to_owned(),
+            "client_credentials".to_owned(),
             "unsupported_grant_type",
         ),
     ] {
@@ -738,4 +741,335 @@ fn the_login_page_must_be_a_valid_url_and_the_id_free() {
         // With no sign-in, the id is fine.
         assert!(make(EnvironmentConfig::new(id, "sk_test_staging_0123456789")).is_ok());
     }
+}
+
+// ------------------------------------------------------------ refresh tokens
+
+const DAY_MS: u64 = 24 * HOUR_MS;
+
+/// A client document that lists the refresh token grant.
+fn refresh_doc() -> Value {
+    let mut doc = client_doc();
+    doc["grant_types"] = json!(["authorization_code", "refresh_token"]);
+    doc
+}
+
+fn mcp_approval(refresh_for_ms: Option<u64>) -> Value {
+    let mut v = json!({"scopes": ["environment:mcp"], "expires_in_ms": HOUR_MS});
+    if let Some(ms) = refresh_for_ms {
+        v["refresh_for_ms"] = json!(ms);
+    }
+    v
+}
+
+/// Signs in to `/mcp` and returns the token reply.
+async fn sign_in(h: &Harness, extra: &[(&str, &str)], approval: &Value) -> Value {
+    let r = get(h, &authorize_uri(&mcp_resource(), extra), None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let id = query_of(r.location())["request_id"].clone();
+    let code = code_for(h, &id, approval).await;
+    let resource = mcp_resource();
+    let r = token(h, &exchange(&code, &resource)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    r.body
+}
+
+async fn refresh(h: &Harness, refresh_token: &str, client_id: &str) -> Reply {
+    token(
+        h,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", client_id),
+        ],
+    )
+    .await
+}
+
+fn s(v: &Value, key: &str) -> String {
+    v[key].as_str().unwrap_or_default().to_owned()
+}
+
+#[tokio::test]
+async fn the_server_metadata_lists_refresh_and_revocation() {
+    let h = ready().await;
+    let r = get(
+        &h,
+        "/.well-known/oauth-authorization-server/oauth2/dev",
+        None,
+    )
+    .await;
+    assert_eq!(
+        r.body["grant_types_supported"],
+        json!(["authorization_code", "refresh_token"])
+    );
+    assert_eq!(r.body["revocation_endpoint"], format!("{ISSUER}/revoke"));
+    assert_eq!(
+        r.body["revocation_endpoint_auth_methods_supported"],
+        json!(["none"])
+    );
+    assert_eq!(r.body["scopes_supported"], json!(["offline_access"]));
+    // The resource does not ask for `offline_access` (SEP-2207).
+    let r = get(&h, "/.well-known/oauth-protected-resource/mcp", None).await;
+    assert!(r.body.get("scopes_supported").is_none());
+}
+
+#[tokio::test]
+async fn a_refresh_rotates_both_tokens() {
+    let h = ready().await;
+    serve_client(&h, &refresh_doc());
+    let id = authorize(&h, &mcp_resource()).await;
+    let r = get(&h, &format!("/oauth2/requests/{id}"), Some(SECRET)).await;
+    assert_eq!(r.body["refresh"], true);
+    let code = code_for(&h, &id, &mcp_approval(Some(DAY_MS))).await;
+    let resource = mcp_resource();
+    let first = token(&h, &exchange(&code, &resource)).await.body;
+    let access1 = s(&first, "access_token");
+    let refresh1 = s(&first, "refresh_token");
+    assert!(refresh1.starts_with("smr_"), "{first}");
+    assert_eq!(first["expires_in"], 3600);
+
+    h.clock.advance(chrono::Duration::minutes(30));
+    let r = refresh(&h, &refresh1, CLIENT).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.headers["cache-control"], "no-store");
+    assert_eq!(r.body["token_type"], "Bearer");
+    assert_eq!(r.body["expires_in"], 3600);
+    assert_eq!(r.body["scope"], "environment:mcp");
+    let access2 = s(&r.body, "access_token");
+    let refresh2 = s(&r.body, "refresh_token");
+    assert!(access2.starts_with("smk_"));
+    assert_ne!(access2, access1);
+    assert_ne!(refresh2, refresh1);
+
+    // The old access token is gone, the new one works.
+    assert_eq!(
+        tools_list(&h, "/mcp", &access1).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        tools_list(&h, "/mcp", &access2).await.status,
+        StatusCode::OK
+    );
+    // Only one key of the sign-in is left.
+    let keys = h.san.list_api_keys("dev").await.unwrap();
+    assert_eq!(
+        keys.iter()
+            .filter(|k| k.display_name.starts_with("MCP sign-in"))
+            .count(),
+        1
+    );
+
+    let r = refresh(&h, &refresh2, CLIENT).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let access3 = s(&r.body, "access_token");
+    let refresh3 = s(&r.body, "refresh_token");
+
+    // A second use of an old refresh token revokes the sign-in.
+    let r = refresh(&h, &refresh1, CLIENT).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.body["error"], "invalid_grant");
+    assert_eq!(
+        tools_list(&h, "/mcp", &access3).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let r = refresh(&h, &refresh3, CLIENT).await;
+    assert_eq!(r.body["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn an_access_token_never_outlives_the_sign_in() {
+    let h = ready().await;
+    serve_client(&h, &refresh_doc());
+    let body = sign_in(&h, &[], &mcp_approval(Some(90 * 60 * 1000))).await;
+    h.clock.advance(chrono::Duration::minutes(50));
+    let r = refresh(&h, &s(&body, "refresh_token"), CLIENT).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["expires_in"], 40 * 60);
+    let access = s(&r.body, "access_token");
+    let next = s(&r.body, "refresh_token");
+    h.clock.advance(chrono::Duration::minutes(40));
+    assert_eq!(
+        tools_list(&h, "/mcp", &access).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let r = refresh(&h, &next, CLIENT).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.body["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn a_refresh_token_needs_the_app_and_the_client() {
+    // The app gives no refresh life.
+    let h = ready().await;
+    serve_client(&h, &refresh_doc());
+    let body = sign_in(&h, &[], &mcp_approval(None)).await;
+    assert!(body.get("refresh_token").is_none(), "{body}");
+
+    // The client lists no refresh grant and does not ask for one.
+    let h = ready().await;
+    serve_client(&h, &client_doc());
+    let id = authorize(&h, &mcp_resource()).await;
+    let r = get(&h, &format!("/oauth2/requests/{id}"), Some(SECRET)).await;
+    assert_eq!(r.body["refresh"], false);
+    let body = sign_in(&h, &[], &mcp_approval(Some(DAY_MS))).await;
+    assert!(body.get("refresh_token").is_none(), "{body}");
+
+    // `offline_access` asks for one.
+    let body = sign_in(
+        &h,
+        &[("scope", "mcp offline_access")],
+        &mcp_approval(Some(DAY_MS)),
+    )
+    .await;
+    assert!(s(&body, "refresh_token").starts_with("smr_"), "{body}");
+
+    // A bad refresh life is refused.
+    serve_client(&h, &refresh_doc());
+    let id = authorize(&h, &mcp_resource()).await;
+    for ms in [json!(0), json!(400 * DAY_MS), json!("x")] {
+        let mut a = mcp_approval(None);
+        a["refresh_for_ms"] = ms.clone();
+        let r = approve(&h, &id, &a).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{ms}");
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_from_another_client_revokes_the_sign_in() {
+    let h = ready().await;
+    serve_client(&h, &refresh_doc());
+    let body = sign_in(&h, &[], &mcp_approval(Some(DAY_MS))).await;
+    let access = s(&body, "access_token");
+    let r = refresh(
+        &h,
+        &s(&body, "refresh_token"),
+        "https://client.example/other.json",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.body["error"], "invalid_grant");
+    assert_eq!(
+        tools_list(&h, "/mcp", &access).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Missing parameters do not touch the token.
+    let body = sign_in(&h, &[], &mcp_approval(Some(DAY_MS))).await;
+    let rt = s(&body, "refresh_token");
+    for pairs in [
+        vec![("grant_type", "refresh_token"), ("client_id", CLIENT)],
+        vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", rt.as_str()),
+        ],
+    ] {
+        let r = token(&h, &pairs).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.body["error"], "invalid_request");
+    }
+    assert_eq!(refresh(&h, &rt, CLIENT).await.status, StatusCode::OK);
+    // A refresh token of another environment is unknown here.
+    let r = send(
+        &h,
+        "POST",
+        "/oauth2/dev/token",
+        None,
+        "application/x-www-form-urlencoded",
+        &form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", "smr_unknown"),
+            ("client_id", CLIENT),
+        ]),
+    )
+    .await;
+    assert_eq!(r.body["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn a_grant_sign_in_refreshes_to_a_new_grant() {
+    let h = ready().await;
+    serve_client(&h, &refresh_doc());
+    let id = authorize(&h, &grant_resource()).await;
+    let code = code_for(
+        &h,
+        &id,
+        &json!({
+            "end_user_id": end_user().id,
+            "integrations": [{"key": "crm", "write": false}],
+            "expires_in_ms": HOUR_MS,
+            "refresh_for_ms": DAY_MS,
+        }),
+    )
+    .await;
+    let resource = grant_resource();
+    let body = token(&h, &exchange(&code, &resource)).await.body;
+    let old = s(&body, "access_token");
+    let r = refresh(&h, &s(&body, "refresh_token"), CLIENT).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.get("scope").is_none());
+    let new = s(&r.body, "access_token");
+    assert!(new.starts_with("smg_"));
+    // The old grant is revoked, so the proxy refuses it.
+    let r = get(&h, "/grant", Some(&old)).await;
+    assert!(r.body["data"]["revoked_at"].is_string(), "{}", r.body);
+    let r = get(&h, "/grant", Some(&new)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["data"]["end_user_id"], end_user().id);
+    assert!(r.body["data"]["revoked_at"].is_null());
+}
+
+#[tokio::test]
+async fn the_client_can_revoke_its_sign_in() {
+    let h = ready().await;
+    serve_client(&h, &refresh_doc());
+    let body = sign_in(&h, &[], &mcp_approval(Some(DAY_MS))).await;
+    let revoke = |pairs: Vec<(&'static str, String)>| {
+        let h = &h;
+        async move {
+            let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            send(
+                h,
+                "POST",
+                "/oauth2/dev/revoke",
+                None,
+                "application/x-www-form-urlencoded",
+                &form(&pairs),
+            )
+            .await
+        }
+    };
+    // An unknown token gets 200 too (RFC 7009).
+    let r = revoke(vec![("token", "smr_unknown".to_owned())]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = revoke(vec![]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.body["error"], "invalid_request");
+
+    let r = revoke(vec![
+        ("token", s(&body, "refresh_token")),
+        ("token_type_hint", "refresh_token".to_owned()),
+        ("client_id", CLIENT.to_owned()),
+    ])
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        tools_list(&h, "/mcp", &s(&body, "access_token"))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let r = refresh(&h, &s(&body, "refresh_token"), CLIENT).await;
+    assert_eq!(r.body["error"], "invalid_grant");
+    // `prod` has no sign-in.
+    let r = send(
+        &h,
+        "POST",
+        "/oauth2/prod/revoke",
+        None,
+        "application/x-www-form-urlencoded",
+        "token=x",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
 }

@@ -1625,21 +1625,27 @@ paths:
       tags: [MCP sign-in]
       operationId: mcpToken
       security: []
-      summary: Changes an authorization code for a token.
+      summary: Changes an authorization code or a refresh token for tokens.
       description: |
         A code works one time and for 60 seconds. For `/mcp` the token is
         an API key with the approved scopes and an expiry. For `/grant/mcp`
-        it is a grant token. No refresh token.
+        it is a grant token. The reply has a `refresh_token` when the app
+        approved `refresh_for_ms` and the client can use one (`refresh_token`
+        in its `grant_types`, or `offline_access` in `scope`). A refresh
+        rotates the refresh token and removes the old access token. A
+        second use of a used refresh token, or a refresh with another
+        `client_id` or `resource`, revokes the sign-in.
       requestBody:
         required: true
         content:
           application/x-www-form-urlencoded:
             schema:
               type: object
-              required: [grant_type, code, code_verifier, client_id, redirect_uri]
+              required: [grant_type, client_id]
               properties:
-                grant_type: { type: string, const: authorization_code }
-                code: { type: string }
+                grant_type: { type: string, enum: [authorization_code, refresh_token] }
+                code: { type: string, description: "authorization_code only." }
+                refresh_token: { type: string, description: "refresh_token only." }
                 code_verifier: { type: string }
                 client_id: { type: string }
                 redirect_uri: { type: string }
@@ -1656,8 +1662,43 @@ paths:
                   token_type: { type: string, const: Bearer }
                   expires_in: { type: integer }
                   scope: { type: string }
+                  refresh_token: { type: string }
         "400":
           description: An OAuth error (RFC 6749, section 5.2).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: { type: string }
+                  error_description: { type: string }
+        "404": { $ref: "#/components/responses/Error" }
+  /oauth2/{env}/revoke:
+    parameters:
+      - { name: env, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [MCP sign-in]
+      operationId: mcpRevoke
+      security: []
+      summary: Revokes a sign-in by one of its refresh tokens (RFC 7009).
+      description: |
+        The sign-in and its access token stop. An unknown token also gets
+        200.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+                token_type_hint: { type: string }
+                client_id: { type: string }
+      responses:
+        "200": { description: The token is revoked or unknown. }
+        "400":
+          description: An OAuth error.
           content:
             application/json:
               schema:
@@ -1709,6 +1750,7 @@ paths:
                   properties:
                     scopes: { type: array, items: { type: string } }
                     expires_in_ms: { type: integer, minimum: 1 }
+                    refresh_for_ms: { type: integer, minimum: 1, description: "The life of the whole sign-in. No value: no refresh token." }
                 - type: object
                   additionalProperties: false
                   required: [end_user_id, integrations, expires_in_ms]
@@ -1717,6 +1759,7 @@ paths:
                     integrations: { type: array, items: { $ref: "#/components/schemas/GrantIntegration" } }
                     expires_in_ms: { type: integer, minimum: 1 }
                     max_uses: { type: [integer, "null"] }
+                    refresh_for_ms: { type: integer, minimum: 1 }
       responses:
         "200": { $ref: "#/components/responses/SignInRedirect" }
         "400": { $ref: "#/components/responses/Error" }
@@ -1954,6 +1997,7 @@ components:
         created_at: { type: string, format: date-time }
         expires_at: { type: string, format: date-time }
         status: { type: string, enum: [pending, approved, denied, expired] }
+        refresh: { type: boolean, description: "The client can use a refresh token, so `refresh_for_ms` has an effect." }
     ApiKey:
       type: object
       properties:

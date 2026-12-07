@@ -329,6 +329,49 @@ pub struct McpAuthRequestRow {
     pub code_expires_at: Option<DateTime<Utc>>,
     /// The time that a token request used the code.
     pub code_used_at: Option<DateTime<Utc>>,
+    /// `true` when the client can use a refresh token: its metadata
+    /// document lists `refresh_token` in `grant_types`, or it asked for
+    /// `offline_access`.
+    pub client_refresh: bool,
+}
+
+/// One MCP sign-in with refresh tokens (ADR 0018): a family of refresh
+/// tokens. A refresh rotates the token of the family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpRefreshFamilyRow {
+    /// The id.
+    pub id: Uuid,
+    /// The environment id.
+    pub environment: String,
+    /// The client id.
+    pub client_id: String,
+    /// The name of the client.
+    pub client_name: String,
+    /// The MCP endpoint URL.
+    pub resource: String,
+    /// The approval of the app.
+    pub approval: serde_json::Value,
+    /// The current access token: an API key id or a grant id.
+    pub access_id: Option<Uuid>,
+    /// Creation time.
+    pub created_at: DateTime<Utc>,
+    /// No refresh at or after this time.
+    pub expires_at: DateTime<Utc>,
+    /// The time of the revocation. A revoked family stays revoked.
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// The result of [`Store::rotate_mcp_refresh_token`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpRefreshRotation {
+    /// The token was current. It is now used, and the new token is
+    /// current. The row is the family.
+    Rotated(McpRefreshFamilyRow),
+    /// The token was used before. The family is now revoked.
+    Reused(McpRefreshFamilyRow),
+    /// No such token in the environment, or its family is revoked or
+    /// expired.
+    Unknown,
 }
 
 /// The decision of the app about an [`McpAuthRequestRow`].
@@ -559,8 +602,39 @@ pub trait Store: Send + Sync + 'static {
         at: DateTime<Utc>,
     ) -> Result<Option<McpAuthRequestRow>>;
 
-    /// Deletes expired connect sessions, OAuth sessions, MCP sign-ins and
-    /// leases. Returns the number of deleted sessions and sign-ins.
+    /// Adds a refresh token family with its first token.
+    /// [`crate::Error::Conflict`] when the id or the hash exists.
+    async fn insert_mcp_refresh_family(
+        &self,
+        row: McpRefreshFamilyRow,
+        token_hash: &str,
+    ) -> Result<()>;
+    /// Uses a refresh token of an environment, in one transaction. A
+    /// current token of a live family becomes used, and `new_hash` becomes
+    /// current. A used token revokes its family.
+    async fn rotate_mcp_refresh_token(
+        &self,
+        env: &str,
+        old_hash: &str,
+        new_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<McpRefreshRotation>;
+    /// Sets the current access token of a family. A missing family is not
+    /// an error.
+    async fn set_mcp_refresh_access(&self, family: Uuid, access_id: Uuid) -> Result<()>;
+    /// Revokes the family of a refresh token of an environment. Any token
+    /// of the family works, used or current. Returns the family, or `None`
+    /// when the token is unknown or the family was revoked before.
+    async fn revoke_mcp_refresh_family(
+        &self,
+        env: &str,
+        token_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<McpRefreshFamilyRow>>;
+
+    /// Deletes expired connect sessions, OAuth sessions, MCP sign-ins,
+    /// expired refresh token families and leases. Returns the number of
+    /// deleted sessions, sign-ins and families.
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64>;
 
     /// Writes records. Each row is compared with the stored row. Returns the

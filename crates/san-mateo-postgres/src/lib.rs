@@ -35,8 +35,9 @@ use san_mateo::records::{
 };
 use san_mateo::store::{
     ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, OAuthSessionRow,
-    RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
+    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
+    McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, Store,
+    SyncStateRow, Upserted,
 };
 use san_mateo::{Error, Result};
 use serde_json::Value;
@@ -75,6 +76,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     (
         "20261207014123_mcp_auth",
         include_str!("../migrations/20261207014123_mcp_auth/up.sql"),
+    ),
+    (
+        "20261207141434_mcp_refresh",
+        include_str!("../migrations/20261207141434_mcp_refresh/up.sql"),
     ),
 ];
 
@@ -896,10 +901,153 @@ impl Store for PgStore {
         Ok(row.map(rows::McpAuthDb::into_row))
     }
 
+    async fn insert_mcp_refresh_family(
+        &self,
+        row: McpRefreshFamilyRow,
+        token_hash: &str,
+    ) -> Result<()> {
+        use schema::{sm_mcp_refresh_families::dsl as f, sm_mcp_refresh_tokens::dsl as t};
+        let created = row.created_at;
+        let id = row.id;
+        let value = rows::McpRefreshFamilyDb::from_row(row);
+        let hash = token_hash.to_owned();
+        let mut c = self.conn().await?;
+        let done = c
+            .transaction(async |c| {
+                let a = diesel::insert_into(f::sm_mcp_refresh_families)
+                    .values(&value)
+                    .on_conflict_do_nothing()
+                    .execute(c)
+                    .await?;
+                let b = diesel::insert_into(t::sm_mcp_refresh_tokens)
+                    .values((
+                        t::token_hash.eq(&hash),
+                        t::family_id.eq(id),
+                        t::created_at.eq(created),
+                    ))
+                    .on_conflict_do_nothing()
+                    .execute(c)
+                    .await?;
+                if a == 0 || b == 0 {
+                    return Err(diesel::result::Error::RollbackTransaction);
+                }
+                Ok::<_, diesel::result::Error>(())
+            })
+            .await;
+        match done {
+            Ok(()) => Ok(()),
+            Err(diesel::result::Error::RollbackTransaction) => Err(Error::Conflict(
+                "the refresh token family exists".to_owned(),
+            )),
+            Err(e) => Err(db(e)),
+        }
+    }
+
+    async fn rotate_mcp_refresh_token(
+        &self,
+        env: &str,
+        old_hash: &str,
+        new_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<McpRefreshRotation> {
+        use schema::{sm_mcp_refresh_families::dsl as f, sm_mcp_refresh_tokens::dsl as t};
+        let (env, old_hash, new_hash) = (env.to_owned(), old_hash.to_owned(), new_hash.to_owned());
+        let mut c = self.conn().await?;
+        c.transaction(async |c| {
+            let found: Option<(Uuid, Option<DateTime<Utc>>)> = t::sm_mcp_refresh_tokens
+                .filter(t::token_hash.eq(&old_hash))
+                .select((t::family_id, t::used_at))
+                .for_update()
+                .first(c)
+                .await
+                .optional()?;
+            let Some((family, used)) = found else {
+                return Ok(McpRefreshRotation::Unknown);
+            };
+            let fam: Option<rows::McpRefreshFamilyDb> = f::sm_mcp_refresh_families
+                .filter(f::id.eq(family))
+                .filter(f::environment.eq(&env))
+                .select(rows::McpRefreshFamilyDb::as_select())
+                .for_update()
+                .first(c)
+                .await
+                .optional()?;
+            let Some(fam) = fam else {
+                return Ok(McpRefreshRotation::Unknown);
+            };
+            let mut row = fam.into_row();
+            if used.is_some() {
+                if row.revoked_at.is_none() {
+                    diesel::update(f::sm_mcp_refresh_families.filter(f::id.eq(family)))
+                        .set(f::revoked_at.eq(Some(at)))
+                        .execute(c)
+                        .await?;
+                    row.revoked_at = Some(at);
+                }
+                return Ok(McpRefreshRotation::Reused(row));
+            }
+            if row.revoked_at.is_some() || row.expires_at <= at {
+                return Ok(McpRefreshRotation::Unknown);
+            }
+            diesel::update(t::sm_mcp_refresh_tokens.filter(t::token_hash.eq(&old_hash)))
+                .set(t::used_at.eq(Some(at)))
+                .execute(c)
+                .await?;
+            diesel::insert_into(t::sm_mcp_refresh_tokens)
+                .values((
+                    t::token_hash.eq(&new_hash),
+                    t::family_id.eq(family),
+                    t::created_at.eq(at),
+                ))
+                .execute(c)
+                .await?;
+            Ok::<_, diesel::result::Error>(McpRefreshRotation::Rotated(row))
+        })
+        .await
+        .map_err(db)
+    }
+
+    async fn set_mcp_refresh_access(&self, family: Uuid, access_id: Uuid) -> Result<()> {
+        use schema::sm_mcp_refresh_families::dsl as f;
+        let mut c = self.conn().await?;
+        diesel::update(f::sm_mcp_refresh_families.filter(f::id.eq(family)))
+            .set(f::access_id.eq(Some(access_id)))
+            .execute(&mut c)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    async fn revoke_mcp_refresh_family(
+        &self,
+        env: &str,
+        token_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<McpRefreshFamilyRow>> {
+        use schema::{sm_mcp_refresh_families::dsl as f, sm_mcp_refresh_tokens::dsl as t};
+        let mut c = self.conn().await?;
+        let family = t::sm_mcp_refresh_tokens
+            .filter(t::token_hash.eq(token_hash))
+            .select(t::family_id);
+        let row: Option<rows::McpRefreshFamilyDb> = diesel::update(
+            f::sm_mcp_refresh_families
+                .filter(f::id.eq_any(family))
+                .filter(f::environment.eq(env))
+                .filter(f::revoked_at.is_null()),
+        )
+        .set(f::revoked_at.eq(Some(at)))
+        .returning(rows::McpRefreshFamilyDb::as_returning())
+        .get_result(&mut c)
+        .await
+        .optional()
+        .map_err(db)?;
+        Ok(row.map(rows::McpRefreshFamilyDb::into_row))
+    }
+
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64> {
         use schema::{
             sm_connect_sessions::dsl as s, sm_leases::dsl as l, sm_mcp_auth_requests::dsl as m,
-            sm_oauth_sessions::dsl as o,
+            sm_mcp_refresh_families::dsl as f, sm_oauth_sessions::dsl as o,
         };
         let mut c = self.conn().await?;
         let a = diesel::delete(s::sm_connect_sessions.filter(s::expires_at.le(now)))
@@ -918,11 +1066,15 @@ impl Store for PgStore {
         .execute(&mut c)
         .await
         .map_err(db)?;
+        let families = diesel::delete(f::sm_mcp_refresh_families.filter(f::expires_at.le(now)))
+            .execute(&mut c)
+            .await
+            .map_err(db)?;
         diesel::delete(l::sm_leases.filter(l::until.le(now)))
             .execute(&mut c)
             .await
             .map_err(db)?;
-        Ok(u64::try_from(a + b + d).unwrap_or(u64::MAX))
+        Ok(u64::try_from(a + b + d + families).unwrap_or(u64::MAX))
     }
 
     async fn upsert_records(

@@ -50,6 +50,7 @@ pub(super) fn routes(san: &SanMateo) -> Router<SanMateo> {
         )
         .route("/oauth2/{env}/authorize", get(authorize))
         .route("/oauth2/{env}/token", post(token))
+        .route("/oauth2/{env}/revoke", post(revoke))
         .route("/oauth2/requests/{id}", get(get_request))
         .route("/oauth2/requests/{id}/approve", post(approve_request))
         .route("/oauth2/requests/{id}/deny", post(deny_request))
@@ -128,7 +129,10 @@ pub(super) async fn server_metadata(
         "token_endpoint": format!("{issuer}/token"),
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
-        "grant_types_supported": ["authorization_code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "revocation_endpoint": format!("{issuer}/revoke"),
+        "revocation_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": ["offline_access"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
         "client_id_metadata_document_supported": true,
@@ -206,6 +210,7 @@ pub(super) async fn token(
         client_id: get("client_id"),
         redirect_uri: get("redirect_uri"),
         resource: get("resource"),
+        refresh_token: get("refresh_token"),
     };
     Ok(match san.mcp_token(&env, request).await? {
         Ok(t) => {
@@ -217,8 +222,34 @@ pub(super) async fn token(
             if let Some(scope) = t.scope {
                 body["scope"] = json!(scope);
             }
+            if let Some(refresh) = t.refresh_token {
+                body["refresh_token"] = json!(refresh.expose());
+            }
             no_store(StatusCode::OK, &body)
         }
+        Err(e) => no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": e.error, "error_description": e.description}),
+        ),
+    })
+}
+
+/// `POST /oauth2/{env}/revoke` (RFC 7009), with a form body.
+pub(super) async fn revoke(
+    State(san): State<SanMateo>,
+    Path(env): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    if body.len() > MAX_TOKEN_BODY {
+        return Ok(no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": "invalid_request", "error_description": "the body is too large"}),
+        ));
+    }
+    let pairs: Vec<(String, String)> = url::form_urlencoded::parse(&body).into_owned().collect();
+    let token = query_get(&pairs, "token").map(str::to_owned);
+    Ok(match san.mcp_revoke(&env, token).await? {
+        Ok(()) => no_store(StatusCode::OK, &json!({})),
         Err(e) => no_store(
             StatusCode::BAD_REQUEST,
             &json!({"error": e.error, "error_description": e.description}),
@@ -243,6 +274,7 @@ fn sign_in_json(s: &McpSignIn) -> Value {
         "created_at": rfc3339(s.created_at),
         "expires_at": rfc3339(s.expires_at),
         "status": s.status.as_str(),
+        "refresh": s.refresh,
     })
 }
 
@@ -261,6 +293,8 @@ pub(super) async fn get_request(
 struct McpBody {
     scopes: Vec<String>,
     expires_in_ms: u64,
+    #[serde(default)]
+    refresh_for_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -271,6 +305,8 @@ struct GrantBody {
     expires_in_ms: u64,
     #[serde(default)]
     max_uses: Option<u64>,
+    #[serde(default)]
+    refresh_for_ms: Option<u64>,
 }
 
 /// `POST /oauth2/requests/{id}/approve`. The body depends on the endpoint
@@ -289,6 +325,7 @@ pub(super) async fn approve_request(
             McpApproval::Mcp {
                 scopes: b.scopes,
                 expires_in_ms: b.expires_in_ms,
+                refresh_for_ms: b.refresh_for_ms,
             }
         }
         McpEndpoint::Grant => {
@@ -298,6 +335,7 @@ pub(super) async fn approve_request(
                 integrations: b.integrations,
                 expires_in_ms: b.expires_in_ms,
                 max_uses: b.max_uses,
+                refresh_for_ms: b.refresh_for_ms,
             }
         }
     };

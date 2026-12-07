@@ -7,8 +7,8 @@ use diesel::prelude::*;
 use san_mateo::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization, Tags};
 use san_mateo::store::{
     ApiKeyRow, ConnectSessionRow, ConnectionRow, EnvironmentStateRow, GrantCallRow, GrantRow,
-    IntegrationRow, McpAuthRequestRow, OAuthSessionRow, RecordRow, SyncCounts, SyncStateRow,
-    SyncStatus,
+    IntegrationRow, McpAuthRequestRow, McpRefreshFamilyRow, OAuthSessionRow, RecordRow, SyncCounts,
+    SyncStateRow, SyncStatus,
 };
 use san_mateo::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,8 @@ use uuid::Uuid;
 
 use crate::schema::{
     sm_api_keys, sm_connect_sessions, sm_connections, sm_environment_states, sm_grant_calls,
-    sm_grants, sm_integrations, sm_mcp_auth_requests, sm_oauth_sessions, sm_records,
+    sm_grants, sm_integrations, sm_mcp_auth_requests, sm_mcp_refresh_families, sm_oauth_sessions,
+    sm_records,
 };
 
 fn to_json<T: Serialize>(v: &T) -> Result<Value> {
@@ -458,6 +459,7 @@ pub struct McpAuthDb {
     pub code_hash: Option<String>,
     pub code_expires_at: Option<DateTime<Utc>>,
     pub code_used_at: Option<DateTime<Utc>>,
+    pub client_refresh: bool,
 }
 
 impl McpAuthDb {
@@ -479,6 +481,7 @@ impl McpAuthDb {
             code_hash: r.code_hash,
             code_expires_at: r.code_expires_at,
             code_used_at: r.code_used_at,
+            client_refresh: r.client_refresh,
         }
     }
 
@@ -500,6 +503,54 @@ impl McpAuthDb {
             code_hash: self.code_hash,
             code_expires_at: self.code_expires_at,
             code_used_at: self.code_used_at,
+            client_refresh: self.client_refresh,
+        }
+    }
+}
+
+#[derive(Queryable, Selectable, Insertable)]
+#[diesel(table_name = sm_mcp_refresh_families, check_for_backend(diesel::pg::Pg))]
+pub struct McpRefreshFamilyDb {
+    pub id: Uuid,
+    pub environment: String,
+    pub client_id: String,
+    pub client_name: String,
+    pub resource: String,
+    pub approval: Value,
+    pub access_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl McpRefreshFamilyDb {
+    pub fn from_row(r: McpRefreshFamilyRow) -> Self {
+        Self {
+            id: r.id,
+            environment: r.environment,
+            client_id: r.client_id,
+            client_name: r.client_name,
+            resource: r.resource,
+            approval: r.approval,
+            access_id: r.access_id,
+            created_at: r.created_at,
+            expires_at: r.expires_at,
+            revoked_at: r.revoked_at,
+        }
+    }
+
+    pub fn into_row(self) -> McpRefreshFamilyRow {
+        McpRefreshFamilyRow {
+            id: self.id,
+            environment: self.environment,
+            client_id: self.client_id,
+            client_name: self.client_name,
+            resource: self.resource,
+            approval: self.approval,
+            access_id: self.access_id,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            revoked_at: self.revoked_at,
         }
     }
 }

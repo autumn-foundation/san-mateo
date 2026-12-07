@@ -61,6 +61,12 @@ version change can break the API.
   the new scopes `environment:mcp_sign_ins:read` and `:write`. A token for
   `/mcp` is an API key with an expiry. A token for `/grant/mcp` is a grant
   token. See ADR 0018.
+- **MCP sign-in refresh tokens.** An approval can name `refresh_for_ms`.
+  A client that lists `refresh_token` in its `grant_types`, or asks for
+  `offline_access`, then gets a refresh token. A refresh rotates it and
+  removes the old access token. A reused refresh token revokes the
+  sign-in. `POST /oauth2/{env}/revoke` (RFC 7009) revokes a sign-in. See
+  ADR 0018.
 - **API key expiry.** `ApiKey::expires_at` and `expires_at` in the API
   key JSON. An expired key does not authorize.
 
@@ -79,6 +85,14 @@ version change can break the API.
   `take_mcp_auth_code`. `ApiKeyRow` has the new field `expires_at`.
   `purge_expired` also deletes expired MCP sign-ins. The Postgres and
   SQLite stores add the migration `20261207014123_mcp_auth`.
+- The `Store` trait has the new methods `insert_mcp_refresh_family`,
+  `rotate_mcp_refresh_token`, `set_mcp_refresh_access` and
+  `revoke_mcp_refresh_family`. `McpAuthRequestRow` has the new field
+  `client_refresh`. The database stores add the migration
+  `20261207141434_mcp_refresh`.
+- `McpApproval` variants have the new field `refresh_for_ms`, `McpToken`
+  has `access_id` and `refresh_token`, `McpTokenRequest` has
+  `refresh_token`, and `McpSignIn` has `refresh`.
 - `ApiKey` has the new field `expires_at`, and `Error` has the new variant
   `UnknownSignIn` (404, `unknown_mcp_sign_in`).
 
