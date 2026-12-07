@@ -177,14 +177,14 @@ fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_ttl(ms: u64) -> Result<()> {
+pub(super) fn check_ttl(ms: u64) -> Result<()> {
     if ms == 0 || ms > MAX_GRANT_TTL_MS {
         return Err(invalid("expires_in_ms must be 1 to 31622400000"));
     }
     Ok(())
 }
 
-fn check_integrations(list: &[GrantIntegration]) -> Result<()> {
+pub(super) fn check_integrations(list: &[GrantIntegration]) -> Result<()> {
     if list.is_empty() {
         return Err(invalid("integrations must not be empty"));
     }

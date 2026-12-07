@@ -25,6 +25,8 @@ pub const HOOK: &str = "https://hooks.example.com/sm";
 pub const WHSEC: &str = "whsec_test";
 /// The page of the app where an end user connects an account for a grant.
 pub const GRANT_CONNECT: &str = "https://app.example.com/grant-connect";
+/// The login page of the app for MCP sign-in.
+pub const LOGIN: &str = "https://app.example.com/mcp-login";
 
 pub const CATALOG: &str = r"
 crm:
@@ -158,6 +160,7 @@ pub fn builder_with_catalog(
     let mut dev = EnvironmentConfig::new("dev", SECRET);
     dev.webhooks = webhooks();
     dev.grant_connect_url = Some(GRANT_CONNECT.to_owned());
+    dev.oauth_login_url = Some(LOGIN.to_owned());
     SanMateo::builder()
         .server_url(SERVER)
         .environment(dev)

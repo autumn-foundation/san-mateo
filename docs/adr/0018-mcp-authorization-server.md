@@ -20,33 +20,45 @@ who its users are. ADR 0016 already gives the app the connect page.
 San Mateo is the authorization server of its two MCP endpoints. The app
 signs in the person and approves each request.
 
+- **Issuer.** Each environment with an `oauth_login_url` is one
+  authorization server, with the issuer `<server_url>/oauth2/<env>`. A
+  code, a request and a token stay in their environment. The ids `auth`
+  and `requests` cannot have sign-in, because other routes use them.
 - **Discovery.** `/.well-known/oauth-protected-resource/mcp` and
-  `/.well-known/oauth-protected-resource/grant/mcp` (RFC 9728), and
-  `/.well-known/oauth-authorization-server` (RFC 8414) with
+  `/.well-known/oauth-protected-resource/grant/mcp` (RFC 9728) list the
+  issuers in the order of the configuration.
+  `/.well-known/oauth-authorization-server/oauth2/<env>` (RFC 8414) has
   `client_id_metadata_document_supported: true`,
   `authorization_response_iss_parameter_supported: true`,
   `code_challenge_methods_supported: ["S256"]` and
-  `token_endpoint_auth_methods_supported: ["none"]`. A request to an MCP
-  endpoint with no token gets 401 with
+  `token_endpoint_auth_methods_supported: ["none"]`. A 401 of an MCP
+  endpoint has
   `WWW-Authenticate: Bearer resource_metadata="..."`.
 - **Clients.** Only CIMD: the `client_id` is an `https` URL with a path.
   San Mateo fetches it through `HttpTransport`, with the SSRF checks of the
   proxy, no redirect, a size limit and a short cache. The document
   `client_id` must equal the URL, and the `redirect_uri` must be in
   `redirect_uris`. No DCR. Public clients only, so PKCE S256 is required.
-- **Authorize.** `GET /oauth2/authorize` checks the client, the PKCE
+- **Authorize.** `GET /oauth2/<env>/authorize` checks the client, the PKCE
   challenge and the `resource` (one of the two MCP endpoints of this
-  server). It stores the request and sends the browser to the
+  server). A bad client or redirect URI gives 400. Another bad parameter
+  sends the browser back with `error`, `state` and `iss`. A good request
+  is stored, and the browser goes to the
   `oauth_login_url` of the environment with `request_id` only. No login
   page: no authorization.
 - **Approve.** The app signs in the person, reads the request
-  (`GET /oauth2/requests/{id}`, secret key) to show the client name and the
-  redirect host, and calls `POST /oauth2/requests/{id}/approve` or
-  `/deny`. For `/mcp` the approval names scopes and a lifetime. For
+  (`GET /oauth2/requests/{id}`, scope `environment:mcp_sign_ins:read`) to
+  show the client name and the redirect host, and calls
+  `POST /oauth2/requests/{id}/approve` or `/deny` (scope
+  `environment:mcp_sign_ins:write`). The app has 10 minutes. For `/mcp`
+  the approval names scopes and a lifetime. The scopes must include
+  `environment:mcp`, and the caller must have each one, so an approval
+  cannot widen the access of the app. For
   `/grant/mcp` it names the end user, the integrations and a lifetime: the
-  same input as a root grant. The reply has the URL to send the browser
+  same input as a root grant, and the caller needs
+  `environment:grants:create`. The reply has the URL to send the browser
   to: the redirect URI with `code`, `state` and `iss`.
-- **Token.** `POST /oauth2/token` with `authorization_code`, the
+- **Token.** `POST /oauth2/<env>/token` (a form body) with `authorization_code`, the
   `code_verifier`, the same `client_id`, `redirect_uri` and `resource`. A
   code works one time and for 60 seconds. For `/mcp` the access token is
   an API key with the approved scopes and an expiry. For `/grant/mcp` it is
@@ -63,4 +75,6 @@ signs in the person and approves each request.
   An app with no login page keeps the pasted keys.
 - A token for `/mcp` is an API key, so it also works on the REST routes of
   its scopes. The scopes are the limit, as for a pasted key.
+- A server with more than one sign-in environment lists each issuer. A
+  client that takes the first issuer reaches the first environment.
 - Refresh tokens and `private_key_jwt` clients are later work.

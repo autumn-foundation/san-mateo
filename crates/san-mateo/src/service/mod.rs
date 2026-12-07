@@ -37,6 +37,12 @@ pub use grants::{
 };
 pub use inbound::{CONNECTION_QUERY, InboundReply, InboundReport};
 mod integrations;
+mod mcp_auth;
+pub use mcp_auth::{
+    CLIENT_DOC_TTL_MS, MAX_CLIENT_DOC_BYTES, MCP_CODE_PREFIX, MCP_CODE_TTL_MS, MCP_REQUEST_TTL_MS,
+    McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest, McpEndpoint, McpSignIn, McpSignInStatus,
+    McpToken, McpTokenError, McpTokenRequest,
+};
 mod modes;
 
 pub use modes::APP_LINK;
@@ -63,6 +69,11 @@ pub struct EnvironmentConfig {
     /// end user before it makes a connect session. `None`: a grant gives
     /// no connect link.
     pub grant_connect_url: Option<String>,
+    /// The login page of the app for MCP sign-in (ADR 0018). San Mateo
+    /// sends the browser there with `request_id` only. The page must sign
+    /// in the person, show the client, and approve or deny the request.
+    /// `None`: the environment has no MCP sign-in.
+    pub oauth_login_url: Option<String>,
 }
 
 impl EnvironmentConfig {
@@ -75,8 +86,21 @@ impl EnvironmentConfig {
             callback_url: None,
             webhooks: WebhookSettings::default(),
             grant_connect_url: None,
+            oauth_login_url: None,
         }
     }
+}
+
+/// Returns `true` for a page of the app: an `http(s)` URL with a host, no
+/// user info and no fragment.
+fn app_page_ok(page: &str) -> bool {
+    url::Url::parse(page).is_ok_and(|u| {
+        matches!(u.scheme(), "https" | "http")
+            && u.host_str().is_some()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.fragment().is_none()
+    })
 }
 
 /// Service settings.
@@ -627,17 +651,22 @@ impl SanMateoBuilder {
             if env.secret_key.is_empty() {
                 return Err(invalid("each environment needs a secret key"));
             }
-            if let Some(page) = &env.grant_connect_url {
-                let ok = url::Url::parse(page).is_ok_and(|u| {
-                    matches!(u.scheme(), "https" | "http")
-                        && u.host_str().is_some()
-                        && u.username().is_empty()
-                        && u.password().is_none()
-                        && u.fragment().is_none()
-                });
-                if !ok {
-                    return Err(invalid("the grant connect URL is not a valid http(s) URL"));
-                }
+            if let Some(page) = &env.grant_connect_url
+                && !app_page_ok(page)
+            {
+                return Err(invalid("the grant connect URL is not a valid http(s) URL"));
+            }
+            if let Some(page) = &env.oauth_login_url
+                && !app_page_ok(page)
+            {
+                return Err(invalid("the OAuth login URL is not a valid http(s) URL"));
+            }
+            // `/oauth2/auth/{key}` and `/oauth2/requests/{id}` use these
+            // names, so a sign-in issuer cannot.
+            if env.oauth_login_url.is_some() && matches!(env.id.as_str(), "auth" | "requests") {
+                return Err(invalid(
+                    "an environment with MCP sign-in cannot have the id auth or requests",
+                ));
             }
             if env_by_hash
                 .insert(keys.lookup_hash(env.secret_key.expose()), i)
@@ -680,6 +709,7 @@ impl SanMateoBuilder {
                 flights: std::sync::Mutex::new(HashMap::new()),
                 running_syncs: std::sync::Mutex::new(HashSet::new()),
                 sweep_after: std::sync::Mutex::new(None),
+                client_docs: std::sync::Mutex::new(HashMap::new()),
                 tasks: TaskTracker::new(),
                 owner,
             }),
@@ -708,6 +738,8 @@ pub(crate) struct Inner {
     pub(crate) running_syncs: std::sync::Mutex<HashSet<(Uuid, String)>>,
     /// The `(expiry, id)` where the last refresh sweep stopped.
     pub(crate) sweep_after: std::sync::Mutex<Option<(DateTime<Utc>, Uuid)>>,
+    /// Client metadata documents of MCP sign-in, by client id.
+    pub(crate) client_docs: mcp_auth::ClientCache,
     /// Background tasks: webhooks, refreshes and triggered syncs.
     pub(crate) tasks: TaskTracker,
     /// The lease owner id of this process.

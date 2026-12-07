@@ -70,9 +70,11 @@ pub use service::{
     ConnectSessionCreated, ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary,
     EnvironmentConfig, GRANT_TOKEN_PREFIX, GetOptions, Grant, GrantCreated, GrantIntegrationView,
     GrantSpec, GrantView, ImportConnection, InboundReply, InboundReport, Integration,
-    IntegrationPatch, MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, NarrowSpec,
-    NewIntegration, Principal, PruneOutcome, RecordPage, RecordsRequest, RefreshReport, SanMateo,
-    SanMateoBuilder, SyncRunReport, SyncStatusEntry, TriggerOptions,
+    IntegrationPatch, MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, McpApproval,
+    McpAuthorizeOutcome, McpAuthorizeRequest, McpEndpoint, McpSignIn, McpSignInStatus, McpToken,
+    McpTokenError, McpTokenRequest, NarrowSpec, NewIntegration, Principal, PruneOutcome,
+    RecordPage, RecordsRequest, RefreshReport, SanMateo, SanMateoBuilder, SyncRunReport,
+    SyncStatusEntry, TriggerOptions,
 };
 pub use settings::{Applied, IntegrationSettings, RemoteSettings, Settings};
 pub use store::{MemoryStore, Store};

@@ -1,0 +1,818 @@
+//! MCP sign-in: San Mateo is the OAuth server of `/mcp` and `/grant/mcp`
+//! (ADR 0018).
+//!
+//! An MCP client sends the browser to [`SanMateo::mcp_authorize`]. San Mateo
+//! checks the client metadata document and stores the request. The app
+//! signs in the person, reads the request and approves or denies it. The
+//! client then changes the code for a token in [`SanMateo::mcp_token`].
+//! A token for `/mcp` is an API key with an expiry. A token for
+//! `/grant/mcp` is a grant token.
+//!
+//! The store keeps only the lookup hash of each code. A code works one time
+//! and for [`MCP_CODE_TTL_MS`]. Each client is a public client, so each
+//! request needs PKCE S256.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::grants::{check_integrations, check_ttl};
+use super::{API_KEY_PREFIX, GrantSpec, Principal, SanMateo, invalid};
+use crate::crypto::constant_time_eq;
+use crate::error::{Error, Result};
+use crate::scopes::ScopeSet;
+use crate::store::{ApiKeyRow, GrantIntegration, McpAuthDecision, McpAuthRequestRow};
+use crate::transport::HttpRequest;
+
+/// The prefix of an authorization code.
+pub const MCP_CODE_PREFIX: &str = "smc_";
+/// The time that the app has to decide a request: 10 minutes.
+pub const MCP_REQUEST_TTL_MS: i64 = 10 * 60 * 1000;
+/// The life of an authorization code: 60 seconds.
+pub const MCP_CODE_TTL_MS: i64 = 60 * 1000;
+/// The life of a cached client metadata document: 5 minutes.
+pub const CLIENT_DOC_TTL_MS: i64 = 5 * 60 * 1000;
+/// The largest client metadata document: 64 KiB.
+pub const MAX_CLIENT_DOC_BYTES: usize = 64 * 1024;
+/// The most cached client metadata documents. A full cache starts again.
+const MAX_CACHED_CLIENTS: usize = 256;
+/// The scope that a token for `/mcp` must have.
+const MCP_SCOPE: &str = "environment:mcp";
+
+/// The cache of client metadata documents, by client id.
+pub(crate) type ClientCache = std::sync::Mutex<HashMap<String, (DateTime<Utc>, ClientDoc)>>;
+
+/// The fields of a client metadata document that San Mateo reads.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ClientDoc {
+    client_id: String,
+    client_name: String,
+    redirect_uris: Vec<String>,
+}
+
+/// The MCP endpoint of a sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpEndpoint {
+    /// `/mcp`: the token is an API key.
+    Management,
+    /// `/grant/mcp`: the token is a grant token.
+    Grant,
+}
+
+impl McpEndpoint {
+    /// The name in the API: `mcp` or `grant`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Management => "mcp",
+            Self::Grant => "grant",
+        }
+    }
+
+    /// The path of the endpoint.
+    #[must_use]
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::Management => "/mcp",
+            Self::Grant => "/grant/mcp",
+        }
+    }
+}
+
+/// The parameters of an authorization request, as the client sent them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpAuthorizeRequest {
+    /// `response_type`. Only `code`.
+    pub response_type: Option<String>,
+    /// `client_id`: the URL of the client metadata document.
+    pub client_id: Option<String>,
+    /// `redirect_uri`.
+    pub redirect_uri: Option<String>,
+    /// `code_challenge`.
+    pub code_challenge: Option<String>,
+    /// `code_challenge_method`. Only `S256`.
+    pub code_challenge_method: Option<String>,
+    /// `resource` (RFC 8707): the URL of one MCP endpoint.
+    pub resource: Option<String>,
+    /// `scope`.
+    pub scope: Option<String>,
+    /// `state`.
+    pub state: Option<String>,
+}
+
+/// Where the browser goes after an authorization request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpAuthorizeOutcome {
+    /// To the login page of the app, with `request_id`.
+    Login(String),
+    /// Back to the client, with an OAuth error.
+    ClientError(String),
+}
+
+/// The state of a sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpSignInStatus {
+    /// It waits for the app.
+    Pending,
+    /// The app approved it.
+    Approved,
+    /// The app denied it.
+    Denied,
+    /// The app did not decide in time.
+    Expired,
+}
+
+impl McpSignInStatus {
+    /// The name in the API.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+/// A sign-in, as the app reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSignIn {
+    /// The id.
+    pub id: Uuid,
+    /// The client id.
+    pub client_id: String,
+    /// The name of the client, from its metadata document.
+    pub client_name: String,
+    /// The redirect URI.
+    pub redirect_uri: String,
+    /// The host of the redirect URI. Show it to the person.
+    pub redirect_host: String,
+    /// The MCP endpoint URL.
+    pub resource: String,
+    /// The MCP endpoint.
+    pub endpoint: McpEndpoint,
+    /// The scope that the client asked for.
+    pub scope: Option<String>,
+    /// Creation time.
+    pub created_at: DateTime<Utc>,
+    /// The app must decide before this time.
+    pub expires_at: DateTime<Utc>,
+    /// The state.
+    pub status: McpSignInStatus,
+}
+
+/// The approval of the app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum McpApproval {
+    /// For `/mcp`: an API key with these scopes. They must include
+    /// `environment:mcp`, and the approver must have each one.
+    Mcp {
+        /// The scopes of the key.
+        scopes: Vec<String>,
+        /// The life of the key, in milliseconds.
+        expires_in_ms: u64,
+    },
+    /// For `/grant/mcp`: a root grant. The approver needs
+    /// `environment:grants:create`.
+    Grant {
+        /// The end user whose connections the grant reaches.
+        end_user_id: String,
+        /// The integrations, each with its access class.
+        integrations: Vec<GrantIntegration>,
+        /// The life of the grant, in milliseconds.
+        expires_in_ms: u64,
+        /// The most calls. `None`: no limit.
+        max_uses: Option<u64>,
+    },
+}
+
+impl McpApproval {
+    const fn endpoint(&self) -> McpEndpoint {
+        match self {
+            Self::Mcp { .. } => McpEndpoint::Management,
+            Self::Grant { .. } => McpEndpoint::Grant,
+        }
+    }
+}
+
+/// An OAuth error of the token endpoint (RFC 6749, section 5.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpTokenError {
+    /// The `error` code.
+    pub error: &'static str,
+    /// The `error_description`.
+    pub description: String,
+}
+
+fn token_error(error: &'static str, description: impl Into<String>) -> McpTokenError {
+    McpTokenError {
+        error,
+        description: description.into(),
+    }
+}
+
+/// A token for an MCP endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpToken {
+    /// The access token.
+    pub access_token: crate::Secret,
+    /// The life of the token, in seconds.
+    pub expires_in: u64,
+    /// The scopes of an API key, with spaces between them.
+    pub scope: Option<String>,
+}
+
+/// The parameters of a token request, as the client sent them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpTokenRequest {
+    /// `grant_type`. Only `authorization_code`.
+    pub grant_type: Option<String>,
+    /// `code`.
+    pub code: Option<String>,
+    /// `code_verifier`.
+    pub code_verifier: Option<String>,
+    /// `client_id`.
+    pub client_id: Option<String>,
+    /// `redirect_uri`.
+    pub redirect_uri: Option<String>,
+    /// `resource`.
+    pub resource: Option<String>,
+}
+
+/// Returns `true` for a PKCE value: 43 to 128 characters of
+/// `[A-Za-z0-9-._~]` (RFC 7636, section 4.1).
+fn pkce_text_ok(v: &str) -> bool {
+    (43..=128).contains(&v.len())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+/// Adds query pairs to a URL.
+fn with_query(base: &str, pairs: &[(&str, &str)]) -> Result<String> {
+    let mut url = url::Url::parse(base).map_err(|_| invalid("the URL is not valid"))?;
+    url.query_pairs_mut().extend_pairs(pairs);
+    Ok(url.into())
+}
+
+/// Cuts a text to `max` characters.
+fn cut(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+impl SanMateo {
+    /// The issuer of the MCP sign-in of an environment.
+    #[must_use]
+    pub fn mcp_issuer(&self, env: &str) -> String {
+        format!(
+            "{}/oauth2/{env}",
+            self.inner.config.server_url.trim_end_matches('/')
+        )
+    }
+
+    /// The URL of an MCP endpoint of this server.
+    #[must_use]
+    pub fn mcp_resource(&self, endpoint: McpEndpoint) -> String {
+        format!(
+            "{}{}",
+            self.inner.config.server_url.trim_end_matches('/'),
+            endpoint.path()
+        )
+    }
+
+    /// The environments with MCP sign-in, in the order of the
+    /// configuration.
+    #[must_use]
+    pub fn mcp_sign_in_environments(&self) -> Vec<String> {
+        self.inner
+            .config
+            .environments
+            .iter()
+            .filter(|e| e.oauth_login_url.is_some())
+            .map(|e| e.id.clone())
+            .collect()
+    }
+
+    /// Returns the login page of an environment with MCP sign-in.
+    fn login_page(&self, env: &str) -> Result<String> {
+        self.environment(env)
+            .ok()
+            .and_then(|e| e.oauth_login_url.clone())
+            .ok_or_else(|| Error::UnknownSignIn(env.to_owned()))
+    }
+
+    /// Returns `Ok` when the environment has MCP sign-in.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownSignIn`] otherwise.
+    pub fn require_mcp_sign_in(&self, env: &str) -> Result<()> {
+        self.login_page(env).map(|_| ())
+    }
+
+    fn endpoint_of(&self, resource: &str) -> Option<McpEndpoint> {
+        [McpEndpoint::Management, McpEndpoint::Grant]
+            .into_iter()
+            .find(|e| self.mcp_resource(*e) == resource)
+    }
+
+    /// Checks a client id: an `https` URL in normal form, with a path, no
+    /// user info, no fragment, and a public host.
+    fn check_client_id(&self, client_id: &str) -> Result<()> {
+        let bad = || invalid("client_id must be the https URL of a client metadata document");
+        let url = url::Url::parse(client_id).map_err(|_| bad())?;
+        if url.scheme() != "https"
+            || url.as_str() != client_id
+            || url.path() == "/"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(bad());
+        }
+        crate::proxy::check_upstream(client_id, None, false, &self.inner.config.proxy)
+            .map_err(|_| bad())
+    }
+
+    /// Returns the metadata document of a client, from the cache or the
+    /// network. The fetch follows no redirect.
+    async fn client_doc(&self, client_id: &str) -> Result<ClientDoc> {
+        self.check_client_id(client_id)?;
+        let now = self.now();
+        {
+            let cache = self
+                .inner
+                .client_docs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((until, doc)) = cache.get(client_id)
+                && *until > now
+            {
+                return Ok(doc.clone());
+            }
+        }
+        let bad = |why: &str| invalid(format!("the client metadata document {why}"));
+        let reply = self
+            .inner
+            .transport
+            .send(HttpRequest {
+                method: "GET".to_owned(),
+                url: client_id.to_owned(),
+                headers: vec![("accept".to_owned(), "application/json".to_owned())],
+                body: Vec::new(),
+            })
+            .await
+            .map_err(|_| bad("could not be fetched"))?;
+        if reply.status != 200 {
+            return Err(bad("could not be fetched"));
+        }
+        if reply.body.len() > MAX_CLIENT_DOC_BYTES {
+            return Err(bad("is too large"));
+        }
+        let doc: ClientDoc =
+            serde_json::from_slice(&reply.body).map_err(|_| bad("is not valid"))?;
+        if doc.client_id != client_id {
+            return Err(bad("names another client_id"));
+        }
+        if doc.client_name.trim().is_empty() {
+            return Err(bad("has no client_name"));
+        }
+        self.cache_client_doc(client_id, now, &doc);
+        Ok(doc)
+    }
+
+    fn cache_client_doc(&self, client_id: &str, now: DateTime<Utc>, doc: &ClientDoc) {
+        let mut cache = self
+            .inner
+            .client_docs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= MAX_CACHED_CLIENTS {
+            cache.clear();
+        }
+        cache.insert(
+            client_id.to_owned(),
+            (now + Duration::milliseconds(CLIENT_DOC_TTL_MS), doc.clone()),
+        );
+    }
+
+    /// Starts an MCP sign-in (`GET /oauth2/{env}/authorize`).
+    ///
+    /// A bad client or redirect URI is an error: the browser must not go
+    /// to that URI. Other bad parameters send the browser back to the
+    /// client with an OAuth error, `state` and `iss`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownSignIn`] when the environment has no MCP sign-in,
+    /// [`Error::Invalid`] for a bad client or redirect URI.
+    pub async fn mcp_authorize(
+        &self,
+        env: &str,
+        request: McpAuthorizeRequest,
+    ) -> Result<McpAuthorizeOutcome> {
+        let login = self.login_page(env)?;
+        let client_id = request
+            .client_id
+            .ok_or_else(|| invalid("client_id is required"))?;
+        let redirect_uri = request
+            .redirect_uri
+            .ok_or_else(|| invalid("redirect_uri is required"))?;
+        let doc = self.client_doc(&client_id).await?;
+        if !doc.redirect_uris.contains(&redirect_uri) || url::Url::parse(&redirect_uri).is_err() {
+            return Err(invalid(
+                "redirect_uri is not in the client metadata document",
+            ));
+        }
+        let iss = self.mcp_issuer(env);
+        let back = |error: &str| {
+            let mut pairs = vec![("error", error)];
+            if let Some(s) = &request.state {
+                pairs.push(("state", s));
+            }
+            pairs.push(("iss", &iss));
+            with_query(&redirect_uri, &pairs).map(McpAuthorizeOutcome::ClientError)
+        };
+        if request.response_type.as_deref() != Some("code") {
+            return back("unsupported_response_type");
+        }
+        let challenge = match (request.code_challenge, request.code_challenge_method) {
+            (Some(c), Some(m)) if m == "S256" && c.len() == 43 && pkce_text_ok(&c) => c,
+            _ => return back("invalid_request"),
+        };
+        let Some(resource) = request.resource.filter(|r| self.endpoint_of(r).is_some()) else {
+            return back("invalid_target");
+        };
+        let now = self.now();
+        let row = McpAuthRequestRow {
+            id: self.inner.entropy.uuid(),
+            environment: env.to_owned(),
+            client_id,
+            client_name: cut(doc.client_name.trim(), 255),
+            redirect_uri,
+            code_challenge: challenge,
+            resource,
+            scope: request.scope.map(|s| cut(&s, 1024)),
+            state: request.state.map(|s| cut(&s, 1024)),
+            created_at: now,
+            expires_at: now + Duration::milliseconds(MCP_REQUEST_TTL_MS),
+            decided_at: None,
+            approval: None,
+            code_hash: None,
+            code_expires_at: None,
+            code_used_at: None,
+        };
+        let id = row.id.to_string();
+        self.inner.store.insert_mcp_auth_request(row).await?;
+        with_query(&login, &[("request_id", &id)]).map(McpAuthorizeOutcome::Login)
+    }
+
+    async fn sign_in_row(&self, env: &str, id: Uuid) -> Result<McpAuthRequestRow> {
+        self.require_mcp_sign_in(env)?;
+        self.inner
+            .store
+            .get_mcp_auth_request(env, id)
+            .await?
+            .ok_or_else(|| Error::UnknownSignIn(id.to_string()))
+    }
+
+    /// Reads an MCP sign-in, for the consent page of the app.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownSignIn`] when it does not exist.
+    pub async fn get_mcp_sign_in(&self, env: &str, id: Uuid) -> Result<McpSignIn> {
+        let row = self.sign_in_row(env, id).await?;
+        let now = self.now();
+        let status = match (&row.decided_at, &row.approval) {
+            (Some(_), Some(_)) => McpSignInStatus::Approved,
+            (Some(_), None) => McpSignInStatus::Denied,
+            (None, _) if row.expires_at <= now => McpSignInStatus::Expired,
+            (None, _) => McpSignInStatus::Pending,
+        };
+        let endpoint = self
+            .endpoint_of(&row.resource)
+            .ok_or_else(|| Error::UnknownSignIn(id.to_string()))?;
+        Ok(McpSignIn {
+            id: row.id,
+            redirect_host: crate::proxy::host_of(&row.redirect_uri).unwrap_or_default(),
+            client_id: row.client_id,
+            client_name: row.client_name,
+            redirect_uri: row.redirect_uri,
+            resource: row.resource,
+            endpoint,
+            scope: row.scope,
+            created_at: row.created_at,
+            expires_at: row.expires_at,
+            status,
+        })
+    }
+
+    /// Checks an approval against the request and the approver.
+    async fn check_approval(
+        &self,
+        principal: &Principal,
+        row: &McpAuthRequestRow,
+        approval: &McpApproval,
+    ) -> Result<()> {
+        if self.endpoint_of(&row.resource) != Some(approval.endpoint()) {
+            return Err(invalid(format!(
+                "the request is for {}: send the approval for that endpoint",
+                row.resource
+            )));
+        }
+        match approval {
+            McpApproval::Mcp {
+                scopes,
+                expires_in_ms,
+            } => {
+                check_ttl(*expires_in_ms)?;
+                if scopes.is_empty() {
+                    return Err(invalid("scopes must not be empty"));
+                }
+                let set = ScopeSet::parse(scopes)?;
+                if set.require(MCP_SCOPE).is_err() {
+                    return Err(invalid(format!("scopes must include {MCP_SCOPE}")));
+                }
+                // An approver cannot give more than it has.
+                for s in scopes {
+                    principal.scopes.require(s)?;
+                }
+            }
+            McpApproval::Grant {
+                end_user_id,
+                integrations,
+                expires_in_ms,
+                ..
+            } => {
+                principal.scopes.require("environment:grants:create")?;
+                if end_user_id.is_empty() {
+                    return Err(invalid("end_user_id must not be empty"));
+                }
+                check_ttl(*expires_in_ms)?;
+                check_integrations(integrations)?;
+                for i in integrations {
+                    self.inner
+                        .store
+                        .get_integration(&row.environment, &i.key)
+                        .await?
+                        .ok_or_else(|| Error::UnknownIntegration(i.key.clone()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records one decision, in time. Returns `Conflict` otherwise.
+    async fn decide(
+        &self,
+        row: &McpAuthRequestRow,
+        decision: McpAuthDecision,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let done = self
+            .inner
+            .store
+            .decide_mcp_auth_request(&row.environment, row.id, decision, now)
+            .await?;
+        if done {
+            Ok(())
+        } else {
+            Err(Error::Conflict(
+                "the sign-in has a decision or is expired".to_owned(),
+            ))
+        }
+    }
+
+    fn redirect_back(&self, row: &McpAuthRequestRow, first: (&str, &str)) -> Result<String> {
+        let iss = self.mcp_issuer(&row.environment);
+        let mut pairs = vec![first];
+        if let Some(s) = &row.state {
+            pairs.push(("state", s));
+        }
+        pairs.push(("iss", &iss));
+        with_query(&row.redirect_uri, &pairs)
+    }
+
+    /// Approves an MCP sign-in. Returns the URL for the browser: the
+    /// redirect URI with `code`, `state` and `iss`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownSignIn`], [`Error::Invalid`] for an approval that
+    /// does not fit the request, [`Error::Forbidden`] when the approver
+    /// lacks a scope, [`Error::UnknownIntegration`], and
+    /// [`Error::Conflict`] when the request has a decision or is expired.
+    pub async fn approve_mcp_sign_in(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+        approval: McpApproval,
+    ) -> Result<String> {
+        let row = self.sign_in_row(&principal.environment, id).await?;
+        self.check_approval(principal, &row, &approval).await?;
+        let code = format!("{MCP_CODE_PREFIX}{}", self.random_token(32));
+        let now = self.now();
+        let approval =
+            serde_json::to_value(&approval).map_err(|e| Error::Internal(e.to_string()))?;
+        self.decide(
+            &row,
+            McpAuthDecision {
+                approval: Some(approval),
+                code_hash: Some(self.inner.keys.lookup_hash(&code)),
+                code_expires_at: Some(now + Duration::milliseconds(MCP_CODE_TTL_MS)),
+            },
+            now,
+        )
+        .await?;
+        self.redirect_back(&row, ("code", &code))
+    }
+
+    /// Denies an MCP sign-in. Returns the URL for the browser: the
+    /// redirect URI with `error=access_denied`, `state` and `iss`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownSignIn`], and [`Error::Conflict`] when the request
+    /// has a decision or is expired.
+    pub async fn deny_mcp_sign_in(&self, env: &str, id: Uuid) -> Result<String> {
+        let row = self.sign_in_row(env, id).await?;
+        let now = self.now();
+        self.decide(
+            &row,
+            McpAuthDecision {
+                approval: None,
+                code_hash: None,
+                code_expires_at: None,
+            },
+            now,
+        )
+        .await?;
+        self.redirect_back(&row, ("error", "access_denied"))
+    }
+
+    /// Changes an authorization code for a token
+    /// (`POST /oauth2/{env}/token`).
+    ///
+    /// # Errors
+    ///
+    /// The outer error: [`Error::UnknownSignIn`] when the environment has
+    /// no MCP sign-in, or a store error. The inner error: an OAuth error
+    /// for the client.
+    pub async fn mcp_token(
+        &self,
+        env: &str,
+        request: McpTokenRequest,
+    ) -> Result<std::result::Result<McpToken, McpTokenError>> {
+        self.require_mcp_sign_in(env)?;
+        if request.grant_type.as_deref() != Some("authorization_code") {
+            return Ok(Err(token_error(
+                "unsupported_grant_type",
+                "only authorization_code is supported",
+            )));
+        }
+        let (Some(code), Some(verifier), Some(client_id), Some(redirect_uri)) = (
+            request.code,
+            request.code_verifier,
+            request.client_id,
+            request.redirect_uri,
+        ) else {
+            return Ok(Err(token_error(
+                "invalid_request",
+                "code, code_verifier, client_id and redirect_uri are required",
+            )));
+        };
+        if !pkce_text_ok(&verifier) {
+            return Ok(Err(token_error(
+                "invalid_request",
+                "code_verifier is not valid",
+            )));
+        }
+        let now = self.now();
+        let hash = self.inner.keys.lookup_hash(&code);
+        let Some(row) = self.inner.store.take_mcp_auth_code(&hash, now).await? else {
+            return Ok(Err(token_error("invalid_grant", "the code is not valid")));
+        };
+        let grant_error = || Ok(Err(token_error("invalid_grant", "the code is not valid")));
+        if row.environment != env || row.client_id != client_id || row.redirect_uri != redirect_uri
+        {
+            return grant_error();
+        }
+        if request
+            .resource
+            .as_ref()
+            .is_some_and(|r| *r != row.resource)
+        {
+            return Ok(Err(token_error(
+                "invalid_target",
+                "resource is not the resource of the code",
+            )));
+        }
+        let challenge = crate::oauth2::pkce_challenge(&verifier);
+        if !constant_time_eq(challenge.as_bytes(), row.code_challenge.as_bytes()) {
+            return grant_error();
+        }
+        let Some(approval) = row
+            .approval
+            .clone()
+            .and_then(|a| serde_json::from_value::<McpApproval>(a).ok())
+        else {
+            return grant_error();
+        };
+        self.mint(&row, approval, now).await.map(Ok)
+    }
+
+    async fn mint(
+        &self,
+        row: &McpAuthRequestRow,
+        approval: McpApproval,
+        now: DateTime<Utc>,
+    ) -> Result<McpToken> {
+        match approval {
+            McpApproval::Mcp {
+                scopes,
+                expires_in_ms,
+            } => {
+                let ttl = i64::try_from(expires_in_ms).unwrap_or(i64::MAX);
+                let secret = format!("{API_KEY_PREFIX}{}", self.inner.entropy.hex(32));
+                let short = row.id.simple().to_string();
+                let name = format!(
+                    "MCP sign-in: {} ({})",
+                    cut(&row.client_name, 200),
+                    short.get(..8).unwrap_or_default()
+                );
+                let scope = scopes.join(" ");
+                self.inner
+                    .store
+                    .insert_api_key(ApiKeyRow {
+                        id: self.inner.entropy.uuid(),
+                        environment: row.environment.clone(),
+                        display_name: name,
+                        key_hash: self.inner.keys.lookup_hash(&secret),
+                        scopes,
+                        created_at: now,
+                        last_used_at: None,
+                        expires_at: Some(now + Duration::milliseconds(ttl)),
+                    })
+                    .await?;
+                Ok(McpToken {
+                    access_token: crate::Secret::new(secret),
+                    expires_in: expires_in_ms / 1000,
+                    scope: Some(scope),
+                })
+            }
+            McpApproval::Grant {
+                end_user_id,
+                integrations,
+                expires_in_ms,
+                max_uses,
+            } => {
+                let created = self
+                    .create_grant(
+                        &row.environment,
+                        GrantSpec {
+                            display_name: row.client_name.clone(),
+                            end_user_id,
+                            integrations,
+                            expires_in_ms,
+                            max_uses,
+                        },
+                    )
+                    .await?;
+                Ok(McpToken {
+                    access_token: created.token,
+                    expires_in: expires_in_ms / 1000,
+                    scope: None,
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkce_text_has_a_length_and_an_alphabet() {
+        assert!(pkce_text_ok(&"a".repeat(43)));
+        assert!(pkce_text_ok(&"a-._~".repeat(25)));
+        assert!(!pkce_text_ok(&"a".repeat(42)));
+        assert!(!pkce_text_ok(&"a".repeat(129)));
+        assert!(!pkce_text_ok(&format!("{}+", "a".repeat(43))));
+    }
+
+    #[test]
+    fn approvals_keep_their_kind() {
+        let a = McpApproval::Mcp {
+            scopes: vec!["environment:mcp".to_owned()],
+            expires_in_ms: 5,
+        };
+        let v = serde_json::to_value(&a).unwrap_or_default();
+        assert_eq!(v["kind"], "mcp");
+        assert_eq!(serde_json::from_value::<McpApproval>(v).ok(), Some(a));
+    }
+}

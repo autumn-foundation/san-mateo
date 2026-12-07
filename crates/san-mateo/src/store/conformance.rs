@@ -1522,7 +1522,7 @@ fn approve(code_hash: &str, until: i64) -> McpAuthDecision {
     }
 }
 
-fn deny() -> McpAuthDecision {
+const fn deny() -> McpAuthDecision {
     McpAuthDecision {
         approval: None,
         code_hash: None,
