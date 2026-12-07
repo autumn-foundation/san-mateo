@@ -14,6 +14,7 @@ exclude = ["tests/examples_wired.rs"]
 
 [dependencies]
 async-trait.workspace = true
+aws-lc-rs.workspace = true
 axum.workspace = true
 aes-gcm.workspace = true
 base64.workspace = true

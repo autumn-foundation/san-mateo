@@ -7,11 +7,12 @@ Style for all docs and comments: ASD-STE100.
 
 | Path | Contents |
 |---|---|
-| `crates/san-mateo/src/policy.rs` | Verified core: token expiry, refresh gate, failure count, retry decision, backoff, refresh lease, SSRF IP classes, inbound webhook decision, scope relation. Pure. |
+| `crates/san-mateo/src/policy.rs` | Verified core: token expiry, refresh gate, failure count, retry decision, backoff, refresh lease, SSRF IP classes, inbound webhook decision, scope relation, grant check, JWT assertion check. Pure. |
 | `verus/policy.rs` | Verus spec and proofs for `policy.rs`. Make the same change in both files. |
 | `crates/san-mateo/src/crypto.rs` | `KeyRing`: AES-256-GCM with row AAD, lookup HMAC. |
 | `crates/san-mateo/src/provider.rs`, `providers/` | Nango-format catalog and the built-in providers. |
 | `crates/san-mateo/src/tokens.rs`, `oauth1.rs` | Pure token code: TWO_STEP, JWT (HS256, RS256), GitHub App JWT; OAuth 1.0a signatures. ADR 0012. |
+| `crates/san-mateo/src/jwt.rs` | Pure JWT and JWKS checks (RS256, ES256) for ID-JAGs and client assertions. ADR 0021. |
 | `crates/san-mateo/src/scopes.rs` | Nango scope parse and `ScopeSet` over `policy::scope_grants`. ADR 0011. |
 | `crates/san-mateo/src/inbound.rs` | Provider webhook signature facts, shared secrets, challenge, event type. ADR 0010. |
 | `crates/san-mateo/src/transport.rs`, `transport/tls.rs` | `HttpTransport`, `ReqwestTransport`, `MemoryTransport` (fake). `KeyExchange`: ML-KEM TLS with `aws-lc-rs`. ADR 0009. |
@@ -19,7 +20,7 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo/src/caller.rs` | `ProviderCaller`: `GrantCaller` (same process) and `RemoteClient` (hosted). ADR 0017. |
 | `crates/san-mateo/src/proxy.rs` | Upstream URL, auth headers, header rules, SSRF checks. |
 | `crates/san-mateo/src/store/` | `Store` trait, `MemoryStore`, `conformance` suite. |
-| `crates/san-mateo/src/service/` | `SanMateo` facade: connect, auth modes (`modes.rs`), integrations, connections and refresh, proxy, records, functions, inbound webhooks, API keys, MCP sign-in (`mcp_auth.rs`, ADR 0018). |
+| `crates/san-mateo/src/service/` | `SanMateo` facade: connect, auth modes (`modes.rs`), integrations, connections and refresh, proxy, records, functions, inbound webhooks, API keys, MCP sign-in (`mcp_auth.rs`, ADR 0018), ID-JAG grant (`id_jag.rs`, ADR 0021). |
 | `crates/san-mateo/src/api/` | axum router (`ROUTES` with a scope for each route), connect page, OAuth result page, MCP server (`mcp.rs`, ADR 0013), MCP sign-in routes (`mcp_oauth.rs`, ADR 0018). |
 | `crates/san-mateo/openapi.yaml` | OpenAPI 3.1 document. `tests/openapi.rs` checks it against `ROUTES`. |
 | `crates/san-mateo-postgres` | `PgStore` (diesel-async) and SQL migrations. |

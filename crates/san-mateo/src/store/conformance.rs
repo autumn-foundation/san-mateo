@@ -68,6 +68,7 @@ where
     mcp_refresh_rotation(make().await).await;
     mcp_refresh_reuse_revokes_the_family(make().await).await;
     mcp_refresh_revoke_and_purge(make().await).await;
+    assertion_uses(make().await).await;
     grants(make().await).await;
     grant_charges_are_all_or_nothing(make().await).await;
     grant_calls(make().await).await;
@@ -1863,6 +1864,30 @@ pub async fn mcp_auth_purge(s: Arc<dyn Store>) {
     );
     s.purge_expired(t(2_000)).await.unwrap();
     assert_eq!(s.get_mcp_auth_request(&e, coded.id).await.unwrap(), None);
+}
+
+pub async fn assertion_uses(s: Arc<dyn Store>) {
+    let key = format!("jti-{}", Uuid::new_v4().simple());
+    let other = format!("jti-{}", Uuid::new_v4().simple());
+    // A far-future expiry: a purge of another test must not drop the row.
+    let far = t(1_000_000_000);
+    assert!(s.use_assertion(&key, far, t(0)).await.unwrap());
+    assert!(!s.use_assertion(&key, far, t(1)).await.unwrap());
+    // A replay with a later expiry is still a replay.
+    assert!(!s.use_assertion(&key, t(2_000_000_000), t(2)).await.unwrap());
+    assert!(s.use_assertion(&other, far, t(2)).await.unwrap());
+    // A use whose kept time is over counts as a first use.
+    let short = format!("jti-{}", Uuid::new_v4().simple());
+    assert!(s.use_assertion(&short, t(10), t(0)).await.unwrap());
+    assert!(!s.use_assertion(&short, t(10), t(9)).await.unwrap());
+    assert!(s.use_assertion(&short, t(30), t(10)).await.unwrap());
+    assert!(!s.use_assertion(&short, t(30), t(11)).await.unwrap());
+    // The purge drops only the uses that are over.
+    let gone = format!("jti-{}", Uuid::new_v4().simple());
+    assert!(s.use_assertion(&gone, t(40), t(0)).await.unwrap());
+    s.purge_expired(t(50)).await.unwrap();
+    assert!(!s.use_assertion(&key, far, t(51)).await.unwrap());
+    assert!(s.use_assertion(&gone, t(100), t(51)).await.unwrap());
 }
 
 pub async fn api_keys(s: Arc<dyn Store>) {

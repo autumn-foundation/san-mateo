@@ -296,6 +296,14 @@ impl Store for Flaky {
             .revoke_mcp_refresh_family(env, token_hash, at)
             .await
     }
+    async fn use_assertion(
+        &self,
+        key_hash: &str,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.inner.use_assertion(key_hash, expires_at, now).await
+    }
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64> {
         self.inner.purge_expired(now).await
     }

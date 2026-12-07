@@ -287,18 +287,25 @@ impl ServerConfig {
             settings,
             integration_secrets,
         };
+        let mut config = config;
         config.check_keys()?;
-        if let Some(s) = &config.settings
-            && !config
+        if let Some(s) = &config.settings {
+            let issuers = s
+                .trusted_issuers()
+                .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+            let Some(env) = config
                 .service
                 .environments
-                .iter()
-                .any(|e| e.id == s.environment())
-        {
-            return Err(bad(
-                "SAN_MATEO_CONFIG",
-                "san_mateo.environment must be in SAN_MATEO_ENVIRONMENTS",
-            ));
+                .iter_mut()
+                .find(|e| e.id == s.environment())
+            else {
+                return Err(bad(
+                    "SAN_MATEO_CONFIG",
+                    "san_mateo.environment must be in SAN_MATEO_ENVIRONMENTS",
+                ));
+            };
+            // The ID-JAG issuers of the file go to its environment (ADR 0021).
+            env.trusted_issuers = issuers;
         }
         Ok(config)
     }

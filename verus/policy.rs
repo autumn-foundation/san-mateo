@@ -1495,4 +1495,142 @@ proof fn lemma_chain_allows_only_what_the_root_allows(chain: Seq<GrantModel>, c:
 fn main() {
 }
 
+// ------------------------------------------------------------ JWT assertions
+
+/// The verdict of an assertion check: the assertion is good.
+pub const ASSERTION_ACCEPT: u8 = 0;
+/// The issuer is not trusted, or the type, the key or the signature is
+/// wrong.
+pub const ASSERTION_UNTRUSTED: u8 = 1;
+/// The audience is not this authorization server.
+pub const ASSERTION_WRONG_AUDIENCE: u8 = 2;
+/// The assertion names another client.
+pub const ASSERTION_WRONG_CLIENT: u8 = 3;
+/// The assertion is issued after `now`, by more than the clock skew.
+pub const ASSERTION_NOT_YET_VALID: u8 = 4;
+/// The assertion is at or past its expiry.
+pub const ASSERTION_EXPIRED: u8 = 5;
+/// The assertion lives longer than the limit, or expires before it is
+/// issued.
+pub const ASSERTION_TOO_LONG: u8 = 6;
+
+/// Spec: a JWT assertion (an ID-JAG or a client assertion) is good. Each
+/// condition is needed.
+pub open spec fn spec_assertion_accepts(
+    trusted: bool,
+    audience_ok: bool,
+    client_ok: bool,
+    now: int,
+    iat: int,
+    exp: int,
+    max_life: int,
+    skew: int,
+) -> bool {
+    &&& trusted
+    &&& audience_ok
+    &&& client_ok
+    &&& iat <= now + skew
+    &&& now < exp
+    &&& iat <= exp
+    &&& exp - iat <= max_life
+}
+
+/// Checks one JWT assertion and returns an `ASSERTION_*` verdict.
+pub fn assertion_check(
+    trusted: bool,
+    audience_ok: bool,
+    client_ok: bool,
+    now_ms: u64,
+    iat_ms: u64,
+    exp_ms: u64,
+    max_life_ms: u64,
+    skew_ms: u64,
+) -> (r: u8)
+    ensures
+        (r == ASSERTION_ACCEPT) == spec_assertion_accepts(
+            trusted,
+            audience_ok,
+            client_ok,
+            now_ms as int,
+            iat_ms as int,
+            exp_ms as int,
+            max_life_ms as int,
+            skew_ms as int,
+        ),
+        r <= ASSERTION_TOO_LONG,
+        !trusted ==> r == ASSERTION_UNTRUSTED,
+{
+    if !trusted {
+        ASSERTION_UNTRUSTED
+    } else if !audience_ok {
+        ASSERTION_WRONG_AUDIENCE
+    } else if !client_ok {
+        ASSERTION_WRONG_CLIENT
+    } else if iat_ms > now_ms && iat_ms - now_ms > skew_ms {
+        ASSERTION_NOT_YET_VALID
+    } else if now_ms >= exp_ms {
+        ASSERTION_EXPIRED
+    } else if exp_ms < iat_ms || exp_ms - iat_ms > max_life_ms {
+        ASSERTION_TOO_LONG
+    } else {
+        ASSERTION_ACCEPT
+    }
+}
+
+/// Deny by default: an assertion of an untrusted issuer, for another
+/// audience or for another client is never accepted, whatever its times.
+proof fn lemma_assertion_denies_by_default(
+    trusted: bool,
+    audience_ok: bool,
+    client_ok: bool,
+    now: int,
+    iat: int,
+    exp: int,
+    max_life: int,
+    skew: int,
+)
+    requires
+        !trusted || !audience_ok || !client_ok,
+    ensures
+        !spec_assertion_accepts(trusted, audience_ok, client_ok, now, iat, exp, max_life, skew),
+{
+}
+
+/// Expiry is final: once an assertion is not accepted because of its
+/// expiry, no later time accepts it. So the store can drop a used `jti`
+/// at `exp`: a replay after that time fails the expiry check.
+proof fn lemma_assertion_expiry_is_final(
+    t1: int,
+    t2: int,
+    iat: int,
+    exp: int,
+    max_life: int,
+    skew: int,
+)
+    requires
+        t1 >= exp,
+        t2 >= t1,
+    ensures
+        !spec_assertion_accepts(true, true, true, t1, iat, exp, max_life, skew),
+        !spec_assertion_accepts(true, true, true, t2, iat, exp, max_life, skew),
+{
+}
+
+/// An accepted assertion is short: it expires before `now + skew +
+/// max_life`. So a used `jti` stays in the store for a bounded time.
+proof fn lemma_accepted_assertion_is_short(
+    now: int,
+    iat: int,
+    exp: int,
+    max_life: int,
+    skew: int,
+)
+    requires
+        spec_assertion_accepts(true, true, true, now, iat, exp, max_life, skew),
+    ensures
+        exp <= now + skew + max_life,
+        now < exp,
+{
+}
+
 } // verus!

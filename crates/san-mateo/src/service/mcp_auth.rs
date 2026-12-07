@@ -44,7 +44,7 @@ pub const MAX_CLIENT_DOC_BYTES: usize = 64 * 1024;
 /// The most cached client metadata documents. A full cache starts again.
 const MAX_CACHED_CLIENTS: usize = 256;
 /// The scope that a token for `/mcp` must have.
-const MCP_SCOPE: &str = "environment:mcp";
+pub(super) const MCP_SCOPE: &str = "environment:mcp";
 
 /// The cache of client metadata documents, by client id.
 pub(crate) type ClientCache = std::sync::Mutex<HashMap<String, (DateTime<Utc>, ClientDoc)>>;
@@ -53,10 +53,16 @@ pub(crate) type ClientCache = std::sync::Mutex<HashMap<String, (DateTime<Utc>, C
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ClientDoc {
     client_id: String,
-    client_name: String,
+    pub(super) client_name: String,
     redirect_uris: Vec<String>,
     #[serde(default)]
     grant_types: Vec<String>,
+    /// The public keys of a `private_key_jwt` client, inline (ADR 0021).
+    #[serde(default)]
+    pub(super) jwks: Option<serde_json::Value>,
+    /// The URL of the public keys of a `private_key_jwt` client.
+    #[serde(default)]
+    pub(super) jwks_uri: Option<String>,
 }
 
 /// The MCP endpoint of a sign-in.
@@ -240,7 +246,7 @@ pub struct McpTokenError {
     pub description: String,
 }
 
-fn token_error(error: &'static str, description: impl Into<String>) -> McpTokenError {
+pub(super) fn token_error(error: &'static str, description: impl Into<String>) -> McpTokenError {
     McpTokenError {
         error,
         description: description.into(),
@@ -265,7 +271,8 @@ pub struct McpToken {
 /// The parameters of a token request, as the client sent them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpTokenRequest {
-    /// `grant_type`. Only `authorization_code`.
+    /// `grant_type`: `authorization_code`, `refresh_token`, or the JWT
+    /// bearer grant with an ID-JAG.
     pub grant_type: Option<String>,
     /// `code`.
     pub code: Option<String>,
@@ -279,6 +286,12 @@ pub struct McpTokenRequest {
     pub resource: Option<String>,
     /// `refresh_token`, for `grant_type=refresh_token`.
     pub refresh_token: Option<String>,
+    /// `assertion`: the ID-JAG, for the JWT bearer grant (ADR 0021).
+    pub assertion: Option<String>,
+    /// `client_assertion`: the `private_key_jwt` of the client.
+    pub client_assertion: Option<String>,
+    /// `client_assertion_type`.
+    pub client_assertion_type: Option<String>,
 }
 
 /// Returns `true` for a PKCE value: 43 to 128 characters of
@@ -329,7 +342,7 @@ impl SanMateo {
             .config
             .environments
             .iter()
-            .filter(|e| e.oauth_login_url.is_some())
+            .filter(|e| e.oauth_login_url.is_some() || !e.trusted_issuers.is_empty())
             .map(|e| e.id.clone())
             .collect()
     }
@@ -342,16 +355,26 @@ impl SanMateo {
             .ok_or_else(|| Error::UnknownSignIn(env.to_owned()))
     }
 
-    /// Returns `Ok` when the environment has MCP sign-in.
+    /// Returns `Ok` when the environment has MCP sign-in: a login page, or
+    /// a trusted ID-JAG issuer (ADR 0021).
     ///
     /// # Errors
     ///
     /// [`Error::UnknownSignIn`] otherwise.
     pub fn require_mcp_sign_in(&self, env: &str) -> Result<()> {
+        if self.accepts_id_jag(env) {
+            return Ok(());
+        }
         self.login_page(env).map(|_| ())
     }
 
-    fn endpoint_of(&self, resource: &str) -> Option<McpEndpoint> {
+    /// `true` when the environment has a login page for MCP sign-in.
+    #[must_use]
+    pub fn has_mcp_login(&self, env: &str) -> bool {
+        self.login_page(env).is_ok()
+    }
+
+    pub(super) fn endpoint_of(&self, resource: &str) -> Option<McpEndpoint> {
         [McpEndpoint::Management, McpEndpoint::Grant]
             .into_iter()
             .find(|e| self.mcp_resource(*e) == resource)
@@ -377,7 +400,7 @@ impl SanMateo {
 
     /// Returns the metadata document of a client, from the cache or the
     /// network. The fetch follows no redirect.
-    async fn client_doc(&self, client_id: &str) -> Result<ClientDoc> {
+    pub(super) async fn client_doc(&self, client_id: &str) -> Result<ClientDoc> {
         self.check_client_id(client_id)?;
         let now = self.now();
         {
@@ -722,10 +745,11 @@ impl SanMateo {
         match request.grant_type.as_deref() {
             Some("authorization_code") => {}
             Some("refresh_token") => return self.mcp_refresh(env, request).await,
+            Some(super::id_jag::JWT_BEARER_GRANT) => return self.id_jag_token(env, request).await,
             _ => {
                 return Ok(Err(token_error(
                     "unsupported_grant_type",
-                    "only authorization_code and refresh_token are supported",
+                    "only authorization_code, refresh_token and the JWT bearer grant are supported",
                 )));
             }
         }
@@ -944,7 +968,7 @@ impl SanMateo {
 
     /// Makes an access token: an API key for `/mcp`, a root grant for
     /// `/grant/mcp`. It lives `life_ms`.
-    async fn mint(
+    pub(super) async fn mint(
         &self,
         env: &str,
         client_name: &str,

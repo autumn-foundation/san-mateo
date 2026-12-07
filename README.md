@@ -659,6 +659,42 @@ so the app signs in the person and approves each request.
    access token. A used refresh token that comes back revokes the
    sign-in. The client revokes a sign-in with `/oauth2/<env>/revoke`.
 
+#### Enterprise sign-in with an ID-JAG
+
+A company IdP can decide which agent reaches San Mateo, with no consent
+page. The MCP client changes the ID token of the person for an ID-JAG at
+the IdP (the MCP Enterprise-Managed Authorization extension), and sends it
+to `/oauth2/<env>/token` with the JWT bearer grant. List the IdP in the
+environment:
+
+```toml
+[san_mateo]
+environment = "prod"
+
+[[san_mateo.trusted_issuer]]
+issuer = "https://acme.okta.com"
+jwks_uri = "https://acme.okta.com/oauth2/v1/keys"
+end_user = "sub"            # or "aud_sub" or "email"
+end_user_prefix = "acme:"
+mcp_scopes = ["environment:mcp", "environment:connections:list"]
+integrations = [{ key = "github", write = false }]
+expires_in_ms = 3600000
+```
+
+- The client authenticates with `private_key_jwt`. Its metadata document
+  has `jwks` or `jwks_uri`.
+- The ID-JAG has `typ` `oauth-id-jag+jwt`, RS256 or ES256, `aud` equal to
+  the issuer of the environment, the `client_id` of the client, and a life
+  of 10 minutes or less. Each ID-JAG and each client assertion works one
+  time.
+- The settings of the issuer are the most access. A `scope` claim can
+  narrow them: scopes for `/mcp`, `integration:<key>:read` or
+  `integration:<key>:write` for `/grant/mcp`.
+- The reply has no refresh token. The client gets a new ID-JAG.
+
+An environment with only trusted issuers needs no login page. See
+[ADR 0021](docs/adr/0021-id-jag-bearer-grant.md).
+
 A server with more than one sign-in environment lists each issuer in the
 resource metadata, in the order of the configuration. Many clients use the
 first one. With a `server_url` that has a path, route `/.well-known/` of
