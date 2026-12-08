@@ -1703,4 +1703,72 @@ proof fn lemma_other_end_user_is_never_a_success(
 {
 }
 
+
+// ---------------------------------------------------------- call purpose
+
+/// The grant asks for a goal and an intent, and the call has none.
+pub const GRANT_NO_PURPOSE: u8 = 7;
+
+/// Spec: the purpose of a call satisfies a grant.
+pub open spec fn spec_purpose_ok(needs_purpose: bool, has_goal: bool, has_intent: bool) -> bool {
+    !needs_purpose || (has_goal && has_intent)
+}
+
+/// Checks the purpose of one call against one grant (ADR 0023).
+pub fn purpose_check(needs_purpose: bool, has_goal: bool, has_intent: bool) -> (r: u8)
+    ensures
+        (r == GRANT_ALLOW) == spec_purpose_ok(needs_purpose, has_goal, has_intent),
+        r == GRANT_ALLOW || r == GRANT_NO_PURPOSE,
+        !needs_purpose ==> r == GRANT_ALLOW,
+{
+    if needs_purpose && !(has_goal && has_intent) {
+        GRANT_NO_PURPOSE
+    } else {
+        GRANT_ALLOW
+    }
+}
+
+/// Returns the `require_purpose` flag of a narrowed grant.
+pub fn grant_narrow_purpose(parent: bool, asked: bool) -> (r: bool)
+    ensures
+        parent ==> r,
+        asked ==> r,
+        r ==> parent || asked,
+{
+    parent || asked
+}
+
+/// A grant that requires a purpose never allows a call that lacks a goal
+/// or an intent.
+proof fn lemma_purpose_grant_refuses_a_bare_call(has_goal: bool, has_intent: bool)
+    requires
+        !(has_goal && has_intent),
+    ensures
+        !spec_purpose_ok(true, has_goal, has_intent),
+{
+}
+
+/// A narrowed grant keeps the rule: whatever the child asks, each call that
+/// the child allows has a goal and an intent when the parent requires them.
+proof fn lemma_narrowed_grant_keeps_the_purpose_rule(
+    parent: bool,
+    asked: bool,
+    has_goal: bool,
+    has_intent: bool,
+)
+    requires
+        parent,
+        spec_purpose_ok(parent || asked, has_goal, has_intent),
+    ensures
+        has_goal && has_intent,
+{
+}
+
+/// A refusal for a missing purpose is never an OCSF Success.
+proof fn lemma_a_call_with_no_purpose_is_never_a_success(has_status: bool, status: int)
+    ensures
+        !spec_ocsf_success(GRANT_NO_PURPOSE == GRANT_ALLOW, has_status, status),
+{
+}
+
 } // verus!

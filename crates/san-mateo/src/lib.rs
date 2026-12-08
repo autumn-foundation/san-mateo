@@ -43,6 +43,7 @@ pub mod paginate;
 pub mod policy;
 pub mod provider;
 pub mod proxy;
+pub mod purpose;
 pub mod records;
 pub mod scopes;
 pub mod secret;
@@ -65,6 +66,7 @@ pub use inbound::InboundRequest;
 pub use model::{ConnectionKey, EndUser, IntegrationDefaults, Organization, Tags};
 pub use provider::{AuthMode, Catalog, Provider};
 pub use proxy::{ProxyRequest, ProxyResponse, ProxySettings};
+pub use purpose::CallPurpose;
 pub use secret::Secret;
 pub use service::{
     ApiKey, ApiKeyCreated, Background, BackgroundSettings, Config, ConnectOptions, ConnectSession,

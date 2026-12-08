@@ -14,12 +14,12 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    ApiError, ApiResult, Env, body_json, invalid, proxy_request, proxy_response, query_get,
-    query_pairs, rfc3339,
+    ApiError, ApiResult, Env, body_json, header_str, invalid, proxy_request, proxy_response,
+    query_get, query_pairs, rfc3339,
 };
 use crate::error::Error;
-use crate::policy;
-use crate::service::{Grant, GrantCreated, GrantSpec, NarrowSpec, SanMateo};
+use crate::purpose::{CallPurpose, GOAL_HEADER, INTENT_HEADER};
+use crate::service::{Grant, GrantCreated, GrantSpec, NarrowSpec, SanMateo, verdict_name};
 use crate::store::{GrantCallRow, GrantIntegration};
 
 /// The default number of call log rows.
@@ -33,6 +33,7 @@ fn grant_json(g: &Grant) -> Value {
         "end_user_id": g.end_user_id,
         "integrations": g.integrations,
         "expires_at": rfc3339(g.expires_at),
+        "require_purpose": g.require_purpose,
         "max_uses": g.max_uses,
         "uses": g.uses,
         "created_at": rfc3339(g.created_at),
@@ -57,22 +58,9 @@ fn call_json(c: &GrantCallRow) -> Value {
         "status": c.status,
         "verdict": verdict_name(c.verdict),
         "at": rfc3339(c.at),
+        "goal": c.goal,
+        "intent": c.intent,
     })
-}
-
-/// The name of a `GRANT_*` verdict in the call log. The log is for the
-/// operator, so it tells another end user apart from a missing integration.
-const fn verdict_name(verdict: u8) -> &'static str {
-    match verdict {
-        policy::GRANT_ALLOW => "allow",
-        policy::GRANT_REVOKED => "revoked",
-        policy::GRANT_EXPIRED => "expired",
-        policy::GRANT_OTHER_END_USER => "other_end_user",
-        policy::GRANT_NO_INTEGRATION => "no_integration",
-        policy::GRANT_READ_ONLY => "read_only",
-        policy::GRANT_EXHAUSTED => "exhausted",
-        _ => "unknown",
-    }
 }
 
 fn grant_id(id: &str) -> ApiResult<Uuid> {
@@ -103,6 +91,8 @@ struct CreateGrantBody {
     expires_in_ms: u64,
     #[serde(default)]
     max_uses: Option<u64>,
+    #[serde(default)]
+    require_purpose: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -116,6 +106,8 @@ struct NarrowGrantBody {
     expires_in_ms: Option<u64>,
     #[serde(default)]
     max_uses: Option<u64>,
+    #[serde(default)]
+    require_purpose: bool,
 }
 
 pub(super) async fn create_grant(
@@ -133,6 +125,7 @@ pub(super) async fn create_grant(
                 integrations: b.integrations,
                 expires_in_ms: b.expires_in_ms,
                 max_uses: b.max_uses,
+                require_purpose: b.require_purpose,
             },
         )
         .await?;
@@ -252,6 +245,7 @@ pub(super) async fn narrow_grant(
                 integrations: b.integrations,
                 expires_in_ms: b.expires_in_ms,
                 max_uses: b.max_uses,
+                require_purpose: b.require_purpose,
             },
         )
         .await?;
@@ -279,7 +273,11 @@ pub(super) async fn grant_proxy(
         .and_then(|r| r.split_once('/'))
         .map(|(_, r)| format!("/{r}"))
         .ok_or_else(|| invalid("the proxy path is not valid"))?;
-    let request = proxy_request(&method, rest, &headers, &body)?;
+    let mut request = proxy_request(&method, rest, &headers, &body)?;
+    request.purpose = CallPurpose::from_headers(
+        header_str(&headers, GOAL_HEADER),
+        header_str(&headers, INTENT_HEADER),
+    )?;
     let reply = san.grant_proxy(token, &key, request).await?;
     Ok(proxy_response(reply))
 }

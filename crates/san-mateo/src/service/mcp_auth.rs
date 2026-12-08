@@ -1023,6 +1023,7 @@ impl SanMateo {
                             integrations: integrations.clone(),
                             expires_in_ms: life_ms,
                             max_uses: *max_uses,
+                            require_purpose: false,
                         },
                     )
                     .await?;

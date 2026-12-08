@@ -13,7 +13,7 @@ use crate::model::ConnectionKey;
 use crate::oauth1::{self, Signer};
 use crate::provider::{AuthMode, Provider};
 use crate::secret::Secret;
-use crate::store::{IntegrationRow, OAuthSessionRow};
+use crate::store::{ConnectionFilter, IntegrationRow, OAuthSessionRow};
 use crate::template;
 use crate::tokens;
 use crate::transport::HttpRequest;
@@ -294,12 +294,53 @@ impl SanMateo {
             _ => Map::new(),
         };
         cfg.insert("installation_id".to_owned(), json!(id));
+        self.check_installation_owner(row, id, session).await?;
         let creds = self
             .app_credentials(provider, integration, &cfg, "token_exchange_failed")
             .await?;
         let key = ConnectionKey::new(&row.provider_config_key, &row.connection_id);
         self.save_connection(&row.environment, &key, provider, creds, cfg, session, None)
             .await
+    }
+
+    /// Refuses an installation that a connection of another end user holds.
+    ///
+    /// The callback query comes from the browser, so an end user can send
+    /// the `installation_id` of another tenant. The app key makes a token
+    /// for each installation of the app. This check stops a takeover of an
+    /// installation that is already connected. It does not prove that the
+    /// end user owns a new installation: that needs the user authorization
+    /// of GitHub during the install.
+    async fn check_installation_owner(
+        &self,
+        row: &OAuthSessionRow,
+        id: &str,
+        session: Option<&ConnectSession>,
+    ) -> Result<()> {
+        let filter = ConnectionFilter {
+            provider_config_key: Some(row.provider_config_key.clone()),
+            connection_config: Some(("installation_id".to_owned(), id.to_owned())),
+            ..ConnectionFilter::default()
+        };
+        let user = session
+            .and_then(|s| s.end_user.as_ref())
+            .map(|u| u.id.as_str());
+        let held = self
+            .inner
+            .store
+            .list_connections(&row.environment, &filter)
+            .await?
+            .into_iter()
+            .any(|c| {
+                c.connection_id != row.connection_id
+                    && c.end_user.as_ref().map(|u| u.id.as_str()) != user
+            });
+        if held {
+            return Err(invalid(
+                "the installation belongs to a connection of another end user",
+            ));
+        }
+        Ok(())
     }
 
     fn oauth1_signer<'a>(

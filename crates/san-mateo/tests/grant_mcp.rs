@@ -77,6 +77,7 @@ async fn grant_in(h: &Harness, env: &str, integrations: &[(&str, bool)]) -> Stri
                     .collect(),
                 expires_in_ms: DAY_MS,
                 max_uses: None,
+                require_purpose: false,
             },
         )
         .await

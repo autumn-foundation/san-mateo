@@ -40,6 +40,7 @@ mod html;
 pub mod mcp;
 mod mcp_oauth;
 mod mcp_protocol;
+pub mod reach;
 
 /// One route of the API, for route listings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,8 +152,10 @@ pub const ROUTES: &[RouteSpec] = &[
     r("POST", "/mcp", "environment:mcp"),
     r("GET", "/environments/{env}/api-keys", FULL),
     r("POST", "/environments/{env}/api-keys", FULL),
+    r("POST", "/environments/{env}/api-keys/reach", FULL),
     r("GET", "/environments/{env}/api-keys/{id}", FULL),
     r("DELETE", "/environments/{env}/api-keys/{id}", FULL),
+    r("GET", "/environments/{env}/api-keys/{id}/reach", FULL),
     r("GET", "/grants", "environment:grants:list"),
     r("POST", "/grants", "environment:grants:create"),
     r("GET", "/grants/{id}", "environment:grants:read"),
@@ -273,6 +276,14 @@ pub fn router(san: SanMateo) -> Router {
         .route(
             "/environments/{env}/api-keys/{id}",
             get(get_api_key).delete(delete_api_key),
+        )
+        .route(
+            "/environments/{env}/api-keys/reach",
+            post(reach::preview_reach),
+        )
+        .route(
+            "/environments/{env}/api-keys/{id}/reach",
+            get(reach::api_key_reach),
         )
         .route(
             "/grants",
@@ -1538,6 +1549,7 @@ fn proxy_request(
         retry_on,
         base_url_override: header_str(headers, "base-url-override").map(str::to_owned),
         params: Vec::new(),
+        purpose: crate::purpose::CallPurpose::default(),
     })
 }
 

@@ -1764,3 +1764,193 @@ async fn a_rotated_signing_key_signs_the_next_webhooks() {
     // The other environment keeps its key.
     assert!(h.san.list_api_keys("prod").await.unwrap().is_empty());
 }
+
+fn reach_has(reach: &Value, method: &str, path: &str) -> bool {
+    reach["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["method"] == method && r["path"] == path)
+}
+
+#[tokio::test]
+#[allow(
+    clippy::literal_string_with_formatting_args,
+    reason = "the reach shows router paths with {name} parameters"
+)]
+async fn the_reach_of_a_key_matches_what_it_can_call() {
+    let h = ready().await;
+    let scopes = json!([
+        "environment:connections:list",
+        "environment:integrations:read",
+        "environment:mcp"
+    ]);
+    let (id, secret) = new_key(&h, "Agent", scopes.clone()).await;
+
+    // The reach of the stored key and the dry run of its scopes agree.
+    let stored = call(
+        &h,
+        "GET",
+        &format!("/environments/dev/api-keys/{id}/reach"),
+        &[AUTH],
+        None,
+    )
+    .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.text());
+    let dry = call(
+        &h,
+        "POST",
+        "/environments/dev/api-keys/reach",
+        &[AUTH],
+        Some(json!({"scopes": scopes})),
+    )
+    .await;
+    assert_eq!(dry.status, StatusCode::OK, "{}", dry.text());
+    assert_eq!(stored.json()["data"], dry.json()["data"]);
+    assert!(!stored.text().contains(&secret));
+
+    let reach = &stored.json()["data"];
+    assert_eq!(reach["full_access"], false);
+    assert!(reach_has(reach, "GET", "/connections"));
+    assert!(reach_has(reach, "GET", "/integrations/{key}"));
+    assert!(reach_has(reach, "POST", "/mcp"));
+    assert!(!reach_has(reach, "GET", "/integrations"));
+    assert!(!reach_has(reach, "GET", "/connections/{id}"));
+    assert!(!reach_has(reach, "GET", "/environments/{env}/api-keys"));
+    assert_eq!(reach["powers"], json!([]));
+    let tools: Vec<&str> = reach["mcp_tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_str().unwrap())
+        .collect();
+    assert!(tools.contains(&"connections_list"), "{tools:?}");
+    assert!(!tools.contains(&"proxy_request"), "{tools:?}");
+
+    // Each route in the reach opens with the key; each other route of a
+    // secret key is refused with 403.
+    let bearer = format!("Bearer {secret}");
+    let key = [("authorization", bearer.as_str())];
+    for (m, p, open) in [
+        ("GET", "/connections", true),
+        ("GET", "/integrations/crm", true),
+        ("GET", "/integrations", false),
+        ("GET", "/environments/dev/api-keys", false),
+    ] {
+        let r = call(&h, m, p, &key, None).await;
+        assert_eq!(
+            r.status == StatusCode::FORBIDDEN,
+            !open,
+            "{m} {p}: {}",
+            r.text()
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_reach_names_the_strong_powers() {
+    let h = ready().await;
+    let dry = |scopes: Value| {
+        let h = &h;
+        async move {
+            let r = call(
+                h,
+                "POST",
+                "/environments/dev/api-keys/reach",
+                &[AUTH],
+                Some(json!({ "scopes": scopes })),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+            r.json()["data"].clone()
+        }
+    };
+    let full = dry(json!(["environment:*"])).await;
+    assert_eq!(full["full_access"], true);
+    assert_eq!(
+        full["powers"],
+        json!([
+            "connection_credentials",
+            "integration_credentials",
+            "provider_calls",
+            "api_keys"
+        ])
+    );
+    let secret_routes = san_mateo::api::ROUTES
+        .iter()
+        .filter(|r| r.secret_key)
+        .count();
+    assert_eq!(full["routes"].as_array().unwrap().len(), secret_routes);
+    assert_eq!(
+        full["mcp_tools"].as_array().unwrap().len(),
+        san_mateo::api::mcp::TOOLS.len()
+    );
+
+    // Tools without the MCP scope are out of reach: there is no server.
+    let no_mcp = dry(json!(["environment:connections:*", "environment:proxy"])).await;
+    assert_eq!(no_mcp["mcp_tools"], json!([]));
+    assert_eq!(
+        no_mcp["powers"],
+        json!(["connection_credentials", "provider_calls"])
+    );
+    // The old action scope is reported as the tools scope it gives.
+    let old = dry(json!(["environment:actions:execute"])).await;
+    assert!(reach_has(&old, "POST", "/action/trigger"));
+}
+
+#[tokio::test]
+async fn bad_reach_requests() {
+    let h = ready().await;
+    let (id, secret) = new_key(&h, "Narrow", json!(["environment:connections:list"])).await;
+    for (body, status) in [
+        (json!({"scopes": []}), StatusCode::BAD_REQUEST),
+        (
+            json!({"scopes": ["environment:fly"]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"scopes": ["environment:*"], "x": 1}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (json!({}), StatusCode::BAD_REQUEST),
+    ] {
+        let r = call(
+            &h,
+            "POST",
+            "/environments/dev/api-keys/reach",
+            &[AUTH],
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(r.status, status, "{body}: {}", r.text());
+    }
+    let r = call(
+        &h,
+        "GET",
+        &format!("/environments/prod/api-keys/{id}/reach"),
+        &[AUTH],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = call(
+        &h,
+        "GET",
+        "/environments/dev/api-keys/00000000-0000-4000-8000-000000000000/reach",
+        &[AUTH],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    // A narrow key cannot see the reach of keys: that is key management.
+    let bearer = format!("Bearer {secret}");
+    let r = call(
+        &h,
+        "GET",
+        &format!("/environments/dev/api-keys/{id}/reach"),
+        &[("authorization", bearer.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+}

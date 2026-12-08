@@ -29,6 +29,9 @@ use super::mcp_protocol::{self, Envelope};
 use super::{ApiResult, grants::grant_token, router};
 use crate::caller::ERROR_HEADER;
 use crate::error::Error;
+use crate::purpose::{
+    CallPurpose, GOAL_DESCRIPTION, INTENT_DESCRIPTION, MAX_GOAL_CHARS, MAX_INTENT_CHARS,
+};
 use crate::service::SanMateo;
 
 fn tools() -> Value {
@@ -51,8 +54,10 @@ fn tools() -> Value {
                     "headers": {"type": "object", "additionalProperties": {"type": "string"}},
                     "body": {"description": "The request body. A string goes as it is. Other JSON goes as JSON."},
                     "retries": {"type": "integer", "minimum": 0, "maximum": 10},
+                    "goal": {"type": "string", "maxLength": MAX_GOAL_CHARS, "description": GOAL_DESCRIPTION},
+                    "intent": {"type": "string", "maxLength": MAX_INTENT_CHARS, "description": INTENT_DESCRIPTION},
                 },
-                "required": ["integration", "endpoint"],
+                "required": ["integration", "endpoint", "goal", "intent"],
             },
         },
         {
@@ -72,6 +77,7 @@ fn tools() -> Value {
                     },
                     "expires_in_ms": {"type": "integer", "minimum": 1},
                     "max_uses": {"type": "integer", "minimum": 0},
+                    "require_purpose": {"type": "boolean", "description": "Refuse each call of the child with no goal or no intent."},
                 },
             },
         },
@@ -195,6 +201,12 @@ fn proxy_call(args: &Map<String, Value>) -> Result<(String, Call), RpcError> {
             .ok_or_else(|| bad_params("retries must be a whole number from 0 to 10"))?;
         headers.push(("retries".to_owned(), r.to_string()));
     }
+    // The REST route checks the texts. Here they only become headers.
+    let purpose = CallPurpose {
+        goal: opt_str(args, "goal").map(str::to_owned),
+        intent: opt_str(args, "intent").map(str::to_owned),
+    };
+    headers.extend(purpose.headers());
     Ok((
         key,
         Call {

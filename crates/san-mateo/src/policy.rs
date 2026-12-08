@@ -553,6 +553,33 @@ pub const fn assertion_check(
     }
 }
 
+// ---------------------------------------------------------- call purpose
+
+/// The grant asks for a goal and an intent, and the call has none.
+pub const GRANT_NO_PURPOSE: u8 = 7;
+
+/// Checks the purpose of one call against one grant (ADR 0023).
+///
+/// `needs_purpose` is the `require_purpose` flag of the grant. `has_goal`
+/// and `has_intent` are true when the call has the text. The Verus spec
+/// proves that a grant that requires a purpose never allows a call without
+/// a goal and an intent, and that another grant never refuses one for it.
+#[must_use]
+pub const fn purpose_check(needs_purpose: bool, has_goal: bool, has_intent: bool) -> u8 {
+    if needs_purpose && !(has_goal && has_intent) {
+        GRANT_NO_PURPOSE
+    } else {
+        GRANT_ALLOW
+    }
+}
+
+/// Returns the `require_purpose` flag of a narrowed grant. The Verus spec
+/// proves that a child of a grant that requires a purpose requires it too.
+#[must_use]
+pub const fn grant_narrow_purpose(parent: bool, asked: bool) -> bool {
+    parent || asked
+}
+
 // ------------------------------------------------------------- OCSF outcome
 
 /// OCSF `status_id` Success.
@@ -821,6 +848,22 @@ mod tests {
     }
 
     #[test]
+    fn purpose_rules() {
+        assert_eq!(purpose_check(false, false, false), GRANT_ALLOW);
+        assert_eq!(purpose_check(true, true, true), GRANT_ALLOW);
+        assert_eq!(purpose_check(true, true, false), GRANT_NO_PURPOSE);
+        assert_eq!(purpose_check(true, false, true), GRANT_NO_PURPOSE);
+        assert_eq!(purpose_check(true, false, false), GRANT_NO_PURPOSE);
+        assert!(grant_narrow_purpose(true, false));
+        assert!(grant_narrow_purpose(false, true));
+        assert!(!grant_narrow_purpose(false, false));
+        assert_eq!(
+            ocsf_outcome(GRANT_NO_PURPOSE, false, 0),
+            (OCSF_FAILURE, OCSF_MEDIUM)
+        );
+    }
+
+    #[test]
     fn assertion_verdicts_come_in_order() {
         let c = |t, a, cl, now, iat, exp| assertion_check(t, a, cl, now, iat, exp, 300, 60);
         assert_eq!(c(true, true, true, 1000, 1000, 1200), ASSERTION_ACCEPT);
@@ -928,6 +971,8 @@ mod tests {
             "grant_narrow_limits",
             "assertion_check",
             "ocsf_outcome",
+            "purpose_check",
+            "grant_narrow_purpose",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }
