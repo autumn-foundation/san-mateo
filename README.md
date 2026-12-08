@@ -112,7 +112,8 @@ More design detail: [docs/plan.md](docs/plan.md) and the ADRs in
 ```sh
 export SAN_MATEO_ENCRYPTION_KEY="$(openssl rand -base64 32)"
 export SAN_MATEO_DEV_SECRET_KEY="sk_dev_$(openssl rand -hex 16)"
-export SAN_MATEO_DATABASE_URL="postgres://user:password@localhost/san_mateo"
+# With no database URL, data stays in memory. To use your Postgres, set:
+# export SAN_MATEO_DATABASE_URL="postgres://user:password@localhost/san_mateo"
 cargo run -p san-mateo-server --release
 # Or one SQLite file, with no database server:
 # export SAN_MATEO_DATABASE_URL="sqlite:///var/lib/san-mateo/sm.db"

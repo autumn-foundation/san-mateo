@@ -136,6 +136,8 @@ jobs:
         run: cargo run --locked -p san-mateo-harvest --example harvest_workflow
       - name: "example: harvest_workflow, two runs at the same time"
         run: cargo xtask harvest-workflow-twice
+      - name: "README quick start: the server (clean room)"
+        run: cargo xtask quickstart
 
   # The harvest-camel example is a separate workspace (ADR 0006). The root
   # jobs do not see it, so this job has its own gates.

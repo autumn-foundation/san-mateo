@@ -16,6 +16,7 @@ mod camel;
 mod http1;
 mod nango;
 mod python;
+mod quickstart;
 mod release;
 mod repo;
 mod smoke;
@@ -51,6 +52,9 @@ enum Command {
     /// Run two `harvest_workflow` examples at the same time on one
     /// database. Both must pass. Needs `DATABASE_URL`.
     HarvestWorkflowTwice,
+    /// Follow the README section "Quick start: the server" in a clean
+    /// environment and check each step. Needs port 3003.
+    Quickstart,
     /// Check the lock file and the crate versions of the harvest-camel
     /// example workspace.
     #[command(subcommand)]
@@ -116,6 +120,7 @@ fn run(command: Command) -> Result<()> {
         }
         Command::SmokeAutumnApp => smoke::run(&root),
         Command::HarvestWorkflowTwice => workflow::run_twice(&root),
+        Command::Quickstart => quickstart::run(&root),
         Command::Camel(check) => camel::run(&root, check),
         Command::NangoCatalog(args) => nango::run(&args),
         Command::Verus(args) => verus::run(&root, &args),
