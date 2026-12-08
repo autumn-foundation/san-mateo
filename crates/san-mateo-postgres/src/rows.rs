@@ -607,6 +607,7 @@ pub struct GrantDb {
     pub created_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
     pub last_used_at: Option<DateTime<Utc>>,
+    pub require_purpose: bool,
 }
 
 impl GrantDb {
@@ -625,6 +626,7 @@ impl GrantDb {
             created_at: r.created_at,
             revoked_at: r.revoked_at,
             last_used_at: r.last_used_at,
+            require_purpose: r.require_purpose,
         })
     }
 
@@ -643,6 +645,7 @@ impl GrantDb {
             created_at: self.created_at,
             revoked_at: self.revoked_at,
             last_used_at: self.last_used_at,
+            require_purpose: self.require_purpose,
         })
     }
 }
@@ -660,6 +663,8 @@ pub struct GrantCallDb {
     pub status: Option<i32>,
     pub verdict: i16,
     pub at: DateTime<Utc>,
+    pub goal: Option<String>,
+    pub intent: Option<String>,
 }
 
 impl GrantCallDb {
@@ -675,6 +680,8 @@ impl GrantCallDb {
             status: r.status.map(i32::from),
             verdict: i16::from(r.verdict),
             at: r.at,
+            goal: r.goal.clone(),
+            intent: r.intent.clone(),
         }
     }
 
@@ -690,6 +697,8 @@ impl GrantCallDb {
             status: self.status.and_then(|s| u16::try_from(s).ok()),
             verdict: u8::try_from(self.verdict).unwrap_or(u8::MAX),
             at: self.at,
+            goal: self.goal,
+            intent: self.intent,
         }
     }
 }

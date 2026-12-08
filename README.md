@@ -593,6 +593,32 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
 API keys use the scopes `environment:grants:list`, `:read`, `:create` and
 `:delete`. See [ADR 0014](docs/adr/0014-grants.md).
 
+### Goal and intent
+
+An agent can tell why it makes a call: the `goal` of the user (the task,
+in the words of the user) and its `intent` (the reason for this call).
+The call log keeps both, and the OCSF export puts them in
+`api.request.data`. They never go to the provider.
+
+```bash
+curl -s "$SM/grant/proxy/github/repos/acme/app/issues" \
+  -H "Authorization: Bearer $GRANT_TOKEN" \
+  -H 'San-Mateo-Goal: triage the new bugs' \
+  -H 'San-Mateo-Intent: list the open issues'
+```
+
+- Send each value as percent-encoded UTF-8. A goal has at most 500
+  characters and an intent at most 255. A control character is refused.
+- In Rust: `ProxyRequest::get("/user").purpose(goal, intent)`. The
+  `proxy` tool of `/grant/mcp` and the harvest `GrantTool` ask the model
+  for `goal` and `intent`. In Python: `caller.call(..., goal=..., intent=...)`.
+- A grant with `"require_purpose": true` refuses a call without both, with
+  `grant_no_purpose` (400). Each child of such a grant requires them too.
+- The texts come from the agent. They are untrusted, and they can hold
+  personal data. San Mateo does not redact them.
+
+See [ADR 0023](docs/adr/0023-goal-and-intent.md).
+
 ### The grant MCP server
 
 An agent can use its grant through MCP: `POST /grant/mcp` with
@@ -719,7 +745,8 @@ GET /audit/ocsf?limit=500&cursor=<next_cursor>
   `actor.app_name` the name of the grant.
 - A refused call is `Failure` with severity `Medium`. An allowed call with
   a provider status of 400 or more is `Failure` with severity `Low`.
-- An event has no token, secret or query string.
+- An event has no token, secret or query string. The goal and the intent
+  of a call, when the agent sent them, are in `api.request.data`.
 
 See [ADR 0022](docs/adr/0022-ocsf-audit-export.md).
 

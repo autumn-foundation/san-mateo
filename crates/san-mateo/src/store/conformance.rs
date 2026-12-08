@@ -74,6 +74,7 @@ where
     grant_charges_are_all_or_nothing(make().await).await;
     grant_calls(make().await).await;
     environment_grant_calls_page_in_order(make().await).await;
+    grant_purpose_round_trips(make().await).await;
     environment_state(make().await).await;
     record_purge_removes_one_model(make().await).await;
     environments_are_isolated(make().await).await;
@@ -1342,6 +1343,7 @@ fn grant(env: &str, parent: Option<Uuid>, created: i64, max_uses: Option<u64>) -
             },
         ],
         expires_at: t(10_000),
+        require_purpose: false,
         max_uses,
         uses: 0,
         created_at: t(created),
@@ -1451,6 +1453,8 @@ pub async fn grant_calls(s: Arc<dyn Store>) {
         status: (verdict == 0).then_some(200),
         verdict,
         at: t(at),
+        goal: None,
+        intent: None,
     };
     let a = call(5, 0);
     let b = call(6, 5);
@@ -1472,6 +1476,56 @@ pub async fn grant_calls(s: Arc<dyn Store>) {
     );
 }
 
+pub async fn grant_purpose_round_trips(s: Arc<dyn Store>) {
+    let e = env();
+    let g = GrantRow {
+        require_purpose: true,
+        ..grant(&e, None, 1, None)
+    };
+    s.insert_grant(g.clone()).await.unwrap();
+    assert_eq!(s.get_grant(&e, g.id).await.unwrap(), Some(g.clone()));
+    let free = grant(&e, None, 2, None);
+    s.insert_grant(free.clone()).await.unwrap();
+    assert!(
+        !s.get_grant(&e, free.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .require_purpose
+    );
+    let with = GrantCallRow {
+        id: Uuid::new_v4(),
+        environment: e.clone(),
+        grant_id: g.id,
+        integration: "github".to_owned(),
+        connection_id: None,
+        method: "GET".to_owned(),
+        path: "/user".to_owned(),
+        status: Some(200),
+        verdict: 0,
+        at: t(5),
+        goal: Some("Résumé der Woche: 週報 🗓".to_owned()),
+        intent: Some("read the profile".to_owned()),
+    };
+    let without = GrantCallRow {
+        id: Uuid::new_v4(),
+        at: t(6),
+        goal: None,
+        intent: None,
+        ..with.clone()
+    };
+    s.insert_grant_call(with.clone()).await.unwrap();
+    s.insert_grant_call(without.clone()).await.unwrap();
+    assert_eq!(
+        s.list_grant_calls(&e, g.id, 10).await.unwrap(),
+        vec![without.clone(), with.clone()]
+    );
+    assert_eq!(
+        s.list_environment_grant_calls(&e, None, 10).await.unwrap(),
+        vec![with, without]
+    );
+}
+
 pub async fn environment_grant_calls_page_in_order(s: Arc<dyn Store>) {
     let e = env();
     let g1 = grant(&e, None, 1, None);
@@ -1489,10 +1543,13 @@ pub async fn environment_grant_calls_page_in_order(s: Arc<dyn Store>) {
         status: None,
         verdict: 1,
         at: t(at),
+        goal: None,
+        intent: None,
     };
-    // Two calls at one time: the id breaks the tie.
-    let low = Uuid::from_u128(1);
-    let high = Uuid::from_u128(u128::MAX - 1);
+    // Two calls at one time: the id breaks the tie. The ids are new on
+    // each run, because a Postgres test database keeps its rows.
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let (low, high) = if a < b { (a, b) } else { (b, a) };
     let rows = [
         call(g2.id, 9, Uuid::new_v4()),
         call(g1.id, 5, high),

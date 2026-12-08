@@ -25,13 +25,25 @@ fn narrow_spec(
     integrations: Option<&Bound<'_, PyAny>>,
     expires_in: Option<&Bound<'_, PyAny>>,
     max_uses: Option<u64>,
+    require_purpose: bool,
 ) -> PyResult<NarrowSpec> {
     Ok(NarrowSpec {
         display_name,
         integrations: integrations.map(grant_integrations).transpose()?,
         expires_in_ms: expires_in.map(millis).transpose()?,
         max_uses,
+        require_purpose,
     })
+}
+
+/// Sets the goal and the intent of a call. The grant call checks them.
+fn with_purpose(
+    mut request: san_mateo::ProxyRequest,
+    goal: Option<String>,
+    intent: Option<String>,
+) -> san_mateo::ProxyRequest {
+    request.purpose = san_mateo::CallPurpose { goal, intent };
+    request
 }
 
 /// Sends one call in a Python awaitable.
@@ -73,7 +85,8 @@ impl GrantCaller {
         Self::of(&san.inner, Secret::new(token))
     }
 
-    /// Calls `integration` for the end user of the grant. Returns an
+    /// Calls `integration` for the end user of the grant. `goal` and
+    /// `intent` tell why. The call log keeps them. Returns an
     /// awaitable of a `Response`.
     ///
     /// # Errors
@@ -81,7 +94,7 @@ impl GrantCaller {
     /// `InvalidInput` for wrong arguments. The awaitable raises
     /// `GrantRefused`, `UnknownGrant`, `RefreshExhausted`, `UpstreamError`
     /// and the other San Mateo errors.
-    #[pyo3(signature = (integration, method, endpoint, *, headers = None, params = None, body = None, json = None, retries = 0))]
+    #[pyo3(signature = (integration, method, endpoint, *, headers = None, params = None, body = None, json = None, retries = 0, goal = None, intent = None))]
     #[allow(
         clippy::too_many_arguments,
         reason = "the keyword arguments of the Python method"
@@ -97,6 +110,8 @@ impl GrantCaller {
         body: Option<&Bound<'py, PyAny>>,
         json: Option<&Bound<'py, PyAny>>,
         retries: u32,
+        goal: Option<String>,
+        intent: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let req = request(
             method,
@@ -107,7 +122,12 @@ impl GrantCaller {
             json,
             retries,
         )?;
-        call_async(py, self.inner.clone(), integration, req)
+        call_async(
+            py,
+            self.inner.clone(),
+            integration,
+            with_purpose(req, goal, intent),
+        )
     }
 
     /// Makes a child grant that narrows this grant. Returns an awaitable of
@@ -117,7 +137,7 @@ impl GrantCaller {
     ///
     /// `InvalidInput` for wrong arguments. The awaitable raises the errors
     /// of a narrow, for example `GrantRefused` for a wider child.
-    #[pyo3(signature = (*, display_name = String::new(), integrations = None, expires_in = None, max_uses = None))]
+    #[pyo3(signature = (*, display_name = String::new(), integrations = None, expires_in = None, max_uses = None, require_purpose = false))]
     fn narrow<'py>(
         &self,
         py: Python<'py>,
@@ -125,8 +145,15 @@ impl GrantCaller {
         integrations: Option<&Bound<'py, PyAny>>,
         expires_in: Option<&Bound<'py, PyAny>>,
         max_uses: Option<u64>,
+        require_purpose: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let spec = narrow_spec(display_name, integrations, expires_in, max_uses)?;
+        let spec = narrow_spec(
+            display_name,
+            integrations,
+            expires_in,
+            max_uses,
+            require_purpose,
+        )?;
         let caller = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let child = caller.narrow(spec).await.map_err(|e| to_py(&e))?;
@@ -222,14 +249,15 @@ impl RemoteClient {
         )
     }
 
-    /// Calls `integration` for the end user of the grant. Returns an
+    /// Calls `integration` for the end user of the grant. `goal` and
+    /// `intent` tell why. The call log keeps them. Returns an
     /// awaitable of a `Response`. The errors are those of
     /// `GrantCaller.call`.
     ///
     /// # Errors
     ///
     /// `InvalidInput` for wrong arguments.
-    #[pyo3(signature = (integration, method, endpoint, *, headers = None, params = None, body = None, json = None, retries = 0))]
+    #[pyo3(signature = (integration, method, endpoint, *, headers = None, params = None, body = None, json = None, retries = 0, goal = None, intent = None))]
     #[allow(
         clippy::too_many_arguments,
         reason = "the keyword arguments of the Python method"
@@ -245,6 +273,8 @@ impl RemoteClient {
         body: Option<&Bound<'py, PyAny>>,
         json: Option<&Bound<'py, PyAny>>,
         retries: u32,
+        goal: Option<String>,
+        intent: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let req = request(
             method,
@@ -255,7 +285,12 @@ impl RemoteClient {
             json,
             retries,
         )?;
-        call_async(py, self.inner.clone(), integration, req)
+        call_async(
+            py,
+            self.inner.clone(),
+            integration,
+            with_purpose(req, goal, intent),
+        )
     }
 
     /// Makes a child grant on the remote. Returns an awaitable of a
@@ -264,7 +299,7 @@ impl RemoteClient {
     /// # Errors
     ///
     /// `InvalidInput` for wrong arguments.
-    #[pyo3(signature = (*, display_name = String::new(), integrations = None, expires_in = None, max_uses = None))]
+    #[pyo3(signature = (*, display_name = String::new(), integrations = None, expires_in = None, max_uses = None, require_purpose = false))]
     fn narrow<'py>(
         &self,
         py: Python<'py>,
@@ -272,8 +307,15 @@ impl RemoteClient {
         integrations: Option<&Bound<'py, PyAny>>,
         expires_in: Option<&Bound<'py, PyAny>>,
         max_uses: Option<u64>,
+        require_purpose: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let spec = narrow_spec(display_name, integrations, expires_in, max_uses)?;
+        let spec = narrow_spec(
+            display_name,
+            integrations,
+            expires_in,
+            max_uses,
+            require_purpose,
+        )?;
         let caller = self.inner.clone();
         let url = self.url.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {

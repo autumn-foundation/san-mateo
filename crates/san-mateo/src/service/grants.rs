@@ -28,7 +28,10 @@ use uuid::Uuid;
 use super::{SanMateo, invalid};
 use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
-use crate::policy::{GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_OTHER_END_USER, grant_check};
+use crate::policy::{
+    GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_OTHER_END_USER, grant_check, grant_narrow_purpose,
+    purpose_check,
+};
 use crate::proxy::{ProxyRequest, ProxyResponse};
 use crate::secret::Secret;
 use crate::store::{ConnectionFilter, GrantCallRow, GrantIntegration, GrantRow};
@@ -58,6 +61,8 @@ pub struct GrantSpec {
     pub expires_in_ms: u64,
     /// The most calls. `None`: no limit.
     pub max_uses: Option<u64>,
+    /// Refuse each call with no goal or no intent (ADR 0023).
+    pub require_purpose: bool,
 }
 
 /// What a child grant asks for. Each limit can only narrow the parent.
@@ -72,6 +77,9 @@ pub struct NarrowSpec {
     pub expires_in_ms: Option<u64>,
     /// The most calls. `None`: the calls that the parent has left.
     pub max_uses: Option<u64>,
+    /// Refuse each call with no goal or no intent. A child of a grant that
+    /// requires them requires them too, whatever this asks.
+    pub require_purpose: bool,
 }
 
 /// A grant, with no token.
@@ -89,6 +97,8 @@ pub struct Grant {
     pub integrations: Vec<GrantIntegration>,
     /// The grant allows no call at or after this time.
     pub expires_at: DateTime<Utc>,
+    /// The grant refuses each call with no goal or no intent.
+    pub require_purpose: bool,
     /// The most calls. `None`: no limit.
     pub max_uses: Option<u64>,
     /// The calls so far.
@@ -143,6 +153,7 @@ fn to_grant(row: GrantRow) -> Grant {
         end_user_id: row.end_user_id,
         integrations: row.integrations,
         expires_at: row.expires_at,
+        require_purpose: row.require_purpose,
         max_uses: row.max_uses,
         uses: row.uses,
         created_at: row.created_at,
@@ -257,6 +268,7 @@ impl SanMateo {
             token_hash: String::new(),
             integrations: spec.integrations,
             expires_at,
+            require_purpose: spec.require_purpose,
             max_uses: spec.max_uses,
             uses: 0,
             created_at: now,
@@ -329,6 +341,7 @@ impl SanMateo {
             token_hash: String::new(),
             integrations,
             expires_at: from_ms(expires_at_ms),
+            require_purpose: grant_narrow_purpose(parent.require_purpose, spec.require_purpose),
             max_uses: (uses != u64::MAX).then_some(uses),
             uses: 0,
             created_at: now,
@@ -513,12 +526,16 @@ impl SanMateo {
     /// The path never picks the host: any base URL override is dropped.
     /// Each grant of the chain must allow the call, and each is charged one
     /// call. Each call, allowed or refused, gets an entry in the call log,
-    /// with no body, header or query string.
+    /// with no body, header or query string. The entry has the goal and the
+    /// intent of `request.purpose`, which never go upstream. A grant with
+    /// `require_purpose` refuses a call without them (ADR 0023).
     ///
     /// # Errors
     ///
     /// [`Error::Unauthorized`] for an unknown token, [`Error::GrantRefused`]
-    /// when a grant of the chain refuses the call, and the errors of
+    /// when a grant of the chain refuses the call, [`Error::Invalid`] for a
+    /// goal or an intent that is too long or has a control character, and
+    /// the errors of
     /// [`SanMateo::proxy`].
     pub async fn grant_proxy(
         &self,
@@ -527,6 +544,7 @@ impl SanMateo {
         mut request: ProxyRequest,
     ) -> Result<ProxyResponse> {
         let grant = self.grant_by_token(token).await?;
+        let purpose = std::mem::take(&mut request.purpose).checked()?;
         let env = grant.environment.clone();
         let chain = self.grant_chain(&grant).await?;
         let needs_write = method_needs_write(&request.method);
@@ -560,6 +578,8 @@ impl SanMateo {
             status: None,
             verdict: GRANT_ALLOW,
             at: now,
+            goal: purpose.goal,
+            intent: purpose.intent,
         };
         // The store filter already picks the end user. The kernel checks it
         // again, so a store bug cannot lend one end user's account.
@@ -581,6 +601,11 @@ impl SanMateo {
                 entry.is_some_and(|i| i.write),
                 needs_write,
             );
+            let verdict = if verdict == GRANT_ALLOW {
+                purpose_check(g.require_purpose, log.goal.is_some(), log.intent.is_some())
+            } else {
+                verdict
+            };
             if verdict != GRANT_ALLOW {
                 log.verdict = verdict;
                 self.log_grant_call(log).await;

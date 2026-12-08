@@ -12,6 +12,7 @@ use crate::credentials::Credentials;
 use crate::error::{Error, Result};
 use crate::policy::Outcome;
 use crate::provider::{Provider, RetryHeaders};
+pub use crate::purpose::CallPurpose;
 use crate::transport::header_value;
 
 /// Caller headers with these prefixes go upstream without the prefix.
@@ -80,6 +81,9 @@ pub struct ProxyRequest {
     pub base_url_override: Option<String>,
     /// Query parameters to add.
     pub params: Vec<(String, String)>,
+    /// The goal and the intent of the call. Only a grant call logs them,
+    /// and they never go upstream (ADR 0023).
+    pub purpose: CallPurpose,
 }
 
 impl ProxyRequest {
@@ -117,6 +121,14 @@ impl ProxyRequest {
     #[must_use]
     pub const fn retries(mut self, retries: u32) -> Self {
         self.retries = retries;
+        self
+    }
+
+    /// Sets the goal of the user and the intent of the agent. A grant call
+    /// logs them. A grant with `require_purpose` refuses a call without them.
+    #[must_use]
+    pub fn purpose(mut self, goal: impl Into<String>, intent: impl Into<String>) -> Self {
+        self.purpose = CallPurpose::new(goal, intent);
         self
     }
 

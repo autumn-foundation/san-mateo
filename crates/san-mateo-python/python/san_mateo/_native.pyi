@@ -82,6 +82,8 @@ class Grant:
     @property
     def max_uses(self) -> int | None: ...
     @property
+    def require_purpose(self) -> bool: ...
+    @property
     def uses(self) -> int: ...
     @property
     def revoked_at(self) -> datetime.datetime | None: ...
@@ -109,6 +111,8 @@ class GrantCaller:
         body: bytes | str | None = None,
         json: Any = None,
         retries: int = 0,
+        goal: str | None = None,
+        intent: str | None = None,
     ) -> Response: ...
     async def narrow(
         self,
@@ -117,6 +121,7 @@ class GrantCaller:
         integrations: Mapping[str, _Access] | None = None,
         expires_in: _Life | None = None,
         max_uses: int | None = None,
+        require_purpose: bool = False,
     ) -> GrantCaller: ...
 
 class RemoteClient:
@@ -143,6 +148,8 @@ class RemoteClient:
         body: bytes | str | None = None,
         json: Any = None,
         retries: int = 0,
+        goal: str | None = None,
+        intent: str | None = None,
     ) -> Response: ...
     async def narrow(
         self,
@@ -151,6 +158,7 @@ class RemoteClient:
         integrations: Mapping[str, _Access] | None = None,
         expires_in: _Life | None = None,
         max_uses: int | None = None,
+        require_purpose: bool = False,
     ) -> RemoteClient: ...
 
 class Server:
@@ -235,6 +243,7 @@ class SanMateo:
         expires_in: _Life,
         display_name: str,
         max_uses: int | None = None,
+        require_purpose: bool = False,
     ) -> GrantCreated: ...
     async def list_grants(self) -> list[Grant]: ...
     async def get_grant(self, grant_id: str) -> Grant: ...

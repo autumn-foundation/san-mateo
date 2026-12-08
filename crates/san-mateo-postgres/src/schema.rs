@@ -195,6 +195,7 @@ diesel::table! {
         created_at -> Timestamptz,
         revoked_at -> Nullable<Timestamptz>,
         last_used_at -> Nullable<Timestamptz>,
+        require_purpose -> Bool,
     }
 }
 
@@ -210,6 +211,8 @@ diesel::table! {
         status -> Nullable<Int4>,
         verdict -> Int2,
         at -> Timestamptz,
+        goal -> Nullable<Text>,
+        intent -> Nullable<Text>,
     }
 }
 

@@ -18,9 +18,9 @@ use uuid::Uuid;
 use super::{SanMateo, invalid};
 use crate::error::Result;
 use crate::policy::{
-    GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_EXPIRED, GRANT_NO_INTEGRATION, GRANT_OTHER_END_USER,
-    GRANT_READ_ONLY, GRANT_REVOKED, OCSF_INFORMATIONAL, OCSF_LOW, OCSF_MEDIUM, OCSF_SUCCESS,
-    ocsf_outcome,
+    GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_EXPIRED, GRANT_NO_INTEGRATION, GRANT_NO_PURPOSE,
+    GRANT_OTHER_END_USER, GRANT_READ_ONLY, GRANT_REVOKED, OCSF_INFORMATIONAL, OCSF_LOW,
+    OCSF_MEDIUM, OCSF_SUCCESS, ocsf_outcome,
 };
 use crate::store::{GrantCallRow, GrantRow};
 
@@ -51,6 +51,7 @@ pub const fn verdict_name(verdict: u8) -> &'static str {
         GRANT_NO_INTEGRATION => "no_integration",
         GRANT_READ_ONLY => "read_only",
         GRANT_EXHAUSTED => "exhausted",
+        GRANT_NO_PURPOSE => "no_purpose",
         _ => "unknown",
     }
 }
@@ -157,6 +158,18 @@ pub fn ocsf_event(call: &GrantCallRow, grant: Option<&GrantRow>) -> Value {
         event["http_response"] = json!({"code": code});
         event["status_code"] = json!(code.to_string());
     }
+    // The texts are untrusted. They go in `data`, never in a field that a
+    // SIEM rule reads as a fact, such as `message` or `status_detail`.
+    let mut data = serde_json::Map::new();
+    if let Some(goal) = &call.goal {
+        data.insert("goal".to_owned(), json!(goal));
+    }
+    if let Some(intent) = &call.intent {
+        data.insert("intent".to_owned(), json!(intent));
+    }
+    if !data.is_empty() {
+        event["api"]["request"]["data"] = Value::Object(data);
+    }
     if let Some(conn) = &call.connection_id {
         event["resources"] = json!([{
             "type": "connection",
@@ -232,6 +245,8 @@ mod tests {
             status,
             verdict,
             at: Utc.timestamp_opt(1_700_000_000, 123_456_789).unwrap(),
+            goal: None,
+            intent: None,
         }
     }
 
@@ -273,8 +288,27 @@ mod tests {
     }
 
     #[test]
+    fn goal_and_intent_go_in_the_request_data() {
+        let bare = ocsf_event(&call("GET", GRANT_ALLOW, Some(200)), None);
+        assert!(bare["api"]["request"].get("data").is_none());
+        let told = GrantCallRow {
+            goal: Some("plan the week".to_owned()),
+            intent: Some("read the calendar".to_owned()),
+            ..call("GET", GRANT_ALLOW, Some(200))
+        };
+        let e = ocsf_event(&told, None);
+        assert_eq!(e["api"]["request"]["data"]["goal"], "plan the week");
+        assert_eq!(e["api"]["request"]["data"]["intent"], "read the calendar");
+        assert_eq!(e["api"]["request"]["uid"], told.id.to_string());
+        let half = GrantCallRow { goal: None, ..told };
+        let e = ocsf_event(&half, None);
+        assert!(e["api"]["request"]["data"].get("goal").is_none());
+        assert_eq!(e["api"]["request"]["data"]["intent"], "read the calendar");
+    }
+
+    #[test]
     fn each_verdict_has_a_name() {
-        for v in 0..=6 {
+        for v in 0..=GRANT_NO_PURPOSE {
             assert_ne!(verdict_name(v), "unknown");
         }
         assert_eq!(verdict_name(200), "unknown");

@@ -416,6 +416,8 @@ pub struct GrantRow {
     pub integrations: Vec<GrantIntegration>,
     /// The grant allows no call at or after this time.
     pub expires_at: DateTime<Utc>,
+    /// The grant refuses a call with no goal or no intent (ADR 0023).
+    pub require_purpose: bool,
     /// The most calls. `None`: no limit.
     pub max_uses: Option<u64>,
     /// The calls so far. It only goes up.
@@ -452,6 +454,10 @@ pub struct GrantCallRow {
     pub verdict: u8,
     /// The time of the call.
     pub at: DateTime<Utc>,
+    /// The task of the user, as the agent tells it. Untrusted text.
+    pub goal: Option<String>,
+    /// The reason of the agent for this call. Untrusted text.
+    pub intent: Option<String>,
 }
 
 /// Stored settings of an environment that change at run time.
