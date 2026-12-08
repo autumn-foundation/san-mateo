@@ -21,7 +21,7 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo/src/proxy.rs` | Upstream URL, auth headers, header rules, SSRF checks. |
 | `crates/san-mateo/src/purpose.rs` | `CallPurpose`: the goal and the intent of a grant call, their limits and their headers. ADR 0023. |
 | `crates/san-mateo/src/store/` | `Store` trait, `MemoryStore`, `conformance` suite. |
-| `crates/san-mateo/src/service/` | `SanMateo` facade: connect, auth modes (`modes.rs`), integrations, connections and refresh, proxy, records, functions, inbound webhooks, API keys, MCP sign-in (`mcp_auth.rs`, ADR 0018), ID-JAG grant (`id_jag.rs`, ADR 0021). |
+| `crates/san-mateo/src/service/` | `SanMateo` facade: connect, auth modes (`modes.rs`), integrations, connections and refresh, proxy, records, functions, inbound webhooks, API keys, MCP sign-in (`mcp_auth.rs`, ADR 0018), ID-JAG grant (`id_jag.rs`, ADR 0021), OCSF audit export (`audit.rs`, ADR 0022). |
 | `crates/san-mateo/src/api/` | axum router (`ROUTES` with a scope for each route), connect page, OAuth result page, MCP server (`mcp.rs`, ADR 0013), MCP sign-in routes (`mcp_oauth.rs`, ADR 0018), API key reach (`reach.rs`, ADR 0022). |
 | `crates/san-mateo/openapi.yaml` | OpenAPI 3.1 document. `tests/openapi.rs` checks it against `ROUTES`. |
 | `crates/san-mateo-postgres` | `PgStore` (diesel-async) and SQL migrations. |
@@ -29,7 +29,7 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo-server` | The `san-mateo` binary. Env config and the `SAN_MATEO_CONFIG` file. Feature `sqlite`. |
 | `crates/autumn-plugin-san-mateo` | autumn-web 0.11 plugin. |
 | `crates/san-mateo-harvest` | autumn-harvest 0.11 activities and workflows. Feature `agent`: the harvest-agent grant tool and its connect wait (`agent.rs`, ADR 0020). |
-| `crates/san-mateo-camel` | rust-camel 0.72 `san-mateo:` component. |
+| `crates/san-mateo-camel` | rust-camel 0.72 `san-mateo:` component: proxy calls, and event sources into inbound webhooks (`webhook.rs`, ADR 0024). |
 | `crates/san-mateo-python` | PyO3 bindings: the `san-mateo` wheel on PyPI. Python package in `python/san_mateo`, pytest tests in `tests/`. ADR 0019. |
 | `crates/*/examples/` | Runnable examples: `embedded`, `autumn_app`, `harvest_workflow`. |
 | `examples/harvest-camel` | The `harvest_camel` example. A separate workspace (ADR 0006). |

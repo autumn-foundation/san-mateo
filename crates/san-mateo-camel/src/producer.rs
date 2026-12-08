@@ -231,14 +231,24 @@ fn is_token(name: &str) -> bool {
 pub(crate) fn forwarded_headers(
     headers: &HashMap<String, Value>,
 ) -> Result<Vec<(String, String)>, CamelError> {
+    prefixed_headers(headers, HEADER_PROXY_PREFIX)
+}
+
+/// Returns the `<prefix><Name>` headers as `(<name>, value)` pairs, sorted
+/// by name. Names are lower case. Each name must be an HTTP token, and each
+/// value a scalar with no control character.
+pub(crate) fn prefixed_headers(
+    headers: &HashMap<String, Value>,
+    prefix: &str,
+) -> Result<Vec<(String, String)>, CamelError> {
     let mut out = Vec::new();
     for (key, value) in headers {
-        let Some(name) = strip_prefix_ic(key, HEADER_PROXY_PREFIX) else {
+        let Some(name) = strip_prefix_ic(key, prefix) else {
             continue;
         };
         if !is_token(name) {
             return Err(CamelError::ValidationError(format!(
-                "a {HEADER_PROXY_PREFIX}<Name> header needs a valid HTTP header name, got '{key}'"
+                "a {prefix}<Name> header needs a valid HTTP header name, got '{key}'"
             )));
         }
         let text = match value {

@@ -10,6 +10,29 @@ use crate::{DEFAULT_MAX_BODY_SIZE, SCHEME};
 /// accept.
 pub const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
+/// What an endpoint does with an exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Operation {
+    /// Call the provider API through the proxy. The default.
+    #[default]
+    Proxy,
+    /// Send the exchange into the inbound webhook path, with the same
+    /// checks as `POST /webhook/{env}/{key}` (ADR 0024).
+    Webhook,
+}
+
+/// The options that only the proxy operation takes.
+const PROXY_ONLY: &[&str] = &[
+    "method",
+    "path",
+    "retries",
+    "retryOn",
+    "baseUrlOverride",
+    "throwExceptionOnFailure",
+    "allowHeaderOverrides",
+    "retryNonIdempotent",
+];
+
 /// The largest `retries` value. The core counts at most this many retries.
 pub(crate) const MAX_RETRIES: u32 = san_mateo::policy::MAX_ATTEMPTS - 1;
 
@@ -45,6 +68,8 @@ pub struct EndpointOptions {
     /// a 5xx, 408, 425 or a network error. Default `false`: the provider
     /// possibly did the call, so the error is not retryable.
     pub retry_non_idempotent: bool,
+    /// What the endpoint does with an exchange.
+    pub operation: Operation,
 }
 
 impl EndpointOptions {
@@ -89,13 +114,19 @@ impl EndpointOptions {
             max_body_size: default_max_body_size,
             allow_header_overrides: false,
             retry_non_idempotent: false,
+            operation: Operation::Proxy,
         };
+        let mut proxy_only: Option<&str> = None;
         let mut environment = None;
         // Sort the keys, so that the first error is the same on each run.
         let mut params: Vec<(&String, &String)> = parts.params.iter().collect();
         params.sort();
         for (key, value) in params {
+            if proxy_only.is_none() && PROXY_ONLY.contains(&key.as_str()) {
+                proxy_only = Some(key.as_str());
+            }
             match key.as_str() {
+                "operation" => options.operation = parse_operation(value)?,
                 "connectionId" => options.connection_id = Some(non_empty(key, value)?),
                 "environment" => environment = Some(non_empty(key, value)?),
                 "method" => {
@@ -136,6 +167,7 @@ impl EndpointOptions {
                 }
             }
         }
+        check_operation(options.operation, proxy_only)?;
         options.environment = environment
             .or_else(|| default_environment.map(str::to_owned))
             .ok_or_else(|| {
@@ -145,6 +177,28 @@ impl EndpointOptions {
                 ))
             })?;
         Ok(options)
+    }
+}
+
+fn parse_operation(value: &str) -> Result<Operation, CamelError> {
+    match value.trim() {
+        "proxy" => Ok(Operation::Proxy),
+        "webhook" => Ok(Operation::Webhook),
+        other => Err(bad_uri(format!(
+            "operation must be proxy or webhook, got '{other}'"
+        ))),
+    }
+}
+
+/// Fails a webhook endpoint that sets a proxy option. `proxy_only` is the
+/// first proxy option of the URI.
+fn check_operation(operation: Operation, proxy_only: Option<&str>) -> Result<(), CamelError> {
+    match (operation, proxy_only) {
+        (Operation::Webhook, Some(key)) => Err(bad_uri(format!(
+            "{key} is a proxy option; operation=webhook takes only environment, \
+             connectionId and maxBodySize"
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -233,6 +287,12 @@ fn option_names() -> Vec<String> {
 pub fn uri_options() -> Vec<UriOption> {
     let max = DEFAULT_MAX_BODY_SIZE.to_string();
     vec![
+        UriOption::new(
+            "operation",
+            "proxy: call the provider API. webhook: send the exchange into the inbound webhook path, with its checks.",
+            OptionKind::Enum(vec!["proxy".to_owned(), "webhook".to_owned()]),
+        )
+        .with_default("proxy"),
         UriOption::new(
             "connectionId",
             "The connection id. With allowHeaderOverrides, the SanMateoConnectionId header replaces it.",
@@ -445,6 +505,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "operation",
                 "connectionId",
                 "environment",
                 "method",
