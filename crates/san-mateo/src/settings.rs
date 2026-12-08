@@ -45,6 +45,7 @@
 //! mcp_scopes = ["environment:mcp", "environment:connections:read"]
 //! integrations = [{ key = "github", write = false }]
 //! expires_in_ms = 3600000
+//! require_purpose = true
 //! ```
 //!
 //! A secret never sits in the file. A `*_env` key names the environment
@@ -130,6 +131,9 @@ pub struct TrustedIssuerSettings {
     /// The most calls of each grant.
     #[serde(default)]
     pub max_uses: Option<u64>,
+    /// Each grant refuses a call with no goal or no intent (ADR 0023).
+    #[serde(default)]
+    pub require_purpose: bool,
 }
 
 const fn default_token_ttl_ms() -> u64 {
@@ -162,6 +166,7 @@ impl TrustedIssuerSettings {
             integrations: self.integrations.clone(),
             expires_in_ms: self.expires_in_ms,
             max_uses: self.max_uses,
+            require_purpose: self.require_purpose,
         };
         issuer
             .validate()
@@ -615,6 +620,7 @@ clients = ["https://agent.example.com/client.json"]
 mcp_scopes = ["environment:mcp"]
 integrations = [{ key = "github", write = true }]
 max_uses = 100
+require_purpose = true
 "#;
 
     #[test]
@@ -627,6 +633,7 @@ max_uses = 100
         assert_eq!(t.end_user, EndUserClaim::AudSub);
         assert_eq!(t.expires_in_ms, DEFAULT_ID_JAG_TOKEN_TTL_MS);
         assert_eq!(t.max_uses, Some(100));
+        assert!(t.require_purpose);
         assert!(t.integrations[0].write);
         let inline = "[[trusted_issuer]]
 issuer = \"https://idp\"\n\
@@ -635,7 +642,9 @@ issuer = \"https://idp\"\n\
                       \"y\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}]}'\n\
                       integrations = [{ key = \"a\", write = false }]\n";
         let s = Settings::from_toml_str(inline).unwrap();
-        assert!(s.trusted_issuers().unwrap()[0].jwks.is_some());
+        let t = &s.trusted_issuers().unwrap()[0];
+        assert!(t.jwks.is_some());
+        assert!(!t.require_purpose, "the default asks for no purpose");
     }
 
     #[test]

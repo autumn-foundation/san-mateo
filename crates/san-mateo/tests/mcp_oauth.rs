@@ -388,6 +388,53 @@ async fn a_client_signs_in_to_the_grant_endpoint() {
 }
 
 #[tokio::test]
+async fn a_grant_approval_can_require_a_purpose_across_refreshes() {
+    let h = ready().await;
+    serve_client(&h, &refresh_doc());
+    let id = authorize(&h, &grant_resource()).await;
+    let code = code_for(
+        &h,
+        &id,
+        &json!({
+            "end_user_id": end_user().id,
+            "integrations": [{"key": "crm", "write": false}],
+            "expires_in_ms": HOUR_MS,
+            "refresh_for_ms": 24 * HOUR_MS,
+            "require_purpose": true,
+        }),
+    )
+    .await;
+    let resource = grant_resource();
+    let first = token(&h, &exchange(&code, &resource)).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    let r = get(&h, "/grant", Some(&s(&first.body, "access_token"))).await;
+    assert_eq!(r.body["data"]["require_purpose"], true, "{}", r.body);
+
+    // The grant of a rotation keeps the rule.
+    let r = refresh(&h, &s(&first.body, "refresh_token"), CLIENT).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = get(&h, "/grant", Some(&s(&r.body, "access_token"))).await;
+    assert_eq!(r.body["data"]["require_purpose"], true, "{}", r.body);
+
+    // With no value, the grant asks for no purpose.
+    serve_client(&h, &client_doc());
+    let id = authorize(&h, &grant_resource()).await;
+    let code = code_for(
+        &h,
+        &id,
+        &json!({
+            "end_user_id": end_user().id,
+            "integrations": [{"key": "crm", "write": false}],
+            "expires_in_ms": HOUR_MS,
+        }),
+    )
+    .await;
+    let r = token(&h, &exchange(&code, &resource)).await;
+    let r = get(&h, "/grant", Some(&s(&r.body, "access_token"))).await;
+    assert_eq!(r.body["data"]["require_purpose"], false, "{}", r.body);
+}
+
+#[tokio::test]
 async fn the_client_document_must_match() {
     let h = ready().await;
     let resource = mcp_resource();

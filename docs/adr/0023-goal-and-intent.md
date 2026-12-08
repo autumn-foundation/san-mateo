@@ -59,9 +59,12 @@ mirrors.
 - The texts can hold personal data. The tool description asks the agent to
   leave out names, emails and ids. San Mateo does not redact them. An
   operator who exports the log must handle them as personal data.
-- A grant from an MCP sign-in approval or a trusted issuer (ADR 0018,
-  ADR 0021) does not require a purpose yet. Its agent can still send
-  one, and a narrowed grant of it can require one.
+- A grant from an MCP sign-in can require a purpose too (ADR 0018). The
+  app sets `require_purpose` in the `grant` approval. A refresh makes each
+  new grant from the stored approval, so the rule stays for the whole
+  sign-in. A trusted issuer sets `require_purpose` in its settings
+  (ADR 0021), and each grant of its ID-JAGs takes it. The default is
+  `false` in both places, so a stored approval keeps its old behaviour.
 - `ProxyRequest` has the new field `purpose`. `GrantRow` and
   `GrantSpec` have `require_purpose`, `NarrowSpec` has it too, and
   `GrantCallRow` has `goal` and `intent`. Code that builds them with a
