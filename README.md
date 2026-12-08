@@ -544,7 +544,7 @@ items are different:
   shows the routes, MCP tools and strong powers (for example
   `connection_credentials`) that the scopes open, before you make the key.
   `GET /environments/{env}/api-keys/{id}/reach` shows the same for a
-  stored key. Nango has no such routes (ADR 0022).
+  stored key. Nango has no such routes (ADR 0025).
   `POST /environment/webhook-signing-key/rotate` sets a new webhook signing
   key.
 - **Management MCP.** `POST /mcp` is an MCP server (Streamable HTTP, JSON

@@ -4,7 +4,7 @@
 //! The reach comes from the same data as the access checks: the scope of
 //! each route in [`ROUTES`], the route of each MCP tool, and
 //! [`ScopeSet::allows`] over `policy::scope_grants`. Thus the reach cannot
-//! show a route that the key cannot call, or hide one that it can. ADR 0022.
+//! show a route that the key cannot call, or hide one that it can. ADR 0025.
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};

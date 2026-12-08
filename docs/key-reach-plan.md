@@ -1,7 +1,7 @@
 # Plan: the reach of an API key
 
 Goal: an owner sees what a set of scopes opens before a key goes to an
-agent. ADR 0022 has the design.
+agent. ADR 0025 has the design.
 
 ## Steps
 
