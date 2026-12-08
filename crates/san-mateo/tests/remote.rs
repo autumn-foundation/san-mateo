@@ -86,6 +86,7 @@ async fn grant(h: &Harness, write: bool, max_uses: Option<u64>) -> Secret {
                 }],
                 expires_in_ms: DAY_MS,
                 max_uses,
+                require_purpose: false,
             },
         )
         .await
@@ -323,6 +324,7 @@ async fn grant_before_connect(h: &Harness) -> Secret {
                 }],
                 expires_in_ms: DAY_MS,
                 max_uses: None,
+                require_purpose: false,
             },
         )
         .await

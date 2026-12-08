@@ -121,6 +121,7 @@ const fn grant_reason(verdict: u8) -> &'static str {
         crate::policy::GRANT_EXPIRED => "expired",
         crate::policy::GRANT_READ_ONLY => "read only",
         crate::policy::GRANT_EXHAUSTED => "no calls left",
+        crate::policy::GRANT_NO_PURPOSE => "the grant needs a goal and an intent",
         // Another end user and a missing integration look the same, so a
         // caller cannot learn which connections exist.
         _ => "no such integration",
@@ -134,6 +135,7 @@ const fn grant_code(verdict: u8) -> &'static str {
         crate::policy::GRANT_EXPIRED => "grant_expired",
         crate::policy::GRANT_READ_ONLY => "grant_read_only",
         crate::policy::GRANT_EXHAUSTED => "grant_exhausted",
+        crate::policy::GRANT_NO_PURPOSE => "grant_no_purpose",
         _ => "unknown_provider_config",
     }
 }
@@ -144,6 +146,7 @@ const fn grant_status(verdict: u8) -> u16 {
         crate::policy::GRANT_REVOKED | crate::policy::GRANT_EXPIRED => 401,
         crate::policy::GRANT_READ_ONLY => 403,
         crate::policy::GRANT_EXHAUSTED => 429,
+        crate::policy::GRANT_NO_PURPOSE => 400,
         _ => 404,
     }
 }

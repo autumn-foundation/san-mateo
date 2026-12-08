@@ -161,6 +161,7 @@ pub const ROUTES: &[RouteSpec] = &[
     r("GET", "/grants/{id}", "environment:grants:read"),
     r("DELETE", "/grants/{id}", "environment:grants:delete"),
     r("GET", "/grants/{id}/calls", "environment:grants:read"),
+    r("GET", "/audit/ocsf", "environment:audit:read"),
     open("POST", "/grants/narrow"),
     open("ANY", "/grant/proxy/{key}/{*path}"),
     open("GET", "/grant"),
@@ -294,6 +295,7 @@ pub fn router(san: SanMateo) -> Router {
             get(grants::get_grant).delete(grants::revoke_grant),
         )
         .route("/grants/{id}/calls", get(grants::grant_calls))
+        .route("/audit/ocsf", get(grants::audit_ocsf))
         .route("/grant/proxy/{key}/{*path}", any(grants::grant_proxy))
         .route("/grant", get(grants::view_grant))
         .merge(mcp_oauth::routes(&san))
@@ -1547,6 +1549,7 @@ fn proxy_request(
         retry_on,
         base_url_override: header_str(headers, "base-url-override").map(str::to_owned),
         params: Vec::new(),
+        purpose: crate::purpose::CallPurpose::default(),
     })
 }
 

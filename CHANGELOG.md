@@ -17,6 +17,21 @@ version change can break the API.
   key. Both need full access in the same environment. The reach comes from
   the scope table of the access checks, so it cannot drift from them.
   `api::reach::key_reach` gives the same data in Rust. See ADR 0022.
+- **Goal and intent of grant calls.** An agent sends the goal of the user
+  and its intent with a grant call: the `San-Mateo-Goal` and
+  `San-Mateo-Intent` headers (percent-encoded UTF-8),
+  `ProxyRequest::purpose`, the `goal` and `intent` arguments of the
+  `/grant/mcp` `proxy` tool and of the harvest `GrantTool`, and `goal=`
+  and `intent=` in Python. The call log and the OCSF export keep them. The
+  provider never gets them. A grant with `require_purpose` refuses a call
+  without them (`grant_no_purpose`, 400), and so does each of its
+  children (Verus). See ADR 0023.
+- **OCSF audit export.** `GET /audit/ocsf`, with the new scope
+  `environment:audit:read`, returns the grant call log of an environment
+  as OCSF 1.3.0 API Activity events (class 6003), oldest first. Page with
+  `limit` (1 to 1000) and `next_cursor`. `policy::ocsf_outcome` sets the
+  status and the severity: a refused call is never a success (Verus). See
+  ADR 0022.
 - **Enterprise sign-in with an ID-JAG.** An environment can trust
   identity providers (`EnvironmentConfig::trusted_issuers`,
   `[[san_mateo.trusted_issuer]]` in TOML). Its token endpoint then accepts
@@ -91,6 +106,17 @@ version change can break the API.
 
 ### Breaking changes
 
+- `ProxyRequest` has the new field `purpose`. `GrantRow`, `GrantSpec`,
+  `NarrowSpec` and `Grant` have the new field `require_purpose`, and
+  `GrantCallRow` has `goal` and `intent`. Code that builds them with a
+  struct literal must set them. The database stores add the migration
+  `20261208162600_grant_call_purpose`.
+- The `proxy` tool of `/grant/mcp` and the harvest `GrantTool` list `goal`
+  and `intent` as required in their input schemas. A call without them
+  still works on a grant that does not require them.
+- The `Store` trait has the new method `list_environment_grant_calls`.
+  The Postgres and SQLite stores add the migration
+  `20261208014003_grant_call_audit_index`.
 - `EnvironmentConfig` has the new field `trusted_issuers`, and
   `McpTokenRequest` has the new fields `assertion`, `client_assertion` and
   `client_assertion_type`. Code that builds them with a struct literal

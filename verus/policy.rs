@@ -1633,4 +1633,142 @@ proof fn lemma_accepted_assertion_is_short(
 {
 }
 
+// ------------------------------------------------------------- OCSF outcome
+
+/// OCSF `status_id` Success.
+pub const OCSF_SUCCESS: u8 = 1;
+/// OCSF `status_id` Failure.
+pub const OCSF_FAILURE: u8 = 2;
+/// OCSF `severity_id` Informational.
+pub const OCSF_INFORMATIONAL: u8 = 1;
+/// OCSF `severity_id` Low.
+pub const OCSF_LOW: u8 = 2;
+/// OCSF `severity_id` Medium.
+pub const OCSF_MEDIUM: u8 = 3;
+
+/// Returns the OCSF `(status_id, severity_id)` of one grant call. A
+/// refused call is never a Success: the audit cannot hide a denial.
+pub fn ocsf_outcome(verdict: u8, has_status: bool, status: u16) -> (r: (u8, u8))
+    ensures
+        (r.0 == OCSF_SUCCESS) == spec_ocsf_success(verdict == GRANT_ALLOW, has_status, status as int),
+        r.0 == OCSF_SUCCESS || r.0 == OCSF_FAILURE,
+        verdict != GRANT_ALLOW ==> r.0 == OCSF_FAILURE && r.1 == OCSF_MEDIUM,
+        r.0 == OCSF_SUCCESS ==> r.1 == OCSF_INFORMATIONAL,
+{
+    if verdict != GRANT_ALLOW {
+        (OCSF_FAILURE, OCSF_MEDIUM)
+    } else if has_status && status < 400 {
+        (OCSF_SUCCESS, OCSF_INFORMATIONAL)
+    } else {
+        (OCSF_FAILURE, OCSF_LOW)
+    }
+}
+
+/// Spec: the export reports a call as a Success.
+pub open spec fn spec_ocsf_success(allowed: bool, has_status: bool, status: int) -> bool {
+    allowed && has_status && status < 400
+}
+
+/// The audit cannot show a call to the connection of another end user as
+/// a Success: `grant_check` refuses it, and `ocsf_outcome` maps each
+/// refusal to a Failure.
+proof fn lemma_other_end_user_is_never_a_success(
+    revoked: bool,
+    now: int,
+    expires_at: int,
+    uses: int,
+    max_uses: int,
+    has_integration: bool,
+    may_write: bool,
+    needs_write: bool,
+    has_status: bool,
+    status: int,
+)
+    ensures
+        !spec_ocsf_success(
+            spec_grant_allows(
+                revoked,
+                now,
+                expires_at,
+                uses,
+                max_uses,
+                false,
+                has_integration,
+                may_write,
+                needs_write,
+            ),
+            has_status,
+            status,
+        ),
+{
+}
+
+
+// ---------------------------------------------------------- call purpose
+
+/// The grant asks for a goal and an intent, and the call has none.
+pub const GRANT_NO_PURPOSE: u8 = 7;
+
+/// Spec: the purpose of a call satisfies a grant.
+pub open spec fn spec_purpose_ok(needs_purpose: bool, has_goal: bool, has_intent: bool) -> bool {
+    !needs_purpose || (has_goal && has_intent)
+}
+
+/// Checks the purpose of one call against one grant (ADR 0023).
+pub fn purpose_check(needs_purpose: bool, has_goal: bool, has_intent: bool) -> (r: u8)
+    ensures
+        (r == GRANT_ALLOW) == spec_purpose_ok(needs_purpose, has_goal, has_intent),
+        r == GRANT_ALLOW || r == GRANT_NO_PURPOSE,
+        !needs_purpose ==> r == GRANT_ALLOW,
+{
+    if needs_purpose && !(has_goal && has_intent) {
+        GRANT_NO_PURPOSE
+    } else {
+        GRANT_ALLOW
+    }
+}
+
+/// Returns the `require_purpose` flag of a narrowed grant.
+pub fn grant_narrow_purpose(parent: bool, asked: bool) -> (r: bool)
+    ensures
+        parent ==> r,
+        asked ==> r,
+        r ==> parent || asked,
+{
+    parent || asked
+}
+
+/// A grant that requires a purpose never allows a call that lacks a goal
+/// or an intent.
+proof fn lemma_purpose_grant_refuses_a_bare_call(has_goal: bool, has_intent: bool)
+    requires
+        !(has_goal && has_intent),
+    ensures
+        !spec_purpose_ok(true, has_goal, has_intent),
+{
+}
+
+/// A narrowed grant keeps the rule: whatever the child asks, each call that
+/// the child allows has a goal and an intent when the parent requires them.
+proof fn lemma_narrowed_grant_keeps_the_purpose_rule(
+    parent: bool,
+    asked: bool,
+    has_goal: bool,
+    has_intent: bool,
+)
+    requires
+        parent,
+        spec_purpose_ok(parent || asked, has_goal, has_intent),
+    ensures
+        has_goal && has_intent,
+{
+}
+
+/// A refusal for a missing purpose is never an OCSF Success.
+proof fn lemma_a_call_with_no_purpose_is_never_a_success(has_status: bool, status: int)
+    ensures
+        !spec_ocsf_success(GRANT_NO_PURPOSE == GRANT_ALLOW, has_status, status),
+{
+}
+
 } // verus!

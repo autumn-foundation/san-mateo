@@ -113,6 +113,14 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "20261207201012_assertion_uses",
         include_str!("../migrations/20261207201012_assertion_uses/up.sql"),
     ),
+    (
+        "20261208014003_grant_call_audit_index",
+        include_str!("../migrations/20261208014003_grant_call_audit_index/up.sql"),
+    ),
+    (
+        "20261208162600_grant_call_purpose",
+        include_str!("../migrations/20261208162600_grant_call_purpose/up.sql"),
+    ),
 ];
 
 /// The longest wait for the write lock of the file.
@@ -1881,8 +1889,8 @@ impl Store for SqliteStore {
                 let n = tx.execute(
                     "INSERT INTO sm_grants (id, environment, parent_id, display_name, \
                      end_user_id, token_hash, integrations, expires_at, max_uses, uses, \
-                     created_at, revoked_at, last_used_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+                     created_at, revoked_at, last_used_at, require_purpose) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
                      ON CONFLICT DO NOTHING",
                     params![
                         row.id.to_string(),
@@ -1898,6 +1906,7 @@ impl Store for SqliteStore {
                         us(row.created_at),
                         row.revoked_at.map(us),
                         row.last_used_at.map(us),
+                        row.require_purpose,
                     ],
                 )?;
                 tx.commit()?;
@@ -1998,8 +2007,8 @@ impl Store for SqliteStore {
         self.write(move |c| {
             c.execute(
                 "INSERT INTO sm_grant_calls (id, environment, grant_id, integration, \
-                 connection_id, method, path, status, verdict, at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 connection_id, method, path, status, verdict, at, goal, intent) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     row.id.to_string(),
                     row.environment,
@@ -2011,6 +2020,8 @@ impl Store for SqliteStore {
                     row.status,
                     row.verdict,
                     us(row.at),
+                    row.goal,
+                    row.intent,
                 ],
             )
         })
@@ -2026,25 +2037,34 @@ impl Store for SqliteStore {
     ) -> Result<Vec<GrantCallRow>> {
         let env = env.to_owned();
         self.read(move |c| {
-            c.prepare(
-                "SELECT id, environment, grant_id, integration, connection_id, method, path, \
-                 status, verdict, at FROM sm_grant_calls \
-                 WHERE environment = ?1 AND grant_id = ?2 ORDER BY at DESC, id DESC LIMIT ?3",
-            )?
-            .query_map(params![env, grant_id.to_string(), limit], |r| {
-                Ok(GrantCallRow {
-                    id: get_uuid(r, 0)?,
-                    environment: r.get(1)?,
-                    grant_id: get_uuid(r, 2)?,
-                    integration: r.get(3)?,
-                    connection_id: r.get(4)?,
-                    method: r.get(5)?,
-                    path: r.get(6)?,
-                    status: r.get(7)?,
-                    verdict: r.get(8)?,
-                    at: get_time(r, 9)?,
-                })
-            })?
+            c.prepare(&format!(
+                "SELECT {GRANT_CALL_COLUMNS} FROM sm_grant_calls \
+                 WHERE environment = ?1 AND grant_id = ?2 ORDER BY at DESC, id DESC LIMIT ?3"
+            ))?
+            .query_map(params![env, grant_id.to_string(), limit], read_grant_call)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn list_environment_grant_calls(
+        &self,
+        env: &str,
+        after: Option<(DateTime<Utc>, Uuid)>,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>> {
+        let env = env.to_owned();
+        // No cursor: the first row of all. A text id sorts as its bytes.
+        let (after_at, after_id) = after.map_or((i64::MIN, String::new()), |(at, id)| {
+            (us(at), id.to_string())
+        });
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {GRANT_CALL_COLUMNS} FROM sm_grant_calls \
+                 WHERE environment = ?1 AND (at > ?2 OR (at = ?2 AND id > ?3)) \
+                 ORDER BY at, id LIMIT ?4"
+            ))?
+            .query_map(params![env, after_at, after_id, limit], read_grant_call)?
             .collect()
         })
         .await
@@ -2086,7 +2106,28 @@ impl Store for SqliteStore {
 }
 
 const GRANT_COLUMNS: &str = "id, environment, parent_id, display_name, end_user_id, token_hash, \
-     integrations, expires_at, max_uses, uses, created_at, revoked_at, last_used_at";
+     integrations, expires_at, max_uses, uses, created_at, revoked_at, last_used_at, \
+     require_purpose";
+
+const GRANT_CALL_COLUMNS: &str = "id, environment, grant_id, integration, connection_id, method, \
+     path, status, verdict, at, goal, intent";
+
+fn read_grant_call(r: &Row<'_>) -> rusqlite::Result<GrantCallRow> {
+    Ok(GrantCallRow {
+        id: get_uuid(r, 0)?,
+        environment: r.get(1)?,
+        grant_id: get_uuid(r, 2)?,
+        integration: r.get(3)?,
+        connection_id: r.get(4)?,
+        method: r.get(5)?,
+        path: r.get(6)?,
+        status: r.get(7)?,
+        verdict: r.get(8)?,
+        at: get_time(r, 9)?,
+        goal: r.get(10)?,
+        intent: r.get(11)?,
+    })
+}
 
 /// The result of a grant insert inside its transaction.
 enum GrantInsert {
@@ -2129,6 +2170,7 @@ fn read_grant(r: &Row<'_>) -> rusqlite::Result<GrantRow> {
         created_at: get_time(r, 10)?,
         revoked_at: get_opt_time(r, 11)?,
         last_used_at: get_opt_time(r, 12)?,
+        require_purpose: r.get(13)?,
     })
 }
 

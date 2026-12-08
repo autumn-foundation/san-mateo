@@ -440,12 +440,17 @@ impl SanMateo {
     /// Makes a root grant for one end user. `integrations` maps each
     /// integration key to `"read"` or `"write"`. `display_name` names the
     /// agent (1 to 255 chars). `expires_in` is seconds or a `timedelta`.
+    /// `require_purpose` refuses each call with no goal or no intent.
     /// Returns an awaitable of a `GrantCreated`.
     ///
     /// # Errors
     ///
     /// `InvalidInput` for wrong arguments.
-    #[pyo3(signature = (end_user_id, integrations, *, expires_in, display_name, max_uses = None))]
+    #[pyo3(signature = (end_user_id, integrations, *, expires_in, display_name, max_uses = None, require_purpose = false))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the keyword arguments of the Python method"
+    )]
     fn create_grant<'py>(
         &self,
         py: Python<'py>,
@@ -454,6 +459,7 @@ impl SanMateo {
         expires_in: &Bound<'py, PyAny>,
         display_name: String,
         max_uses: Option<u64>,
+        require_purpose: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let spec = GrantSpec {
             display_name,
@@ -461,6 +467,7 @@ impl SanMateo {
             integrations: grant_integrations(integrations)?,
             expires_in_ms: millis(expires_in)?,
             max_uses,
+            require_purpose,
         };
         let san = self.inner.clone();
         let env = self.env.clone();
@@ -643,6 +650,8 @@ impl<'py> IntoPyObject<'py> for CallInfo {
         d.set_item("status", r.status)?;
         d.set_item("verdict", r.verdict)?;
         d.set_item("at", r.at)?;
+        d.set_item("goal", r.goal)?;
+        d.set_item("intent", r.intent)?;
         Ok(d)
     }
 }
@@ -699,6 +708,12 @@ impl PyGrant {
     #[getter]
     const fn max_uses(&self) -> Option<u64> {
         self.inner.max_uses
+    }
+
+    /// `True` when the grant refuses a call with no goal or no intent.
+    #[getter]
+    const fn require_purpose(&self) -> bool {
+        self.inner.require_purpose
     }
 
     /// The calls so far.

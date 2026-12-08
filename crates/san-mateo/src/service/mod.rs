@@ -25,6 +25,10 @@ use crate::transport::{HttpTransport, KeyExchange, ReqwestTransport, TransportCo
 use crate::webhook::{WebhookEvent, WebhookSender, WebhookSettings};
 
 mod api_keys;
+mod audit;
+pub use audit::{
+    AuditPage, MAX_AUDIT_PAGE, OCSF_API_ACTIVITY, OCSF_VERSION, ocsf_event, verdict_name,
+};
 mod connect;
 mod connections;
 mod functions;
