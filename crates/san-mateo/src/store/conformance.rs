@@ -73,6 +73,7 @@ where
     grants(make().await).await;
     grant_charges_are_all_or_nothing(make().await).await;
     grant_calls(make().await).await;
+    environment_grant_calls_page_in_order(make().await).await;
     environment_state(make().await).await;
     record_purge_removes_one_model(make().await).await;
     environments_are_isolated(make().await).await;
@@ -1468,6 +1469,81 @@ pub async fn grant_calls(s: Arc<dyn Store>) {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+pub async fn environment_grant_calls_page_in_order(s: Arc<dyn Store>) {
+    let e = env();
+    let g1 = grant(&e, None, 1, None);
+    let g2 = grant(&e, None, 1, None);
+    s.insert_grant(g1.clone()).await.unwrap();
+    s.insert_grant(g2.clone()).await.unwrap();
+    let call = |grant_id: Uuid, at: i64, id: Uuid| GrantCallRow {
+        id,
+        environment: e.clone(),
+        grant_id,
+        integration: "github".to_owned(),
+        connection_id: None,
+        method: "POST".to_owned(),
+        path: "/issues".to_owned(),
+        status: None,
+        verdict: 1,
+        at: t(at),
+    };
+    // Two calls at one time: the id breaks the tie.
+    let low = Uuid::from_u128(1);
+    let high = Uuid::from_u128(u128::MAX - 1);
+    let rows = [
+        call(g2.id, 9, Uuid::new_v4()),
+        call(g1.id, 5, high),
+        call(g2.id, 5, low),
+        call(g1.id, 7, Uuid::new_v4()),
+    ];
+    for r in &rows {
+        s.insert_grant_call(r.clone()).await.unwrap();
+    }
+    let other = env();
+    s.insert_grant_call(GrantCallRow {
+        environment: other.clone(),
+        ..call(g1.id, 6, Uuid::new_v4())
+    })
+    .await
+    .unwrap();
+    let want = vec![
+        rows[2].clone(),
+        rows[1].clone(),
+        rows[3].clone(),
+        rows[0].clone(),
+    ];
+    assert_eq!(
+        s.list_environment_grant_calls(&e, None, 10).await.unwrap(),
+        want
+    );
+    // Page by two: no row repeats and none is skipped.
+    let first = s.list_environment_grant_calls(&e, None, 2).await.unwrap();
+    assert_eq!(first, want[..2]);
+    let last = first.last().map(|r| (r.at, r.id));
+    let second = s.list_environment_grant_calls(&e, last, 2).await.unwrap();
+    assert_eq!(second, want[2..]);
+    let end = second.last().map(|r| (r.at, r.id));
+    assert!(
+        s.list_environment_grant_calls(&e, end, 2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // The cursor of the low tie row gives the high one next.
+    let tie = Some((t(5), low));
+    assert_eq!(
+        s.list_environment_grant_calls(&e, tie, 1).await.unwrap(),
+        want[1..2]
+    );
+    assert_eq!(
+        s.list_environment_grant_calls(&other, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
     );
 }
 

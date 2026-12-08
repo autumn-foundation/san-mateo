@@ -759,6 +759,15 @@ pub trait Store: Send + Sync + 'static {
         grant_id: Uuid,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>>;
+    /// Lists the call log of an environment, oldest first: sorted by
+    /// `(at, id)`, with only the rows after `after`, at most `limit` rows.
+    /// The OCSF export pages with it (ADR 0022).
+    async fn list_environment_grant_calls(
+        &self,
+        env: &str,
+        after: Option<(DateTime<Utc>, Uuid)>,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>>;
     /// Reads the stored settings of an environment.
     async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>>;
     /// Adds or replaces the stored settings of an environment.

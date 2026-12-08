@@ -553,6 +553,37 @@ pub const fn assertion_check(
     }
 }
 
+// ------------------------------------------------------------- OCSF outcome
+
+/// OCSF `status_id` Success.
+pub const OCSF_SUCCESS: u8 = 1;
+/// OCSF `status_id` Failure.
+pub const OCSF_FAILURE: u8 = 2;
+/// OCSF `severity_id` Informational.
+pub const OCSF_INFORMATIONAL: u8 = 1;
+/// OCSF `severity_id` Low.
+pub const OCSF_LOW: u8 = 2;
+/// OCSF `severity_id` Medium.
+pub const OCSF_MEDIUM: u8 = 3;
+
+/// Returns the OCSF `(status_id, severity_id)` of one grant call (ADR 0022).
+///
+/// `verdict` is the `GRANT_*` verdict. `has_status` is true when the
+/// provider replied, with `status`. A call is a Success only when the grant
+/// allowed it and the provider replied below 400. A refused call is a
+/// Failure of severity Medium. The Verus spec proves that a refused call is
+/// never a Success.
+#[must_use]
+pub const fn ocsf_outcome(verdict: u8, has_status: bool, status: u16) -> (u8, u8) {
+    if verdict != GRANT_ALLOW {
+        (OCSF_FAILURE, OCSF_MEDIUM)
+    } else if has_status && status < 400 {
+        (OCSF_SUCCESS, OCSF_INFORMATIONAL)
+    } else {
+        (OCSF_FAILURE, OCSF_LOW)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,6 +793,34 @@ mod tests {
     }
 
     #[test]
+    fn ocsf_outcomes() {
+        assert_eq!(
+            ocsf_outcome(GRANT_ALLOW, true, 200),
+            (OCSF_SUCCESS, OCSF_INFORMATIONAL)
+        );
+        assert_eq!(
+            ocsf_outcome(GRANT_ALLOW, true, 399),
+            (OCSF_SUCCESS, OCSF_INFORMATIONAL)
+        );
+        assert_eq!(
+            ocsf_outcome(GRANT_ALLOW, true, 400),
+            (OCSF_FAILURE, OCSF_LOW)
+        );
+        assert_eq!(
+            ocsf_outcome(GRANT_ALLOW, false, 0),
+            (OCSF_FAILURE, OCSF_LOW)
+        );
+        for v in [
+            GRANT_REVOKED,
+            GRANT_EXPIRED,
+            GRANT_READ_ONLY,
+            GRANT_EXHAUSTED,
+        ] {
+            assert_eq!(ocsf_outcome(v, true, 200), (OCSF_FAILURE, OCSF_MEDIUM));
+        }
+    }
+
+    #[test]
     fn assertion_verdicts_come_in_order() {
         let c = |t, a, cl, now, iat, exp| assertion_check(t, a, cl, now, iat, exp, 300, 60);
         assert_eq!(c(true, true, true, 1000, 1000, 1200), ASSERTION_ACCEPT);
@@ -868,6 +927,7 @@ mod tests {
             "grant_check",
             "grant_narrow_limits",
             "assertion_check",
+            "ocsf_outcome",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }

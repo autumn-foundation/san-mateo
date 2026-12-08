@@ -8,6 +8,12 @@ version change can break the API.
 
 ### Added
 
+- **OCSF audit export.** `GET /audit/ocsf`, with the new scope
+  `environment:audit:read`, returns the grant call log of an environment
+  as OCSF 1.3.0 API Activity events (class 6003), oldest first. Page with
+  `limit` (1 to 1000) and `next_cursor`. `policy::ocsf_outcome` sets the
+  status and the severity: a refused call is never a success (Verus). See
+  ADR 0022.
 - **Enterprise sign-in with an ID-JAG.** An environment can trust
   identity providers (`EnvironmentConfig::trusted_issuers`,
   `[[san_mateo.trusted_issuer]]` in TOML). Its token endpoint then accepts
@@ -82,6 +88,9 @@ version change can break the API.
 
 ### Breaking changes
 
+- The `Store` trait has the new method `list_environment_grant_calls`.
+  The Postgres and SQLite stores add the migration
+  `20261208014003_grant_call_audit_index`.
 - `EnvironmentConfig` has the new field `trusted_issuers`, and
   `McpTokenRequest` has the new fields `assertion`, `client_assertion` and
   `client_assertion_type`. Code that builds them with a struct literal

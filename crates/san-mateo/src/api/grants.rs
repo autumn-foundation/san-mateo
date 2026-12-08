@@ -184,6 +184,31 @@ pub(super) async fn grant_calls(
     Ok(axum::Json(json!({ "data": data })))
 }
 
+/// The default page size of `GET /audit/ocsf`.
+const DEFAULT_AUDIT_PAGE: u32 = 100;
+
+/// `GET /audit/ocsf`: the grant call log as OCSF API Activity events
+/// (ADR 0022), oldest first, with a cursor.
+pub(super) async fn audit_ocsf(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    RawQuery(q): RawQuery,
+) -> ApiResult<axum::Json<Value>> {
+    let pairs = query_pairs(q.as_deref());
+    let limit = match query_get(&pairs, "limit") {
+        Some(v) => v
+            .parse::<u32>()
+            .map_err(|_| invalid("limit must be a whole number"))?,
+        None => DEFAULT_AUDIT_PAGE,
+    };
+    let page = san
+        .audit_ocsf(&env, query_get(&pairs, "cursor"), limit)
+        .await?;
+    Ok(axum::Json(
+        json!({ "data": page.events, "next_cursor": page.next_cursor }),
+    ))
+}
+
 /// `GET /grant`: the holder of a grant token reads its grant, which
 /// integrations its end user has connected, and where the end user can
 /// connect the others. It needs no secret key, only the grant token.

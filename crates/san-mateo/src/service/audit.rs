@@ -1,0 +1,331 @@
+//! The OCSF export of the grant call log (ADR 0022).
+//!
+//! Each call through a grant is one OCSF 1.3.0 event of the class API
+//! Activity (6003). The events come oldest first, in the order `(at, id)`
+//! of the store. An opaque cursor holds the `(at, id)` of the last event.
+//! The export adds no body, no query string and no token: it reads only the
+//! log, which holds none of them.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{SanMateo, invalid};
+use crate::error::Result;
+use crate::policy::{
+    GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_EXPIRED, GRANT_NO_INTEGRATION, GRANT_OTHER_END_USER,
+    GRANT_READ_ONLY, GRANT_REVOKED, OCSF_INFORMATIONAL, OCSF_LOW, OCSF_MEDIUM, OCSF_SUCCESS,
+    ocsf_outcome,
+};
+use crate::store::{GrantCallRow, GrantRow};
+
+/// The OCSF schema version of the events.
+pub const OCSF_VERSION: &str = "1.3.0";
+/// The OCSF class API Activity.
+pub const OCSF_API_ACTIVITY: u32 = 6003;
+/// The most events in one page.
+pub const MAX_AUDIT_PAGE: u32 = 1_000;
+
+/// One page of the OCSF export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditPage {
+    /// The events, oldest first.
+    pub events: Vec<Value>,
+    /// The cursor of the next page. `None` when no more rows exist now.
+    pub next_cursor: Option<String>,
+}
+
+/// The name of a `GRANT_*` verdict.
+#[must_use]
+pub const fn verdict_name(verdict: u8) -> &'static str {
+    match verdict {
+        GRANT_ALLOW => "allow",
+        GRANT_REVOKED => "revoked",
+        GRANT_EXPIRED => "expired",
+        GRANT_OTHER_END_USER => "other_end_user",
+        GRANT_NO_INTEGRATION => "no_integration",
+        GRANT_READ_ONLY => "read_only",
+        GRANT_EXHAUSTED => "exhausted",
+        _ => "unknown",
+    }
+}
+
+/// The OCSF `activity_id` and its name for an HTTP method.
+fn activity(method: &str) -> (u32, &'static str) {
+    match method.to_ascii_uppercase().as_str() {
+        "GET" | "HEAD" | "OPTIONS" => (2, "Read"),
+        "POST" => (1, "Create"),
+        "PUT" | "PATCH" => (3, "Update"),
+        "DELETE" => (4, "Delete"),
+        _ => (99, "Other"),
+    }
+}
+
+const fn severity_name(id: u8) -> &'static str {
+    match id {
+        OCSF_INFORMATIONAL => "Informational",
+        OCSF_LOW => "Low",
+        OCSF_MEDIUM => "Medium",
+        _ => "Unknown",
+    }
+}
+
+/// The cursor of a row: base64url of `<nanoseconds>.<id>`.
+fn encode_cursor(at: DateTime<Utc>, id: Uuid) -> String {
+    let nanos = at
+        .timestamp_nanos_opt()
+        .unwrap_or_else(|| at.timestamp_micros().saturating_mul(1000));
+    URL_SAFE_NO_PAD.encode(format!("{nanos}.{id}"))
+}
+
+fn decode_cursor(cursor: &str) -> Result<(DateTime<Utc>, Uuid)> {
+    let bad = || invalid("the cursor is not valid");
+    let text = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| bad())?;
+    let text = String::from_utf8(text).map_err(|_| bad())?;
+    let (nanos, id) = text.split_once('.').ok_or_else(bad)?;
+    let nanos: i64 = nanos.parse().map_err(|_| bad())?;
+    let id = Uuid::parse_str(id).map_err(|_| bad())?;
+    Ok((DateTime::from_timestamp_nanos(nanos), id))
+}
+
+/// Maps one call of the log to an OCSF API Activity event. `grant` adds
+/// the end user and the name of the grant, when the grant still exists.
+#[must_use]
+pub fn ocsf_event(call: &GrantCallRow, grant: Option<&GrantRow>) -> Value {
+    let (activity_id, activity_name) = activity(&call.method);
+    let (status_id, severity_id) = ocsf_outcome(
+        call.verdict,
+        call.status.is_some(),
+        call.status.unwrap_or(0),
+    );
+    let mut actor = json!({"session": {"uid": call.grant_id.to_string()}});
+    if let Some(g) = grant {
+        actor["user"] = json!({"uid": g.end_user_id, "type_id": 1, "type": "User"});
+        actor["app_name"] = json!(g.display_name);
+    }
+    let mut event = json!({
+        "activity_id": activity_id,
+        "activity_name": activity_name,
+        "category_uid": 6,
+        "category_name": "Application Activity",
+        "class_uid": OCSF_API_ACTIVITY,
+        "class_name": "API Activity",
+        "type_uid": OCSF_API_ACTIVITY * 100 + activity_id,
+        "type_name": format!("API Activity: {activity_name}"),
+        "severity_id": severity_id,
+        "severity": severity_name(severity_id),
+        "status_id": status_id,
+        "status": if status_id == OCSF_SUCCESS { "Success" } else { "Failure" },
+        "status_detail": verdict_name(call.verdict),
+        "time": call.at.timestamp_millis(),
+        "metadata": {
+            "version": OCSF_VERSION,
+            "uid": call.id.to_string(),
+            "log_name": "grant_calls",
+            "product": {
+                "name": "San Mateo",
+                "vendor_name": "San Mateo",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+        },
+        "actor": actor,
+        "api": {
+            "operation": call.method,
+            "service": {"name": call.integration},
+            "request": {"uid": call.id.to_string()},
+        },
+        "http_request": {
+            "http_method": call.method,
+            "url": {"path": call.path},
+        },
+        "cloud": {"provider": "self-hosted"},
+        "src_endpoint": {},
+        "osint": [],
+        "unmapped": {
+            "san_mateo": {
+                "environment": call.environment,
+                "verdict": call.verdict,
+            },
+        },
+    });
+    if let Some(code) = call.status {
+        event["http_response"] = json!({"code": code});
+        event["status_code"] = json!(code.to_string());
+    }
+    if let Some(conn) = &call.connection_id {
+        event["resources"] = json!([{
+            "type": "connection",
+            "uid": conn,
+            "name": call.integration,
+        }]);
+    }
+    event
+}
+
+impl SanMateo {
+    /// Returns one page of the OCSF export of the grant call log of an
+    /// environment (`GET /audit/ocsf`). `cursor` is the `next_cursor` of the
+    /// page before. `limit` is 1 to [`MAX_AUDIT_PAGE`].
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Invalid`] for an unknown environment, a bad cursor or
+    /// a bad limit, and store errors.
+    pub async fn audit_ocsf(
+        &self,
+        env: &str,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<AuditPage> {
+        self.environment(env)?;
+        if limit == 0 || limit > MAX_AUDIT_PAGE {
+            return Err(invalid("limit must be 1 to 1000"));
+        }
+        let after = cursor.map(decode_cursor).transpose()?;
+        let mut rows = self
+            .inner
+            .store
+            .list_environment_grant_calls(env, after, limit + 1)
+            .await?;
+        let more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
+        rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        let mut grants: HashMap<Uuid, Option<GrantRow>> = HashMap::new();
+        for row in &rows {
+            if let Entry::Vacant(slot) = grants.entry(row.grant_id) {
+                slot.insert(self.inner.store.get_grant(env, row.grant_id).await?);
+            }
+        }
+        let events = rows
+            .iter()
+            .map(|r| ocsf_event(r, grants.get(&r.grant_id).and_then(Option::as_ref)))
+            .collect();
+        let next_cursor = rows
+            .last()
+            .filter(|_| more)
+            .map(|r| encode_cursor(r.at, r.id));
+        Ok(AuditPage {
+            events,
+            next_cursor,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone as _;
+
+    fn call(method: &str, verdict: u8, status: Option<u16>) -> GrantCallRow {
+        GrantCallRow {
+            id: Uuid::from_u128(7),
+            environment: "dev".to_owned(),
+            grant_id: Uuid::from_u128(9),
+            integration: "github".to_owned(),
+            connection_id: Some("conn-1".to_owned()),
+            method: method.to_owned(),
+            path: "/repos/a/b/issues".to_owned(),
+            status,
+            verdict,
+            at: Utc.timestamp_opt(1_700_000_000, 123_456_789).unwrap(),
+        }
+    }
+
+    #[test]
+    fn methods_map_to_activities() {
+        for (m, id) in [
+            ("GET", 2),
+            ("head", 2),
+            ("OPTIONS", 2),
+            ("POST", 1),
+            ("PUT", 3),
+            ("PATCH", 3),
+            ("DELETE", 4),
+            ("TRACE", 99),
+        ] {
+            let e = ocsf_event(&call(m, GRANT_ALLOW, Some(200)), None);
+            assert_eq!(e["activity_id"], id, "{m}");
+            assert_eq!(e["type_uid"], 600_300 + id, "{m}");
+        }
+    }
+
+    #[test]
+    fn an_allowed_call_is_a_success_and_a_refusal_is_a_failure() {
+        let ok = ocsf_event(&call("GET", GRANT_ALLOW, Some(201)), None);
+        assert_eq!(ok["status_id"], 1);
+        assert_eq!(ok["status"], "Success");
+        assert_eq!(ok["severity"], "Informational");
+        assert_eq!(ok["status_code"], "201");
+        assert_eq!(ok["http_response"]["code"], 201);
+        let upstream = ocsf_event(&call("GET", GRANT_ALLOW, Some(503)), None);
+        assert_eq!(upstream["status"], "Failure");
+        assert_eq!(upstream["severity"], "Low");
+        let refused = ocsf_event(&call("POST", GRANT_READ_ONLY, None), None);
+        assert_eq!(refused["status"], "Failure");
+        assert_eq!(refused["severity"], "Medium");
+        assert_eq!(refused["status_detail"], "read_only");
+        assert!(refused.get("http_response").is_none());
+        assert_eq!(refused["unmapped"]["san_mateo"]["verdict"], GRANT_READ_ONLY);
+    }
+
+    #[test]
+    fn each_verdict_has_a_name() {
+        for v in 0..=6 {
+            assert_ne!(verdict_name(v), "unknown");
+        }
+        assert_eq!(verdict_name(200), "unknown");
+        assert_eq!(severity_name(9), "Unknown");
+    }
+
+    #[test]
+    fn the_event_has_the_required_objects_and_no_query() {
+        let e = ocsf_event(&call("GET", GRANT_ALLOW, Some(200)), None);
+        for key in [
+            "activity_id",
+            "category_uid",
+            "class_uid",
+            "severity_id",
+            "type_uid",
+            "metadata",
+            "time",
+            "actor",
+            "api",
+            "cloud",
+            "osint",
+            "src_endpoint",
+        ] {
+            assert!(e.get(key).is_some(), "{key}");
+        }
+        assert_eq!(e["time"], 1_700_000_000_123_i64);
+        assert_eq!(e["metadata"]["version"], OCSF_VERSION);
+        assert_eq!(e["actor"]["session"]["uid"], Uuid::from_u128(9).to_string());
+        assert!(e["actor"].get("user").is_none(), "no grant, no user");
+        assert_eq!(e["resources"][0]["uid"], "conn-1");
+        let mut no_conn = call("GET", GRANT_ALLOW, Some(200));
+        no_conn.connection_id = None;
+        assert!(ocsf_event(&no_conn, None).get("resources").is_none());
+    }
+
+    #[test]
+    fn cursors_round_trip_with_nanoseconds() {
+        let at = Utc.timestamp_opt(1_700_000_000, 123_456_789).unwrap();
+        let id = Uuid::new_v4();
+        assert_eq!(decode_cursor(&encode_cursor(at, id)).unwrap(), (at, id));
+        for bad in [
+            "",
+            "!!",
+            &URL_SAFE_NO_PAD.encode("x.y"),
+            &URL_SAFE_NO_PAD.encode("12"),
+        ] {
+            assert!(decode_cursor(bad).is_err(), "{bad}");
+        }
+        let not_utf8 = URL_SAFE_NO_PAD.encode([0xff, 0xfe]);
+        assert!(decode_cursor(&not_utf8).is_err());
+        let bad_id = URL_SAFE_NO_PAD.encode("12.nope");
+        assert!(decode_cursor(&bad_id).is_err());
+    }
+}

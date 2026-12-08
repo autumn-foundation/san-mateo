@@ -27,6 +27,7 @@ tags:
   - name: MCP
   - name: Grants
   - name: MCP sign-in
+  - name: Audit
 paths:
   /health:
     get:
@@ -1424,6 +1425,40 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /audit/ocsf:
+    get:
+      tags: [Audit]
+      operationId: exportAuditOcsf
+      x-scope: "environment:audit:read"
+      summary: Exports the grant call log as OCSF API Activity events.
+      description: |
+        Each call through a grant is one OCSF 1.3.0 event of the class API
+        Activity (`class_uid` 6003). The events come oldest first, in the
+        order of the store. Send `next_cursor` as `cursor` to read the next
+        page. An event never holds a body, a header, a query string or a
+        token. A call that the grant refused is a Failure of severity
+        Medium. See ADR 0022.
+      parameters:
+        - name: cursor
+          in: query
+          description: The `next_cursor` of the page before.
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
+      responses:
+        "200":
+          description: One page of events.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { type: object, description: An OCSF API Activity event. } }
+                  next_cursor: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
   /grant/proxy/{key}/{path}:
     parameters:
       - $ref: "#/components/parameters/IntegrationKey"

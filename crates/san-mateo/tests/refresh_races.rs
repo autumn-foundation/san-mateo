@@ -304,6 +304,16 @@ impl Store for Flaky {
     ) -> Result<bool> {
         self.inner.use_assertion(key_hash, expires_at, now).await
     }
+    async fn list_environment_grant_calls(
+        &self,
+        env: &str,
+        after: Option<(DateTime<Utc>, Uuid)>,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>> {
+        self.inner
+            .list_environment_grant_calls(env, after, limit)
+            .await
+    }
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64> {
         self.inner.purge_expired(now).await
     }
