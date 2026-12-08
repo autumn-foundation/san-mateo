@@ -91,6 +91,22 @@ fn check_field(name: &str, schema: &crate::provider::FieldSchema, value: &str) -
     Ok(())
 }
 
+/// Returns `true` for a connection config key that an end user must not
+/// set: a key that San Mateo fills (`automated`), or a key that routes
+/// inbound webhooks. Such a value binds the connection to an account at the
+/// provider. An end user who sets it can get the webhooks of another
+/// tenant. The session defaults of the developer can still set it.
+fn bound_key(provider: &Provider, key: &str) -> bool {
+    provider
+        .connection_config
+        .get(key)
+        .is_some_and(|s| s.automated.unwrap_or(false))
+        || provider
+            .inbound_webhook
+            .as_ref()
+            .is_some_and(|w| w.routing.iter().any(|r| r.connection_config == key))
+}
+
 /// Returns `true` for a valid connection id: 1 to 255 printable chars.
 pub(crate) fn valid_connection_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_CONNECTION_ID_LEN && !id.chars().any(char::is_control)
@@ -318,6 +334,11 @@ impl SanMateo {
             .filter(|k| !defaults.contains_key(*k))
             .cloned()
             .collect();
+        if let Some(key) = user_keys.iter().find(|k| bound_key(provider, k)) {
+            return Err(invalid(format!(
+                "connection config {key} is set by San Mateo, not by the end user"
+            )));
+        }
         let mut cfg = user;
         for (k, v) in defaults {
             cfg.insert(k.clone(), v.clone());
