@@ -85,6 +85,7 @@ async fn grant(san: &SanMateo, user: &str) -> Secret {
             }],
             expires_in_ms: DAY_MS,
             max_uses: None,
+            require_purpose: false,
         },
     )
     .await
@@ -248,6 +249,38 @@ async fn the_tool_answers_each_case_without_a_wait() {
         1,
         "only the allowed read went out"
     );
+}
+
+#[tokio::test]
+async fn the_tool_asks_for_and_logs_the_goal_and_the_intent() {
+    let (san, http) = service().await;
+    http.reply("GET", ITEMS, HttpResponse::json(200, &json!([])));
+    let grants = Arc::new(Grants::default());
+    let token = grant(&san, "u-1").await;
+    grants.hold("u-1", Arc::new(GrantCaller::new(san.clone(), token)));
+    connect(&san, "u-1").await;
+    let source: Arc<dyn GrantSource> = grants.clone();
+    let read = GrantTool::read(source);
+    let schema = read.input_schema();
+    assert_eq!(
+        schema["required"],
+        json!(["integration", "endpoint", "goal", "intent"])
+    );
+    assert_eq!(schema["properties"]["goal"]["maxLength"], 500);
+    let input = json!({
+        "integration": "keyed",
+        "endpoint": "/v1/items",
+        "goal": "tidy the backlog",
+        "intent": "list the items",
+    });
+    read.execute(input, &ctx(Some("u-1"))).await.unwrap();
+    let id = san.list_grants(ENV).await.unwrap()[0].id;
+    let log = san.grant_calls(ENV, id, 10).await.unwrap();
+    assert_eq!(log[0].goal.as_deref(), Some("tidy the backlog"));
+    assert_eq!(log[0].intent.as_deref(), Some("list the items"));
+    // The provider never sees the texts.
+    let sent = &http.requests_to(ITEMS)[0];
+    assert!(sent.headers.iter().all(|(_, v)| !v.contains("backlog")));
 }
 
 #[tokio::test]

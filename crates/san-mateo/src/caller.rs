@@ -272,6 +272,7 @@ impl ProviderCaller for RemoteClient {
             let list: Vec<String> = request.retry_on.iter().map(u16::to_string).collect();
             headers.push(("retry-on".to_owned(), list.join(",")));
         }
+        headers.extend(request.purpose.headers());
         self.send(HttpRequest {
             method: request.method.to_ascii_uppercase(),
             url,
@@ -298,6 +299,7 @@ impl ProviderCaller for RemoteClient {
                 .collect::<Vec<_>>()),
             "expires_in_ms": spec.expires_in_ms,
             "max_uses": spec.max_uses,
+            "require_purpose": spec.require_purpose,
         });
         let reply = self
             .send(HttpRequest {
@@ -399,6 +401,7 @@ fn remote_error(status: u16, code: &str, body: &[u8]) -> Error {
         "grant_expired" => Error::GrantRefused(policy::GRANT_EXPIRED),
         "grant_read_only" => Error::GrantRefused(policy::GRANT_READ_ONLY),
         "grant_exhausted" => Error::GrantRefused(policy::GRANT_EXHAUSTED),
+        "grant_no_purpose" => Error::GrantRefused(policy::GRANT_NO_PURPOSE),
         // The proxy gives this code for a missing integration and for
         // another end user, and a grant call gets only this code.
         "unknown_provider_config" => Error::GrantRefused(policy::GRANT_NO_INTEGRATION),

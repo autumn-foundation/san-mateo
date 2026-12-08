@@ -1230,6 +1230,7 @@ paths:
                   items: { $ref: "#/components/schemas/GrantIntegration" }
                 expires_in_ms: { type: integer, minimum: 1, maximum: 31622400000 }
                 max_uses: { type: [integer, "null"], minimum: 0 }
+                require_purpose: { type: boolean, default: false, description: "Refuse each call with no goal or no intent (ADR 0023)." }
       responses:
         "200":
           description: The new grant with its token.
@@ -1345,6 +1346,7 @@ paths:
                   items: { $ref: "#/components/schemas/GrantIntegration" }
                 expires_in_ms: { type: integer, minimum: 1 }
                 max_uses: { type: integer, minimum: 0 }
+                require_purpose: { type: boolean, default: false, description: "Refuse each call with no goal or no intent A child of a grant that requires them requires them too." }
       responses:
         "200":
           description: The child grant with its token.
@@ -1471,6 +1473,14 @@ paths:
       - name: Retry-On
         in: header
         description: Comma-separated status codes to retry, also for non-idempotent methods.
+        schema: { type: string }
+      - name: San-Mateo-Goal
+        in: header
+        description: The task that the user asked for. Percent-encoded UTF-8, at most 500 characters, no control character. It goes in the call log, never to the provider.
+        schema: { type: string }
+      - name: San-Mateo-Intent
+        in: header
+        description: Why the agent makes this call. Percent-encoded UTF-8, at most 255 characters, no control character. It goes in the call log, never to the provider.
         schema: { type: string }
     get:
       tags: [Grants]
@@ -2009,6 +2019,7 @@ components:
         end_user_id: { type: string }
         integrations: { type: array, items: { $ref: "#/components/schemas/GrantIntegration" } }
         expires_at: { type: string, format: date-time }
+        require_purpose: { type: boolean }
         max_uses: { type: [integer, "null"] }
         uses: { type: integer }
         created_at: { type: string, format: date-time }
@@ -2031,8 +2042,10 @@ components:
         status: { type: [integer, "null"] }
         verdict:
           type: string
-          enum: [allow, revoked, expired, other_end_user, no_integration, read_only, exhausted]
+          enum: [allow, revoked, expired, other_end_user, no_integration, read_only, exhausted, no_purpose]
         at: { type: string, format: date-time }
+        goal: { type: [string, "null"], description: "The task of the user, as the agent tells it. Untrusted text." }
+        intent: { type: [string, "null"], description: "The reason of the agent for this call. Untrusted text." }
     ProtectedResourceMetadata:
       type: object
       properties:

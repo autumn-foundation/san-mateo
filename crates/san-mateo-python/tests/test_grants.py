@@ -225,3 +225,42 @@ def test_reprs_hide_the_tokens(fake: san_mateo.FakeTransport) -> None:
             assert API_KEY not in repr(thing)
 
     run(scenario)
+
+
+def test_the_goal_and_the_intent_reach_the_log_and_can_be_required(fake: san_mateo.FakeTransport) -> None:
+    async def scenario() -> None:
+        san = await open_san(fake)
+        made = await san.create_grant(
+            "u1", {"acme": "read"}, display_name="agent", expires_in=600, require_purpose=True
+        )
+        assert made.grant.require_purpose
+        caller = san.caller(made.token)
+        with pytest.raises(san_mateo.GrantRefused) as info:
+            await caller.call("acme", "GET", "/me", goal="plan the week")
+        assert info.value.code == "grant_no_purpose"
+        assert info.value.status == 400
+        assert fake.requests() == []
+
+        fake.reply("GET", f"{API}/me", json={})
+        reply = await caller.call("acme", "GET", "/me", goal="plan the week", intent="read the profile")
+        assert reply.ok
+        sent = fake.requests()[-1]
+        assert all("plan the week" not in value for _, value in sent["headers"])
+        calls = await san.grant_calls(made.grant.id)
+        assert [(c["verdict"], c["goal"], c["intent"]) for c in calls] == [
+            (0, "plan the week", "read the profile"),
+            (7, "plan the week", None),
+        ]
+
+        child = await caller.narrow(display_name="helper")
+        with pytest.raises(san_mateo.GrantRefused):
+            await child.call("acme", "GET", "/me")
+        free = await san.create_grant("u1", {"acme": "read"}, display_name="free", expires_in=600)
+        assert not free.grant.require_purpose
+        strict = await san.caller(free.token).narrow(require_purpose=True)
+        with pytest.raises(san_mateo.GrantRefused):
+            await strict.call("acme", "GET", "/me")
+        with pytest.raises(san_mateo.InvalidInput):
+            await san.caller(free.token).call("acme", "GET", "/me", goal="a\nb")
+
+    run(scenario)

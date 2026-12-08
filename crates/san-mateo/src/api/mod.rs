@@ -1538,6 +1538,7 @@ fn proxy_request(
         retry_on,
         base_url_override: header_str(headers, "base-url-override").map(str::to_owned),
         params: Vec::new(),
+        purpose: crate::purpose::CallPurpose::default(),
     })
 }
 

@@ -49,8 +49,9 @@ use autumn_harvest_agent::{
     AgentError, AuthorizationAnswer, AuthorizationRequest, BoxFuture, EndUserId, ErrorKind,
     PendingAuthorization, Tool, ToolContext, ToolEffect,
 };
-use san_mateo::ProxyRequest;
 use san_mateo::caller::{ProviderCaller, needs_connection};
+use san_mateo::purpose::{GOAL_DESCRIPTION, INTENT_DESCRIPTION, MAX_GOAL_CHARS, MAX_INTENT_CHARS};
+use san_mateo::{CallPurpose, ProxyRequest};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -234,10 +235,18 @@ impl Tool for GrantTool {
                 json!({"description": "A JSON body for the provider."}),
             );
         }
+        properties.insert(
+            "goal".to_owned(),
+            json!({"type": "string", "maxLength": MAX_GOAL_CHARS, "description": GOAL_DESCRIPTION}),
+        );
+        properties.insert(
+            "intent".to_owned(),
+            json!({"type": "string", "maxLength": MAX_INTENT_CHARS, "description": INTENT_DESCRIPTION}),
+        );
         json!({
             "type": "object",
             "properties": properties,
-            "required": ["integration", "endpoint"],
+            "required": ["integration", "endpoint", "goal", "intent"],
             "additionalProperties": false,
         })
     }
@@ -271,6 +280,10 @@ struct Call {
     query: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default)]
     body: Option<Value>,
+    #[serde(default)]
+    goal: Option<String>,
+    #[serde(default)]
+    intent: Option<String>,
 }
 
 impl Call {
@@ -297,6 +310,10 @@ impl Call {
         if let Some(body) = &self.body {
             request = request.json(body);
         }
+        request.purpose = CallPurpose {
+            goal: self.goal.clone(),
+            intent: self.intent.clone(),
+        };
         request
     }
 }
