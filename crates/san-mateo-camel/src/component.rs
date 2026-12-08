@@ -3,18 +3,21 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use camel_api::{BoxProcessor, BoxProcessorExt, CamelError};
+use camel_api::{BoxProcessor, BoxProcessorExt, CamelError, Exchange};
 use camel_component_api::{
     Component, ComponentCapabilities, ComponentContext, ComponentMetadata, Consumer, Endpoint,
     ProducerContext, RuntimeObservability,
 };
 use san_mateo::SanMateo;
 
-use crate::options::{EndpointOptions, uri_options};
+use crate::options::{EndpointOptions, Operation, uri_options};
 use crate::producer::Producer;
+use crate::webhook::WebhookProducer;
 use crate::{DEFAULT_MAX_BODY_SIZE, SCHEME};
 
-/// The `san-mateo:` camel component. It is producer-only.
+/// The `san-mateo:` camel component. It is producer-only. An endpoint calls
+/// the proxy, or with `operation=webhook` sends an event into the inbound
+/// webhook path.
 ///
 /// ```no_run
 /// # fn demo(san: san_mateo::SanMateo) {
@@ -85,7 +88,7 @@ impl Component for SanMateoComponent {
     fn metadata(&self) -> ComponentMetadata {
         let mut metadata = ComponentMetadata::minimal(SCHEME)
             .with_description(
-                "Calls provider APIs through the San Mateo proxy with stored, refreshed auth.",
+                "Calls provider APIs through the San Mateo proxy with stored, refreshed auth, or sends events into its inbound webhook path.",
             )
             .with_capabilities(ComponentCapabilities {
                 supports_producer: true,
@@ -102,18 +105,38 @@ impl Component for SanMateoComponent {
         uri: &str,
         _ctx: &dyn ComponentContext,
     ) -> Result<Box<dyn Endpoint>, CamelError> {
-        let options = self.endpoint_options(uri)?;
+        let options = Arc::new(self.endpoint_options(uri)?);
+        let send = match options.operation {
+            Operation::Proxy => Send::Proxy(Producer::new(self.san.clone(), options)),
+            Operation::Webhook => Send::Webhook(WebhookProducer::new(self.san.clone(), options)),
+        };
         Ok(Box::new(SanMateoEndpoint {
             uri: uri.to_owned(),
-            producer: Producer::new(self.san.clone(), Arc::new(options)),
+            send,
         }))
+    }
+}
+
+/// The producer of one endpoint, by its operation.
+#[derive(Clone)]
+enum Send {
+    Proxy(Producer),
+    Webhook(WebhookProducer),
+}
+
+impl Send {
+    async fn send(self, exchange: Exchange) -> Result<Exchange, CamelError> {
+        match self {
+            Self::Proxy(p) => p.send(exchange).await,
+            Self::Webhook(w) => w.send(exchange).await,
+        }
     }
 }
 
 /// One `san-mateo:` endpoint.
 struct SanMateoEndpoint {
     uri: String,
-    producer: Producer,
+    send: Send,
 }
 
 impl Endpoint for SanMateoEndpoint {
@@ -135,10 +158,10 @@ impl Endpoint for SanMateoEndpoint {
         _rt: Arc<dyn RuntimeObservability>,
         _ctx: &ProducerContext,
     ) -> Result<BoxProcessor, CamelError> {
-        let producer = self.producer.clone();
+        let send = self.send.clone();
         Ok(BoxProcessor::from_fn(move |exchange| {
-            let producer = producer.clone();
-            async move { producer.send(exchange).await }
+            let send = send.clone();
+            async move { send.send(exchange).await }
         }))
     }
 }

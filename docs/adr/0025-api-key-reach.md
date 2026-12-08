@@ -1,4 +1,4 @@
-# ADR 0022: The reach of an API key
+# ADR 0025: The reach of an API key
 
 - Status: Accepted
 - Date: 2026-12-08

@@ -8,6 +8,12 @@ version change can break the API.
 
 ### Added
 
+- **Camel event sources.** The `san-mateo:` camel endpoint has the option
+  `operation=webhook`. It sends an event from any camel consumer (Kafka,
+  JMS, a file drop) into the inbound webhook path, with the same signature
+  check, routing, URL check, `forward` events and sync handlers as
+  `POST /webhook/{env}/{key}`. `SanMateoWebhook-<Name>` headers become the
+  request headers. See ADR 0024.
 - **See the reach of an API key before you hand it out.**
   `POST /environments/{env}/api-keys/reach` takes a list of scopes and
   shows the routes, the management MCP tools and the strong powers
@@ -16,7 +22,7 @@ version change can break the API.
   `GET /environments/{env}/api-keys/{id}/reach` shows the same for a stored
   key. Both need full access in the same environment. The reach comes from
   the scope table of the access checks, so it cannot drift from them.
-  `api::reach::key_reach` gives the same data in Rust. See ADR 0022.
+  `api::reach::key_reach` gives the same data in Rust. See ADR 0025.
 - **Goal and intent of grant calls.** An agent sends the goal of the user
   and its intent with a grant call: the `San-Mateo-Goal` and
   `San-Mateo-Intent` headers (percent-encoded UTF-8),

@@ -5,7 +5,9 @@
 //! also refreshes one time after a 401 reply.
 //!
 //! The component is producer-only. Register it with a [`SanMateo`] service.
-//! Then send exchanges to a `san-mateo:<integration>` endpoint:
+//! Then send exchanges to a `san-mateo:<integration>` endpoint. With
+//! `operation=webhook`, the endpoint takes events in place of calls: see
+//! "Event sources".
 //!
 //! ```no_run
 //! # async fn demo(san: san_mateo::SanMateo) -> Result<(), camel_api::CamelError> {
@@ -37,6 +39,7 @@
 //!
 //! | Option | Default | Meaning |
 //! |---|---|---|
+//! | `operation` | `proxy` | `proxy` calls the provider API. `webhook` sends the exchange into the inbound webhook path. See "Event sources". |
 //! | `connectionId` | none | The connection id. With `allowHeaderOverrides`, the [`HEADER_CONNECTION_ID`] header replaces it. |
 //! | `environment` | component default | The San Mateo environment. |
 //! | `method` | `GET` | The HTTP method. With `allowHeaderOverrides`, the [`HEADER_METHOD`] header replaces it. |
@@ -105,6 +108,44 @@
 //!
 //! `san_mateo_harvest::proxy_with` uses the same rule.
 //!
+//! # Event sources
+//!
+//! With `operation=webhook`, the endpoint turns an event from any camel
+//! consumer (Kafka, JMS, a file drop) into an inbound provider webhook
+//! (ADR 0024). The event gets the same checks as
+//! `POST /webhook/{env}/{key}`: the signature, the routing, the URL check,
+//! the `forward` events and the sync handlers.
+//!
+//! ```no_run
+//! # async fn demo(san: san_mateo::SanMateo) -> Result<(), camel_api::CamelError> {
+//! use camel_builder::{RouteBuilder, StepAccumulator};
+//! use camel_core::CamelContext;
+//! use san_mateo_camel::SanMateoComponent;
+//!
+//! let mut camel = CamelContext::builder().build().await?;
+//! camel.register_component(SanMateoComponent::new(san).environment("prod"));
+//! let route = RouteBuilder::from("direct:hub-events")
+//!     .to("san-mateo:hub?operation=webhook")
+//!     .build()?;
+//! camel.add_route_definition(route).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! - The in body is the raw webhook body. Keep a signed event as bytes or
+//!   text: a JSON body is serialized again, and its signature then fails.
+//! - Each header with the prefix [`HEADER_WEBHOOK_PREFIX`] becomes a
+//!   request header with no prefix. No other camel header goes in.
+//! - `connectionId` becomes the `connectionId` query parameter.
+//! - Only `environment`, `connectionId` and `maxBodySize` apply. A proxy
+//!   option fails the route at start.
+//! - An accepted event sets the in body to `{"connections": [...],
+//!   "unverified": ..., "event_type": ...}` and [`HEADER_RESPONSE_CODE`]
+//!   to 200. A URL check sets the in body to the challenge text. A refusal
+//!   fails the exchange with a [`CamelError::Config`].
+//! - A camel source can deliver one event two times. The product backend
+//!   must handle a repeated `forward` event.
+//!
 //! [`SanMateo`]: san_mateo::SanMateo
 //! [`CamelError::StreamLimitExceeded`]: camel_api::CamelError::StreamLimitExceeded
 //! [`CamelError::HttpOperationFailed`]: camel_api::CamelError::HttpOperationFailed
@@ -118,10 +159,11 @@ mod component;
 mod error;
 mod options;
 mod producer;
+mod webhook;
 
 pub use component::SanMateoComponent;
 pub use error::to_camel_error;
-pub use options::{EndpointOptions, METHODS, uri_options};
+pub use options::{EndpointOptions, METHODS, Operation, uri_options};
 
 /// The camel URI scheme of this component.
 pub const SCHEME: &str = "san-mateo";
@@ -140,6 +182,10 @@ pub const HEADER_PATH: &str = "SanMateoPath";
 /// In header: the HTTP method. It replaces the `method` option only with
 /// `allowHeaderOverrides=true`.
 pub const HEADER_METHOD: &str = "SanMateoMethod";
+
+/// In header prefix, with `operation=webhook`: `SanMateoWebhook-<Name>`
+/// becomes the webhook request header `<name>`.
+pub const HEADER_WEBHOOK_PREFIX: &str = "SanMateoWebhook-";
 
 /// In header prefix: `SanMateoProxy-<Name>` goes upstream as `<Name>`.
 pub const HEADER_PROXY_PREFIX: &str = "SanMateoProxy-";

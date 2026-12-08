@@ -452,6 +452,29 @@ san-mateo:hubspot?connectionId=acme&path=/crm/v3/objects/contacts&retries=2
   default is `false`. Do not set it on a route where an outside caller can
   set headers.
 
+#### Event sources
+
+With `operation=webhook`, the endpoint turns an event from any camel
+consumer into an inbound provider webhook. A provider that sends its events
+to Kafka, a JMS queue or a file drop then needs no public webhook URL:
+
+```text
+from: kafka:hub-events?brokers=...
+to:   san-mateo:hub?operation=webhook&environment=prod
+```
+
+- The event gets the same checks as `POST /webhook/{env}/{key}`: the
+  signature, the routing, the URL check, the `forward` events and the sync
+  handlers. No option skips a check. An unsigned event goes through only
+  when the integration allows unverified webhooks.
+- The body is the raw webhook body. Keep a signed event as bytes or text.
+  `SanMateoWebhook-<Name>` headers become the request headers. No other
+  camel header goes in. `connectionId` becomes the query parameter.
+- The reply body is `{"connections": [...], "unverified": ..., "event_type": ...}`,
+  or the challenge text of a URL check. A refusal fails the exchange.
+
+See [ADR 0024](docs/adr/0024-camel-event-sources.md).
+
 ## Examples
 
 The examples use a fake provider (`MemoryTransport`), so you need no
@@ -522,7 +545,7 @@ items are different:
   shows the routes, MCP tools and strong powers (for example
   `connection_credentials`) that the scopes open, before you make the key.
   `GET /environments/{env}/api-keys/{id}/reach` shows the same for a
-  stored key. Nango has no such routes (ADR 0022).
+  stored key. Nango has no such routes (ADR 0025).
   `POST /environment/webhook-signing-key/rotate` sets a new webhook signing
   key.
 - **Management MCP.** `POST /mcp` is an MCP server (Streamable HTTP, JSON
