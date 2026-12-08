@@ -36,6 +36,12 @@ pub use grants::{
     MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, NarrowSpec, method_needs_write,
 };
 pub use inbound::{CONNECTION_QUERY, InboundReply, InboundReport};
+mod id_jag;
+pub use id_jag::{
+    ASSERTION_SKEW_MS, CLIENT_ASSERTION_TYPE, DEFAULT_ID_JAG_TOKEN_TTL_MS, EndUserClaim,
+    ID_JAG_PROFILE, ID_JAG_TYP, JWT_BEARER_GRANT, KEY_SET_REFETCH_MS, KEY_SET_TTL_MS,
+    MAX_ASSERTION_LIFE_MS, TrustedIssuer,
+};
 mod integrations;
 mod mcp_auth;
 pub use mcp_auth::{
@@ -74,6 +80,9 @@ pub struct EnvironmentConfig {
     /// in the person, show the client, and approve or deny the request.
     /// `None`: the environment has no MCP sign-in.
     pub oauth_login_url: Option<String>,
+    /// The identity providers whose ID-JAGs the token endpoint accepts (ADR 0021). An
+    /// environment with one has MCP sign-in, also with no login page.
+    pub trusted_issuers: Vec<TrustedIssuer>,
 }
 
 impl EnvironmentConfig {
@@ -87,6 +96,7 @@ impl EnvironmentConfig {
             webhooks: WebhookSettings::default(),
             grant_connect_url: None,
             oauth_login_url: None,
+            trusted_issuers: Vec::new(),
         }
     }
 }
@@ -663,10 +673,18 @@ impl SanMateoBuilder {
             }
             // `/oauth2/auth/{key}` and `/oauth2/requests/{id}` use these
             // names, so a sign-in issuer cannot.
-            if env.oauth_login_url.is_some() && matches!(env.id.as_str(), "auth" | "requests") {
+            let sign_in = env.oauth_login_url.is_some() || !env.trusted_issuers.is_empty();
+            if sign_in && matches!(env.id.as_str(), "auth" | "requests") {
                 return Err(invalid(
                     "an environment with MCP sign-in cannot have the id auth or requests",
                 ));
+            }
+            let mut issuers = std::collections::BTreeSet::new();
+            for t in &env.trusted_issuers {
+                t.validate()?;
+                if !issuers.insert(t.issuer.as_str()) {
+                    return Err(invalid("a trusted issuer is listed twice"));
+                }
             }
             if env_by_hash
                 .insert(keys.lookup_hash(env.secret_key.expose()), i)
@@ -710,6 +728,7 @@ impl SanMateoBuilder {
                 running_syncs: std::sync::Mutex::new(HashSet::new()),
                 sweep_after: std::sync::Mutex::new(None),
                 client_docs: std::sync::Mutex::new(HashMap::new()),
+                key_sets: std::sync::Mutex::new(HashMap::new()),
                 tasks: TaskTracker::new(),
                 owner,
             }),
@@ -740,6 +759,8 @@ pub(crate) struct Inner {
     pub(crate) sweep_after: std::sync::Mutex<Option<(DateTime<Utc>, Uuid)>>,
     /// Client metadata documents of MCP sign-in, by client id.
     pub(crate) client_docs: mcp_auth::ClientCache,
+    /// Fetched key sets of ID-JAG issuers and clients, by URL.
+    pub(crate) key_sets: id_jag::KeySetCache,
     /// Background tasks: webhooks, refreshes and triggered syncs.
     pub(crate) tasks: TaskTracker,
     /// The lease owner id of this process.

@@ -14,8 +14,8 @@ use uuid::Uuid;
 use super::{ApiError, ApiResult, Caller, Env, body_json, query_get, query_pairs, rfc3339};
 use crate::error::Error;
 use crate::service::{
-    McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest, McpEndpoint, McpSignIn, McpTokenRequest,
-    SanMateo,
+    ID_JAG_PROFILE, JWT_BEARER_GRANT, McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest,
+    McpEndpoint, McpSignIn, McpTokenRequest, SanMateo,
 };
 use crate::store::GrantIntegration;
 
@@ -123,21 +123,40 @@ pub(super) async fn server_metadata(
 ) -> ApiResult<axum::Json<Value>> {
     san.require_mcp_sign_in(&env)?;
     let issuer = san.mcp_issuer(&env);
-    Ok(axum::Json(json!({
+    let login = san.has_mcp_login(&env);
+    let id_jag = san.accepts_id_jag(&env);
+    let mut grants = Vec::new();
+    let mut auth_methods = Vec::new();
+    if login {
+        grants.extend(["authorization_code", "refresh_token"]);
+        auth_methods.push("none");
+    }
+    if id_jag {
+        grants.push(JWT_BEARER_GRANT);
+        auth_methods.push("private_key_jwt");
+    }
+    let mut body = json!({
         "issuer": issuer,
-        "authorization_endpoint": format!("{issuer}/authorize"),
         "token_endpoint": format!("{issuer}/token"),
-        "response_types_supported": ["code"],
-        "response_modes_supported": ["query"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
-        "revocation_endpoint": format!("{issuer}/revoke"),
-        "revocation_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": ["offline_access"],
-        "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none"],
+        "response_types_supported": if login { json!(["code"]) } else { json!([]) },
+        "grant_types_supported": grants,
+        "token_endpoint_auth_methods_supported": auth_methods,
         "client_id_metadata_document_supported": true,
-        "authorization_response_iss_parameter_supported": true,
-    })))
+    });
+    if login {
+        body["authorization_endpoint"] = json!(format!("{issuer}/authorize"));
+        body["response_modes_supported"] = json!(["query"]);
+        body["revocation_endpoint"] = json!(format!("{issuer}/revoke"));
+        body["revocation_endpoint_auth_methods_supported"] = json!(["none"]);
+        body["scopes_supported"] = json!(["offline_access"]);
+        body["code_challenge_methods_supported"] = json!(["S256"]);
+        body["authorization_response_iss_parameter_supported"] = json!(true);
+    }
+    if id_jag {
+        body["authorization_grant_profiles_supported"] = json!([ID_JAG_PROFILE]);
+        body["token_endpoint_auth_signing_alg_values_supported"] = json!(["RS256", "ES256"]);
+    }
+    Ok(axum::Json(body))
 }
 
 /// Adds `WWW-Authenticate` with the resource metadata URL to a 401 of an
@@ -211,6 +230,9 @@ pub(super) async fn token(
         redirect_uri: get("redirect_uri"),
         resource: get("resource"),
         refresh_token: get("refresh_token"),
+        assertion: get("assertion"),
+        client_assertion: get("client_assertion"),
+        client_assertion_type: get("client_assertion_type"),
     };
     Ok(match san.mcp_token(&env, request).await? {
         Ok(t) => {

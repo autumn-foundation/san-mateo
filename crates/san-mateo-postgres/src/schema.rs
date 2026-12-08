@@ -166,6 +166,13 @@ diesel::table! {
 }
 
 diesel::table! {
+    sm_assertion_uses (key_hash) {
+        key_hash -> Text,
+        expires_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     sm_environment_states (environment) {
         environment -> Text,
         webhook_signing_key -> Nullable<Text>,

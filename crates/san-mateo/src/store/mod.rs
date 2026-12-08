@@ -632,8 +632,20 @@ pub trait Store: Send + Sync + 'static {
         at: DateTime<Utc>,
     ) -> Result<Option<McpRefreshFamilyRow>>;
 
+    /// Records one use of a JWT assertion (ADR 0021): an ID-JAG or a client
+    /// assertion. `key_hash` is the lookup hash of its environment, issuer
+    /// and `jti`. Returns `true` for a first use and keeps the use until
+    /// `expires_at`. Returns `false`, and changes nothing, while an earlier
+    /// use is kept. A use after the kept time is a first use again.
+    async fn use_assertion(
+        &self,
+        key_hash: &str,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool>;
+
     /// Deletes expired connect sessions, OAuth sessions, MCP sign-ins,
-    /// expired refresh token families and leases. Returns the number of
+    /// expired refresh token families, assertion uses and leases. Returns the number of
     /// deleted sessions, sign-ins and families.
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64>;
 

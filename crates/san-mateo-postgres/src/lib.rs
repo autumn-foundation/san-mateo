@@ -81,6 +81,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "20261207141434_mcp_refresh",
         include_str!("../migrations/20261207141434_mcp_refresh/up.sql"),
     ),
+    (
+        "20261207201012_assertion_uses",
+        include_str!("../migrations/20261207201012_assertion_uses/up.sql"),
+    ),
 ];
 
 /// Returns all migrations as one SQL text. Tests and tools can run it.
@@ -1049,10 +1053,34 @@ impl Store for PgStore {
         Ok(row.map(rows::McpRefreshFamilyDb::into_row))
     }
 
+    async fn use_assertion(
+        &self,
+        key_hash: &str,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        use diesel::sql_types::{Text, Timestamptz};
+        let mut c = self.conn().await?;
+        // One statement: a kept use wins, an expired use is replaced.
+        let n = diesel::sql_query(
+            "INSERT INTO sm_assertion_uses (key_hash, expires_at) VALUES ($1, $2) \
+             ON CONFLICT (key_hash) DO UPDATE SET expires_at = EXCLUDED.expires_at \
+             WHERE sm_assertion_uses.expires_at <= $3",
+        )
+        .bind::<Text, _>(key_hash)
+        .bind::<Timestamptz, _>(expires_at)
+        .bind::<Timestamptz, _>(now)
+        .execute(&mut c)
+        .await
+        .map_err(db)?;
+        Ok(n == 1)
+    }
+
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64> {
         use schema::{
-            sm_connect_sessions::dsl as s, sm_leases::dsl as l, sm_mcp_auth_requests::dsl as m,
-            sm_mcp_refresh_families::dsl as f, sm_oauth_sessions::dsl as o,
+            sm_assertion_uses::dsl as u, sm_connect_sessions::dsl as s, sm_leases::dsl as l,
+            sm_mcp_auth_requests::dsl as m, sm_mcp_refresh_families::dsl as f,
+            sm_oauth_sessions::dsl as o,
         };
         let mut c = self.conn().await?;
         let a = diesel::delete(s::sm_connect_sessions.filter(s::expires_at.le(now)))
@@ -1076,6 +1104,10 @@ impl Store for PgStore {
             .await
             .map_err(db)?;
         diesel::delete(l::sm_leases.filter(l::until.le(now)))
+            .execute(&mut c)
+            .await
+            .map_err(db)?;
+        diesel::delete(u::sm_assertion_uses.filter(u::expires_at.le(now)))
             .execute(&mut c)
             .await
             .map_err(db)?;

@@ -35,6 +35,7 @@ pub mod crypto;
 pub mod error;
 pub mod functions;
 pub mod inbound;
+pub mod jwt;
 pub mod model;
 pub mod oauth1;
 pub mod oauth2;

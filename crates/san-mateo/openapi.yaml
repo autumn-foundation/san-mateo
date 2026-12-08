@@ -1578,7 +1578,10 @@ paths:
       description: |
         The issuer is `<server_url>/oauth2/{env}`. Only Client ID Metadata
         Documents, public clients and PKCE S256. The authorization response
-        has `iss` (RFC 9207).
+        has `iss` (RFC 9207). An environment with a trusted ID-JAG issuer
+        (ADR 0021) adds the JWT bearer grant, `private_key_jwt` and
+        `authorization_grant_profiles_supported`. An environment with only
+        trusted issuers has no authorization endpoint.
       responses:
         "200":
           description: The metadata.
@@ -1625,8 +1628,19 @@ paths:
       tags: [MCP sign-in]
       operationId: mcpToken
       security: []
-      summary: Changes an authorization code or a refresh token for tokens.
+      summary: Changes an authorization code, a refresh token or an ID-JAG for tokens.
       description: |
+        With `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, the
+        `assertion` is an ID-JAG of a trusted issuer (ADR 0021). The client
+        authenticates with `private_key_jwt`: `client_assertion_type`
+        `urn:ietf:params:oauth:client-assertion-type:jwt-bearer` and a
+        `client_assertion` signed with a key of its metadata document. Each
+        assertion works one time. The ID-JAG `scope` claim narrows the trust
+        of its issuer. The reply has `scope` and no refresh token. A bad
+        ID-JAG is `invalid_grant`, a bad client assertion is
+        `invalid_client`, a good ID-JAG with no access is `access_denied`.
+
+
         A code works one time and for 60 seconds. For `/mcp` the token is
         an API key with the approved scopes and an expiry. For `/grant/mcp`
         it is a grant token. The reply has a `refresh_token` when the app
@@ -1641,13 +1655,21 @@ paths:
           application/x-www-form-urlencoded:
             schema:
               type: object
-              required: [grant_type, client_id]
+              required: [grant_type]
               properties:
-                grant_type: { type: string, enum: [authorization_code, refresh_token] }
+                grant_type:
+                  type: string
+                  enum:
+                    - authorization_code
+                    - refresh_token
+                    - urn:ietf:params:oauth:grant-type:jwt-bearer
+                assertion: { type: string, description: "The ID-JAG. JWT bearer grant only." }
+                client_assertion: { type: string, description: "The private_key_jwt of the client. JWT bearer grant only." }
+                client_assertion_type: { type: string, const: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" }
                 code: { type: string, description: "authorization_code only." }
                 refresh_token: { type: string, description: "refresh_token only." }
                 code_verifier: { type: string }
-                client_id: { type: string }
+                client_id: { type: string, description: "Required for authorization_code and refresh_token." }
                 redirect_uri: { type: string }
                 resource: { type: string }
       responses:

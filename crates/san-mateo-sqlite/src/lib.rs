@@ -109,6 +109,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "20261207141434_mcp_refresh",
         include_str!("../migrations/20261207141434_mcp_refresh/up.sql"),
     ),
+    (
+        "20261207201012_assertion_uses",
+        include_str!("../migrations/20261207201012_assertion_uses/up.sql"),
+    ),
 ];
 
 /// The longest wait for the write lock of the file.
@@ -1437,6 +1441,27 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn use_assertion(
+        &self,
+        key_hash: &str,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let key_hash = key_hash.to_owned();
+        let n = self
+            .write(move |c| {
+                // One statement: a kept use wins, an expired use is replaced.
+                c.execute(
+                    "INSERT INTO sm_assertion_uses (key_hash, expires_at) VALUES (?1, ?2) \
+                     ON CONFLICT (key_hash) DO UPDATE SET expires_at = excluded.expires_at \
+                     WHERE sm_assertion_uses.expires_at <= ?3",
+                    params![key_hash, us(expires_at), us(now)],
+                )
+            })
+            .await?;
+        Ok(n == 1)
+    }
+
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64> {
         let n = self
             .write(move |c| {
@@ -1461,6 +1486,10 @@ impl Store for SqliteStore {
                     [now],
                 )?;
                 tx.execute("DELETE FROM sm_leases WHERE until <= ?1", [now])?;
+                tx.execute(
+                    "DELETE FROM sm_assertion_uses WHERE expires_at <= ?1",
+                    [now],
+                )?;
                 tx.commit()?;
                 Ok(a + b + d + e)
             })

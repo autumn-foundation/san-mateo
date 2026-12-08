@@ -4629,6 +4629,7 @@ version = "0.2.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "base64 0.22.1",
  "chrono",

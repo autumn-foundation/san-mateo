@@ -29,6 +29,24 @@
 //! provider = "github"
 //! ```
 //!
+//! A server or an app that serves the MCP sign-in can trust an enterprise
+//! identity provider (ADR 0021). Its ID-JAGs then give MCP tokens with no
+//! consent page:
+//!
+//! ```toml
+//! [san_mateo]
+//! environment = "prod"
+//!
+//! [[san_mateo.trusted_issuer]]
+//! issuer = "https://acme.okta.com"
+//! jwks_uri = "https://acme.okta.com/oauth2/v1/keys"
+//! end_user = "sub"
+//! end_user_prefix = "acme:"
+//! mcp_scopes = ["environment:mcp", "environment:connections:read"]
+//! integrations = [{ key = "github", write = false }]
+//! expires_in_ms = 3600000
+//! ```
+//!
 //! A secret never sits in the file. A `*_env` key names the environment
 //! variable that holds it. [`SanMateo::apply_integrations`] reads it at
 //! that time.
@@ -41,7 +59,11 @@ use serde::Deserialize;
 
 use crate::error::{Error, Result};
 use crate::secret::Secret;
-use crate::service::{IntegrationPatch, NewIntegration, SanMateo};
+use crate::service::{
+    DEFAULT_ID_JAG_TOKEN_TTL_MS, EndUserClaim, IntegrationPatch, NewIntegration, SanMateo,
+    TrustedIssuer,
+};
+use crate::store::GrantIntegration;
 
 /// The environment of a section with no `environment` key.
 pub const DEFAULT_ENVIRONMENT: &str = "dev";
@@ -66,6 +88,86 @@ pub struct Settings {
     /// The integrations.
     #[serde(default, rename = "integration")]
     pub integrations: Vec<IntegrationSettings>,
+    /// The identity providers whose ID-JAGs the environment accepts (ADR 0021).
+    #[serde(default, rename = "trusted_issuer")]
+    pub trusted_issuers: Vec<TrustedIssuerSettings>,
+}
+
+/// One trusted ID-JAG issuer. [`crate::service::TrustedIssuer`] tells what
+/// each key does.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedIssuerSettings {
+    /// The exact `iss`.
+    pub issuer: String,
+    /// The `https` URL of its key set.
+    #[serde(default)]
+    pub jwks_uri: Option<String>,
+    /// Its key set as JSON text. Use this or `jwks_uri`.
+    #[serde(default)]
+    pub jwks: Option<String>,
+    /// The `tenant` claim that each ID-JAG must have.
+    #[serde(default)]
+    pub tenant: Option<String>,
+    /// The client ids that it can name. Empty: each client.
+    #[serde(default)]
+    pub clients: Vec<String>,
+    /// The claim that names the end user: `sub`, `aud_sub` or `email`.
+    #[serde(default)]
+    pub end_user: EndUserClaim,
+    /// The text before the end user id.
+    #[serde(default)]
+    pub end_user_prefix: String,
+    /// The most scopes of a token for `/mcp`.
+    #[serde(default)]
+    pub mcp_scopes: Vec<String>,
+    /// The most integrations of a grant for `/grant/mcp`.
+    #[serde(default)]
+    pub integrations: Vec<GrantIntegration>,
+    /// The life of each access token, in milliseconds. Default 1 hour.
+    #[serde(default = "default_token_ttl_ms")]
+    pub expires_in_ms: u64,
+    /// The most calls of each grant.
+    #[serde(default)]
+    pub max_uses: Option<u64>,
+}
+
+const fn default_token_ttl_ms() -> u64 {
+    DEFAULT_ID_JAG_TOKEN_TTL_MS
+}
+
+impl TrustedIssuerSettings {
+    /// The issuer for [`crate::service::EnvironmentConfig::trusted_issuers`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a `jwks` text that is not JSON, and for an
+    /// issuer that [`TrustedIssuer::validate`] refuses.
+    pub fn to_issuer(&self) -> Result<TrustedIssuer> {
+        let jwks = self
+            .jwks
+            .as_deref()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .transpose()
+            .map_err(|_| invalid("trusted_issuer.jwks", "must be JSON text"))?;
+        let issuer = TrustedIssuer {
+            issuer: self.issuer.clone(),
+            jwks_uri: self.jwks_uri.clone(),
+            jwks,
+            tenant: self.tenant.clone(),
+            clients: self.clients.clone(),
+            end_user: self.end_user,
+            end_user_prefix: self.end_user_prefix.clone(),
+            mcp_scopes: self.mcp_scopes.clone(),
+            integrations: self.integrations.clone(),
+            expires_in_ms: self.expires_in_ms,
+            max_uses: self.max_uses,
+        };
+        issuer
+            .validate()
+            .map_err(|e| Error::Invalid(format!("san_mateo.trusted_issuer: {e}")))?;
+        Ok(issuer)
+    }
 }
 
 /// A hosted San Mateo.
@@ -144,6 +246,18 @@ impl Settings {
         Ok(settings)
     }
 
+    /// The trusted issuers, checked.
+    ///
+    /// # Errors
+    ///
+    /// As [`TrustedIssuerSettings::to_issuer`].
+    pub fn trusted_issuers(&self) -> Result<Vec<TrustedIssuer>> {
+        self.trusted_issuers
+            .iter()
+            .map(TrustedIssuerSettings::to_issuer)
+            .collect()
+    }
+
     /// The environment of the integrations.
     #[must_use]
     pub fn environment(&self) -> &str {
@@ -161,7 +275,10 @@ impl Settings {
     /// - a `*_env` value that is not an upper-case variable name;
     /// - a remote URL that is not `https`;
     /// - in the remote mode, `bind`, `catalog`, `client_id`,
-    ///   `client_secret_env` or `scopes`, which the remote keeps.
+    ///   `client_secret_env`, `scopes` or a trusted issuer, which the
+    ///   remote keeps;
+    /// - a trusted issuer that [`TrustedIssuerSettings::to_issuer`]
+    ///   refuses.
     pub fn validate(&self) -> Result<()> {
         if let Some(env) = &self.environment
             && !is_key(env)
@@ -191,8 +308,18 @@ impl Settings {
                 ));
             }
         }
+        let mut issuers = BTreeSet::new();
+        for t in &self.trusted_issuers {
+            t.to_issuer()?;
+            if !issuers.insert(t.issuer.as_str()) {
+                return Err(invalid("trusted_issuer.issuer", "must be unique"));
+            }
+        }
         if let Some(remote) = &self.remote {
             remote.validate()?;
+            if !self.trusted_issuers.is_empty() {
+                return Err(remote_only("trusted_issuer"));
+            }
             if self.bind.is_some() {
                 return Err(remote_only("bind"));
             }
@@ -475,6 +602,69 @@ provider = "github-pat"
         ] {
             let e = Settings::from_toml_str(text).unwrap_err().to_string();
             assert!(e.contains(&format!("san_mateo.{key}")), "{key}: {e}");
+        }
+    }
+
+    const ISSUER: &str = r#"
+[[trusted_issuer]]
+issuer = "https://acme.okta.com"
+jwks_uri = "https://acme.okta.com/oauth2/v1/keys"
+end_user = "aud_sub"
+end_user_prefix = "acme:"
+clients = ["https://agent.example.com/client.json"]
+mcp_scopes = ["environment:mcp"]
+integrations = [{ key = "github", write = true }]
+max_uses = 100
+"#;
+
+    #[test]
+    fn a_trusted_issuer_parses_with_defaults() {
+        let s = Settings::from_toml_str(ISSUER).unwrap();
+        let issuers = s.trusted_issuers().unwrap();
+        assert_eq!(issuers.len(), 1);
+        let t = &issuers[0];
+        assert_eq!(t.issuer, "https://acme.okta.com");
+        assert_eq!(t.end_user, EndUserClaim::AudSub);
+        assert_eq!(t.expires_in_ms, DEFAULT_ID_JAG_TOKEN_TTL_MS);
+        assert_eq!(t.max_uses, Some(100));
+        assert!(t.integrations[0].write);
+        let inline = "[[trusted_issuer]]
+issuer = \"https://idp\"\n\
+                      jwks = '{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\
+                      \"x\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\
+                      \"y\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}]}'\n\
+                      integrations = [{ key = \"a\", write = false }]\n";
+        let s = Settings::from_toml_str(inline).unwrap();
+        assert!(s.trusted_issuers().unwrap()[0].jwks.is_some());
+    }
+
+    #[test]
+    fn bad_trusted_issuers_are_refused() {
+        let remote = "remote = { url = \"https://sm.example.com\", token_env = \"T\" }\n";
+        for (text, why) in [
+            (format!("{ISSUER}{ISSUER}"), "must be unique"),
+            (format!("{remote}{ISSUER}"), "remote"),
+            (
+                "[[trusted_issuer]]\nissuer = \"https://idp\"\njwks = \"not json\"\n\
+                 mcp_scopes = [\"environment:mcp\"]\n"
+                    .to_owned(),
+                "JSON",
+            ),
+            (
+                "[[trusted_issuer]]\nissuer = \"https://idp\"\n\
+                 jwks_uri = \"https://idp/keys\"\n"
+                    .to_owned(),
+                "mcp_scopes or integrations",
+            ),
+            (
+                "[[trusted_issuer]]\nissuer = \"https://idp\"\n\
+                 jwks_uri = \"https://idp/keys\"\nend_user = \"name\"\n"
+                    .to_owned(),
+                "unknown variant",
+            ),
+        ] {
+            let e = Settings::from_toml_str(&text).unwrap_err().to_string();
+            assert!(e.contains(why), "{why}: {e}");
         }
     }
 

@@ -205,7 +205,7 @@ fn left(row: &GrantRow) -> u64 {
 
 /// The integrations of a child: those that both list, with write access
 /// only when both have it. The order is the order of the request.
-fn narrow_integrations(
+pub(super) fn narrow_integrations(
     parent: &[GrantIntegration],
     asked: &[GrantIntegration],
 ) -> Vec<GrantIntegration> {

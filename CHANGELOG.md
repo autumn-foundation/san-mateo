@@ -8,6 +8,16 @@ version change can break the API.
 
 ### Added
 
+- **Enterprise sign-in with an ID-JAG.** An environment can trust
+  identity providers (`EnvironmentConfig::trusted_issuers`,
+  `[[san_mateo.trusted_issuer]]` in TOML). Its token endpoint then accepts
+  the JWT bearer grant with an Identity Assertion JWT Authorization Grant
+  (draft-ietf-oauth-identity-assertion-authz-grant-06), as the MCP
+  Enterprise-Managed Authorization extension sends it. The client
+  authenticates with `private_key_jwt` and the keys of its metadata
+  document. The issuer settings bound the access, and the `scope` claim
+  can only narrow it. Each assertion works one time. Verus proves the
+  assertion check (`policy::assertion_check`). See ADR 0021.
 - **An agent tool that waits for a connection.** The `agent` feature of
   `san-mateo-harvest` adds `agent::GrantTool`, a harvest-agent tool that
   calls providers through the grant of the end user of the run. When the
@@ -72,6 +82,12 @@ version change can break the API.
 
 ### Breaking changes
 
+- `EnvironmentConfig` has the new field `trusted_issuers`, and
+  `McpTokenRequest` has the new fields `assertion`, `client_assertion` and
+  `client_assertion_type`. Code that builds them with a struct literal
+  must set them. The `Store` trait has the new method `use_assertion`, and
+  `purge_expired` also deletes expired assertion uses. The Postgres and
+  SQLite stores add the migration `20261207201012_assertion_uses`.
 - An MCP request with an unknown `MCP-Protocol-Version` now gets a
   JSON-RPC error (`-32022`) with the supported versions, not the REST
   error body. The status is still 400.

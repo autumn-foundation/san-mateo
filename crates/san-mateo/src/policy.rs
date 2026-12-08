@@ -491,6 +491,68 @@ pub const fn grant_narrow_limits(
     (expires_at_ms, uses)
 }
 
+// ------------------------------------------------------------ JWT assertions
+
+/// The verdict of an assertion check: the assertion is good.
+pub const ASSERTION_ACCEPT: u8 = 0;
+/// The issuer is not trusted, or the type, the key or the signature is
+/// wrong.
+pub const ASSERTION_UNTRUSTED: u8 = 1;
+/// The audience is not this authorization server.
+pub const ASSERTION_WRONG_AUDIENCE: u8 = 2;
+/// The assertion names another client.
+pub const ASSERTION_WRONG_CLIENT: u8 = 3;
+/// The assertion is issued after `now`, by more than the clock skew.
+pub const ASSERTION_NOT_YET_VALID: u8 = 4;
+/// The assertion is at or past its expiry.
+pub const ASSERTION_EXPIRED: u8 = 5;
+/// The assertion lives longer than the limit, or expires before it is
+/// issued.
+pub const ASSERTION_TOO_LONG: u8 = 6;
+
+/// Checks one JWT assertion and returns an `ASSERTION_*` verdict. An
+/// ID-JAG (ADR 0021) and a `private_key_jwt` client assertion use it.
+///
+/// `trusted` is true when the type, the issuer, the key and the signature
+/// are good. `audience_ok` and `client_ok` compare the `aud` and the client
+/// claims with this server and the client. The caller records the `jti`
+/// until `exp_ms` after an accept. The Verus spec proves that an accept
+/// needs every condition, that no assertion is accepted at or after its
+/// expiry (so a purged `jti` cannot come back), and that an accepted
+/// assertion expires before `now + skew + max_life`.
+#[must_use]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments,
+    reason = "the Verus spec states the check over plain values; the body must match it"
+)]
+pub const fn assertion_check(
+    trusted: bool,
+    audience_ok: bool,
+    client_ok: bool,
+    now_ms: u64,
+    iat_ms: u64,
+    exp_ms: u64,
+    max_life_ms: u64,
+    skew_ms: u64,
+) -> u8 {
+    if !trusted {
+        ASSERTION_UNTRUSTED
+    } else if !audience_ok {
+        ASSERTION_WRONG_AUDIENCE
+    } else if !client_ok {
+        ASSERTION_WRONG_CLIENT
+    } else if iat_ms > now_ms && iat_ms - now_ms > skew_ms {
+        ASSERTION_NOT_YET_VALID
+    } else if now_ms >= exp_ms {
+        ASSERTION_EXPIRED
+    } else if exp_ms < iat_ms || exp_ms - iat_ms > max_life_ms {
+        ASSERTION_TOO_LONG
+    } else {
+        ASSERTION_ACCEPT
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,6 +762,35 @@ mod tests {
     }
 
     #[test]
+    fn assertion_verdicts_come_in_order() {
+        let c = |t, a, cl, now, iat, exp| assertion_check(t, a, cl, now, iat, exp, 300, 60);
+        assert_eq!(c(true, true, true, 1000, 1000, 1200), ASSERTION_ACCEPT);
+        assert_eq!(
+            c(false, false, false, 1000, 1000, 1200),
+            ASSERTION_UNTRUSTED
+        );
+        assert_eq!(
+            c(true, false, false, 1000, 1000, 1200),
+            ASSERTION_WRONG_AUDIENCE
+        );
+        assert_eq!(
+            c(true, true, false, 1000, 1000, 1200),
+            ASSERTION_WRONG_CLIENT
+        );
+        // Sixty milliseconds of skew is allowed, sixty-one is not.
+        assert_eq!(c(true, true, true, 1000, 1060, 1200), ASSERTION_ACCEPT);
+        assert_eq!(
+            c(true, true, true, 1000, 1061, 1200),
+            ASSERTION_NOT_YET_VALID
+        );
+        // An assertion that expires now is expired.
+        assert_eq!(c(true, true, true, 1200, 1000, 1200), ASSERTION_EXPIRED);
+        assert_eq!(c(true, true, true, 1000, 1000, 1301), ASSERTION_TOO_LONG);
+        assert_eq!(c(true, true, true, 1000, 1000, 1300), ASSERTION_ACCEPT);
+        assert_eq!(c(true, true, true, 1000, 1050, 1040), ASSERTION_TOO_LONG);
+    }
+
+    #[test]
     fn grant_narrowing_takes_the_smaller_limits() {
         assert_eq!(grant_narrow_limits(100, 5, 50, 9), (50, 5));
         assert_eq!(grant_narrow_limits(100, 5, 500, 2), (100, 2));
@@ -715,6 +806,24 @@ mod tests {
             let allowed = grant_check(revoked, now, exp, uses, max, same, has, w, nw) == GRANT_ALLOW;
             let expected = !revoked && now < exp && same && has && (w || !nw) && uses < max;
             prop_assert_eq!(allowed, expected);
+        }
+
+        #[test]
+        fn an_assertion_is_accepted_only_when_each_condition_holds(
+            t: bool, a: bool, c: bool, now: u64, iat: u64, exp: u64, life: u64, skew: u64,
+        ) {
+            let ok = assertion_check(t, a, c, now, iat, exp, life, skew) == ASSERTION_ACCEPT;
+            let (now_i, iat_i, exp_i) = (i128::from(now), i128::from(iat), i128::from(exp));
+            let expected = t && a && c
+                && iat_i <= now_i + i128::from(skew)
+                && now_i < exp_i
+                && iat_i <= exp_i
+                && exp_i - iat_i <= i128::from(life);
+            prop_assert_eq!(ok, expected);
+            // A purged jti cannot come back: no accept at or after expiry.
+            if ok {
+                prop_assert!(exp_i <= now_i + i128::from(skew) + i128::from(life));
+            }
         }
 
         #[test]
@@ -758,6 +867,7 @@ mod tests {
             "scope_grants",
             "grant_check",
             "grant_narrow_limits",
+            "assertion_check",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }

@@ -40,6 +40,7 @@ struct Inner {
     mcp_refresh_families: BTreeMap<Uuid, McpRefreshFamilyRow>,
     // Token hash to family and use time.
     mcp_refresh_tokens: BTreeMap<String, (Uuid, Option<DateTime<Utc>>)>,
+    assertion_uses: BTreeMap<String, DateTime<Utc>>,
     environment_states: BTreeMap<String, EnvironmentStateRow>,
 }
 
@@ -519,8 +520,26 @@ impl Store for MemoryStore {
             }))
     }
 
+    async fn use_assertion(
+        &self,
+        key_hash: &str,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let mut g = self.lock();
+        if g.assertion_uses
+            .get(key_hash)
+            .is_some_and(|kept| *kept > now)
+        {
+            return Ok(false);
+        }
+        g.assertion_uses.insert(key_hash.to_owned(), expires_at);
+        Ok(true)
+    }
+
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64> {
         let mut g = self.lock();
+        g.assertion_uses.retain(|_, kept| *kept > now);
         let count = |g: &Inner| {
             g.connect_sessions.len()
                 + g.oauth_sessions.len()

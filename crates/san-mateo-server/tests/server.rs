@@ -515,6 +515,14 @@ fn a_bad_config_file_names_the_variable_or_key() {
             Some("[san_mateo]\nenvironment = \"prod\"\n".to_owned()),
             "san_mateo.environment",
         ),
+        (
+            Some(
+                "[san_mateo]\n[[san_mateo.trusted_issuer]]\nissuer = \"https://idp\"\n\
+                 jwks_uri = \"https://idp/keys\"\n"
+                    .to_owned(),
+            ),
+            "san_mateo.trusted_issuer",
+        ),
     ];
     for (i, (text, needle)) in cases.into_iter().enumerate() {
         let path = text.map_or_else(
@@ -549,6 +557,26 @@ async fn the_config_file_catalog_is_relative_to_the_file() {
         san.get_integration("dev", "x").await.unwrap().provider,
         "extra-api"
     );
+}
+
+#[tokio::test]
+async fn the_config_file_trusts_an_id_jag_issuer() {
+    let path = temp_file(
+        "issuer",
+        "[san_mateo]\n\n[[san_mateo.trusted_issuer]]\nissuer = \"https://acme.okta.com\"\n\
+         jwks_uri = \"https://acme.okta.com/keys\"\nmcp_scopes = [\"environment:mcp\"]\n",
+    );
+    let mut e = base();
+    e.push(("SAN_MATEO_CONFIG", path.as_str()));
+    let c = ServerConfig::from_env(env(&e)).unwrap();
+    let issuers = &c.service.environments[0].trusted_issuers;
+    assert_eq!(issuers.len(), 1);
+    assert_eq!(issuers[0].issuer, "https://acme.okta.com");
+    let san = build(&c).await.unwrap();
+    // The environment has sign-in with no login page.
+    assert_eq!(san.mcp_sign_in_environments(), vec!["dev".to_owned()]);
+    assert!(san.accepts_id_jag("dev"));
+    assert!(!san.has_mcp_login("dev"));
 }
 
 #[tokio::test]
