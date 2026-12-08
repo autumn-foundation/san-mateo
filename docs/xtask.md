@@ -10,6 +10,7 @@ runs it with `--locked`.
 | `cargo xtask fmt` | `cargo fmt --all --check` |
 | `cargo xtask clippy` | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
 | `cargo xtask test` | `cargo test --workspace` |
+| `cargo xtask bench [WORKLOAD] [--calls N]` | Runs a workload (a bench target, default `proxy_load`) under valgrind callgrind and DHAT, with no calls and with `N` calls (default 200). Prints the instructions, heap blocks and heap bytes of one call, and keeps the profiles in `target/bench/WORKLOAD`. Instruction counts change by less than 1 % between runs. Clock time is not a measure on a shared machine. Needs `valgrind`. |
 | `cargo xtask pre-commit` | `fmt`, then `clippy`, then `test`. The hook in `.githooks/pre-commit` runs it. |
 | `cargo xtask smoke-autumn-app` | Builds the `autumn_app` example and boots it in the dev and prod profiles with random secrets. Checks the routes, the connect page and the health report over HTTP, then wants exit code 0 after SIGTERM. A boot with no encryption key must fail and name the variable. No log may show a secret. Unix only. |
 | `cargo xtask harvest-workflow-twice` | Runs two `harvest_workflow` examples at the same time on `DATABASE_URL`. Both must pass. |

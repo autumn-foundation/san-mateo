@@ -38,6 +38,9 @@ pub struct KeyRing {
     keys: BTreeMap<String, Key>,
     active: String,
     lookup_id: String,
+    /// The HMAC of the lookup key, with no data yet. A clone of it does not
+    /// derive the lookup key or hash the key pads again.
+    lookup_mac: Hmac<Sha256>,
 }
 
 impl std::fmt::Debug for KeyRing {
@@ -46,7 +49,8 @@ impl std::fmt::Debug for KeyRing {
             .field("active", &self.active)
             .field("keys", &self.keys.keys().collect::<Vec<_>>())
             .field("lookup", &self.lookup_id)
-            .finish()
+            // The lookup HMAC holds key material. It stays out.
+            .finish_non_exhaustive()
     }
 }
 
@@ -64,6 +68,7 @@ impl KeyRing {
             keys,
             active: id.to_owned(),
             lookup_id: id.to_owned(),
+            lookup_mac: lookup_mac(&key),
         })
     }
 
@@ -121,9 +126,10 @@ impl KeyRing {
     ///
     /// [`Error::Invalid`] when the ring does not hold the key.
     pub fn lookup_with(mut self, id: &str) -> Result<Self> {
-        if !self.keys.contains_key(id) {
+        let Some(key) = self.keys.get(id) else {
             return Err(invalid("the key id is not in the ring"));
-        }
+        };
+        self.lookup_mac = lookup_mac(&key.0);
         id.clone_into(&mut self.lookup_id);
         Ok(self)
     }
@@ -218,7 +224,13 @@ impl KeyRing {
     /// Use it to find high-entropy tokens. Do not use it for passwords.
     #[must_use]
     pub fn lookup_hash(&self, value: &str) -> String {
-        hex::encode(hmac(&self.lookup_key(), value.as_bytes()))
+        hex::encode(
+            self.lookup_mac
+                .clone()
+                .chain_update(value)
+                .finalize()
+                .into_bytes(),
+        )
     }
 
     /// Returns the hex HMAC-SHA256 of `data` with a key for `purpose`.
@@ -227,15 +239,21 @@ impl KeyRing {
     /// its own key.
     #[must_use]
     pub fn keyed_hash(&self, purpose: &str, data: &[u8]) -> String {
-        let key = hmac(&self.lookup_key(), format!("purpose:{purpose}").as_bytes());
+        let key: [u8; 32] = self
+            .lookup_mac
+            .clone()
+            .chain_update(format!("purpose:{purpose}"))
+            .finalize()
+            .into_bytes()
+            .into();
         hex::encode(hmac(&key, data))
     }
+}
 
-    fn lookup_key(&self) -> [u8; 32] {
-        // `lookup_with` and `new` make sure that the ring holds the lookup id.
-        let base = self.keys.get(&self.lookup_id).map_or([0_u8; 32], |k| k.0);
-        hmac(&base, b"san-mateo/lookup/v1")
-    }
+/// The HMAC with the lookup key that comes from `base`, with no data yet.
+fn lookup_mac(base: &[u8; 32]) -> Hmac<Sha256> {
+    let lookup_key = hmac(base, b"san-mateo/lookup/v1");
+    <Hmac<Sha256> as Mac>::new_from_slice(&lookup_key).unwrap_or_else(|_| unreachable!())
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
@@ -422,6 +440,20 @@ mod tests {
             .lookup_with("k9")
             .unwrap();
         assert_ne!(moved.lookup_hash("token"), h);
+        // A moved lookup key gives the hashes of a ring that started with it.
+        let k9 = KeyRing::new("k9", [5; 32]).unwrap();
+        assert_eq!(moved.lookup_hash("token"), k9.lookup_hash("token"));
+        assert_eq!(
+            moved.keyed_hash("records", b"token"),
+            k9.keyed_hash("records", b"token")
+        );
+        // A new active key does not change the lookup key.
+        let rotated = ring()
+            .with_key("k2", [6; 32])
+            .unwrap()
+            .activate("k2")
+            .unwrap();
+        assert_eq!(rotated.lookup_hash("token"), h);
     }
 
     #[test]

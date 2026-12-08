@@ -11,6 +11,7 @@ use std::process::ExitCode;
 
 use smop::prelude::*;
 
+mod bench;
 mod camel;
 mod http1;
 mod nango;
@@ -38,6 +39,9 @@ enum Command {
     Clippy,
     /// Run every test of the workspace.
     Test,
+    /// Count the instructions and heap allocations of one call of a
+    /// workload, with valgrind callgrind and DHAT.
+    Bench(bench::Args),
     /// Run fmt, clippy and test, in that order. The pre-commit hook runs
     /// this command.
     PreCommit,
@@ -104,6 +108,7 @@ fn run(command: Command) -> Result<()> {
         Command::Fmt => cargo(FMT),
         Command::Clippy => cargo(CLIPPY),
         Command::Test => cargo(TEST),
+        Command::Bench(args) => bench::run(&root, &args),
         Command::PreCommit => {
             cargo(FMT)?;
             cargo(CLIPPY)?;
