@@ -85,6 +85,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "20261207201012_assertion_uses",
         include_str!("../migrations/20261207201012_assertion_uses/up.sql"),
     ),
+    (
+        "20261208014003_grant_call_audit_index",
+        include_str!("../migrations/20261208014003_grant_call_audit_index/up.sql"),
+    ),
 ];
 
 /// Returns all migrations as one SQL text. Tests and tools can run it.
@@ -1605,6 +1609,27 @@ impl Store for PgStore {
             .load(&mut c)
             .await
             .map_err(db)?;
+        Ok(rows.into_iter().map(rows::GrantCallDb::into_row).collect())
+    }
+
+    async fn list_environment_grant_calls(
+        &self,
+        env: &str,
+        after: Option<(DateTime<Utc>, Uuid)>,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>> {
+        use schema::sm_grant_calls::dsl as k;
+        let mut c = self.conn().await?;
+        let mut query = k::sm_grant_calls
+            .filter(k::environment.eq(env))
+            .order((k::at.asc(), k::id.asc()))
+            .limit(i64::from(limit))
+            .select(rows::GrantCallDb::as_select())
+            .into_boxed();
+        if let Some((at, id)) = after {
+            query = query.filter(k::at.gt(at).or(k::at.eq(at).and(k::id.gt(id))));
+        }
+        let rows: Vec<rows::GrantCallDb> = query.load(&mut c).await.map_err(db)?;
         Ok(rows.into_iter().map(rows::GrantCallDb::into_row).collect())
     }
 

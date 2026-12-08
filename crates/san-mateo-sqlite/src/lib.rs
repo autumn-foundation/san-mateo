@@ -113,6 +113,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "20261207201012_assertion_uses",
         include_str!("../migrations/20261207201012_assertion_uses/up.sql"),
     ),
+    (
+        "20261208014003_grant_call_audit_index",
+        include_str!("../migrations/20261208014003_grant_call_audit_index/up.sql"),
+    ),
 ];
 
 /// The longest wait for the write lock of the file.
@@ -2032,6 +2036,43 @@ impl Store for SqliteStore {
                  WHERE environment = ?1 AND grant_id = ?2 ORDER BY at DESC, id DESC LIMIT ?3",
             )?
             .query_map(params![env, grant_id.to_string(), limit], |r| {
+                Ok(GrantCallRow {
+                    id: get_uuid(r, 0)?,
+                    environment: r.get(1)?,
+                    grant_id: get_uuid(r, 2)?,
+                    integration: r.get(3)?,
+                    connection_id: r.get(4)?,
+                    method: r.get(5)?,
+                    path: r.get(6)?,
+                    status: r.get(7)?,
+                    verdict: r.get(8)?,
+                    at: get_time(r, 9)?,
+                })
+            })?
+            .collect()
+        })
+        .await
+    }
+
+    async fn list_environment_grant_calls(
+        &self,
+        env: &str,
+        after: Option<(DateTime<Utc>, Uuid)>,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>> {
+        let env = env.to_owned();
+        // No cursor: the first row of all. A text id sorts as its bytes.
+        let (after_at, after_id) = after.map_or((i64::MIN, String::new()), |(at, id)| {
+            (us(at), id.to_string())
+        });
+        self.read(move |c| {
+            c.prepare(
+                "SELECT id, environment, grant_id, integration, connection_id, method, path, \
+                 status, verdict, at FROM sm_grant_calls \
+                 WHERE environment = ?1 AND (at > ?2 OR (at = ?2 AND id > ?3)) \
+                 ORDER BY at, id LIMIT ?4",
+            )?
+            .query_map(params![env, after_at, after_id, limit], |r| {
                 Ok(GrantCallRow {
                     id: get_uuid(r, 0)?,
                     environment: r.get(1)?,

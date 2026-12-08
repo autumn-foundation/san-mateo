@@ -30,6 +30,7 @@ const RESOURCES: &[(&str, u8)] = &[
     ("agent_sessions", 14),
     ("grants", 15),
     ("mcp_sign_ins", 16),
+    ("audit", 17),
 ];
 
 const ACTIONS: &[(&str, u8)] = &[
@@ -108,6 +109,8 @@ const VALID: &[(&str, &[&str])] = &[
     ("grants", &["list", "read", "create", "delete"]),
     // A San Mateo resource: the app reads and decides MCP sign-ins.
     ("mcp_sign_ins", &["read", "write"]),
+    // A San Mateo resource: the OCSF export of the call log (ADR 0022).
+    ("audit", &["read"]),
 ];
 
 /// Resources with no action: the scope is the resource only.

@@ -701,6 +701,28 @@ first one. With a `server_url` that has a path, route `/.well-known/` of
 the host to San Mateo. See
 [ADR 0018](docs/adr/0018-mcp-authorization-server.md).
 
+## Audit export
+
+San Mateo logs each grant call, with its verdict. `GET /audit/ocsf` returns
+that log as [OCSF](https://schema.ocsf.io/1.3.0/classes/api_activity) 1.3.0
+API Activity events, oldest first, for a SIEM. The key needs the scope
+`environment:audit:read`, and it reads no other data.
+
+```text
+GET /audit/ocsf?limit=500
+GET /audit/ocsf?limit=500&cursor=<next_cursor>
+```
+
+- The body is `{"data": [...], "next_cursor": "..."}`. A null cursor means
+  no more rows exist now. Keep the last cursor and ask again later.
+- `actor.user.uid` is the end user, `actor.session.uid` the grant, and
+  `actor.app_name` the name of the grant.
+- A refused call is `Failure` with severity `Medium`. An allowed call with
+  a provider status of 400 or more is `Failure` with severity `Low`.
+- An event has no token, secret or query string.
+
+See [ADR 0022](docs/adr/0022-ocsf-audit-export.md).
+
 ## Security
 
 - **At rest.** San Mateo seals credentials, client secrets, PKCE verifiers

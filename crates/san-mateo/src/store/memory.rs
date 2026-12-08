@@ -927,6 +927,24 @@ impl Store for MemoryStore {
         Ok(rows)
     }
 
+    async fn list_environment_grant_calls(
+        &self,
+        env: &str,
+        after: Option<(DateTime<Utc>, Uuid)>,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>> {
+        let mut rows: Vec<GrantCallRow> = self
+            .lock()
+            .grant_calls
+            .iter()
+            .filter(|c| c.environment == env && after.is_none_or(|a| (c.at, c.id) > a))
+            .cloned()
+            .collect();
+        rows.sort_by_key(|a| (a.at, a.id));
+        rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(rows)
+    }
+
     async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {
         Ok(self.lock().environment_states.get(env).cloned())
     }
