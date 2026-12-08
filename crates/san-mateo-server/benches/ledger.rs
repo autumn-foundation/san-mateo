@@ -21,7 +21,8 @@
 //! can show that the result did not change.
 //!
 //! Arguments: `--store sqlite|postgres|all`, `--sizes 500,2000,8000`,
-//! `--out DIR`. Postgres needs `SAN_MATEO_LEDGER_DATABASE_URL`. The bench
+//! `--out DIR`. Without `--bench` (as `cargo test --all-targets` runs it),
+//! it does one small SQLite run. Postgres needs `SAN_MATEO_LEDGER_DATABASE_URL`. The bench
 //! deletes all data in that database, so give it a database of its own.
 
 #![allow(
@@ -826,6 +827,14 @@ fn args() -> Args {
         sizes: vec![500, 2_000, 8_000],
         out: PathBuf::from("target/ledger"),
     };
+    // `cargo bench` gives `--bench`. Without it, `cargo test --all-targets`
+    // runs this file as a test: then do a quick SQLite run into a temporary
+    // directory.
+    if !std::env::args().any(|a| a == "--bench") {
+        a.stores = vec!["sqlite".into()];
+        a.sizes = vec![60];
+        a.out = std::env::temp_dir().join(format!("san-mateo-ledger-{}", std::process::id()));
+    }
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
