@@ -141,11 +141,33 @@ async fn connections_of(h: &Harness, key: &str, end_user: &str) -> Vec<String> {
         .collect()
 }
 
+/// Runs a GitHub App connect for `end_user` and sends the callback with
+/// `installation`. Returns the callback status.
+async fn app_connect(h: &Harness, end_user: &str, installation: &str) -> StatusCode {
+    let token = session_for(h, end_user).await;
+    let (status, install, body) = get(
+        h,
+        &format!("/oauth/connect/ghapp?connect_session_token={token}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND, "{body}");
+    let (status, _, _) = get(
+        h,
+        &format!(
+            "/oauth/callback?installation_id={installation}&setup_action=install&state={}",
+            install["state"]
+        ),
+    )
+    .await;
+    status
+}
+
 /// Threat: an end user of the product (Mallory) starts a GitHub App connect
 /// in her own connect session. She does not install the app. She opens the
-/// OAuth callback by hand with the `installation_id` of another tenant.
-/// The app key can make a token for each installation of the app, so
-/// Mallory must not get a connection to that installation.
+/// OAuth callback by hand with the `installation_id` of another tenant,
+/// which that tenant already connected. The app key can make a token for
+/// each installation of the app, so Mallory must not get a connection to
+/// that installation.
 #[tokio::test]
 async fn a_forged_installation_id_on_the_callback_gives_no_connection() {
     let h = harness().await;
@@ -157,26 +179,17 @@ async fn a_forged_installation_id_on_the_callback_gives_no_connection() {
             &json!({"token": "ghs_SENTINEL_VICTIM", "expires_at": "2023-11-14T23:13:20Z"}),
         ),
     );
-
-    let mallory = session_for(&h, "mallory").await;
-    let (status, install, body) = get(
-        &h,
-        &format!("/oauth/connect/ghapp?connect_session_token={mallory}"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FOUND, "{body}");
-    let state = install["state"].clone();
+    // The victim installs the app and connects it.
+    assert_eq!(
+        app_connect(&h, "acme-admin", VICTIM_INSTALLATION).await,
+        StatusCode::OK
+    );
+    assert_eq!(h.http.requests_to(TOKEN_URL).len(), 1);
 
     // Mallory never installs the app. She sends the callback herself.
-    let (status, _, _) = get(
-        &h,
-        &format!(
-            "/oauth/callback?installation_id={VICTIM_INSTALLATION}&setup_action=install&state={state}"
-        ),
-    )
-    .await;
+    let status = app_connect(&h, "mallory", VICTIM_INSTALLATION).await;
 
-    let minted = h.http.requests_to(TOKEN_URL).len();
+    let minted = h.http.requests_to(TOKEN_URL).len() - 1;
     let bound = connections_of(&h, "ghapp", "mallory").await;
     assert!(
         bound.is_empty() && minted == 0,
@@ -184,6 +197,14 @@ async fn a_forged_installation_id_on_the_callback_gives_no_connection() {
          (callback status {status}, token requests {minted}, connections {})",
         bound.len()
     );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The owner can connect the same installation again.
+    assert_eq!(
+        app_connect(&h, "acme-admin", VICTIM_INSTALLATION).await,
+        StatusCode::OK
+    );
+    assert_eq!(connections_of(&h, "ghapp", "acme-admin").await.len(), 2);
 }
 
 /// Threat: Mallory connects the `hub` integration and sends
