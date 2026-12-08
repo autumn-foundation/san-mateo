@@ -130,6 +130,8 @@ jobs:
         run: cargo update
       - name: "example: embedded"
         run: cargo run --locked -p san-mateo --example embedded
+      - name: "example: desktop (SQLite, loopback OAuth, edge copy)"
+        run: cargo run --locked -p san-mateo-sqlite --example desktop
       - name: "example: autumn_app (boot, dev and prod, SIGTERM)"
         run: cargo xtask smoke-autumn-app
       - name: "example: harvest_workflow"

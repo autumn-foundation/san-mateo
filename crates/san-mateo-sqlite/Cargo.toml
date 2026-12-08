@@ -32,10 +32,19 @@ trace = ["rusqlite/trace"]
 
 [dev-dependencies]
 san-mateo = { workspace = true, features = ["test-support"] }
+# The `desktop` example: the loopback OAuth callback and the browser.
+axum.workspace = true
+hex.workspace = true
+reqwest.workspace = true
 futures.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 url.workspace = true
+
+# A desktop app and an edge node on the SQLite store (ADR 0026).
+[[example]]
+name = "desktop"
+test = true
 
 [lints]
 workspace = true

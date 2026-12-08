@@ -8,6 +8,13 @@ version change can break the API.
 
 ### Added
 
+- **Desktop and edge recipe.** The `desktop` example of `san-mateo-sqlite`
+  runs San Mateo in a desktop app and on an edge node. The OAuth redirect
+  comes back to a loopback listener that serves only the callback
+  (RFC 8252). The key stays out of the database file. A restart and a
+  copy of the file on an edge node keep each connection. The example
+  checks that the file holds no token as plain text. The README shows
+  where each step goes in a Tauri app. See ADR 0026.
 - **Sign-in grants can require a purpose.** The `grant` approval of an MCP
   sign-in and a `[[san_mateo.trusted_issuer]]` take `require_purpose`.
   The grant then refuses a call with no goal or no intent

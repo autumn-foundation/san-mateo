@@ -239,6 +239,29 @@ An action is also a tool: `POST /connections/{id}/tools/{name}/calls` with
 The [`embedded`](crates/san-mateo/examples/embedded.rs) example is a full
 app that you can run. See [Examples](#examples).
 
+### Desktop apps and edge nodes
+
+San Mateo runs inside a desktop app (for example a Tauri app) and on an
+edge node, on the SQLite store. The tokens stay on the device of the user.
+The [`desktop`](crates/san-mateo-sqlite/examples/desktop.rs) example does
+each step and checks it. See [ADR 0026](docs/adr/0026-desktop-and-edge-recipe.md).
+
+| Step | In the example | In a Tauri app |
+|---|---|---|
+| The database | `SqliteStore::open(<data>/san-mateo.db)`, then `migrate` at each start | `app.path().app_data_dir()` |
+| The key | A key file with mode `0600`, made at the first start | The OS key store, for example the `keyring` crate. Never the database file. |
+| The OAuth redirect | A listener on `127.0.0.1:<free port>` that serves only `/oauth/callback` (RFC 8252). The server URL is `http://127.0.0.1:<port>`. | The same listener, on the Tauri async runtime. Open the authorize URL with the opener plugin, never in a web view. |
+| The calls | `SanMateo` in process: `create_integration`, `create_connect_session`, `oauth_start`, `proxy` | The same calls from a Tauri command. Serve no management API. |
+| The edge node | A copy of the file, opened with `SqliteStore::with_connector`, WAL mode and `wal_autocheckpoint = 0`. The key comes from its own secret source. | Not used. |
+
+- The provider must accept a loopback redirect URI with any port. A
+  provider that does not accept one needs a hosted San Mateo and
+  `RemoteClient` (ADR 0017).
+- The file holds no token and no client secret as plain text: each one
+  is sealed with the key. The example checks the bytes of the file.
+- With a lost key, each connection fails with `decryption_failed`. The
+  user must connect again.
+
 ## Integrations in TOML
 
 An app that embeds San Mateo, the server, and a client of the server
@@ -478,7 +501,7 @@ See [ADR 0024](docs/adr/0024-camel-event-sources.md).
 ## Examples
 
 The examples use a fake provider (`MemoryTransport`), so you need no
-provider account. `embedded`, `harvest_workflow` and `harvest_camel` check
+provider account. `embedded`, `desktop`, `harvest_workflow` and `harvest_camel` check
 their result and fail when it is wrong. `autumn_app` is a server with the
 real transport: its test (in `TestApp`, with the fake) and
 `cargo xtask smoke-autumn-app` do the checks. CI runs each example on
@@ -487,6 +510,7 @@ each PR and each week.
 | Example | It shows | Postgres |
 |---|---|---|
 | [`embedded`](crates/san-mateo/examples/embedded.rs) | San Mateo in your own axum app: the REST API, an OAuth connect with no browser, a refresh before a proxy call, a signed webhook. | No |
+| [`desktop`](crates/san-mateo-sqlite/examples/desktop.rs) | A desktop app and an edge node on SQLite: the OAuth redirect to a loopback port, tokens sealed at rest, a restart, a copy of the file on an edge node. | No |
 | [`autumn_app`](crates/autumn-plugin-san-mateo/examples/autumn_app/main.rs) | An autumn-web app with the plugin. A route with `SanMateoService`. Config in `autumn.toml`. | No |
 | [`harvest_workflow`](crates/san-mateo-harvest/examples/harvest_workflow.rs) | Your harvest workflow calls `san_mateo_proxy`. harvest retries a `POST` after a 503, with one idempotency key. | Yes |
 | [`harvest_camel`](examples/harvest-camel/src/main.rs) | harvest activities call camel routes with harvest-camel. The routes call `san-mateo:`. harvest retries a 503. It does not retry a 404. | Yes |
@@ -495,6 +519,7 @@ Run them from the repository root:
 
 ```sh
 cargo run --locked -p san-mateo --example embedded
+cargo run --locked -p san-mateo-sqlite --example desktop
 
 export AUTUMN_MANIFEST_DIR=crates/autumn-plugin-san-mateo/examples/autumn_app
 export SAN_MATEO_ENCRYPTION_KEY="$(openssl rand -base64 32)"
