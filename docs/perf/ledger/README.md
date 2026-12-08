@@ -1,0 +1,28 @@
+# Ledger: database profiles
+
+`cargo xtask ledger` writes these profiles. See `docs/xtask.md` and the
+`ledger` bench in `crates/san-mateo-server/benches/ledger.rs`.
+
+Each file is one store at one fixture size. A file has:
+
+1. The fixture: `prod` connections for each integration (a Zipf share of 12
+   integrations), the sync states, the paused and due syncs, and the
+   connections with no end user.
+2. The plans of the statements that the workloads repeat
+   (`EXPLAIN QUERY PLAN` on SQLite, `EXPLAIN (ANALYZE, BUFFERS)` on
+   Postgres).
+3. For each workload: a digest of its result, the statement count, the total
+   cost, and the top 10 statements by cost and by calls.
+
+The cost unit is VM steps on SQLite (`SQLITE_STMTSTATUS_VM_STEP`) and shared
+buffers (hit + read) on Postgres (`pg_stat_statements`). These counters do
+not use the clock. The SQLite counts are the same on each run. The Postgres
+buffer counts can change by about 0.2 % between runs.
+
+The SQLite store of the bench is a `with_connector` store. So each store
+operation opens a connection and runs `PRAGMA foreign_keys=1`: that
+statement count is the count of store operations.
+
+| Directory | Commit |
+|---|---|
+| `baseline/` | Before the batched sync state read. |

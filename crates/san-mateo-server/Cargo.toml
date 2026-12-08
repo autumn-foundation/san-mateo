@@ -30,9 +30,24 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # builds SQLite from C source, so it is off by default.
 sqlite = ["dep:san-mateo-sqlite"]
 
+[[bench]]
+# The database profile of `cargo xtask ledger`. It needs SQLite.
+name = "ledger"
+harness = false
+required-features = ["sqlite"]
+
 [dev-dependencies]
 tower.workspace = true
 serde_json.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+http.workspace = true
+uuid.workspace = true
+# `trace` gives the SQLite statement counters of the bench. diesel, at
+# the version of the Postgres store, reads `pg_stat_statements`.
+san-mateo-sqlite = { version = "0.3.0", path = "../san-mateo-sqlite", features = ["trace"] }
+diesel = { version = "2.4", default-features = false, features = ["postgres_backend"] }
+diesel-async = { version = "0.10", features = ["postgres"] }
 tokio = { workspace = true, features = ["test-util", "io-util"] }
 
 [lints]

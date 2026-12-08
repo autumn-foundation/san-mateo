@@ -1,0 +1,859 @@
+//! The database profile of `cargo xtask ledger`.
+//!
+//! It fills a store with a production-shaped fixture, then runs these
+//! workloads through the public entry points and counts the database work:
+//!
+//! - `tick`: one tick of the background loops (refresh sweep, sync
+//!   scheduler, session purge), as `SanMateo::start_background` runs it each
+//!   30 seconds.
+//! - `sync_status`: `GET /sync/status` for the largest integration, through
+//!   the router.
+//!
+//! The counters do not use the clock:
+//!
+//! - SQLite: statements, VM steps, full-scan steps, sorts and
+//!   automatic-index rows of each statement (`sqlite3_stmt_status`, read in
+//!   the `SQLITE_TRACE_PROFILE` callback).
+//! - Postgres: calls, shared buffers (hit + read) and rows of each statement
+//!   (`pg_stat_statements`), and `EXPLAIN (ANALYZE, BUFFERS)` plans.
+//!
+//! Each workload also gives a digest of its result, so a change to a store
+//! can show that the result did not change.
+//!
+//! Arguments: `--store sqlite|postgres|all`, `--sizes 500,2000,8000`,
+//! `--out DIR`. Postgres needs `SAN_MATEO_LEDGER_DATABASE_URL`. The bench
+//! deletes all data in that database, so give it a database of its own.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::significant_drop_tightening,
+    missing_docs
+)]
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, TimeZone, Utc};
+use diesel::QueryableByName;
+use diesel::sql_types::{BigInt, Text};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
+use san_mateo::clock::{ManualClock, SeqEntropy};
+use san_mateo::credentials::OAuth2Credentials;
+use san_mateo::store::{SyncCounts, SyncStateRow, SyncStatus};
+use san_mateo::{
+    Catalog, Credentials, EndUser, EnvironmentConfig, ImportConnection, KeyRing, MemoryTransport,
+    NewIntegration, Registry, SanMateo, Secret, Store, SyncContext, SyncFunction, SyncSpec,
+};
+use san_mateo_postgres::PgStore;
+use san_mateo_sqlite::SqliteStore;
+use san_mateo_sqlite::rusqlite::trace::{TraceEvent, TraceEventCodes};
+use san_mateo_sqlite::rusqlite::{self, Connection, StatementStatus};
+use serde_json::{Map, json};
+use tower::ServiceExt as _;
+
+const PROD: &str = "prod";
+const DEV: &str = "dev";
+const PROD_SECRET: &str = "sk_ledger_prod_0123456789";
+const DEV_SECRET: &str = "sk_ledger_dev_0123456789";
+/// Integrations in each environment.
+const INTEGRATIONS: usize = 12;
+/// Integrations with syncs: the three largest.
+const SYNCED: usize = 3;
+/// The `dev` environment has this part of the `prod` connections.
+const DEV_SHARE: f64 = 0.1;
+
+const CATALOG: &str = r"
+crm:
+    display_name: Ledger CRM
+    auth_mode: OAUTH2
+    authorization_url: https://auth.crm.example.com/authorize
+    token_url: https://auth.crm.example.com/token
+    proxy:
+        base_url: https://api.crm.example.com
+keyed:
+    display_name: Ledger Keyed
+    auth_mode: API_KEY
+    proxy:
+        base_url: https://api.keyed.example.com
+        headers:
+            x-api-key: ${apiKey}
+";
+
+/// The syncs of each synced integration: name, frequency, auto start.
+const SYNCS: [(&str, u64, bool); 3] = [
+    ("contacts", 3_600, true),
+    ("deals", 900, true),
+    ("events", 86_400, false),
+];
+
+fn t0() -> DateTime<Utc> {
+    Utc.timestamp_opt(1_780_000_000, 0).unwrap()
+}
+
+/// A seeded random source (`SplitMix64`), so each run makes the same data.
+struct Rng(u64);
+
+impl Rng {
+    const fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A number in `0..n`.
+    const fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    /// `true` with `percent` percent.
+    const fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+}
+
+/// FNV-1a 64: a stable digest of a result.
+fn digest(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn key(i: usize) -> String {
+    format!("app-{i:02}")
+}
+
+/// The connections of each integration: a Zipf share of `total`.
+fn shares(total: usize) -> Vec<usize> {
+    let h: f64 = (1..=INTEGRATIONS).map(|k| 1.0 / k as f64).sum();
+    (1..=INTEGRATIONS)
+        .map(|k| ((total as f64) / (k as f64) / h).round().max(1.0) as usize)
+        .collect()
+}
+
+struct Noop(SyncSpec);
+
+#[async_trait]
+impl SyncFunction for Noop {
+    fn spec(&self) -> SyncSpec {
+        self.0.clone()
+    }
+    async fn run(&self, _ctx: &SyncContext) -> san_mateo::Result<()> {
+        Ok(())
+    }
+}
+
+fn registry() -> Registry {
+    let mut r = Registry::new();
+    for i in 0..SYNCED {
+        for (name, secs, auto) in SYNCS {
+            r = r.sync(Noop(SyncSpec {
+                name: name.to_owned(),
+                integration: key(i),
+                models: vec![format!("{name}-model")],
+                frequency: Duration::from_secs(secs),
+                auto_start: auto,
+            }));
+        }
+    }
+    r
+}
+
+fn service(store: Arc<dyn Store>, clock: Arc<ManualClock>) -> SanMateo {
+    SanMateo::builder()
+        .server_url("https://sm.example.com")
+        .environment(EnvironmentConfig::new(PROD, PROD_SECRET))
+        .environment(EnvironmentConfig::new(DEV, DEV_SECRET))
+        .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
+        .store(store)
+        .key_ring(KeyRing::new("k1", [7; 32]).unwrap())
+        .transport(Arc::new(MemoryTransport::new()))
+        .clock(clock)
+        .entropy(Arc::new(SeqEntropy::default()))
+        .registry(registry())
+        .build()
+        .unwrap()
+}
+
+/// The fixture facts that the report states.
+#[derive(Default)]
+struct Fixture {
+    connections: BTreeMap<String, usize>,
+    sync_states: usize,
+    paused: usize,
+    due: usize,
+    end_user_null: usize,
+}
+
+/// Fills the store. `total` is the number of `prod` connections.
+async fn seed(san: &SanMateo, clock: &ManualClock, total: usize) -> Fixture {
+    let mut rng = Rng(0x5eed_1ed6_e000 + total as u64);
+    let mut fx = Fixture::default();
+    let start = t0() - chrono::Duration::days(365);
+    clock.set(start);
+    for (env, scale) in [(PROD, 1.0), (DEV, DEV_SHARE)] {
+        for i in 0..INTEGRATIONS {
+            let oauth = i % 2 == 0;
+            san.create_integration(
+                env,
+                NewIntegration {
+                    unique_key: key(i),
+                    provider: if oauth { "crm" } else { "keyed" }.to_owned(),
+                    client_id: oauth.then(|| format!("client-{i}")),
+                    client_secret: oauth.then(|| Secret::new(format!("secret-{i}"))),
+                    ..NewIntegration::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let counts = shares(((total as f64) * scale).round() as usize);
+        // Connections come in over a year, in a mixed order of integrations.
+        let mut order: Vec<usize> = counts
+            .iter()
+            .enumerate()
+            .flat_map(|(i, n)| std::iter::repeat_n(i, *n))
+            .collect();
+        for k in (1..order.len()).rev() {
+            order.swap(k, rng.below(k as u64 + 1) as usize);
+        }
+        let step = chrono::Duration::seconds(365 * 86_400 / order.len().max(1) as i64);
+        for (n, i) in order.into_iter().enumerate() {
+            clock.advance(step);
+            let oauth = i % 2 == 0;
+            let credentials = if oauth {
+                Credentials::OAuth2(OAuth2Credentials {
+                    access_token: Secret::new(format!("at-{env}-{n}")),
+                    refresh_token: Some(Secret::new(format!("rt-{env}-{n}"))),
+                    // Far after the sweep window: the sweep reads and
+                    // refreshes nothing, as in most ticks.
+                    expires_at: Some(t0() + chrono::Duration::hours(2 + rng.below(22) as i64)),
+                    raw: json!({}),
+                })
+            } else {
+                Credentials::ApiKey {
+                    api_key: Secret::new(format!("key-{env}-{n}")),
+                }
+            };
+            let end_user = if rng.chance(60) {
+                Some(EndUser {
+                    id: format!("user-{}", rng.below(5_000)),
+                    email: rng.chance(70).then(|| format!("u{n}@example.com")),
+                    ..EndUser::default()
+                })
+            } else {
+                if env == PROD {
+                    fx.end_user_null += 1;
+                }
+                None
+            };
+            let mut metadata = Map::new();
+            if rng.chance(50) {
+                metadata.insert("plan".into(), json!(["free", "team", "pro"][n % 3]));
+            }
+            let conn = san
+                .import_connection(
+                    env,
+                    ImportConnection {
+                        connection_id: Some(format!("acct-{n:06}")),
+                        provider_config_key: key(i),
+                        credentials,
+                        connection_config: Map::new(),
+                        metadata,
+                        tags: BTreeMap::new(),
+                        end_user,
+                        webhook_url_override: None,
+                    },
+                )
+                .await
+                .unwrap();
+            if env == PROD {
+                *fx.connections.entry(key(i)).or_default() += 1;
+            }
+            if i < SYNCED {
+                seed_sync_states(san, &mut rng, &mut fx, env, conn.id).await;
+            }
+        }
+    }
+    clock.set(t0());
+    fx
+}
+
+async fn seed_sync_states(
+    san: &SanMateo,
+    rng: &mut Rng,
+    fx: &mut Fixture,
+    env: &str,
+    connection: uuid::Uuid,
+) {
+    let store = san.store();
+    for (name, secs, auto) in SYNCS {
+        // A manual sync that nobody started has no state.
+        if !auto && rng.chance(10) {
+            continue;
+        }
+        let freq = secs as i64;
+        // About 1 % of the auto syncs are due at `t0`: a 30 s tick of an
+        // hourly sync finds 30 / 3600 = 0.8 % of them due.
+        let due = auto && rng.chance(1);
+        let ago = if due {
+            freq + 1 + rng.below(60) as i64
+        } else {
+            rng.below((freq * 9 / 10) as u64) as i64 + 30
+        };
+        let started = t0() - chrono::Duration::seconds(ago);
+        let failed = rng.chance(4);
+        store
+            .put_sync_state(SyncStateRow {
+                connection,
+                sync_name: name.to_owned(),
+                status: if failed {
+                    SyncStatus::Error
+                } else {
+                    SyncStatus::Success
+                },
+                frequency_ms: secs * 1_000,
+                paused: false,
+                last_started_at: Some(started),
+                last_finished_at: Some(started + chrono::Duration::seconds(5)),
+                last_success_at: (!failed).then_some(started),
+                last_error: failed.then(|| "upstream answered 503".to_owned()),
+                last_counts: SyncCounts {
+                    added: rng.below(50),
+                    updated: rng.below(500),
+                    deleted: rng.below(5),
+                },
+                frequency_override_ms: None,
+                checkpoint: None,
+            })
+            .await
+            .unwrap();
+        let paused = rng.chance(5);
+        if paused {
+            let row = SyncStateRow {
+                paused: true,
+                ..store
+                    .get_sync_state(connection, name)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            store.set_sync_paused(row).await.unwrap();
+        }
+        if env == PROD {
+            fx.sync_states += 1;
+            fx.paused += usize::from(paused);
+            fx.due += usize::from(due && !paused);
+        }
+    }
+}
+
+/// The counters of one statement text.
+#[derive(Default, Clone)]
+struct Stat {
+    calls: u64,
+    /// SQLite VM steps, or Postgres shared buffers (hit + read).
+    cost: u64,
+    full_scan: u64,
+    sort: u64,
+    autoindex: u64,
+}
+
+type Profile = BTreeMap<String, Stat>;
+
+/// The SQLite profile. `None`: do not count.
+static SQLITE_PROFILE: Mutex<Option<Profile>> = Mutex::new(None);
+
+fn squash(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn sqlite_trace(event: TraceEvent<'_>) {
+    if let TraceEvent::Profile(stmt, _) = event {
+        let mut guard = SQLITE_PROFILE.lock().unwrap();
+        if let Some(profile) = guard.as_mut() {
+            let s = profile.entry(squash(&stmt.sql())).or_default();
+            let get = |st| u64::try_from(stmt.get_status(st)).unwrap_or(0);
+            s.calls += 1;
+            s.cost += get(StatementStatus::VmStep);
+            s.full_scan += get(StatementStatus::FullscanStep);
+            s.sort += get(StatementStatus::Sort);
+            s.autoindex += get(StatementStatus::AutoIndex);
+        }
+    }
+}
+
+fn sqlite_open(path: &Path) -> rusqlite::Result<Connection> {
+    let mut c = Connection::open(path)?;
+    c.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_PROFILE,
+        Some(sqlite_trace as fn(TraceEvent<'_>)),
+    )?;
+    Ok(c)
+}
+
+#[derive(QueryableByName)]
+struct PgStat {
+    #[diesel(sql_type = Text)]
+    query: String,
+    #[diesel(sql_type = BigInt)]
+    calls: i64,
+    #[diesel(sql_type = BigInt)]
+    blocks: i64,
+}
+
+#[derive(QueryableByName)]
+struct PlanLine {
+    #[diesel(sql_type = Text)]
+    #[diesel(column_name = "QUERY PLAN")]
+    line: String,
+}
+
+/// The store under test, with its counters.
+enum Probe {
+    Sqlite { path: PathBuf },
+    Postgres { url: String },
+}
+
+impl Probe {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Sqlite { .. } => "sqlite",
+            Self::Postgres { .. } => "postgres",
+        }
+    }
+
+    async fn reset(&self) {
+        match self {
+            Self::Sqlite { .. } => *SQLITE_PROFILE.lock().unwrap() = Some(Profile::new()),
+            Self::Postgres { url } => {
+                let mut c = AsyncPgConnection::establish(url).await.unwrap();
+                c.batch_execute("SELECT pg_stat_statements_reset()")
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    async fn take(&self) -> Profile {
+        match self {
+            Self::Sqlite { .. } => SQLITE_PROFILE.lock().unwrap().take().unwrap_or_default(),
+            Self::Postgres { url } => {
+                let mut c = AsyncPgConnection::establish(url).await.unwrap();
+                let rows: Vec<PgStat> = diesel::sql_query(
+                    "SELECT query, calls::bigint AS calls, \
+                     (shared_blks_hit + shared_blks_read)::bigint AS blocks \
+                     FROM pg_stat_statements \
+                     WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                     AND query NOT LIKE '%pg_stat_statements%'",
+                )
+                .load(&mut c)
+                .await
+                .unwrap();
+                rows.into_iter()
+                    .map(|r| {
+                        (
+                            squash(&r.query),
+                            Stat {
+                                calls: r.calls as u64,
+                                cost: r.blocks as u64,
+                                ..Stat::default()
+                            },
+                        )
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// The plans of the statements that the workloads repeat.
+    async fn plans(&self, sample: uuid::Uuid) -> String {
+        let id = sample.to_string();
+        let mut out = String::new();
+        match self {
+            Self::Sqlite { path } => {
+                let c = Connection::open(path).unwrap();
+                for (label, sql) in [
+                    (
+                        "get_sync_state",
+                        format!(
+                            "SELECT data FROM sm_sync_states WHERE connection = '{id}' \
+                             AND sync_name = 'contacts'"
+                        ),
+                    ),
+                    (
+                        "list_connections by integration",
+                        format!(
+                            "SELECT id FROM sm_connections WHERE environment = '{PROD}' \
+                             AND provider_config_key = 'app-00' ORDER BY created_at, id"
+                        ),
+                    ),
+                ] {
+                    writeln!(out, "-- {label}").unwrap();
+                    let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                    let lines = q
+                        .query_map([], |r| r.get::<_, String>(3))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    for l in lines {
+                        writeln!(out, "{l}").unwrap();
+                    }
+                }
+            }
+            Self::Postgres { url } => {
+                let mut c = AsyncPgConnection::establish(url).await.unwrap();
+                c.batch_execute("ANALYZE").await.unwrap();
+                for (label, sql) in [
+                    (
+                        "get_sync_state",
+                        format!(
+                            "SELECT data FROM sm_sync_states WHERE connection = '{id}' \
+                             AND sync_name = 'contacts' LIMIT 1"
+                        ),
+                    ),
+                    (
+                        "list_connections by integration",
+                        format!(
+                            "SELECT * FROM sm_connections WHERE environment = '{PROD}' \
+                             AND provider_config_key = 'app-00' ORDER BY created_at, id"
+                        ),
+                    ),
+                ] {
+                    writeln!(out, "-- {label}").unwrap();
+                    let lines: Vec<PlanLine> = diesel::sql_query(format!(
+                        "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) {sql}"
+                    ))
+                    .load(&mut c)
+                    .await
+                    .unwrap();
+                    for l in lines {
+                        writeln!(out, "{}", l.line).unwrap();
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The store, empty and migrated.
+async fn open(probe: &Probe) -> Arc<dyn Store> {
+    match probe {
+        Probe::Sqlite { path } => {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut p = path.clone().into_os_string();
+                p.push(suffix);
+                let _ = std::fs::remove_file(p);
+            }
+            let p = path.clone();
+            let store = SqliteStore::with_connector(move || sqlite_open(&p));
+            store.migrate().await.unwrap();
+            Arc::new(store)
+        }
+        Probe::Postgres { url } => {
+            let mut c = AsyncPgConnection::establish(url).await.unwrap();
+            c.batch_execute(
+                "DROP SCHEMA public CASCADE; CREATE SCHEMA public; \
+                 CREATE EXTENSION IF NOT EXISTS pg_stat_statements",
+            )
+            .await
+            .unwrap();
+            let store = PgStore::connect(url, 4).unwrap();
+            store.migrate().await.unwrap();
+            Arc::new(store)
+        }
+    }
+}
+
+struct Measured {
+    profile: Profile,
+    digest: String,
+    note: String,
+}
+
+async fn tick(san: &SanMateo) -> (String, String) {
+    let refresh = san
+        .refresh_due(Duration::from_secs(30 * 60), 100)
+        .await
+        .unwrap();
+    let mut runs: Vec<String> = san
+        .run_due_syncs()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            format!(
+                "{}/{}/{}/{}",
+                r.connection.provider_config_key,
+                r.connection.connection_id,
+                r.sync_name,
+                r.success
+            )
+        })
+        .collect();
+    let purged = san.store().purge_expired(t0()).await.unwrap();
+    runs.sort();
+    let text = format!(
+        "refreshed={} failed={} skipped={} purged={purged}\n{}",
+        refresh.refreshed,
+        refresh.failed,
+        refresh.skipped,
+        runs.join("\n")
+    );
+    let note = format!(
+        "syncs run: {}; refreshed: {}; purged: {purged}",
+        runs.len(),
+        refresh.refreshed
+    );
+    (digest(text.as_bytes()), note)
+}
+
+async fn sync_status(san: &SanMateo) -> (String, String) {
+    let req = http::Request::get("/sync/status?provider_config_key=app-00")
+        .header("authorization", format!("Bearer {PROD_SECRET}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let res = san_mateo::api::router(san.clone())
+        .oneshot(req)
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "GET /sync/status failed");
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let n = v["syncs"].as_array().map_or(0, Vec::len);
+    (digest(&body), format!("entries: {n}"))
+}
+
+async fn measure<F, Fut>(probe: &Probe, f: F) -> Measured
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = (String, String)>,
+{
+    probe.reset().await;
+    let (digest, note) = f().await;
+    let profile = probe.take().await;
+    Measured {
+        profile,
+        digest,
+        note,
+    }
+}
+
+fn render(title: &str, m: &Measured, unit: &str) -> String {
+    let mut out = String::new();
+    let calls: u64 = m.profile.values().map(|s| s.calls).sum();
+    let cost: u64 = m.profile.values().map(|s| s.cost).sum();
+    let pct = |a: u64, b: u64| {
+        if b == 0 {
+            0.0
+        } else {
+            a as f64 * 100.0 / b as f64
+        }
+    };
+    writeln!(out, "## {title}").unwrap();
+    writeln!(out, "result digest: {}  ({})", m.digest, m.note).unwrap();
+    writeln!(
+        out,
+        "statements: {calls}  {unit}: {cost}  distinct texts: {}",
+        m.profile.len()
+    )
+    .unwrap();
+    let mut rows: Vec<(&String, &Stat)> = m.profile.iter().collect();
+    for (label, by_calls) in [("by " /* cost */, false), ("by calls", true)] {
+        rows.sort_by(|a, b| {
+            let (x, y) = if by_calls {
+                (a.1.calls, b.1.calls)
+            } else {
+                (a.1.cost, b.1.cost)
+            };
+            y.cmp(&x).then_with(|| a.0.cmp(b.0))
+        });
+        let label = if by_calls {
+            label.to_owned()
+        } else {
+            format!("{label}{unit}")
+        };
+        writeln!(out, "\ntop 10 {label}:").unwrap();
+        writeln!(
+            out,
+            "{:>8} {:>6} {:>10} {:>6} {:>8} {:>5} {:>6}  statement",
+            "calls", "calls%", unit, "cost%", "fullscan", "sort", "autoix"
+        )
+        .unwrap();
+        for (sql, s) in rows.iter().take(10) {
+            let mut text: String = sql.chars().take(150).collect();
+            if sql.len() > 150 {
+                text.push_str(" ...");
+            }
+            writeln!(
+                out,
+                "{:>8} {:>5.1}% {:>10} {:>5.1}% {:>8} {:>5} {:>6}  {text}",
+                s.calls,
+                pct(s.calls, calls),
+                s.cost,
+                pct(s.cost, cost),
+                s.full_scan,
+                s.sort,
+                s.autoindex,
+            )
+            .unwrap();
+        }
+    }
+    let flagged: Vec<_> = m
+        .profile
+        .iter()
+        .filter(|(_, s)| s.full_scan + s.sort + s.autoindex > 0)
+        .collect();
+    writeln!(
+        out,
+        "\nstatements with full scans, sorts or automatic indexes:"
+    )
+    .unwrap();
+    if flagged.is_empty() {
+        writeln!(out, "(none)").unwrap();
+    }
+    for (sql, s) in flagged {
+        let text: String = sql.chars().take(150).collect();
+        writeln!(
+            out,
+            "fullscan={} sort={} autoindex={} calls={}  {text}",
+            s.full_scan, s.sort, s.autoindex, s.calls
+        )
+        .unwrap();
+    }
+    out
+}
+
+async fn run_one(probe: &Probe, total: usize) -> String {
+    let store = open(probe).await;
+    let clock = Arc::new(ManualClock::new(t0()));
+    let san = service(store, clock.clone());
+    let fx = seed(&san, &clock, total).await;
+    let sample = san
+        .store()
+        .list_connections(
+            PROD,
+            &san_mateo::store::ConnectionFilter {
+                provider_config_key: Some(key(0)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let plans = probe.plans(sample[0].id).await;
+    let unit = match probe {
+        Probe::Sqlite { .. } => "vm_steps",
+        Probe::Postgres { .. } => "buffers",
+    };
+    let tick_m = measure(probe, || tick(&san)).await;
+    // The tick changed the state of the due syncs: measure the status after
+    // it, in the same way on each run.
+    let status_m = measure(probe, || sync_status(&san)).await;
+    let mut out = String::new();
+    writeln!(
+        out,
+        "# Ledger profile: {} store, {total} prod connections",
+        probe.name()
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "fixture: prod connections by integration {:?}; dev env {}% of prod; \
+         prod sync states {} (paused {}, due {}); prod end_user NULL {}",
+        fx.connections,
+        (DEV_SHARE * 100.0) as u32,
+        fx.sync_states,
+        fx.paused,
+        fx.due,
+        fx.end_user_null
+    )
+    .unwrap();
+    writeln!(out, "\n## plans\n{plans}").unwrap();
+    out.push_str(&render("workload tick", &tick_m, unit));
+    out.push('\n');
+    out.push_str(&render(
+        "workload GET /sync/status?provider_config_key=app-00",
+        &status_m,
+        unit,
+    ));
+    out
+}
+
+struct Args {
+    stores: Vec<String>,
+    sizes: Vec<usize>,
+    out: PathBuf,
+}
+
+fn args() -> Args {
+    let mut a = Args {
+        stores: vec!["sqlite".into(), "postgres".into()],
+        sizes: vec![500, 2_000, 8_000],
+        out: PathBuf::from("target/ledger"),
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--store" => match it.next().as_deref() {
+                Some("all") | None => {}
+                Some(s) => a.stores = vec![s.to_owned()],
+            },
+            "--sizes" => {
+                a.sizes = it
+                    .next()
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(|s| s.trim().parse().expect("--sizes takes numbers"))
+                    .collect();
+            }
+            "--out" => a.out = PathBuf::from(it.next().expect("--out takes a directory")),
+            // `cargo bench` adds `--bench`.
+            _ => {}
+        }
+    }
+    a
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() {
+    let args = args();
+    std::fs::create_dir_all(&args.out).unwrap();
+    for store in &args.stores {
+        let probe = match store.as_str() {
+            "sqlite" => Probe::Sqlite {
+                path: args.out.join("ledger.db"),
+            },
+            "postgres" => {
+                let Ok(url) = std::env::var("SAN_MATEO_LEDGER_DATABASE_URL") else {
+                    panic!("set SAN_MATEO_LEDGER_DATABASE_URL to profile the Postgres store");
+                };
+                Probe::Postgres { url }
+            }
+            other => panic!("unknown store {other}: use sqlite, postgres or all"),
+        };
+        for &size in &args.sizes {
+            let report = run_one(&probe, size).await;
+            let file = args.out.join(format!("{}-{size}.txt", probe.name()));
+            std::fs::write(&file, &report).unwrap();
+            println!("{report}");
+            println!("wrote {}", file.display());
+        }
+    }
+}

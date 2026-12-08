@@ -13,6 +13,7 @@ use smop::prelude::*;
 
 mod camel;
 mod http1;
+mod ledger;
 mod nango;
 mod python;
 mod release;
@@ -56,6 +57,9 @@ enum Command {
     NangoCatalog(nango::Args),
     /// Build Verus at the pinned commit and verify `verus/policy.rs`.
     Verus(verus::Args),
+    /// Profile the database work of the background tick and of
+    /// `GET /sync/status` on SQLite and Postgres, at three fixture sizes.
+    Ledger(ledger::Args),
     /// Tag a release commit, draft its GitHub release and publish the
     /// crates. A manual local command: it refuses to run in CI.
     Release(release::Args),
@@ -114,6 +118,7 @@ fn run(command: Command) -> Result<()> {
         Command::Camel(check) => camel::run(&root, check),
         Command::NangoCatalog(args) => nango::run(&args),
         Command::Verus(args) => verus::run(&root, &args),
+        Command::Ledger(args) => ledger::run(&root, &args),
         Command::Release(args) => release::run(&root, &args),
         Command::Python(command) => python::run(&root, command),
     }
