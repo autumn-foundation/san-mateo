@@ -1,0 +1,81 @@
+# Ledger profile: postgres store, 500 prod connections
+fixture: prod connections by integration {"app-00": 161, "app-01": 81, "app-02": 54, "app-03": 40, "app-04": 32, "app-05": 27, "app-06": 23, "app-07": 20, "app-08": 18, "app-09": 16, "app-10": 15, "app-11": 13}; dev env 10% of prod; prod sync states 851 (paused 46, due 5); prod end_user NULL 198
+
+## plans
+-- get_sync_state
+Limit (actual rows=1 loops=1)
+  Buffers: shared hit=3
+  ->  Index Scan using sm_sync_states_pkey on sm_sync_states (actual rows=1 loops=1)
+        Index Cond: ((connection = '7ee8befb-58da-4cb5-9364-097b12548453'::uuid) AND (sync_name = 'contacts'::text))
+        Buffers: shared hit=3
+Planning:
+  Buffers: shared hit=37
+-- list_connections by integration
+Sort (actual rows=161 loops=1)
+  Sort Key: created_at, id
+  Sort Method: quicksort  Memory: 91kB
+  Buffers: shared hit=27
+  ->  Seq Scan on sm_connections (actual rows=161 loops=1)
+        Filter: ((environment = 'prod'::text) AND (provider_config_key = 'app-00'::text))
+        Rows Removed by Filter: 388
+        Buffers: shared hit=27
+Planning:
+  Buffers: shared hit=105
+
+## workload tick
+result digest: 1fa23b7218bf6df7  (syncs run: 5; refreshed: 0; purged: 0)
+statements: 1475  buffers: 2348  distinct texts: 20
+
+top 10 by buffers:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+     655  44.4%       1966  83.7%        0     0      0  SELECT "sm_sync_states"."data" FROM "sm_sync_states" WHERE (("sm_sync_states"."connection" = $1) AND ("sm_sync_states"."sync_name" = $2)) LIMIT $3
+      12   0.8%        188   8.0%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      10   0.7%         85   3.6%        0     0      0  INSERT INTO sm_sync_states (connection, sync_name, data) VALUES ($1, $2, $3) ON CONFLICT (connection, sync_name) DO UPDATE SET data = EXCLUDED.data || ...
+      10   0.7%         40   1.7%        0     0      0  SELECT "sm_connections"."id" FROM "sm_connections" WHERE ("sm_connections"."id" = $1) LIMIT $2 FOR KEY SHARE
+       5   0.3%         32   1.4%        0     0      0  INSERT INTO sm_leases (name, owner, until) VALUES ($1, $2, $3) ON CONFLICT (name) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until WHERE s ...
+      24   1.6%         24   1.0%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+       5   0.3%         10   0.4%        0     0      0  DELETE FROM "sm_leases" WHERE (("sm_leases"."name" = $1) AND ("sm_leases"."owner" = $2))
+       1   0.1%          2   0.1%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+       1   0.1%          1   0.0%        0     0      0  DELETE FROM "sm_leases" WHERE ("sm_leases"."until" <= $1)
+      10   0.7%          0   0.0%        0     0      0  BEGIN
+
+top 10 by calls:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+     716  48.5%          0   0.0%        0     0      0  SELECT $1
+     655  44.4%       1966  83.7%        0     0      0  SELECT "sm_sync_states"."data" FROM "sm_sync_states" WHERE (("sm_sync_states"."connection" = $1) AND ("sm_sync_states"."sync_name" = $2)) LIMIT $3
+      24   1.6%         24   1.0%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+      12   0.8%        188   8.0%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      10   0.7%          0   0.0%        0     0      0  BEGIN
+      10   0.7%          0   0.0%        0     0      0  COMMIT
+      10   0.7%         85   3.6%        0     0      0  INSERT INTO sm_sync_states (connection, sync_name, data) VALUES ($1, $2, $3) ON CONFLICT (connection, sync_name) DO UPDATE SET data = EXCLUDED.data || ...
+      10   0.7%         40   1.7%        0     0      0  SELECT "sm_connections"."id" FROM "sm_connections" WHERE ("sm_connections"."id" = $1) LIMIT $2 FOR KEY SHARE
+       5   0.3%         10   0.4%        0     0      0  DELETE FROM "sm_leases" WHERE (("sm_leases"."name" = $1) AND ("sm_leases"."owner" = $2))
+       5   0.3%         32   1.4%        0     0      0  INSERT INTO sm_leases (name, owner, until) VALUES ($1, $2, $3) ON CONFLICT (name) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until WHERE s ...
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+## workload GET /sync/status?provider_config_key=app-00
+result digest: c0858ea628645bea  (entries: 483)
+statements: 972  buffers: 1464  distinct texts: 6
+
+top 10 by buffers:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+     483  49.7%       1430  97.7%        0     0      0  SELECT "sm_sync_states"."data" FROM "sm_sync_states" WHERE (("sm_sync_states"."connection" = $1) AND ("sm_sync_states"."sync_name" = $2)) LIMIT $3
+       1   0.1%         33   2.3%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+       1   0.1%          1   0.1%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+     485  49.9%          0   0.0%        0     0      0  SELECT $1
+       1   0.1%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.1%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+top 10 by calls:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+     485  49.9%          0   0.0%        0     0      0  SELECT $1
+     483  49.7%       1430  97.7%        0     0      0  SELECT "sm_sync_states"."data" FROM "sm_sync_states" WHERE (("sm_sync_states"."connection" = $1) AND ("sm_sync_states"."sync_name" = $2)) LIMIT $3
+       1   0.1%         33   2.3%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+       1   0.1%          1   0.1%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+       1   0.1%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.1%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+statements with full scans, sorts or automatic indexes:
+(none)

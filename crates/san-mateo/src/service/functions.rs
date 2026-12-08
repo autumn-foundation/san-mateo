@@ -5,6 +5,7 @@
 //! A run holds the store lease `sync:<connection uuid>:<sync name>`, so two
 //! processes on one store do not run the same sync at the same time.
 
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -108,6 +109,40 @@ impl SanMateo {
             .get_sync_state(conn, &sync.spec().name)
             .await?
             .unwrap_or_else(|| Self::default_state(conn, sync)))
+    }
+
+    /// Returns the state of `sync` for each of `conns`, in the same order.
+    /// For more than one connection, it reads the states of the integration
+    /// in one store operation, not one for each connection.
+    async fn states_of(
+        &self,
+        env: &str,
+        conns: &[ConnectionRow],
+        sync: &dyn SyncFunction,
+    ) -> Result<Vec<SyncStateRow>> {
+        match conns {
+            [] => Ok(Vec::new()),
+            [one] => Ok(vec![self.state_of(one.id, sync).await?]),
+            _ => {
+                let spec = sync.spec();
+                let mut found: HashMap<Uuid, SyncStateRow> = self
+                    .inner
+                    .store
+                    .list_integration_sync_states(env, &spec.integration, &spec.name)
+                    .await?
+                    .into_iter()
+                    .map(|row| (row.connection, row))
+                    .collect();
+                Ok(conns
+                    .iter()
+                    .map(|c| {
+                        found
+                            .remove(&c.id)
+                            .unwrap_or_else(|| Self::default_state(c.id, sync))
+                    })
+                    .collect())
+            }
+        }
     }
 
     /// Starts the webhook handler of `sync` for one connection in the
@@ -604,13 +639,23 @@ impl SanMateo {
         syncs: &[String],
     ) -> Result<Vec<SyncStatusEntry>> {
         let picked = self.pick_syncs(integration, syncs)?;
-        let mut out = Vec::new();
-        for conn in self
+        let conns = self
             .pick_connections(env, integration, connection_id)
-            .await?
-        {
-            for sync in &picked {
-                let state = self.state_of(conn.id, sync.as_ref()).await?;
+            .await?;
+        let mut states = Vec::with_capacity(picked.len());
+        for sync in &picked {
+            states.push(
+                self.states_of(env, &conns, sync.as_ref())
+                    .await?
+                    .into_iter(),
+            );
+        }
+        let mut out = Vec::new();
+        for conn in &conns {
+            for (sync, column) in picked.iter().zip(states.iter_mut()) {
+                let Some(state) = column.next() else {
+                    continue;
+                };
                 let frequency =
                     Duration::from_millis(effective_frequency_ms(&state, sync.as_ref()));
                 let next = (sync.spec().auto_start && !state.paused).then(|| {
@@ -690,11 +735,11 @@ impl SanMateo {
                 {
                     continue;
                 }
-                for conn in self
+                let conns = self
                     .pick_connections(&env.id, &spec.integration, None)
-                    .await?
-                {
-                    let state = self.state_of(conn.id, sync.as_ref()).await?;
+                    .await?;
+                let states = self.states_of(&env.id, &conns, sync.as_ref()).await?;
+                for (conn, state) in conns.into_iter().zip(states) {
                     let next = state.last_started_at.map_or(0, |t| {
                         crate::clock::to_ms(t)
                             .saturating_add(effective_frequency_ms(&state, sync.as_ref()))

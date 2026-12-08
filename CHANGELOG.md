@@ -103,6 +103,15 @@ version change can break the API.
   ADR 0018.
 - **API key expiry.** `ApiKey::expires_at` and `expires_at` in the API
   key JSON. An expired key does not authorize.
+- **`Store::list_integration_sync_states`**: the states of one sync for
+  all connections of an integration, in one read. The sync scheduler and
+  `GET /sync/status` use it in place of one read for each connection and
+  sync. A background tick with 8000 connections does 2127 SQLite
+  statements, not 22899, and `GET /sync/status` does 10, not 15472. The
+  trait has a default that does the old loop, so a custom `Store` still
+  compiles. Profile with `cargo xtask ledger` (`docs/perf/ledger/`).
+- **`trace` feature of `san-mateo-sqlite`**: turns on `rusqlite/trace`
+  for statement profiles.
 
 ### Breaking changes
 

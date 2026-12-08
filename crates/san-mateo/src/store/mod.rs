@@ -726,6 +726,31 @@ pub trait Store: Send + Sync + 'static {
     ) -> Result<Option<SyncStateRow>>;
     /// Lists the sync states of a connection, sorted by name.
     async fn list_sync_states(&self, connection: Uuid) -> Result<Vec<SyncStateRow>>;
+    /// Reads the state of sync `sync_name` for each connection of the
+    /// integration `integration` in `env`. A connection with no state for
+    /// the sync has no entry. The order is not fixed.
+    ///
+    /// The scheduler and the sync status use it in place of one
+    /// [`Store::get_sync_state`] for each connection. The default does that
+    /// loop. A store overrides it with one statement.
+    async fn list_integration_sync_states(
+        &self,
+        env: &str,
+        integration: &str,
+        sync_name: &str,
+    ) -> Result<Vec<SyncStateRow>> {
+        let filter = ConnectionFilter {
+            provider_config_key: Some(integration.to_owned()),
+            ..ConnectionFilter::default()
+        };
+        let mut out = Vec::new();
+        for conn in self.list_connections(env, &filter).await? {
+            if let Some(state) = self.get_sync_state(conn.id, sync_name).await? {
+                out.push(state);
+            }
+        }
+        Ok(out)
+    }
 
     /// Adds an API key. [`crate::Error::Conflict`] when the environment has
     /// a key with the same display name, or a key has the same hash.

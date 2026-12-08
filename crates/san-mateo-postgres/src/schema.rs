@@ -221,3 +221,4 @@ diesel::joinable!(sm_records -> sm_connections (connection));
 diesel::joinable!(sm_sync_states -> sm_connections (connection));
 diesel::joinable!(sm_mcp_refresh_tokens -> sm_mcp_refresh_families (family_id));
 diesel::allow_tables_to_appear_in_same_query!(sm_mcp_refresh_families, sm_mcp_refresh_tokens);
+diesel::allow_tables_to_appear_in_same_query!(sm_connections, sm_sync_states);

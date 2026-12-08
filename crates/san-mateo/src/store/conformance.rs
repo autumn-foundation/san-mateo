@@ -57,6 +57,7 @@ where
     record_times_only_go_up(make().await).await;
     writes_for_an_unknown_connection_fail(make().await).await;
     sync_states(make().await).await;
+    integration_sync_states(make().await).await;
     sync_pause_is_its_own_write(make().await).await;
     sync_frequency_and_checkpoint_are_their_own_writes(make().await).await;
     record_prune_keeps_metadata_and_a_save_restores_data(make().await).await;
@@ -1067,6 +1068,100 @@ pub async fn sync_states(s: Arc<dyn Store>) {
         .map(|r| r.sync_name)
         .collect();
     assert_eq!(names, vec!["a", "b"]);
+}
+
+pub async fn integration_sync_states(s: Arc<dyn Store>) {
+    let e = env();
+    let other_env = env();
+    let add = async |env: &str, key: &str, id: &str| {
+        s.upsert_connection(connection(env, key, id))
+            .await
+            .unwrap()
+            .row
+            .id
+    };
+    let a = add(&e, "gh", "c1").await;
+    let b = add(&e, "gh", "c2").await;
+    let none = add(&e, "gh", "c3").await;
+    let other_key = add(&e, "gl", "c1").await;
+    let other = add(&other_env, "gh", "c1").await;
+    // Each field round trips, also the fields with their own writes.
+    let mut a_state = sync_state(a, "sync");
+    a_state.status = SyncStatus::Error;
+    a_state.last_error = Some("boom".to_owned());
+    a_state.last_success_at = None;
+    s.put_sync_state(a_state.clone()).await.unwrap();
+    a_state.paused = true;
+    s.set_sync_paused(a_state.clone()).await.unwrap();
+    a_state.frequency_override_ms = Some(90_000);
+    s.set_sync_frequency(a_state.clone()).await.unwrap();
+    a_state.checkpoint = Some("sm1.k.cp".to_owned());
+    s.set_sync_checkpoint(a_state.clone()).await.unwrap();
+    let b_state = sync_state(b, "sync");
+    s.put_sync_state(b_state.clone()).await.unwrap();
+    // Other syncs, integrations and environments stay out.
+    s.put_sync_state(sync_state(a, "other")).await.unwrap();
+    s.put_sync_state(sync_state(none, "other")).await.unwrap();
+    s.put_sync_state(sync_state(other_key, "sync"))
+        .await
+        .unwrap();
+    s.put_sync_state(sync_state(other, "sync")).await.unwrap();
+
+    let mut got = s
+        .list_integration_sync_states(&e, "gh", "sync")
+        .await
+        .unwrap();
+    got.sort_by_key(|r| r.connection);
+    let mut want = vec![a_state, b_state];
+    want.sort_by_key(|r| r.connection);
+    assert_eq!(got, want);
+    // Each read agrees with the read of one state.
+    for row in &got {
+        assert_eq!(
+            s.get_sync_state(row.connection, "sync")
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(row)
+        );
+    }
+    let mut got = s
+        .list_integration_sync_states(&e, "gh", "other")
+        .await
+        .unwrap();
+    got.sort_by_key(|r| r.connection);
+    let mut want = vec![sync_state(a, "other"), sync_state(none, "other")];
+    want.sort_by_key(|r| r.connection);
+    assert_eq!(got, want);
+    // No match gives an empty list.
+    assert!(
+        s.list_integration_sync_states(&e, "gh", "missing")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        s.list_integration_sync_states(&e, "nope", "sync")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        s.list_integration_sync_states(&env(), "gh", "sync")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // A deleted connection takes its states with it.
+    assert!(s.delete_connection(&e, "gh", "c2").await.unwrap().is_some());
+    let got = s
+        .list_integration_sync_states(&e, "gh", "sync")
+        .await
+        .unwrap();
+    assert_eq!(
+        got.iter().map(|r| r.connection).collect::<Vec<_>>(),
+        vec![a]
+    );
 }
 
 pub async fn sync_pause_is_its_own_write(s: Arc<dyn Store>) {

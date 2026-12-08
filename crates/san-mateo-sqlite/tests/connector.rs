@@ -519,3 +519,103 @@ async fn writes_of_one_store_wait_for_each_other() {
     futures::future::join_all(ups).await;
     assert_eq!(most.load(Ordering::SeqCst), 1);
 }
+
+/// A sync that does nothing. Its runs are not part of these counts.
+struct Idle(&'static str, bool);
+
+#[async_trait::async_trait]
+impl san_mateo::SyncFunction for Idle {
+    fn spec(&self) -> san_mateo::SyncSpec {
+        san_mateo::SyncSpec {
+            name: self.0.to_owned(),
+            integration: "gh".to_owned(),
+            models: vec!["m".to_owned()],
+            frequency: Duration::from_secs(3_600),
+            auto_start: self.1,
+        }
+    }
+    async fn run(&self, _ctx: &san_mateo::SyncContext) -> san_mateo::Result<()> {
+        Ok(())
+    }
+}
+
+/// Counts the store operations of `GET /sync/status` and of a scheduler
+/// tick with no due sync, for an integration with `n` connections.
+async fn sync_state_operations(n: usize) -> (usize, usize) {
+    use san_mateo::clock::ManualClock;
+    use san_mateo::store::IntegrationRow;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let s = SqliteStore::with_connector(counting(path, &calls));
+    s.migrate().await.unwrap();
+    let env = new_env();
+    let catalog = san_mateo::Catalog::from_yaml_str(
+        "github:\n  display_name: GitHub\n  auth_mode: API_KEY\n  proxy:\n    base_url: https://api.github.com\n",
+    )
+    .unwrap();
+    let now = t(10_000);
+    let san = san_mateo::SanMateo::builder()
+        .server_url("https://sm.example.com")
+        .environment(san_mateo::EnvironmentConfig::new(env.clone(), "sk_test"))
+        .catalog(catalog)
+        .store(Arc::new(s.clone()))
+        .key_ring(san_mateo::KeyRing::new("k1", [3; 32]).unwrap())
+        .transport(Arc::new(san_mateo::MemoryTransport::new()))
+        .clock(Arc::new(ManualClock::new(now)))
+        .registry(
+            san_mateo::Registry::new()
+                .sync(Idle("contacts", true))
+                .sync(Idle("events", false)),
+        )
+        .build()
+        .unwrap();
+    s.insert_integration(IntegrationRow {
+        environment: env.clone(),
+        unique_key: "gh".to_owned(),
+        provider: "github".to_owned(),
+        display_name: None,
+        client_id: None,
+        client_secret: None,
+        scopes: Vec::new(),
+        custom: std::collections::BTreeMap::new(),
+        webhook_secret: None,
+        allow_unverified_webhooks: false,
+        created_at: t(0),
+        updated_at: t(0),
+    })
+    .await
+    .unwrap();
+    for i in 0..n {
+        let id = s
+            .upsert_connection(row(&env, &format!("c{i}")))
+            .await
+            .unwrap()
+            .row
+            .id;
+        // The last run started a minute ago: no sync is due.
+        let state = san_mateo::store::SyncStateRow {
+            sync_name: "contacts".to_owned(),
+            last_started_at: Some(now - chrono::Duration::minutes(1)),
+            ..common::sync_state(id)
+        };
+        s.put_sync_state(state).await.unwrap();
+    }
+    calls.store(0, Ordering::SeqCst);
+    let status = san.sync_status(&env, "gh", None, &[]).await.unwrap();
+    assert_eq!(status.len(), 2 * n);
+    let status_ops = calls.swap(0, Ordering::SeqCst);
+    assert!(san.run_due_syncs().await.unwrap().is_empty());
+    (status_ops, calls.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn sync_state_reads_do_not_grow_with_the_connections() {
+    let small = sync_state_operations(2).await;
+    let large = sync_state_operations(12).await;
+    assert_eq!(
+        small, large,
+        "store operations (status, tick) for 2 and for 12 connections"
+    );
+}

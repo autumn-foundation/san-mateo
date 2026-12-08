@@ -1,0 +1,63 @@
+# Ledger profile: sqlite store, 2000 prod connections
+fixture: prod connections by integration {"app-00": 644, "app-01": 322, "app-02": 215, "app-03": 161, "app-04": 129, "app-05": 107, "app-06": 92, "app-07": 81, "app-08": 72, "app-09": 64, "app-10": 59, "app-11": 54}; dev env 10% of prod; prod sync states 3429 (paused 155, due 21); prod end_user NULL 792
+
+## plans
+-- get_sync_state
+SEARCH sm_sync_states USING INDEX sqlite_autoindex_sm_sync_states_1 (connection=? AND sync_name=?)
+-- list_connections by integration
+SEARCH sm_connections USING INDEX sqlite_autoindex_sm_connections_2 (environment=? AND provider_config_key=?)
+USE TEMP B-TREE FOR ORDER BY
+
+## workload tick
+result digest: d1239a3681d27642  (syncs run: 26; refreshed: 0; purged: 0)
+statements: 5795  vm_steps: 186174  distinct texts: 18
+
+top 10 by vm_steps:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+      12   0.2%     129980  69.8%        0    12      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+    2674  46.1%      37436  20.1%        0     0      0  SELECT data FROM sm_sync_states WHERE connection = ?1 AND sync_name = ?2
+    2790  48.1%      13950   7.5%        0     0      0  PRAGMA foreign_keys=1
+      52   0.9%       1664   0.9%        0     0      0  INSERT INTO sm_sync_states (connection, sync_name, data) VALUES (?1, ?2, ?3) ON CONFLICT (connection, sync_name) DO UPDATE SET data = excluded.data
+      26   0.4%        780   0.4%        0     0      0  INSERT INTO sm_leases (name, owner, until) VALUES (?1, ?2, ?3) ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, until = excluded.until WHERE s ...
+      24   0.4%        600   0.3%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+      52   0.9%        520   0.3%        0     0      0  SELECT 1 FROM sm_connections WHERE id = ?1
+      26   0.4%        494   0.3%        0     0      0  DELETE FROM sm_leases WHERE name = ?1 AND owner = ?2
+      53   0.9%        265   0.1%        0     0      0  BEGIN IMMEDIATE
+      26   0.4%        260   0.1%        0     0      0  SELECT environment, webhook_signing_key, updated_at FROM sm_environment_states WHERE environment = ?1
+
+top 10 by calls:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+    2790  48.1%      13950   7.5%        0     0      0  PRAGMA foreign_keys=1
+    2674  46.1%      37436  20.1%        0     0      0  SELECT data FROM sm_sync_states WHERE connection = ?1 AND sync_name = ?2
+      53   0.9%        265   0.1%        0     0      0  BEGIN IMMEDIATE
+      53   0.9%        159   0.1%        0     0      0  COMMIT
+      52   0.9%       1664   0.9%        0     0      0  INSERT INTO sm_sync_states (connection, sync_name, data) VALUES (?1, ?2, ?3) ON CONFLICT (connection, sync_name) DO UPDATE SET data = excluded.data
+      52   0.9%        520   0.3%        0     0      0  SELECT 1 FROM sm_connections WHERE id = ?1
+      26   0.4%        494   0.3%        0     0      0  DELETE FROM sm_leases WHERE name = ?1 AND owner = ?2
+      26   0.4%        780   0.4%        0     0      0  INSERT INTO sm_leases (name, owner, until) VALUES (?1, ?2, ?3) ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, until = excluded.until WHERE s ...
+      26   0.4%        260   0.1%        0     0      0  SELECT environment, webhook_signing_key, updated_at FROM sm_environment_states WHERE environment = ?1
+      24   0.4%        600   0.3%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+
+statements with full scans, sorts or automatic indexes:
+fullscan=0 sort=12 autoindex=0 calls=12  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user
+
+## workload GET /sync/status?provider_config_key=app-00
+result digest: eae647f960280ff2  (entries: 1932)
+statements: 3868  vm_steps: 68844  distinct texts: 4
+
+top 10 by vm_steps:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+       1   0.0%      32215  46.8%        0     1      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+    1932  49.9%      26934  39.1%        0     0      0  SELECT data FROM sm_sync_states WHERE connection = ?1 AND sync_name = ?2
+    1934  50.0%       9670  14.0%        0     0      0  PRAGMA foreign_keys=1
+       1   0.0%         25   0.0%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+
+top 10 by calls:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+    1934  50.0%       9670  14.0%        0     0      0  PRAGMA foreign_keys=1
+    1932  49.9%      26934  39.1%        0     0      0  SELECT data FROM sm_sync_states WHERE connection = ?1 AND sync_name = ?2
+       1   0.0%         25   0.0%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+       1   0.0%      32215  46.8%        0     1      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+
+statements with full scans, sorts or automatic indexes:
+fullscan=0 sort=1 autoindex=0 calls=1  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user

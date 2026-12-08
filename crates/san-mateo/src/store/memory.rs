@@ -775,6 +775,20 @@ impl Store for MemoryStore {
             .collect())
     }
 
+    async fn list_integration_sync_states(
+        &self,
+        env: &str,
+        integration: &str,
+        sync_name: &str,
+    ) -> Result<Vec<SyncStateRow>> {
+        let g = self.lock();
+        Ok(g.connections
+            .values()
+            .filter(|c| c.environment == env && c.provider_config_key == integration)
+            .filter_map(|c| g.sync_states.get(&(c.id, sync_name.to_owned())).cloned())
+            .collect())
+    }
+
     async fn insert_api_key(&self, row: ApiKeyRow) -> Result<()> {
         let mut g = self.lock();
         if g.api_keys.values().any(|k| {
