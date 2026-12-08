@@ -21,8 +21,8 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo/src/proxy.rs` | Upstream URL, auth headers, header rules, SSRF checks. |
 | `crates/san-mateo/src/purpose.rs` | `CallPurpose`: the goal and the intent of a grant call, their limits and their headers. ADR 0023. |
 | `crates/san-mateo/src/store/` | `Store` trait, `MemoryStore`, `conformance` suite. |
-| `crates/san-mateo/src/service/` | `SanMateo` facade: connect, auth modes (`modes.rs`), integrations, connections and refresh, proxy, records, functions, inbound webhooks, API keys, MCP sign-in (`mcp_auth.rs`, ADR 0018), ID-JAG grant (`id_jag.rs`, ADR 0021), OCSF audit export (`audit.rs`, ADR 0022). |
-| `crates/san-mateo/src/api/` | axum router (`ROUTES` with a scope for each route), connect page, OAuth result page, MCP server (`mcp.rs`, ADR 0013), MCP sign-in routes (`mcp_oauth.rs`, ADR 0018). |
+| `crates/san-mateo/src/service/` | `SanMateo` facade: connect, auth modes (`modes.rs`), integrations, connections and refresh, proxy, records, functions, inbound webhooks, API keys, MCP sign-in (`mcp_auth.rs`, ADR 0018), ID-JAG grant (`id_jag.rs`, ADR 0021). |
+| `crates/san-mateo/src/api/` | axum router (`ROUTES` with a scope for each route), connect page, OAuth result page, MCP server (`mcp.rs`, ADR 0013), MCP sign-in routes (`mcp_oauth.rs`, ADR 0018), API key reach (`reach.rs`, ADR 0022). |
 | `crates/san-mateo/openapi.yaml` | OpenAPI 3.1 document. `tests/openapi.rs` checks it against `ROUTES`. |
 | `crates/san-mateo-postgres` | `PgStore` (diesel-async) and SQL migrations. |
 | `crates/san-mateo-sqlite` | `SqliteStore` (rusqlite, bundled) and SQL migrations. ADR 0007. `with_connector`: a new connection from the app for each operation. ADR 0008. |

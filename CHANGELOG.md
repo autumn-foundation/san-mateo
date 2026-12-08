@@ -8,6 +8,15 @@ version change can break the API.
 
 ### Added
 
+- **See the reach of an API key before you hand it out.**
+  `POST /environments/{env}/api-keys/reach` takes a list of scopes and
+  shows the routes, the management MCP tools and the strong powers
+  (`connection_credentials`, `integration_credentials`, `provider_calls`,
+  `api_keys`) that they open. No key is made.
+  `GET /environments/{env}/api-keys/{id}/reach` shows the same for a stored
+  key. Both need full access in the same environment. The reach comes from
+  the scope table of the access checks, so it cannot drift from them.
+  `api::reach::key_reach` gives the same data in Rust. See ADR 0022.
 - **Goal and intent of grant calls.** An agent sends the goal of the user
   and its intent with a grant call: the `San-Mateo-Goal` and
   `San-Mateo-Intent` headers (percent-encoded UTF-8),

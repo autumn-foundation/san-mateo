@@ -143,8 +143,9 @@ curl -s localhost:3003/proxy/user \
   -H 'Connection-Id: <connection id>'
 ```
 
-6. Make a scoped API key, for example for an agent. The secret shows only
-   in this reply:
+6. Make a scoped API key, for example for an agent. To see first what
+   the scopes open, send the same `scopes` to
+   `/environments/dev/api-keys/reach`. The secret shows only in this reply:
 
 ```sh
 curl -s localhost:3003/environments/dev/api-keys \
@@ -516,6 +517,11 @@ items are different:
   environment (Nango uses an account key). The secret shows only in the
   create reply, because the store keeps only its lookup hash. Each route
   names its scope in `x-scope` in the OpenAPI document.
+  `POST /environments/{env}/api-keys/reach` with `{"scopes": [...]}`
+  shows the routes, MCP tools and strong powers (for example
+  `connection_credentials`) that the scopes open, before you make the key.
+  `GET /environments/{env}/api-keys/{id}/reach` shows the same for a
+  stored key. Nango has no such routes (ADR 0022).
   `POST /environment/webhook-signing-key/rotate` sets a new webhook signing
   key.
 - **Management MCP.** `POST /mcp` is an MCP server (Streamable HTTP, JSON

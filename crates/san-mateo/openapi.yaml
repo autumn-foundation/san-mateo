@@ -1142,6 +1142,43 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
+  /environments/{env}/api-keys/reach:
+    parameters:
+      - name: env
+        in: path
+        required: true
+        description: The environment id. It must be the environment of the key.
+        schema: { type: string }
+    post:
+      tags: [Environments]
+      operationId: previewApiKeyReach
+      x-scope: "environment:*"
+      summary: Shows the routes, MCP tools and strong powers that a set of scopes opens, before a key with them exists. No key is made.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [scopes]
+              properties:
+                scopes:
+                  type: array
+                  minItems: 1
+                  items: { type: string, examples: ["environment:connections:list"] }
+      responses:
+        "200":
+          description: The reach of the scopes.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/KeyReach" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
   /environments/{env}/api-keys/{id}:
     parameters:
       - name: env
@@ -1184,6 +1221,34 @@ paths:
                 type: object
                 properties:
                   success: { type: boolean }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /environments/{env}/api-keys/{id}/reach:
+    parameters:
+      - name: env
+        in: path
+        required: true
+        description: The environment id. It must be the environment of the key.
+        schema: { type: string }
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Environments]
+      operationId: getApiKeyReach
+      x-scope: "environment:*"
+      summary: Shows the routes, MCP tools and strong powers that a stored API key opens.
+      responses:
+        "200":
+          description: The reach of the key.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/KeyReach" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
@@ -2080,6 +2145,30 @@ components:
           type: [string, "null"]
           format: date-time
           description: The key works only before this time. A key from an MCP sign-in has one.
+    KeyReach:
+      type: object
+      description: What a set of scopes opens. It comes from the same scope table as the access checks.
+      properties:
+        full_access: { type: boolean, description: "`true` when the scopes have `environment:*`." }
+        routes:
+          type: array
+          description: The routes with a secret key that the scopes open.
+          items:
+            type: object
+            properties:
+              method: { type: string, examples: ["GET"] }
+              path: { type: string, examples: ["/connections/{id}"] }
+              scope: { type: string }
+        mcp_tools:
+          type: array
+          description: The tools of `POST /mcp` that the scopes can call. Empty without `environment:mcp`.
+          items: { type: string }
+        powers:
+          type: array
+          description: The strong powers of the scopes.
+          items:
+            type: string
+            enum: [connection_credentials, integration_credentials, provider_calls, api_keys]
     IntegrationCredentials:
       type: object
       properties:
