@@ -700,8 +700,10 @@ so the app signs in the person and approves each request.
      The scopes must include `environment:mcp`, and the caller must have
      each one.
    - For `/grant/mcp`, it is the input of a root grant with no name:
-     `end_user_id`, `integrations`, `expires_in_ms` and `max_uses`. The
-     caller needs `environment:grants:create`.
+     `end_user_id`, `integrations`, `expires_in_ms`, `max_uses` and
+     `require_purpose`. With `require_purpose: true`, the grant refuses a
+     call with no goal or no intent. The caller needs
+     `environment:grants:create`.
 5. The client posts the code to `/oauth2/<env>/token` with its
    `code_verifier`. A code works one time and for 60 seconds. For `/mcp`
    the token is an API key with an expiry. For `/grant/mcp` it is a grant
@@ -735,6 +737,7 @@ end_user_prefix = "acme:"
 mcp_scopes = ["environment:mcp", "environment:connections:list"]
 integrations = [{ key = "github", write = false }]
 expires_in_ms = 3600000
+require_purpose = true      # each grant needs a goal and an intent
 ```
 
 - The client authenticates with `private_key_jwt`. Its metadata document

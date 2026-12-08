@@ -211,6 +211,11 @@ pub enum McpApproval {
         /// refresh token.
         #[serde(default)]
         refresh_for_ms: Option<u64>,
+        /// The grant refuses a call with no goal or no intent (ADR 0023).
+        /// A refresh keeps it, because each new grant comes from this
+        /// approval.
+        #[serde(default)]
+        require_purpose: bool,
     },
 }
 
@@ -1012,6 +1017,7 @@ impl SanMateo {
                 end_user_id,
                 integrations,
                 max_uses,
+                require_purpose,
                 ..
             } => {
                 let created = self
@@ -1023,7 +1029,7 @@ impl SanMateo {
                             integrations: integrations.clone(),
                             expires_in_ms: life_ms,
                             max_uses: *max_uses,
-                            require_purpose: false,
+                            require_purpose: *require_purpose,
                         },
                     )
                     .await?;
@@ -1062,5 +1068,24 @@ mod tests {
         let v = serde_json::to_value(&a).unwrap_or_default();
         assert_eq!(v["kind"], "mcp");
         assert_eq!(serde_json::from_value::<McpApproval>(v).ok(), Some(a));
+    }
+
+    #[test]
+    fn a_stored_grant_approval_with_no_purpose_rule_asks_for_none() {
+        // A sign-in stored before ADR 0023 has no `require_purpose` key.
+        let v = serde_json::json!({
+            "kind": "grant",
+            "end_user_id": "u1",
+            "integrations": [],
+            "expires_in_ms": 5,
+            "max_uses": null,
+        });
+        let Ok(McpApproval::Grant {
+            require_purpose, ..
+        }) = serde_json::from_value::<McpApproval>(v)
+        else {
+            panic!("a grant approval");
+        };
+        assert!(!require_purpose);
     }
 }

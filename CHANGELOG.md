@@ -8,6 +8,11 @@ version change can break the API.
 
 ### Added
 
+- **Sign-in grants can require a purpose.** The `grant` approval of an MCP
+  sign-in and a `[[san_mateo.trusted_issuer]]` take `require_purpose`.
+  The grant then refuses a call with no goal or no intent
+  (`grant_no_purpose`). A refresh keeps the rule. The default is `false`.
+  See ADR 0023.
 - **Camel event sources.** The `san-mateo:` camel endpoint has the option
   `operation=webhook`. It sends an event from any camel consumer (Kafka,
   JMS, a file drop) into the inbound webhook path, with the same signature
@@ -121,6 +126,10 @@ version change can break the API.
 
 ### Breaking changes
 
+- `TrustedIssuer` and `TrustedIssuerSettings` have the new field
+  `require_purpose`, and `McpApproval::Grant` has it too. Code that builds
+  them with a struct literal must set it. `TrustedIssuer::new` sets
+  `false`.
 - `ProxyRequest` has the new field `purpose`. `GrantRow`, `GrantSpec`,
   `NarrowSpec` and `Grant` have the new field `require_purpose`, and
   `GrantCallRow` has `goal` and `intent`. Code that builds them with a

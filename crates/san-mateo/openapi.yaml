@@ -1892,6 +1892,7 @@ paths:
                     expires_in_ms: { type: integer, minimum: 1 }
                     max_uses: { type: [integer, "null"] }
                     refresh_for_ms: { type: integer, minimum: 1 }
+                    require_purpose: { type: boolean, description: "The grant refuses a call with no goal or no intent. Default false." }
       responses:
         "200": { $ref: "#/components/responses/SignInRedirect" }
         "400": { $ref: "#/components/responses/Error" }

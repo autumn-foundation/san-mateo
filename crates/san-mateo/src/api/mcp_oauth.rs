@@ -329,6 +329,8 @@ struct GrantBody {
     max_uses: Option<u64>,
     #[serde(default)]
     refresh_for_ms: Option<u64>,
+    #[serde(default)]
+    require_purpose: bool,
 }
 
 /// `POST /oauth2/requests/{id}/approve`. The body depends on the endpoint
@@ -358,6 +360,7 @@ pub(super) async fn approve_request(
                 expires_in_ms: b.expires_in_ms,
                 max_uses: b.max_uses,
                 refresh_for_ms: b.refresh_for_ms,
+                require_purpose: b.require_purpose,
             }
         }
     };

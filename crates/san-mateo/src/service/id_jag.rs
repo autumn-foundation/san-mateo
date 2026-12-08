@@ -108,6 +108,9 @@ pub struct TrustedIssuer {
     pub expires_in_ms: u64,
     /// The most calls of each grant. `None`: no limit.
     pub max_uses: Option<u64>,
+    /// Each grant refuses a call with no goal or no intent (ADR 0023).
+    /// Default `false`.
+    pub require_purpose: bool,
 }
 
 impl TrustedIssuer {
@@ -127,6 +130,7 @@ impl TrustedIssuer {
             integrations: Vec::new(),
             expires_in_ms: DEFAULT_ID_JAG_TOKEN_TTL_MS,
             max_uses: None,
+            require_purpose: false,
         }
     }
 
@@ -283,6 +287,7 @@ fn id_jag_approval(
                 expires_in_ms: issuer.expires_in_ms,
                 max_uses: issuer.max_uses,
                 refresh_for_ms: None,
+                require_purpose: issuer.require_purpose,
             })
         }
     }

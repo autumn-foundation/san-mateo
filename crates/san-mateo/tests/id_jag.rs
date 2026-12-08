@@ -101,6 +101,7 @@ async fn fixture() -> Fixture {
     by_uri.end_user = EndUserClaim::Email;
     by_uri.clients = vec![CLIENT.to_owned()];
     by_uri.max_uses = Some(5);
+    by_uri.require_purpose = true;
     let mut tenant = TrustedIssuer::new(OTHER_IDP);
     tenant.jwks = Some(idp.jwks());
     tenant.tenant = Some("t-1".to_owned());
@@ -395,6 +396,7 @@ async fn an_id_jag_gives_a_narrowed_grant() {
     let (status, view) = http(&f.h, "GET", "/grant", Some(grant), "").await;
     assert_eq!(status, StatusCode::OK, "{view}");
     assert_eq!(view["data"]["end_user_id"], "acme:u-42");
+    assert_eq!(view["data"]["require_purpose"], false);
     let keys: Vec<(String, bool)> = view["data"]["integrations"]
         .as_array()
         .unwrap()
@@ -428,6 +430,8 @@ async fn an_issuer_with_a_key_url_and_no_login_page_works() {
     // `end_user = "email"`, with no prefix.
     assert_eq!(view["data"]["end_user_id"], "pat@acme.example");
     assert_eq!(view["data"]["max_uses"], 5);
+    // The issuer asks for a goal and an intent on each call.
+    assert_eq!(view["data"]["require_purpose"], true);
     assert_eq!(f.h.http.requests_to(IDP_KEYS).len(), 1);
 
     // The key set is cached.
