@@ -26,3 +26,4 @@ statement count is the count of store operations.
 | Directory | Commit |
 |---|---|
 | `baseline/` | Before the batched sync state read. |
+| `after/` | After `Store::list_integration_sync_states`: one read of the sync states of an integration in place of one read for each connection. |

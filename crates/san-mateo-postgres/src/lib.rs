@@ -1379,6 +1379,33 @@ impl Store for PgStore {
             .map(|(n, d)| rows::sync_row(connection, n, d))
             .collect()
     }
+
+    async fn list_integration_sync_states(
+        &self,
+        env: &str,
+        integration: &str,
+        sync_name: &str,
+    ) -> Result<Vec<SyncStateRow>> {
+        use schema::sm_connections::dsl as cn;
+        use schema::sm_sync_states::dsl as s;
+        let mut c = self.conn().await?;
+        // One statement for all connections. The planner selects the join:
+        // for a large integration it hashes the two tables
+        // (`docs/perf/ledger/after`).
+        let found: Vec<(Uuid, Value)> = s::sm_sync_states
+            .inner_join(cn::sm_connections)
+            .filter(cn::environment.eq(env))
+            .filter(cn::provider_config_key.eq(integration))
+            .filter(s::sync_name.eq(sync_name))
+            .select((s::connection, s::data))
+            .load(&mut c)
+            .await
+            .map_err(db)?;
+        found
+            .into_iter()
+            .map(|(id, d)| rows::sync_row(id, sync_name.to_owned(), d))
+            .collect()
+    }
     async fn insert_api_key(&self, row: ApiKeyRow) -> Result<()> {
         use schema::sm_api_keys::dsl as k;
         let mut c = self.conn().await?;

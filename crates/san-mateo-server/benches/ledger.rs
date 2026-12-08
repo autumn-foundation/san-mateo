@@ -502,6 +502,15 @@ impl Probe {
                              AND provider_config_key = 'app-00' ORDER BY created_at, id"
                         ),
                     ),
+                    (
+                        "list_integration_sync_states",
+                        format!(
+                            "SELECT s.connection, s.data FROM sm_connections AS c \
+                             JOIN sm_sync_states AS s ON s.connection = c.id \
+                             AND s.sync_name = 'contacts' \
+                             WHERE c.environment = '{PROD}' AND c.provider_config_key = 'app-00'"
+                        ),
+                    ),
                 ] {
                     writeln!(out, "-- {label}").unwrap();
                     let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
@@ -531,6 +540,15 @@ impl Probe {
                         format!(
                             "SELECT * FROM sm_connections WHERE environment = '{PROD}' \
                              AND provider_config_key = 'app-00' ORDER BY created_at, id"
+                        ),
+                    ),
+                    (
+                        "list_integration_sync_states",
+                        format!(
+                            "SELECT s.connection, s.data FROM sm_sync_states AS s \
+                             INNER JOIN sm_connections AS c ON s.connection = c.id \
+                             WHERE c.environment = '{PROD}' AND c.provider_config_key = 'app-00' \
+                             AND s.sync_name = 'contacts'"
                         ),
                     ),
                 ] {

@@ -1785,6 +1785,31 @@ impl Store for SqliteStore {
         })
         .await
     }
+
+    async fn list_integration_sync_states(
+        &self,
+        env: &str,
+        integration: &str,
+        sync_name: &str,
+    ) -> Result<Vec<SyncStateRow>> {
+        let (env, integration, name) =
+            (env.to_owned(), integration.to_owned(), sync_name.to_owned());
+        self.read(move |c| {
+            // The key index of `sm_connections` finds the connections. The
+            // primary key of `sm_sync_states` finds the state of each one.
+            c.prepare(
+                "SELECT s.connection, s.data FROM sm_connections AS c \
+                 JOIN sm_sync_states AS s ON s.connection = c.id AND s.sync_name = ?3 \
+                 WHERE c.environment = ?1 AND c.provider_config_key = ?2",
+            )?
+            .query_map(params![env, integration, name], |r| {
+                let d: SyncData = get_json(r, 1)?;
+                Ok(d.into_row(get_uuid(r, 0)?, name.clone()))
+            })?
+            .collect()
+        })
+        .await
+    }
     async fn insert_api_key(&self, row: ApiKeyRow) -> Result<()> {
         let scopes = rows::json(&row.scopes)?;
         let name = row.display_name.clone();
