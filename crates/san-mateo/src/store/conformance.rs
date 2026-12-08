@@ -1490,9 +1490,11 @@ pub async fn environment_grant_calls_page_in_order(s: Arc<dyn Store>) {
         verdict: 1,
         at: t(at),
     };
-    // Two calls at one time: the id breaks the tie.
-    let low = Uuid::from_u128(1);
-    let high = Uuid::from_u128(u128::MAX - 1);
+    // Two calls at one time: the id breaks the tie. The ids are new on
+    // each run (a shared database keeps the rows of earlier runs), but
+    // `low` is always less than `high`.
+    let low = Uuid::from_u128(Uuid::new_v4().as_u128() >> 1);
+    let high = Uuid::from_u128(Uuid::new_v4().as_u128() | (1 << 127));
     let rows = [
         call(g2.id, 9, Uuid::new_v4()),
         call(g1.id, 5, high),
