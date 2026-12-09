@@ -1,0 +1,44 @@
+# proxy_load: profiles of the proxy path
+
+`cargo xtask bench proxy_load` writes these numbers. See `docs/xtask.md` and
+the bench in `crates/san-mateo/benches/proxy_load.rs`. The workload sends
+`GET /proxy/...` through `api::router` with a `MemoryStore` and a fake
+upstream that returns 4 KiB of JSON. The counts are for one call, from
+valgrind callgrind (instructions) and DHAT (heap). They do not use the
+clock. They change by less than 1 % between runs.
+
+## Baseline: four URL parses in `SanMateo::prepare` (main @ e168144)
+
+| Counter | Value for each call |
+|---|---|
+| Instructions | 120,286 |
+| Heap blocks | 175 |
+| Heap bytes | 17,173 |
+
+`url::ParseOptions::parse` (inclusive) is 15,500 instructions for each call,
+12.9 % of the call. `prepare` parses the same URL four times:
+
+| Caller | Instructions for each call |
+|---|---|
+| `proxy::join_url` (checks the joined URL) | 4,120 |
+| `proxy::add_query` (checks the joined URL again) | 4,120 |
+| `proxy::check_upstream` (the joined URL and the query) | 4,120 |
+| `proxy::host_of` (the provider base URL) | 3,112 |
+
+## After: one parse when the call has no query parameters
+
+`proxy::upstream_url` joins, checks and adds the query with one parse of the
+upstream URL. A call with query parameters parses two times (the joined URL
+and the URL with its query), because the query can change the host when the
+base URL has no host. It parses the provider base URL only for
+`Base-Url-Override`. The proptest `upstream_url_matches_the_four_parse_path`
+compares it with the old path of four parses.
+
+| Counter | Baseline | After | Change |
+|---|---|---|---|
+| Instructions | 120,286 | 107,146 | -10.9 % |
+| Heap blocks | 175 | 168 | -4.0 % |
+| Heap bytes | 17,173 | 16,883 | -1.7 % |
+
+`url::ParseOptions::parse` is now 4,120 instructions for each call (from
+15,500), all from `proxy::join_url_parsed`.

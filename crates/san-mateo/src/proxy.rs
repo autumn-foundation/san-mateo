@@ -190,6 +190,11 @@ pub fn is_idempotent(method: &str) -> bool {
 ///
 /// [`Error::Invalid`] when the result is not a valid URL.
 pub fn join_url(base: &str, endpoint: &str) -> Result<String> {
+    join_url_parsed(base, endpoint).map(|(joined, _)| joined)
+}
+
+/// Does [`join_url`] and also returns the parsed URL.
+fn join_url_parsed(base: &str, endpoint: &str) -> Result<(String, url::Url)> {
     let rest = if !base.is_empty() && endpoint.starts_with(base) {
         &endpoint[base.len()..]
     } else {
@@ -200,9 +205,9 @@ pub fn join_url(base: &str, endpoint: &str) -> Result<String> {
         base.trim_end_matches('/'),
         rest.trim_start_matches('/')
     );
-    url::Url::parse(&joined)
+    let parsed = url::Url::parse(&joined)
         .map_err(|_| Error::Invalid("the upstream URL is not valid".to_owned()))?;
-    Ok(joined)
+    Ok((joined, parsed))
 }
 
 /// Adds query parameters to a URL.
@@ -212,14 +217,64 @@ pub fn join_url(base: &str, endpoint: &str) -> Result<String> {
 /// [`Error::Invalid`] when the URL is not valid.
 pub fn add_query(url: &str, params: &[(String, String)]) -> Result<String> {
     url::Url::parse(url).map_err(|_| Error::Invalid("the upstream URL is not valid".to_owned()))?;
+    Ok(append_query(url.to_owned(), params))
+}
+
+/// Adds query parameters to a URL that is already valid.
+fn append_query(mut url: String, params: &[(String, String)]) -> String {
     if params.is_empty() {
-        return Ok(url.to_owned());
+        return url;
     }
     let query = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(params.iter())
         .finish();
-    let sep = if url.contains('?') { "&" } else { "?" };
-    Ok(format!("{url}{sep}{query}"))
+    url.push(if url.contains('?') { '&' } else { '?' });
+    url.push_str(&query);
+    url
+}
+
+/// Makes the upstream URL of a proxy call and checks it: [`join_url`], then
+/// [`add_query`], then [`check_upstream`]. The result is the same as that of
+/// the three calls, with fewer parses of the URL.
+///
+/// With no query parameters, the joined URL is the upstream URL, so one parse
+/// is sufficient. With query parameters, the upstream URL gets its own parse:
+/// when the base URL has no host, the host comes from the endpoint, and the
+/// query can change it. The host of `provider_base` is necessary only with
+/// `base_url_override`.
+///
+/// # Errors
+///
+/// The errors of [`join_url`] and [`check_upstream`].
+pub(crate) fn upstream_url(
+    base: &str,
+    endpoint: &str,
+    params: &[(String, String)],
+    provider_base: Option<&str>,
+    base_url_override: bool,
+    settings: &ProxySettings,
+) -> Result<String> {
+    let (joined, parsed) = join_url_parsed(base, endpoint)?;
+    let (url, parsed) = if params.is_empty() {
+        (joined, parsed)
+    } else {
+        let url = append_query(joined, params);
+        let parsed = url::Url::parse(&url)
+            .map_err(|_| Error::Invalid("the upstream URL is not valid".to_owned()))?;
+        (url, parsed)
+    };
+    let provider_host = if base_url_override {
+        provider_base.and_then(host_of)
+    } else {
+        None
+    };
+    check_parsed(
+        &parsed,
+        provider_host.as_deref(),
+        base_url_override,
+        settings,
+    )?;
+    Ok(url)
 }
 
 /// Returns `true` for an IP that is not a public unicast address. The
@@ -261,6 +316,16 @@ pub fn check_upstream(
 ) -> Result<()> {
     let parsed = url::Url::parse(url)
         .map_err(|_| Error::Invalid("the upstream URL is not valid".to_owned()))?;
+    check_parsed(&parsed, provider_host, base_url_override, settings)
+}
+
+/// Does [`check_upstream`] on a URL that is already parsed.
+fn check_parsed(
+    parsed: &url::Url,
+    provider_host: Option<&str>,
+    base_url_override: bool,
+    settings: &ProxySettings,
+) -> Result<()> {
     match parsed.scheme() {
         "https" => {}
         "http" if settings.allow_plain_http => {}
@@ -1026,5 +1091,117 @@ mod tests {
             Some(7_000)
         );
         assert_eq!(header_wait_ms(&h(&[("x-wait", "soon")]), Some(&r), 0), None);
+    }
+
+    /// The old path of `SanMateo::prepare`: four parses of the URL.
+    fn upstream_url_four_parses(
+        base: &str,
+        endpoint: &str,
+        params: &[(String, String)],
+        provider_base: Option<&str>,
+        base_url_override: bool,
+        settings: &ProxySettings,
+    ) -> Result<String> {
+        let provider_host = provider_base.and_then(host_of);
+        let url = add_query(&join_url(base, endpoint)?, params)?;
+        check_upstream(&url, provider_host.as_deref(), base_url_override, settings)?;
+        Ok(url)
+    }
+
+    const BASES: &[&str] = &[
+        "https://api.example.com",
+        "https://api.example.com/v1/",
+        "https://API.Example.com:8443/v2",
+        "https://user:pw@sub.example.org/x",
+        "https://other.test",
+        "http://api.example.com",
+        "http://localhost:8080",
+        "https://app.localhost.",
+        "https://127.0.0.1",
+        "https://10.1.2.3/api",
+        "https://[::1]:8443",
+        "https://[::ffff:8.8.8.8]",
+        "https://8.8.8.8",
+        "ftp://files.example.com",
+        "mailto:someone",
+        "file:///etc",
+        "not a url",
+        "",
+        "https://",
+        "https://exa mple.com",
+    ];
+
+    fn settings_for(n: u8) -> ProxySettings {
+        ProxySettings {
+            allowed_hosts: if n & 1 == 0 {
+                Vec::new()
+            } else {
+                vec!["*.example.org".to_owned(), "OTHER.test".to_owned()]
+            },
+            allow_private_hosts: n & 2 != 0,
+            allow_plain_http: n & 4 != 0,
+            ..ProxySettings::default()
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn upstream_url_matches_the_four_parse_path(
+            base in proptest::sample::select(BASES),
+            provider_base in proptest::option::of(proptest::sample::select(BASES)),
+            prefix_base in proptest::bool::ANY,
+            tail in "[a-zA-Z0-9/?#&=%.:@ \\[\\]-]{0,24}",
+            params in proptest::collection::vec(("[a-z &=?#/%é]{0,6}", "[a-z &=?#/%é]{0,6}"), 0..3),
+            base_url_override in proptest::bool::ANY,
+            flags in 0_u8..8,
+        ) {
+            let endpoint = if prefix_base { format!("{base}{tail}") } else { tail };
+            let settings = settings_for(flags);
+            proptest::prop_assert_eq!(
+                upstream_url(base, &endpoint, &params, provider_base, base_url_override, &settings),
+                upstream_url_four_parses(base, &endpoint, &params, provider_base, base_url_override, &settings)
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_url_keeps_the_text_of_the_url() {
+        let s = ProxySettings::default();
+        let params = vec![("a b".to_owned(), "c&d".to_owned())];
+        assert_eq!(
+            upstream_url(
+                "https://API.example.com/v1/",
+                "/x?y=1#f",
+                &params,
+                None,
+                false,
+                &s
+            ),
+            Ok("https://API.example.com/v1/x?y=1#f&a+b=c%26d".to_owned())
+        );
+        assert_eq!(
+            upstream_url(
+                "https://other.test",
+                "/x",
+                &[],
+                Some("https://api.example.com"),
+                true,
+                &s
+            ),
+            Err(Error::ForbiddenHost(
+                "the host other.test is not allowed".to_owned()
+            ))
+        );
+        assert_eq!(
+            upstream_url(
+                "https://API.example.com",
+                "/x",
+                &[],
+                Some("https://api.EXAMPLE.com/v1"),
+                true,
+                &s
+            ),
+            Ok("https://API.example.com/x".to_owned())
+        );
     }
 }
