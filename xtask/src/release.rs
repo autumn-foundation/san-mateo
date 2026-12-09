@@ -420,6 +420,6 @@ mod tests {
         assert!(order.iter().all(|p| p.name != "xtask"));
         let tags: BTreeMap<String, String> =
             order.iter().map(|p| (p.name.clone(), p.tag())).collect();
-        assert_eq!(tags.len(), 7);
+        assert_eq!(tags.len(), 8);
     }
 }

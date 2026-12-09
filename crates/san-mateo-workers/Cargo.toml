@@ -1,0 +1,39 @@
+[package]
+name = "san-mateo-workers"
+description = "San Mateo in a Cloudflare Worker: a store on Durable Object SQLite, a fetch transport and a Worker runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["oauth", "integration", "cloudflare", "workers", "wasm"]
+categories = ["authentication", "wasm", "web-programming"]
+
+[dependencies]
+# The portable core: no Tokio, no reqwest, no aws-lc (ADR 0028).
+san-mateo = { workspace = true, default-features = false, features = ["rustcrypto"] }
+# The schema only: the same migrations as `SqliteStore`.
+san-mateo-sqlite = { version = "0.3.0", path = "../san-mateo-sqlite", default-features = false }
+async-trait.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+# The Worker parts build only for a Worker.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+worker = "0.9"
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+futures.workspace = true
+
+[dev-dependencies]
+san-mateo = { workspace = true, features = ["test-support"] }
+rusqlite = { version = "0.42", features = ["bundled"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

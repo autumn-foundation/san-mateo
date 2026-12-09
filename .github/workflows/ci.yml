@@ -195,6 +195,34 @@ jobs:
       - name: MSRV 1.97
         run: cargo +1.97.0 check --locked --manifest-path "$MANIFEST" --all-targets
 
+  # The Workers example in a real Durable Object (ADR 0029). `wrangler dev`
+  # runs workerd on the runner. Nothing deploys.
+  example-workers:
+    needs: fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            examples/workers -> target
+          key: workers
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install worker-build
+        run: cargo install worker-build --locked --version 0.9.0
+      - run: cargo fmt --manifest-path examples/workers/Cargo.toml --check
+      - name: "example: workers"
+        run: cargo xtask workers
+
   # The Python wheel (ADR 0019). Each OS builds its abi3 wheel and tests
   # the installed wheel on Python 3.10, the oldest that the wheel supports.
   # The wheels are artifacts. CI never uploads them: `cargo xtask python

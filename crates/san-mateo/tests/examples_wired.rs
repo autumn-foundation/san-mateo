@@ -20,6 +20,10 @@ struct Example {
     ci: &'static [&'static str],
     /// The command that the README must show.
     readme: &'static str,
+    /// The xtask module that runs and checks the example, for an example
+    /// that cannot check itself. A Worker runs only under `wrangler dev`,
+    /// so `cargo xtask workers` does its checks and its failure tests.
+    gate: Option<&'static str>,
 }
 
 const EXAMPLES: &[Example] = &[
@@ -30,6 +34,7 @@ const EXAMPLES: &[Example] = &[
         source: "crates/san-mateo/examples/embedded.rs",
         ci: &["cargo run --locked -p san-mateo --example embedded"],
         readme: "cargo run --locked -p san-mateo --example embedded",
+        gate: None,
     },
     Example {
         name: "desktop",
@@ -38,6 +43,7 @@ const EXAMPLES: &[Example] = &[
         source: "crates/san-mateo-sqlite/examples/desktop.rs",
         ci: &["cargo run --locked -p san-mateo-sqlite --example desktop"],
         readme: "cargo run --locked -p san-mateo-sqlite --example desktop",
+        gate: None,
     },
     Example {
         name: "autumn_app",
@@ -46,6 +52,7 @@ const EXAMPLES: &[Example] = &[
         source: "crates/autumn-plugin-san-mateo/examples/autumn_app/main.rs",
         ci: &["cargo xtask smoke-autumn-app"],
         readme: "cargo run --locked -p autumn-plugin-san-mateo --example autumn_app",
+        gate: None,
     },
     Example {
         name: "harvest_workflow",
@@ -54,6 +61,7 @@ const EXAMPLES: &[Example] = &[
         source: "crates/san-mateo-harvest/examples/harvest_workflow.rs",
         ci: &["cargo run --locked -p san-mateo-harvest --example harvest_workflow"],
         readme: "cargo run --locked -p san-mateo-harvest --example harvest_workflow",
+        gate: None,
     },
     Example {
         name: "harvest_camel",
@@ -66,8 +74,30 @@ const EXAMPLES: &[Example] = &[
             "cargo run --locked --manifest-path examples/harvest-camel/Cargo.toml",
         ],
         readme: "cargo run --locked --manifest-path examples/harvest-camel/Cargo.toml",
+        gate: None,
+    },
+    Example {
+        name: "workers",
+        manifest: "examples/workers/Cargo.toml",
+        target: "[lib]",
+        source: "examples/workers/src/lib.rs",
+        ci: &["cargo xtask workers"],
+        readme: "cargo xtask workers",
+        gate: Some("xtask/src/workers.rs"),
     },
 ];
+
+/// The text that a self-checking example holds.
+const SELF_CHECK: &[&str] = &[
+    "const RUN_TIMEOUT",
+    "#[cfg(test)]",
+    "fn check(",
+    "expect_err(",
+];
+
+/// The text that the gate of a gated example holds: a time limit, tests,
+/// an entry point and a failure check (a refused key).
+const GATE_CHECK: &[&str] = &["const BOOT_LIMIT", "#[cfg(test)]", "pub fn run(", "401"];
 
 /// Files that users copy. They must not turn on the dev-only proxy flags.
 const COPIED_FILES: &[&str] = &[
@@ -88,8 +118,12 @@ fn read(path: &str) -> String {
 fn target_section(manifest: &str, header: &str, name: &str) -> Option<String> {
     let lines: Vec<&str> = manifest.lines().collect();
     let name_line = format!("name = \"{name}\"");
+    // A `[lib]` section has no name: the package names it.
+    let named = header != "[lib]";
     lines.iter().enumerate().find_map(|(i, line)| {
-        if line.trim() != header || lines.get(i + 1).map(|l| l.trim()) != Some(&name_line) {
+        if line.trim() != header
+            || (named && lines.get(i + 1).map(|l| l.trim()) != Some(&name_line))
+        {
             return None;
         }
         let end = lines[i + 1..]
@@ -118,7 +152,13 @@ fn each_example_has_a_test_a_ci_step_and_a_readme_row() {
         let section = target_section(&manifest, ex.target, ex.name)
             .unwrap_or_else(|| panic!("{}: no {} target in {}", ex.name, ex.target, ex.manifest));
         let has = |line: &str| section.lines().any(|l| l.trim() == line);
-        if ex.target == "[[example]]" {
+        if ex.target == "[lib]" {
+            assert!(
+                has("crate-type = [\"cdylib\"]"),
+                "{}: a Worker is a `cdylib`",
+                ex.name
+            );
+        } else if ex.target == "[[example]]" {
             assert!(
                 has("test = true"),
                 "{}: the target needs `test = true`",
@@ -132,15 +172,23 @@ fn each_example_has_a_test_a_ci_step_and_a_readme_row() {
             );
         }
         let source = read(ex.source);
-        for must in [
-            "const RUN_TIMEOUT",
-            "#[cfg(test)]",
-            "fn check(",
-            "expect_err(",
-        ] {
+        // A self-checking example holds its checks. A gated one has a
+        // route for its gate, and the gate holds the checks and tests.
+        if ex.gate.is_some() {
             assert!(
-                source.contains(must),
-                "{}: the source needs {must}",
+                source.contains("#[cfg(feature = \"conformance\")]"),
+                "{}: the source needs its conformance route",
+                ex.name
+            );
+        }
+        let (checked, musts) = ex.gate.map_or_else(
+            || (source.clone(), SELF_CHECK),
+            |gate| (read(gate), GATE_CHECK),
+        );
+        for must in musts {
+            assert!(
+                checked.contains(must),
+                "{}: the check needs {must}",
                 ex.name
             );
         }
@@ -285,7 +333,20 @@ fn the_harvest_camel_workspace_stays_apart() {
     }
     // SQLite comes only with the opt-in store crate (ADR 0007).
     assert_eq!(dependents(&lock, "libsqlite3-sys"), ["rusqlite"]);
-    assert_eq!(dependents(&lock, "rusqlite"), ["san-mateo-sqlite"]);
+    // san-mateo-workers runs its host tests on rusqlite, as a
+    // dev-dependency only. The Worker build has no rusqlite.
+    assert_eq!(
+        dependents(&lock, "rusqlite"),
+        ["san-mateo-sqlite", "san-mateo-workers"]
+    );
+    let workers = read("crates/san-mateo-workers/Cargo.toml");
+    let dev = workers
+        .find("[dev-dependencies]")
+        .expect("san-mateo-workers has dev-dependencies");
+    assert!(
+        !workers[..dev].contains("rusqlite"),
+        "rusqlite must be only a dev-dependency of san-mateo-workers"
+    );
     // The example uses the same lints as the main workspace. Compare the
     // lint sections only, up to the next other section.
     let lints = |text: &str, from: &str| -> String {

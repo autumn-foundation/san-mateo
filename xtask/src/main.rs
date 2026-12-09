@@ -23,6 +23,7 @@ mod repo;
 mod smoke;
 mod verus;
 mod wasm;
+mod workers;
 mod workflow;
 
 /// Repository automation for San Mateo.
@@ -78,6 +79,10 @@ enum Command {
     /// Lint the core for `wasm32-unknown-unknown` with the portable
     /// features, then test both signature backends (ADR 0028).
     Wasm,
+    /// Build the `workers` example and run it under `wrangler dev`: the
+    /// store conformance suite in a Durable Object, an API check and a
+    /// restart (ADR 0029). Needs node and worker-build.
+    Workers,
 }
 
 /// The repository root: the parent of this crate's manifest directory.
@@ -136,6 +141,7 @@ fn run(command: Command) -> Result<()> {
         Command::Release(args) => release::run(&root, &args),
         Command::Python(command) => python::run(&root, command),
         Command::Wasm => wasm::run(),
+        Command::Workers => workers::run(&root),
     }
 }
 

@@ -8,6 +8,22 @@ version change can break the API.
 
 ### Added
 
+- **Cloudflare Workers.** The new crate `san-mateo-workers` runs San
+  Mateo in a Worker. `DoStore` keeps the store in the SQLite of a Durable
+  Object, with the SQL and the migrations of `SqliteStore`, and runs each
+  write in `transactionSync`. `FetchTransport` makes outbound calls with
+  `fetch` and never follows a redirect. `WorkerRuntime` spawns with
+  `spawn_local`. The `workers` example serves the REST API from one
+  Durable Object and runs the background work from its alarm.
+  `cargo xtask workers` runs the store conformance suite in a real
+  Durable Object under `wrangler dev`. See ADR 0029.
+- **`SanMateo::background_tick`.** One pass of the background loops (the
+  refresh sweep, the sync scheduler and the session purge), for a host
+  with no long task, such as the alarm of a Durable Object.
+- **`san-mateo-sqlite` without the store.** The new default feature
+  `store` holds `SqliteStore` and `rusqlite`. With
+  `default-features = false` the crate gives only the migrations
+  (`MIGRATIONS`, `full_migrations_sql`). `DoStore` uses that build.
 - **A portable core.** `san-mateo` builds for `wasm32-unknown-unknown`,
   the target of a Cloudflare Worker, with
   `default-features = false, features = ["rustcrypto"]`. The default

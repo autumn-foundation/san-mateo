@@ -1,4 +1,5 @@
-//! `cargo xtask wasm`: the gate of the portable core (ADR 0028).
+//! `cargo xtask wasm`: the gate of the portable core (ADR 0028) and of
+//! the Workers crate and its example (ADR 0029).
 //!
 //! The core must build for `wasm32-unknown-unknown` with the portable
 //! features only. A Cloudflare Worker runs it there. The two signature
@@ -27,6 +28,37 @@ pub const CLIPPY: &[&str] = &[
     "warnings",
 ];
 
+/// Clippy on the Workers crate for [`TARGET`]. Its Worker modules build
+/// only there (ADR 0029).
+pub const CLIPPY_WORKERS: &[&str] = &[
+    "clippy",
+    "--locked",
+    "-p",
+    "san-mateo-workers",
+    "--lib",
+    "--target",
+    TARGET,
+    "--",
+    "-D",
+    "warnings",
+];
+
+/// Clippy on the example Worker, a separate workspace, with its
+/// conformance route on.
+pub const CLIPPY_EXAMPLE: &[&str] = &[
+    "clippy",
+    "--locked",
+    "--manifest-path",
+    "examples/workers/Cargo.toml",
+    "--target",
+    TARGET,
+    "--features",
+    "conformance",
+    "--",
+    "-D",
+    "warnings",
+];
+
 /// The signature tests with both backends on. A test signs with each
 /// backend and checks with the other.
 pub const SIG_TESTS: &[&str] = &[
@@ -43,6 +75,8 @@ pub const SIG_TESTS: &[&str] = &[
 /// Runs the gate.
 pub fn run() -> Result<()> {
     super::cargo(CLIPPY)?;
+    super::cargo(CLIPPY_WORKERS)?;
+    super::cargo(CLIPPY_EXAMPLE)?;
     super::cargo(SIG_TESTS)
 }
 
@@ -55,6 +89,10 @@ mod tests {
         assert!(CLIPPY.contains(&"--no-default-features"));
         assert!(CLIPPY.contains(&TARGET));
         assert!(CLIPPY.ends_with(&["-D", "warnings"]));
+        for lint in [CLIPPY_WORKERS, CLIPPY_EXAMPLE] {
+            assert!(lint.contains(&TARGET));
+            assert!(lint.ends_with(&["-D", "warnings"]));
+        }
     }
 
     #[test]
