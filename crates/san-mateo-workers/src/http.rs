@@ -1,4 +1,4 @@
-//! The parts of [`crate::FetchTransport`] that need no Worker.
+//! The parts of `FetchTransport` that need no Worker.
 
 use san_mateo::transport::TransportError;
 

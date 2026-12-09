@@ -17,6 +17,7 @@
 
 use std::fs::File;
 use std::net::TcpListener;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -125,12 +126,15 @@ impl Check {
     fn start(&self) -> Result<Dev> {
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let log = File::options().create(true).append(true).open(&self.log)?;
-        let child = Command::new("npx")
+        let mut command = Command::new("npx");
+        // Its own process group, so a stop also ends `workerd`.
+        #[cfg(unix)]
+        command.process_group(0);
+        let child = command
             .args(dev_args(port, &self.state, &self.secrets))
             .current_dir(&self.dir)
             .env("WRANGLER_SEND_METRICS", "false")
             .env("CI", "true")
-            .process_group(0)
             .stdin(Stdio::null())
             .stderr(log.try_clone()?)
             .stdout(log)
@@ -243,8 +247,12 @@ fn need_worker_build() -> Result<()> {
         })
 }
 
-/// Runs every check.
+/// Runs every check. The gate runs only on Unix: it stops `workerd`
+/// through the process group of `wrangler dev`.
 pub fn run(root: &Path) -> Result<()> {
+    if cfg!(not(unix)) {
+        bail!("cargo xtask workers runs only on Unix");
+    }
     need_worker_build()?;
     let work = fs::temp_dir()?;
     let check = Check {
