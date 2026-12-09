@@ -642,9 +642,7 @@ impl SanMateo {
         // must not lose the code exchange or the failure event.
         let this = self.clone();
         let query = query.clone();
-        self.inner
-            .tasks
-            .spawn(async move { this.finish_callback(row, &query).await })
+        self.spawn_tracked_with_result(async move { this.finish_callback(row, &query).await })
             .await
             .map_err(|_| Error::Internal("the OAuth callback task failed".to_owned()))?
     }

@@ -2,14 +2,11 @@
 //! client assertions (ADR 0021).
 //!
 //! This module is pure. It parses a compact JWT and a JSON Web Key Set, and
-//! checks a signature with `aws-lc-rs`. Only RS256 and ES256 are accepted.
+//! checks a signature with [`crate::sig`]. Only RS256 and ES256 are accepted.
 //! `none` and HMAC algorithms are refused, so a public key can never act as
 //! a shared secret. The service code decides trust, audience and times with
 //! [`crate::policy::assertion_check`].
 
-use aws_lc_rs::signature::{
-    ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents, UnparsedPublicKey,
-};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Map, Value};
@@ -243,12 +240,8 @@ impl Jwk {
 
     fn verify(&self, message: &[u8], signature: &[u8]) -> bool {
         match &self.key {
-            Key::Rsa { n, e } => RsaPublicKeyComponents { n, e }
-                .verify(&RSA_PKCS1_2048_8192_SHA256, message, signature)
-                .is_ok(),
-            Key::P256 { point } => UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
-                .verify(message, signature)
-                .is_ok(),
+            Key::Rsa { n, e } => crate::sig::rs256_verify(n, e, message, signature),
+            Key::P256 { point } => crate::sig::es256_verify(point, message, signature),
         }
     }
 }
@@ -331,11 +324,11 @@ impl Jwks {
 }
 
 // Test keys. The integration tests include the same file.
-#[cfg(test)]
+#[cfg(all(test, feature = "aws-lc"))]
 #[path = "jwt_test_keys.rs"]
 pub(crate) mod testing;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "aws-lc"))]
 mod tests {
     use super::testing::SigningKey;
     use super::*;

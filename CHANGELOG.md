@@ -8,6 +8,15 @@ version change can break the API.
 
 ### Added
 
+- **A portable core.** `san-mateo` builds for `wasm32-unknown-unknown`,
+  the target of a Cloudflare Worker, with
+  `default-features = false, features = ["rustcrypto"]`. The default
+  feature `native` keeps the build of today: `tokio` (`TokioRuntime`),
+  `reqwest` (`ReqwestTransport`) and `aws-lc` (signatures). A new
+  `Runtime` seam spawns tasks and makes timers; set it with
+  `SanMateoBuilder::runtime`. The `rustcrypto` backend signs and checks
+  RS256 and ES256 in pure Rust (`rsa` 0.10, `p256`), with the same bytes
+  as aws-lc. `cargo xtask wasm` gates both. See ADR 0028.
 - **Grant preflight.** `POST /grant/check` tells the holder of a grant
   token if a call would go through now, before it makes the call. The
   reply has `allowed`, `refusal` (the error code that `/grant/proxy` would
@@ -140,6 +149,13 @@ version change can break the API.
 
 ### Breaking changes
 
+- `WebhookSender::new` takes a `Runtime` as its second argument. It makes
+  the wait between retries.
+- `KeyExchange`, `ReqwestTransport`, `SanMateoBuilder::tls_key_exchange`
+  and `SanMateo::tls_key_exchange` need the `reqwest` feature, which is
+  on by default. A crate that depends on `san-mateo` with
+  `default-features = false` must pick a signature backend, `aws-lc` or
+  `rustcrypto`.
 - `TrustedIssuer` and `TrustedIssuerSettings` have the new field
   `require_purpose`, and `McpApproval::Grant` has it too. Code that builds
   them with a struct literal must set it. `TrustedIssuer::new` sets

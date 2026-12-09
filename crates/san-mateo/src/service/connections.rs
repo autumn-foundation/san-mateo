@@ -34,6 +34,12 @@ use crate::webhook::{AuthEvent, AuthOperation, ErrorPayload, WebhookEvent};
 const CAS_TRIES: usize = 5;
 /// The time between checks while another process holds the refresh lease.
 const LEASE_POLL: Duration = Duration::from_millis(250);
+
+/// The number of polls in a lease wait of `wait`: `wait / LEASE_POLL`,
+/// rounded up. Zero for no wait.
+const fn lease_polls(wait: Duration) -> u128 {
+    wait.as_millis().div_ceil(LEASE_POLL.as_millis())
+}
 /// The largest number of tries to write the result of a refresh.
 const WRITE_TRIES: u32 = 10;
 /// The first wait after a store error in a refresh write.
@@ -324,11 +330,11 @@ impl SanMateo {
         let started = self.now();
         let san = self.clone();
         let (env, key) = (env.to_owned(), key.clone());
-        self.inner
-            .tasks
-            .spawn(async move { san.refresh_task(&env, &key, mode, started).await })
-            .await
-            .map_err(|_| Error::Internal("the refresh task stopped".to_owned()))?
+        self.spawn_tracked_with_result(
+            async move { san.refresh_task(&env, &key, mode, started).await },
+        )
+        .await
+        .map_err(|_| Error::Internal("the refresh task stopped".to_owned()))?
     }
 
     async fn refresh_task(
@@ -394,9 +400,9 @@ impl SanMateo {
         started: DateTime<Utc>,
         from: &str,
     ) -> Result<(ConnectionRow, Credentials)> {
-        let deadline = tokio::time::Instant::now() + self.inner.config.refresh_lease_wait;
-        while tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(LEASE_POLL).await;
+        // A fixed count of polls: a WebAssembly host has no monotonic clock.
+        for _ in 0..lease_polls(self.inner.config.refresh_lease_wait) {
+            self.inner.runtime.sleep(LEASE_POLL).await;
             let row = self.connection_row(env, key).await?;
             let creds = self.open_credentials(&row)?;
             if row.credentials != from || self.refresh_done(&row, &creds, mode, started)? {
@@ -469,7 +475,8 @@ impl SanMateo {
             return Ok((row, creds));
         }
         let provider = self.provider_of(&row)?;
-        let reply = tokio::time::timeout(
+        let reply = crate::runtime::timeout(
+            self.inner.runtime.as_ref(),
             self.token_call_limit(),
             self.new_credentials(&row, &provider, &creds),
         )
@@ -567,7 +574,7 @@ impl SanMateo {
                 Err(e) if attempt == WRITE_TRIES => return Err(e),
                 Err(e) => {
                     tracing::warn!(code = e.code(), "a refresh write failed; it tries again");
-                    tokio::time::sleep(wait).await;
+                    self.inner.runtime.sleep(wait).await;
                     wait = (wait * 2).min(WRITE_BACKOFF_MAX);
                 }
             }

@@ -26,6 +26,14 @@
 //!
 //! The `embedded` example (`examples/embedded.rs`) is a full axum app that
 //! you can run.
+//!
+//! # Features
+//!
+//! The default feature `native` holds `tokio` ([`TokioRuntime`]), `reqwest`
+//! (`ReqwestTransport` with ML-KEM TLS) and `aws-lc` (signatures). A
+//! WebAssembly host, such as a Cloudflare Worker, turns them off and turns
+//! on `rustcrypto`. It then sets a store, a transport and a runtime on the
+//! builder. See ADR 0028.
 
 pub mod api;
 pub mod caller;
@@ -45,10 +53,12 @@ pub mod provider;
 pub mod proxy;
 pub mod purpose;
 pub mod records;
+pub mod runtime;
 pub mod scopes;
 pub mod secret;
 pub mod service;
 pub mod settings;
+pub mod sig;
 pub mod store;
 pub mod template;
 pub mod tokens;
@@ -67,6 +77,9 @@ pub use model::{ConnectionKey, EndUser, IntegrationDefaults, Organization, Tags}
 pub use provider::{AuthMode, Catalog, Provider};
 pub use proxy::{ProxyRequest, ProxyResponse, ProxySettings};
 pub use purpose::CallPurpose;
+pub use runtime::Runtime;
+#[cfg(feature = "tokio")]
+pub use runtime::TokioRuntime;
 pub use secret::Secret;
 pub use service::{
     ApiKey, ApiKeyCreated, Background, BackgroundSettings, Config, ConnectOptions, ConnectSession,
@@ -81,5 +94,7 @@ pub use service::{
 };
 pub use settings::{Applied, IntegrationSettings, RemoteSettings, Settings};
 pub use store::{MemoryStore, Store};
-pub use transport::{HttpTransport, KeyExchange, MemoryTransport, ReqwestTransport};
+pub use transport::{HttpTransport, MemoryTransport};
+#[cfg(feature = "reqwest")]
+pub use transport::{KeyExchange, ReqwestTransport};
 pub use webhook::WebhookSettings;

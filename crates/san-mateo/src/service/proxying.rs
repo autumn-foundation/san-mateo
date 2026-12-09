@@ -163,7 +163,10 @@ impl SanMateo {
             };
             match step {
                 Step::Retry(wait_ms) => {
-                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    self.inner
+                        .runtime
+                        .sleep(Duration::from_millis(wait_ms))
+                        .await;
                     attempt += 1;
                 }
                 Step::Done | Step::GiveUp => {

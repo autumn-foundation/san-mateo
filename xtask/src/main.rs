@@ -22,6 +22,7 @@ mod release;
 mod repo;
 mod smoke;
 mod verus;
+mod wasm;
 mod workflow;
 
 /// Repository automation for San Mateo.
@@ -74,6 +75,9 @@ enum Command {
     /// Build and test the Python wheel, or upload it to PyPI by hand.
     #[command(subcommand)]
     Python(python::Command),
+    /// Lint the core for `wasm32-unknown-unknown` with the portable
+    /// features, then test both signature backends (ADR 0028).
+    Wasm,
 }
 
 /// The repository root: the parent of this crate's manifest directory.
@@ -131,6 +135,7 @@ fn run(command: Command) -> Result<()> {
         Command::Ledger(args) => ledger::run(&root, &args),
         Command::Release(args) => release::run(&root, &args),
         Command::Python(command) => python::run(&root, command),
+        Command::Wasm => wasm::run(),
     }
 }
 

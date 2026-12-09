@@ -19,9 +19,12 @@ use crate::functions::{ActionFunction, Registry, SyncFunction};
 use crate::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization, Tags};
 use crate::provider::Catalog;
 use crate::proxy::ProxySettings;
+use crate::runtime::Runtime;
 use crate::secret::Secret;
 use crate::store::{MemoryStore, Store, SyncCounts, SyncStatus};
-use crate::transport::{HttpTransport, KeyExchange, ReqwestTransport, TransportConfig};
+use crate::transport::HttpTransport;
+#[cfg(feature = "reqwest")]
+use crate::transport::{KeyExchange, ReqwestTransport, TransportConfig};
 use crate::webhook::{WebhookEvent, WebhookSender, WebhookSettings};
 
 mod api_keys;
@@ -508,7 +511,9 @@ pub struct SanMateoBuilder {
     store: Option<Arc<dyn Store>>,
     keys: Option<KeyRing>,
     transport: Option<Arc<dyn HttpTransport>>,
+    #[cfg(feature = "reqwest")]
     key_exchange: KeyExchange,
+    runtime: Option<Arc<dyn Runtime>>,
     clock: Arc<dyn Clock>,
     entropy: Arc<dyn Entropy>,
     registry: Registry,
@@ -530,7 +535,9 @@ impl Default for SanMateoBuilder {
             store: None,
             keys: None,
             transport: None,
+            #[cfg(feature = "reqwest")]
             key_exchange: KeyExchange::default(),
+            runtime: None,
             clock: Arc::new(SystemClock),
             entropy: Arc::new(OsEntropy),
             registry: Registry::default(),
@@ -588,7 +595,8 @@ impl SanMateoBuilder {
         self
     }
 
-    /// Sets the transport. Default: a [`crate::transport::ReqwestTransport`].
+    /// Sets the transport. Default: a `ReqwestTransport` with the `reqwest`
+    /// feature. Without it, a transport is required.
     #[must_use]
     pub fn transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
         self.transport = Some(transport);
@@ -598,9 +606,19 @@ impl SanMateoBuilder {
     /// Sets the TLS key exchange of the default transport. Default:
     /// [`KeyExchange::PreferPostQuantum`]. It has no effect when you set a
     /// transport with [`Self::transport`]. See ADR 0009.
+    #[cfg(feature = "reqwest")]
     #[must_use]
     pub const fn tls_key_exchange(mut self, key_exchange: KeyExchange) -> Self {
         self.key_exchange = key_exchange;
+        self
+    }
+
+    /// Sets the runtime that spawns tasks and makes timers. Default: a
+    /// `TokioRuntime` with the `tokio` feature. Without it, a runtime is
+    /// required. See ADR 0028.
+    #[must_use]
+    pub fn runtime(mut self, runtime: Arc<dyn Runtime>) -> Self {
+        self.runtime = Some(runtime);
         self
     }
 
@@ -648,7 +666,9 @@ impl SanMateoBuilder {
     /// - there is no key ring or no environment,
     /// - an environment id or a secret key is empty or repeats,
     /// - a grant connect URL is not valid,
-    /// - the server URL is not valid.
+    /// - the server URL is not valid,
+    /// - there is no runtime and no `tokio` feature,
+    /// - there is no transport and no `reqwest` feature.
     pub fn build(self) -> Result<SanMateo> {
         let keys = self.keys.ok_or_else(|| invalid("a key ring is required"))?;
         let config = self.config;
@@ -701,6 +721,11 @@ impl SanMateoBuilder {
             Some(c) => c,
             None => Catalog::builtin()?,
         };
+        let runtime = self
+            .runtime
+            .or_else(crate::runtime::default_runtime)
+            .ok_or_else(|| invalid("a runtime is required without the tokio feature"))?;
+        #[cfg(feature = "reqwest")]
         let (transport, key_exchange): (Arc<dyn HttpTransport>, _) = match self.transport {
             Some(t) => (t, None),
             None => (
@@ -714,6 +739,10 @@ impl SanMateoBuilder {
                 Some(self.key_exchange),
             ),
         };
+        #[cfg(not(feature = "reqwest"))]
+        let transport = self
+            .transport
+            .ok_or_else(|| invalid("a transport is required without the reqwest feature"))?;
         let owner = self.entropy.uuid().to_string();
         Ok(SanMateo {
             inner: Arc::new(Inner {
@@ -721,9 +750,11 @@ impl SanMateoBuilder {
                 catalog,
                 store: self.store.unwrap_or_else(|| Arc::new(MemoryStore::new())),
                 keys,
-                webhooks: WebhookSender::new(transport.clone()),
+                webhooks: WebhookSender::new(transport.clone(), runtime.clone()),
                 transport,
+                #[cfg(feature = "reqwest")]
                 key_exchange,
+                runtime,
                 clock: self.clock,
                 entropy: self.entropy,
                 registry: self.registry,
@@ -748,7 +779,10 @@ pub(crate) struct Inner {
     pub(crate) transport: Arc<dyn HttpTransport>,
     /// The TLS key exchange of the default transport. `None` for a custom
     /// transport.
+    #[cfg(feature = "reqwest")]
     pub(crate) key_exchange: Option<KeyExchange>,
+    /// Spawns tasks and makes timers (ADR 0028).
+    pub(crate) runtime: Arc<dyn Runtime>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) entropy: Arc<dyn Entropy>,
     pub(crate) registry: Registry,
@@ -817,6 +851,7 @@ impl SanMateo {
 
     /// Returns the TLS key exchange of the default transport, or `None` when
     /// the builder got a custom transport.
+    #[cfg(feature = "reqwest")]
     #[must_use]
     pub fn tls_key_exchange(&self) -> Option<KeyExchange> {
         self.inner.key_exchange
@@ -879,7 +914,9 @@ impl SanMateo {
     /// Waits for background tasks to end, at most `limit`. Returns `true`
     /// when all tasks ended. Use it at shutdown.
     pub async fn flush_within(&self, limit: Duration) -> bool {
-        tokio::time::timeout(limit, self.flush()).await.is_ok()
+        crate::runtime::timeout(self.inner.runtime.as_ref(), limit, self.flush())
+            .await
+            .is_ok()
     }
 
     /// Waits for background tasks (webhooks, refreshes and syncs) to end.
@@ -917,6 +954,26 @@ impl SanMateo {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
     }
 
+    /// Spawns a task that [`Self::flush`] waits for.
+    pub(crate) fn spawn_tracked(&self, task: impl Future<Output = ()> + Send + 'static) {
+        self.inner
+            .runtime
+            .spawn(Box::pin(self.inner.tasks.track_future(task)));
+    }
+
+    /// Spawns a task that [`Self::flush`] waits for, and returns its
+    /// result. The task runs to its end even when the caller stops waiting.
+    pub(crate) fn spawn_tracked_with_result<T: Send + 'static>(
+        &self,
+        task: impl Future<Output = T> + Send + 'static,
+    ) -> impl Future<Output = std::result::Result<T, crate::runtime::Stopped>> + Send + 'static
+    {
+        crate::runtime::spawn_with_result(
+            self.inner.runtime.as_ref(),
+            self.inner.tasks.track_future(task),
+        )
+    }
+
     pub(crate) fn connection_aad(env: &str, key: &str, connection_id: &str) -> Vec<u8> {
         crate::crypto::aad(&["connection", env, key, connection_id])
     }
@@ -938,7 +995,7 @@ impl SanMateo {
         let sender = self.inner.webhooks.clone();
         let san = self.clone();
         let env = env.to_owned();
-        self.inner.tasks.spawn(async move {
+        self.spawn_tracked(async move {
             // A rotated key replaces the key of the configuration.
             match san.stored_signing_key(&env).await {
                 Ok(Some(key)) => settings.signing_secret = Some(key),
@@ -982,10 +1039,21 @@ impl Default for BackgroundSettings {
 }
 
 /// A handle to the background loops.
-#[derive(Debug)]
 pub struct Background {
     stop: tokio_util::sync::CancellationToken,
-    task: Option<tokio::task::JoinHandle<()>>,
+    /// Ends the loop task when a stop waits too long.
+    abort: futures::future::AbortHandle,
+    /// Ends when the loop task ends.
+    done: Option<futures::channel::oneshot::Receiver<()>>,
+    runtime: Arc<dyn Runtime>,
+}
+
+impl std::fmt::Debug for Background {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Background")
+            .field("stopped", &self.stop.is_cancelled())
+            .finish_non_exhaustive()
+    }
 }
 
 pub(crate) fn invalid(msg: impl Into<String>) -> Error {

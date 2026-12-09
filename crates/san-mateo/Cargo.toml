@@ -14,8 +14,9 @@ exclude = ["tests/examples_wired.rs"]
 
 [dependencies]
 async-trait.workspace = true
-aws-lc-rs.workspace = true
-axum.workspace = true
+# The core keeps its own axum and Tokio lines: the workspace lines turn on
+# Tokio `net`, which has no WebAssembly port. See ADR 0028.
+axum = { version = "0.8", default-features = false, features = ["json", "query", "form", "matched-path"] }
 aes-gcm.workspace = true
 base64.workspace = true
 chrono.workspace = true
@@ -26,26 +27,51 @@ http.workspace = true
 percent-encoding.workspace = true
 rand.workspace = true
 regex.workspace = true
-reqwest.workspace = true
-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
 sha1.workspace = true
 sha2.workspace = true
-# The MCP server sends tool calls to the router (`Router::oneshot`).
 tower.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
-tokio-util.workspace = true
+tokio = { version = "1", default-features = false, features = ["sync"] }
+tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 toml.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
-webpki-roots.workspace = true
+# Feature `aws-lc`, and the TLS of feature `reqwest`.
+aws-lc-rs = { workspace = true, optional = true }
+rustls-pki-types = { version = "1", optional = true, features = ["std"] }
+# Feature `reqwest`: `ReqwestTransport` (ADR 0009).
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
+# Feature `rustcrypto`: pure Rust signatures. `rsa` 0.10 has the
+# constant-time fix of RUSTSEC-2023-0071.
+rsa = { version = "0.10", optional = true, default-features = false, features = ["std", "encoding", "pkcs1v15"] }
+p256 = { version = "0.14", optional = true, default-features = false, features = ["alloc", "ecdsa"] }
+
+# A Worker runs `wasm32-unknown-unknown`. Randomness and time come from
+# JavaScript there (ADR 0028).
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
+uuid = { workspace = true, features = ["js"] }
+chrono = { workspace = true, features = ["wasmbind"] }
 
 [features]
+default = ["native"]
+# The build of a server or a desktop app: Tokio, reqwest and aws-lc.
+native = ["tokio", "reqwest", "aws-lc", "axum/tokio", "axum/http1", "axum/http2"]
+# `TokioRuntime`, the default runtime (ADR 0028).
+tokio = ["tokio/rt", "tokio/time"]
+# `ReqwestTransport`, the default transport, with ML-KEM TLS (ADR 0009).
+reqwest = ["dep:reqwest", "dep:rustls", "dep:webpki-roots", "aws-lc"]
+# Signatures with aws-lc-rs.
+aws-lc = ["dep:aws-lc-rs", "dep:rustls-pki-types"]
+# Signatures in pure Rust, for WebAssembly hosts (ADR 0028).
+rustcrypto = ["dep:rsa", "dep:p256"]
 # Exposes the store conformance suite for other `Store` crates.
 test-support = []
 
