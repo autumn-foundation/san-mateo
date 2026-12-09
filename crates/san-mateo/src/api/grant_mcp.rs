@@ -3,8 +3,8 @@
 //!
 //! An agent connects with its grant token as `Authorization: Bearer`. Each
 //! tool sends one request to a grant route of the REST router with the same
-//! token: `GET /grant`, `/grant/proxy/{key}/{path}` and
-//! `POST /grants/narrow`. Thus a tool can do only what the grant allows.
+//! token: `GET /grant`, `/grant/proxy/{key}/{path}`, `POST /grant/check`
+//! and `POST /grants/narrow`. Thus a tool can do only what the grant allows.
 //!
 //! When the end user has no connection for an integration of the grant,
 //! the `proxy` tool asks the user to connect one. A client that declares
@@ -58,6 +58,20 @@ fn tools() -> Value {
                     "intent": {"type": "string", "maxLength": MAX_INTENT_CHARS, "description": INTENT_DESCRIPTION},
                 },
                 "required": ["integration", "endpoint", "goal", "intent"],
+            },
+        },
+        {
+            "name": "grant_check",
+            "description": "Tells if a proxy call would go through now, before you make it. It sends nothing to the provider and uses no call of the grant. A refusal has the error code that the proxy would give.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "integration": {"type": "string", "description": "The integration key."},
+                    "method": {"type": "string", "description": "The HTTP method. Default GET."},
+                    "goal": {"type": "string", "maxLength": MAX_GOAL_CHARS, "description": GOAL_DESCRIPTION},
+                    "intent": {"type": "string", "maxLength": MAX_INTENT_CHARS, "description": INTENT_DESCRIPTION},
+                },
+                "required": ["integration"],
             },
         },
         {
@@ -302,6 +316,12 @@ async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value,
             headers: Vec::new(),
             body: None,
         },
+        "grant_check" => Call {
+            method: "POST".to_owned(),
+            uri: "/grant/check".to_owned(),
+            headers: Vec::new(),
+            body: Some(Value::Object(args)),
+        },
         "grant_narrow" => Call {
             method: "POST".to_owned(),
             uri: "/grants/narrow".to_owned(),
@@ -376,7 +396,10 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default();
-        assert_eq!(listed, ["grant_get", "proxy", "grant_narrow"]);
+        assert_eq!(
+            listed,
+            ["grant_get", "proxy", "grant_check", "grant_narrow"]
+        );
     }
 
     #[test]

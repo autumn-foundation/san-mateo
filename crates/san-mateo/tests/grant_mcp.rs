@@ -215,7 +215,7 @@ async fn the_grant_mcp_server_lists_its_tools_and_needs_a_grant_token() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["grant_get", "proxy", "grant_narrow"]);
+    assert_eq!(names, ["grant_get", "proxy", "grant_check", "grant_narrow"]);
 
     let (status, _) = send(
         &h,
@@ -378,4 +378,35 @@ async fn an_integration_outside_the_grant_never_asks_to_connect() {
     assert_eq!(r["result"]["isError"], true, "{r}");
     assert_eq!(r["result"]["resultType"], "complete");
     assert!(!r.to_string().contains(GRANT_CONNECT));
+}
+
+#[tokio::test]
+async fn the_check_tool_asks_before_the_agent_acts() {
+    let h = ready().await;
+    let token = grant_in(&h, "dev", &[("crm", false)]).await;
+    connect_crm(&h, "at-1", None, None).await;
+    let sent_before = h.http.requests().len();
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "grant_check", "arguments": {"integration": "crm", "method": "POST"}}),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    let reply: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(reply["data"]["allowed"], false);
+    assert_eq!(reply["data"]["refusal"], "grant_read_only");
+    assert_eq!(reply["data"]["connected"], true);
+
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "grant_check", "arguments": {"integration": "crm", "endpoint": "/x"}}),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], true, "an unknown argument: {r}");
+    assert_eq!(h.http.requests().len(), sent_before, "nothing went out");
 }

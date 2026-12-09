@@ -227,6 +227,49 @@ pub(super) async fn view_grant(
     Ok(axum::Json(json!({ "data": data })))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckBody {
+    integration: String,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    goal: Option<String>,
+    #[serde(default)]
+    intent: Option<String>,
+}
+
+/// `POST /grant/check`: the preflight of `/grant/proxy`. The holder of a
+/// grant token asks whether a call would go through now. Nothing goes
+/// upstream, no call is charged and the call log gets no entry. A refusal
+/// has the error code that the proxy would give.
+pub(super) async fn check_grant(
+    State(san): State<SanMateo>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let token = grant_token(&headers)?;
+    let b: CheckBody = body_json(&body)?;
+    let method = b.method.unwrap_or_else(|| "GET".to_owned());
+    if Method::from_bytes(method.as_bytes()).is_err() {
+        return Err(invalid("method is not a valid HTTP method"));
+    }
+    let purpose = CallPurpose {
+        goal: b.goal,
+        intent: b.intent,
+    };
+    let check = san
+        .grant_preflight(token, &b.integration, &method, purpose)
+        .await?;
+    let refusal = (!check.allowed()).then(|| Error::GrantRefused(check.verdict).code());
+    Ok(axum::Json(json!({ "data": {
+        "allowed": check.allowed(),
+        "refusal": refusal,
+        "connected": check.connected,
+        "calls_left": check.calls_left,
+    }})))
+}
+
 /// `POST /grants/narrow`: the agent narrows its own grant. It needs no
 /// secret key, only the grant token.
 pub(super) async fn narrow_grant(

@@ -1348,6 +1348,52 @@ paths:
                             connected: { type: boolean }
                             connect_url: { type: [string, "null"] }
         "401": { $ref: "#/components/responses/Error" }
+  /grant/check:
+    post:
+      tags: [Grants]
+      operationId: checkGrant
+      security: [{ grantToken: [] }]
+      summary: Tells if a grant proxy call would go through now. The preflight of the grant proxy.
+      description: |
+        The caller sends its grant token, the integration, the method and
+        the goal and intent that it will send. The reply has the verdict
+        that `/grant/proxy/{key}/{path}` would give now. Nothing goes to the
+        provider, no call of the chain is charged, and the call log gets no
+        entry. `refusal` is the error code of the proxy: another end user and
+        an integration outside the grant give the same code. `connected` is
+        `null` for an integration that the grant does not list.
+        `calls_left` is the fewest calls that a grant of the chain has left.
+        The verdict is advice: the proxy decides again at each call.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [integration]
+              properties:
+                integration: { type: string }
+                method: { type: string, default: GET }
+                goal: { type: string, maxLength: 500 }
+                intent: { type: string, maxLength: 255 }
+      responses:
+        "200":
+          description: The verdict.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      allowed: { type: boolean }
+                      refusal: { type: [string, "null"] }
+                      connected: { type: [boolean, "null"] }
+                      calls_left: { type: [integer, "null"], minimum: 0 }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
   /grant/mcp:
     post:
       tags: [MCP]
