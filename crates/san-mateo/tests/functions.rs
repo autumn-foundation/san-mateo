@@ -117,6 +117,26 @@ impl ActionFunction for CreateNote {
     }
 }
 
+/// A second auto-start sync of `crm`, with a longer frequency.
+struct Tickets;
+
+#[async_trait]
+impl SyncFunction for Tickets {
+    fn spec(&self) -> SyncSpec {
+        SyncSpec {
+            name: "tickets".into(),
+            integration: "crm".into(),
+            models: vec!["Ticket".into()],
+            frequency: Duration::from_secs(7_200),
+            auto_start: true,
+        }
+    }
+
+    async fn run(&self, _ctx: &SyncContext) -> Result<()> {
+        Ok(())
+    }
+}
+
 fn registry(runs: &Arc<AtomicUsize>, gate: Option<Arc<tokio::sync::Notify>>) -> Registry {
     Registry::new()
         .sync(Contacts {
@@ -260,6 +280,57 @@ async fn one_run_at_a_time_for_each_connection_and_sync() {
     assert_eq!(status[0].status, SyncStatus::Running);
     gate.notify_one();
     assert!(first.await.unwrap().unwrap().success);
+}
+
+#[tokio::test]
+async fn the_scheduler_reads_each_sync_of_an_integration_from_one_list() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let h = ready_with(registry(&runs, None).sync(Tickets)).await;
+    let a = connect_crm(&h, "at-a", None, None).await.key();
+    let b = connect_crm(&h, "at-b", None, None).await.key();
+    stub_crm(&h);
+    h.san
+        .set_sync_paused(
+            "dev",
+            "crm",
+            Some(&b.connection_id),
+            &["contacts".into()],
+            true,
+        )
+        .await
+        .unwrap();
+    let due = |reports: Vec<san_mateo::SyncRunReport>| {
+        reports
+            .into_iter()
+            .map(|r| (r.connection.connection_id, r.sync_name))
+            .collect::<Vec<_>>()
+    };
+    let pair = |k: &ConnectionKey, s: &str| (k.connection_id.clone(), s.to_owned());
+    // The order is the order of the registry, then of the connections.
+    assert_eq!(
+        due(h.san.run_due_syncs().await.unwrap()),
+        vec![
+            pair(&a, "contacts"),
+            pair(&a, "tickets"),
+            pair(&b, "tickets")
+        ],
+        "a paused sync of one connection does not stop the other sync"
+    );
+    h.clock.advance(chrono::Duration::minutes(61));
+    assert_eq!(
+        due(h.san.run_due_syncs().await.unwrap()),
+        vec![pair(&a, "contacts")],
+        "each sync uses its own frequency and state"
+    );
+    h.clock.advance(chrono::Duration::minutes(61));
+    assert_eq!(
+        due(h.san.run_due_syncs().await.unwrap()),
+        vec![
+            pair(&a, "contacts"),
+            pair(&a, "tickets"),
+            pair(&b, "tickets")
+        ],
+    );
 }
 
 #[tokio::test]
