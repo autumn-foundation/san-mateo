@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::FutureExt as _;
+use futures::future::{Either, select};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -167,7 +168,7 @@ impl SanMateo {
             outcome: Mutex::new(BatchOutcome::default()),
             frequency_ms: frequency_ms(sync.as_ref()),
         };
-        self.inner.tasks.spawn(async move {
+        self.spawn_tracked(async move {
             let result = AssertUnwindSafe(sync.on_webhook(&ctx, payload))
                 .catch_unwind()
                 .await
@@ -326,16 +327,12 @@ impl SanMateo {
         sync: &dyn SyncFunction,
         lease: &str,
     ) -> Result<()> {
-        let run = AssertUnwindSafe(sync.run(ctx)).catch_unwind();
-        tokio::pin!(run);
-        let mut renew = tokio::time::interval_at(
-            tokio::time::Instant::now() + SYNC_LEASE_RENEW,
-            SYNC_LEASE_RENEW,
-        );
+        let mut run = std::pin::pin!(AssertUnwindSafe(sync.run(ctx)).catch_unwind());
         loop {
-            tokio::select! {
-                r = &mut run => return r.unwrap_or_else(|_| Err(panic_text())),
-                _ = renew.tick() => self.renew_sync_lease(lease).await,
+            let renew = self.inner.runtime.sleep(SYNC_LEASE_RENEW);
+            match futures::future::select(run.as_mut(), renew).await {
+                Either::Left((r, _)) => return r.unwrap_or_else(|_| Err(panic_text())),
+                Either::Right(((), _)) => self.renew_sync_lease(lease).await,
             }
         }
     }
@@ -416,7 +413,7 @@ impl SanMateo {
                 let env = env.to_owned();
                 let conn = conn.clone();
                 let sync = sync.clone();
-                self.inner.tasks.spawn(async move {
+                self.spawn_tracked(async move {
                     if let Err(e) = san.run_sync_row(&env, &conn, sync).await {
                         tracing::warn!(code = e.code(), "a triggered sync did not run");
                     }
@@ -707,7 +704,7 @@ impl SanMateo {
     async fn start_due_syncs(&self) -> Result<()> {
         for (env, conn, sync) in self.due_syncs().await? {
             let san = self.clone();
-            self.inner.tasks.spawn(async move {
+            self.spawn_tracked(async move {
                 match san.run_sync_row(&env, &conn, sync).await {
                     Ok(_) | Err(Error::Conflict(_)) => {}
                     Err(e) => tracing::warn!(code = e.code(), "a scheduled sync did not run"),
@@ -868,30 +865,40 @@ impl SanMateo {
 
     /// Starts the background loops: refresh sweep, sync scheduler and session
     /// purge. Stop them with [`Background::stop`].
+    ///
+    /// The first tick runs at once. The next tick runs `tick` after a tick
+    /// ends, so a slow tick moves the next one later.
     #[must_use]
     pub fn start_background(&self, settings: BackgroundSettings) -> Background {
         let stop = tokio_util::sync::CancellationToken::new();
         let token = stop.clone();
         let san = self.clone();
-        let task = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(settings.tick);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let runtime = self.inner.runtime.clone();
+        let (done_tx, done) = futures::channel::oneshot::channel();
+        let (task, abort) = futures::future::abortable(async move {
             loop {
-                tokio::select! {
-                    () = token.cancelled() => break,
-                    _ = ticker.tick() => {}
-                }
                 // A stop also ends a tick. Refreshes and syncs that started
                 // go on as tracked tasks.
-                tokio::select! {
-                    () = token.cancelled() => break,
-                    () = san.tick(settings) => {}
+                let tick = std::pin::pin!(san.tick(settings));
+                if let Either::Left(_) = select(std::pin::pin!(token.cancelled()), tick).await {
+                    break;
+                }
+                let wait = san.inner.runtime.sleep(settings.tick);
+                if let Either::Left(_) = select(std::pin::pin!(token.cancelled()), wait).await {
+                    break;
                 }
             }
         });
+        runtime.spawn(Box::pin(async move {
+            let _ = task.await;
+            // The handle can be gone. Then nobody waits for the end.
+            let _ = done_tx.send(());
+        }));
         Background {
             stop,
-            task: Some(task),
+            abort,
+            done: Some(done),
+            runtime,
         }
     }
 
@@ -920,11 +927,12 @@ impl Background {
     /// that started go on: [`SanMateo::flush_within`] waits for them.
     pub async fn stop(mut self) {
         self.stop.cancel();
-        if let Some(task) = self.task.take() {
-            let abort = task.abort_handle();
-            if tokio::time::timeout(STOP_WAIT, task).await.is_err() {
-                abort.abort();
-            }
+        if let Some(done) = self.done.take()
+            && crate::runtime::timeout(self.runtime.as_ref(), STOP_WAIT, done)
+                .await
+                .is_err()
+        {
+            self.abort.abort();
         }
     }
 }

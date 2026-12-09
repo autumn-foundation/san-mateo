@@ -5,9 +5,6 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, TimeZone, Utc};
-use rustls::SignatureScheme;
-use rustls::pki_types::PrivateKeyDer;
-use rustls::pki_types::pem::PemObject as _;
 use serde_json::{Map, Value, json};
 
 use crate::error::{Error, Result};
@@ -225,13 +222,8 @@ pub fn sign_jwt(
 /// Signs `message` with RSA PKCS#1 v1.5 and SHA-256. The key is a PEM
 /// private key: PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8 (`PRIVATE KEY`).
 fn rs256(pem: &str, message: &[u8]) -> Result<Vec<u8>> {
-    let bad = || Error::Invalid("the private key is not a valid RSA PEM key".to_owned());
-    let der = PrivateKeyDer::from_pem_slice(pem.trim().as_bytes()).map_err(|_| bad())?;
-    let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&der).map_err(|_| bad())?;
-    let signer = key
-        .choose_scheme(&[SignatureScheme::RSA_PKCS1_SHA256])
-        .ok_or_else(bad)?;
-    signer.sign(message).map_err(|_| bad())
+    crate::sig::rs256_sign(pem, message)
+        .map_err(|_| Error::Invalid("the private key is not a valid RSA PEM key".to_owned()))
 }
 
 /// Returns the token of a `JWT` provider and its expiry.

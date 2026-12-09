@@ -266,6 +266,21 @@ jobs:
       - name: MSRV 1.97 (workspace)
         run: cargo +1.97.0 check --workspace --all-targets --locked
 
+  wasm:
+    needs: fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # The core builds for a Cloudflare Worker. See ADR 0028.
+      - name: Portable core on wasm32
+        run: cargo xtask wasm
+
   verus:
     runs-on: ubuntu-latest
     steps:

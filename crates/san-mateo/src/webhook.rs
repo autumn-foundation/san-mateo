@@ -302,6 +302,7 @@ pub struct Delivery {
 #[derive(Clone)]
 pub struct WebhookSender {
     transport: Arc<dyn HttpTransport>,
+    runtime: Arc<dyn crate::runtime::Runtime>,
 }
 
 impl std::fmt::Debug for WebhookSender {
@@ -311,10 +312,13 @@ impl std::fmt::Debug for WebhookSender {
 }
 
 impl WebhookSender {
-    /// Makes a sender.
+    /// Makes a sender. The runtime makes the wait between retries.
     #[must_use]
-    pub fn new(transport: Arc<dyn HttpTransport>) -> Self {
-        Self { transport }
+    pub fn new(
+        transport: Arc<dyn HttpTransport>,
+        runtime: Arc<dyn crate::runtime::Runtime>,
+    ) -> Self {
+        Self { transport, runtime }
     }
 
     /// Sends `event` to each URL. `url_override` replaces both environment
@@ -383,7 +387,9 @@ impl WebhookSender {
                 };
             }
             let wait = crate::policy::backoff_ms(settings.initial_backoff_ms, attempts, 60_000);
-            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            self.runtime
+                .sleep(std::time::Duration::from_millis(wait))
+                .await;
         }
     }
 }
@@ -519,7 +525,7 @@ mod tests {
             "https://hooks.example.com/b",
             HttpResponse::new(204, ""),
         );
-        let s = WebhookSender::new(Arc::new(t.clone()));
+        let s = WebhookSender::new(Arc::new(t.clone()), Arc::new(crate::runtime::TokioRuntime));
         let d = s.deliver(&settings(), None, &auth()).await;
         assert_eq!(d.len(), 2);
         assert!(d.iter().all(|x| x.ok && x.attempts == 1));
@@ -547,7 +553,7 @@ mod tests {
             "https://override.example.com/x",
             HttpResponse::new(200, ""),
         );
-        let s = WebhookSender::new(Arc::new(t.clone()));
+        let s = WebhookSender::new(Arc::new(t.clone()), Arc::new(crate::runtime::TokioRuntime));
         let d = s
             .deliver(&settings(), Some("https://override.example.com/x"), &auth())
             .await;
@@ -573,7 +579,7 @@ mod tests {
             "https://hooks.example.com/b",
             TransportError::Timeout,
         );
-        let s = WebhookSender::new(Arc::new(t.clone()));
+        let s = WebhookSender::new(Arc::new(t.clone()), Arc::new(crate::runtime::TokioRuntime));
         let d = s.deliver(&settings(), None, &auth()).await;
         assert_eq!(
             d[0],
@@ -600,7 +606,7 @@ mod tests {
             "https://hooks.example.com/a",
             HttpResponse::new(410, ""),
         );
-        let s = WebhookSender::new(Arc::new(t.clone()));
+        let s = WebhookSender::new(Arc::new(t.clone()), Arc::new(crate::runtime::TokioRuntime));
         let one = WebhookSettings {
             secondary_url: None,
             ..settings()
@@ -624,9 +630,10 @@ mod tests {
             }
             let one = one.clone();
             async move {
-                let d = WebhookSender::new(Arc::new(t.clone()))
-                    .deliver(&one, None, &auth())
-                    .await;
+                let d =
+                    WebhookSender::new(Arc::new(t.clone()), Arc::new(crate::runtime::TokioRuntime))
+                        .deliver(&one, None, &auth())
+                        .await;
                 (d[0].clone(), t.requests_to(url).len())
             }
         };
@@ -654,7 +661,7 @@ mod tests {
         let t = MemoryTransport::new();
         t.reply("POST", url, HttpResponse::new(429, ""));
         let none = WebhookSettings { retries: 0, ..one };
-        let d = WebhookSender::new(Arc::new(t.clone()))
+        let d = WebhookSender::new(Arc::new(t.clone()), Arc::new(crate::runtime::TokioRuntime))
             .deliver(&none, None, &auth())
             .await;
         assert_eq!((d[0].attempts, t.requests_to(url).len()), (1, 1));
@@ -663,7 +670,7 @@ mod tests {
     #[tokio::test]
     async fn no_urls_or_turned_off_sends_nothing() {
         let t = MemoryTransport::new();
-        let s = WebhookSender::new(Arc::new(t.clone()));
+        let s = WebhookSender::new(Arc::new(t.clone()), Arc::new(crate::runtime::TokioRuntime));
         assert!(
             s.deliver(&WebhookSettings::default(), None, &auth())
                 .await
@@ -728,7 +735,7 @@ mod tests {
         let url = "https://hooks.example.com/a";
         t.reply("POST", url, HttpResponse::new(200, ""));
         t.reply("POST", url, HttpResponse::new(200, ""));
-        let s = WebhookSender::new(Arc::new(t.clone()));
+        let s = WebhookSender::new(Arc::new(t.clone()), Arc::new(crate::runtime::TokioRuntime));
         let one = WebhookSettings {
             secondary_url: None,
             ..settings()

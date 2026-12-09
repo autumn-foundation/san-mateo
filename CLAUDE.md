@@ -15,7 +15,9 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo/src/jwt.rs` | Pure JWT and JWKS checks (RS256, ES256) for ID-JAGs and client assertions. ADR 0021. |
 | `crates/san-mateo/src/scopes.rs` | Nango scope parse and `ScopeSet` over `policy::scope_grants`. ADR 0011. |
 | `crates/san-mateo/src/inbound.rs` | Provider webhook signature facts, shared secrets, challenge, event type. ADR 0010. |
-| `crates/san-mateo/src/transport.rs`, `transport/tls.rs` | `HttpTransport`, `ReqwestTransport`, `MemoryTransport` (fake). `KeyExchange`: ML-KEM TLS with `aws-lc-rs`. ADR 0009. |
+| `crates/san-mateo/src/transport.rs`, `transport/native.rs`, `transport/tls.rs` | `HttpTransport`, `ReqwestTransport` (feature `reqwest`), `MemoryTransport` (fake). `KeyExchange`: ML-KEM TLS with `aws-lc-rs`. ADR 0009. |
+| `crates/san-mateo/src/runtime.rs` | `Runtime`: the spawn and timer seam, and `TokioRuntime` (feature `tokio`). ADR 0028. |
+| `crates/san-mateo/src/sig.rs` | RS256 signing, RS256 and ES256 checks. Backends `aws-lc` and `rustcrypto` (pure Rust, for WebAssembly). ADR 0028. |
 | `crates/san-mateo/src/settings.rs` | The shared `[san_mateo]` TOML table and `apply_integrations`. ADR 0017. |
 | `crates/san-mateo/src/caller.rs` | `ProviderCaller`: `GrantCaller` (same process) and `RemoteClient` (hosted). ADR 0017. |
 | `crates/san-mateo/src/proxy.rs` | Upstream URL, auth headers, header rules, SSRF checks. |
@@ -48,6 +50,7 @@ SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo test --work
 cargo test -p san-mateo-server --features sqlite
 cargo llvm-cov --workspace --summary-only
 cargo xtask verus                     # or: verus verus/policy.rs
+cargo xtask wasm                      # the core on wasm32, both signature backends
 cargo run --locked -p san-mateo --example embedded
 cargo xtask smoke-autumn-app
 DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo run --locked -p san-mateo-harvest --example harvest_workflow
@@ -80,6 +83,9 @@ SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo test --lock
   clippy auto-fix in `policy.rs`. Add an `allow` with a reason.
 - Only `transport.rs` does network I/O. Other code in `src/` uses
   `HttpTransport`.
+- The core builds for `wasm32-unknown-unknown` (`cargo xtask wasm`).
+  Spawn and sleep only through `Runtime`, never `tokio::spawn` or
+  `tokio::time`. Sign and check only through `sig`. ADR 0028.
 - Seal each secret with the AAD of its row. Never store a plaintext secret.
 - Store tokens, secret keys and OAuth state only as lookup hashes.
 - Never follow a redirect in the proxy or the OAuth client.
