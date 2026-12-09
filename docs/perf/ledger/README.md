@@ -27,3 +27,5 @@ statement count is the count of store operations.
 |---|---|
 | `baseline/` | Before the batched sync state read. |
 | `after/` | After `Store::list_integration_sync_states`: one read of the sync states of an integration in place of one read for each connection. |
+| `scheduler-baseline/` | Before the change to the sync scheduler: it reads the integration two times and lists its connections one time for each auto-start sync. |
+| `scheduler-after/` | After the change: the scheduler reads each integration and lists its connections one time in each environment, for all its auto-start syncs. |

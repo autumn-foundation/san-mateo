@@ -6,6 +6,7 @@
 //! processes on one store do not run the same sync at the same time.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -378,18 +379,16 @@ impl SanMateo {
         integration: &str,
         connection_id: Option<&str>,
     ) -> Result<Vec<ConnectionRow>> {
-        self.integration_row(env, integration).await?;
         if let Some(id) = connection_id {
+            self.integration_row(env, integration).await?;
             Ok(vec![
                 self.connection_row(env, &ConnectionKey::new(integration, id))
                     .await?,
             ])
         } else {
-            let filter = ConnectionFilter {
-                provider_config_key: Some(integration.to_owned()),
-                ..ConnectionFilter::default()
-            };
-            self.inner.store.list_connections(env, &filter).await
+            self.integration_connections(env, integration)
+                .await?
+                .ok_or_else(|| Error::UnknownIntegration(integration.to_owned()))
         }
     }
 
@@ -718,34 +717,61 @@ impl SanMateo {
         Ok(())
     }
 
+    /// Returns all connections of an integration, or `None` when the
+    /// integration is not in the environment.
+    async fn integration_connections(
+        &self,
+        env: &str,
+        integration: &str,
+    ) -> Result<Option<Vec<ConnectionRow>>> {
+        if self
+            .inner
+            .store
+            .get_integration(env, integration)
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let filter = ConnectionFilter {
+            provider_config_key: Some(integration.to_owned()),
+            ..ConnectionFilter::default()
+        };
+        Ok(Some(self.inner.store.list_connections(env, &filter).await?))
+    }
+
     /// Returns the auto-start syncs that are due and do not run now.
     async fn due_syncs(&self) -> Result<Vec<Due>> {
         let now_ms = self.now_ms();
         let mut due = Vec::new();
         for env in &self.inner.config.environments {
+            // The connections of each integration, read one time for all
+            // its auto-start syncs. `None`: the integration is not in this
+            // environment.
+            let mut lists: HashMap<String, Option<Vec<ConnectionRow>>> = HashMap::new();
             for sync in self.registry().syncs() {
                 let spec = sync.spec();
-                if !spec.auto_start
-                    || self
-                        .inner
-                        .store
-                        .get_integration(&env.id, &spec.integration)
-                        .await?
-                        .is_none()
-                {
+                if !spec.auto_start {
                     continue;
                 }
-                let conns = self
-                    .pick_connections(&env.id, &spec.integration, None)
-                    .await?;
-                let states = self.states_of(&env.id, &conns, sync.as_ref()).await?;
-                for (conn, state) in conns.into_iter().zip(states) {
+                let list = match lists.entry(spec.integration.clone()) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => e.insert(
+                        self.integration_connections(&env.id, &spec.integration)
+                            .await?,
+                    ),
+                };
+                let Some(conns) = list.as_ref() else {
+                    continue;
+                };
+                let states = self.states_of(&env.id, conns, sync.as_ref()).await?;
+                for (conn, state) in conns.iter().zip(states) {
                     let next = state.last_started_at.map_or(0, |t| {
                         crate::clock::to_ms(t)
                             .saturating_add(effective_frequency_ms(&state, sync.as_ref()))
                     });
                     if !state.paused && now_ms >= next && !self.is_running(conn.id, &spec.name) {
-                        due.push((env.id.clone(), conn, sync.clone()));
+                        due.push((env.id.clone(), conn.clone(), sync.clone()));
                     }
                 }
             }

@@ -72,6 +72,8 @@ const INTEGRATIONS: usize = 12;
 const SYNCED: usize = 3;
 /// The `dev` environment has this part of the `prod` connections.
 const DEV_SHARE: f64 = 0.1;
+/// The environments of the fixture: `prod` and `dev`.
+const ENVIRONMENTS: u64 = 2;
 
 const CATALOG: &str = r"
 crm:
@@ -760,7 +762,41 @@ fn render(title: &str, m: &Measured, unit: &str) -> String {
     out
 }
 
-async fn run_one(probe: &Probe, total: usize) -> String {
+/// The reads of the sync scheduler in one tick.
+#[derive(Debug, PartialEq, Eq)]
+struct TickReads {
+    /// `list_connections` statements for one integration.
+    connection_lists: u64,
+    /// `get_integration` statements.
+    integration_reads: u64,
+}
+
+/// Counts the scheduler reads in a profile. It reads the SQL text of both
+/// stores (SQLite text, and diesel text with quoted names).
+fn tick_reads(profile: &Profile) -> TickReads {
+    let mut reads = TickReads {
+        connection_lists: 0,
+        integration_reads: 0,
+    };
+    for (sql, s) in profile {
+        let t = sql.replace('"', "").to_lowercase();
+        if !t.starts_with("select") {
+            continue;
+        }
+        if t.contains("from sm_connections where")
+            && t.contains("provider_config_key = ")
+            && t.contains("order by")
+        {
+            reads.connection_lists += s.calls;
+        }
+        if t.contains("from sm_integrations where") && t.contains("unique_key = ") {
+            reads.integration_reads += s.calls;
+        }
+    }
+    reads
+}
+
+async fn run_one(probe: &Probe, total: usize) -> (String, TickReads) {
     let store = open(probe).await;
     let clock = Arc::new(ManualClock::new(t0()));
     let san = service(store, clock.clone());
@@ -782,6 +818,7 @@ async fn run_one(probe: &Probe, total: usize) -> String {
         Probe::Postgres { .. } => "buffers",
     };
     let tick_m = measure(probe, || tick(&san)).await;
+    let reads = tick_reads(&tick_m.profile);
     // The tick changed the state of the due syncs: measure the status after
     // it, in the same way on each run.
     let status_m = measure(probe, || sync_status(&san)).await;
@@ -806,16 +843,24 @@ async fn run_one(probe: &Probe, total: usize) -> String {
     .unwrap();
     writeln!(out, "\n## plans\n{plans}").unwrap();
     out.push_str(&render("workload tick", &tick_m, unit));
+    writeln!(
+        out,
+        "\nscheduler reads: connection lists {}, integration reads {}",
+        reads.connection_lists, reads.integration_reads
+    )
+    .unwrap();
     out.push('\n');
     out.push_str(&render(
         "workload GET /sync/status?provider_config_key=app-00",
         &status_m,
         unit,
     ));
-    out
+    (out, reads)
 }
 
 struct Args {
+    /// `true` when `cargo test` runs this file (no `--bench`).
+    check: bool,
     stores: Vec<String>,
     sizes: Vec<usize>,
     out: PathBuf,
@@ -823,6 +868,7 @@ struct Args {
 
 fn args() -> Args {
     let mut a = Args {
+        check: false,
         stores: vec!["sqlite".into(), "postgres".into()],
         sizes: vec![500, 2_000, 8_000],
         out: PathBuf::from("target/ledger"),
@@ -831,6 +877,7 @@ fn args() -> Args {
     // runs this file as a test: then do a quick SQLite run into a temporary
     // directory.
     if !std::env::args().any(|a| a == "--bench") {
+        a.check = true;
         a.stores = vec!["sqlite".into()];
         a.sizes = vec![60];
         a.out = std::env::temp_dir().join(format!("san-mateo-ledger-{}", std::process::id()));
@@ -876,7 +923,21 @@ async fn main() {
             other => panic!("unknown store {other}: use sqlite, postgres or all"),
         };
         for &size in &args.sizes {
-            let report = run_one(&probe, size).await;
+            let (report, reads) = run_one(&probe, size).await;
+            if args.check {
+                // The scheduler reads each synced integration and its
+                // connections one time in each environment, not one time
+                // for each auto-start sync.
+                let once = SYNCED as u64 * ENVIRONMENTS;
+                assert_eq!(
+                    reads,
+                    TickReads {
+                        connection_lists: once,
+                        integration_reads: once,
+                    },
+                    "the sync scheduler reads an integration more than one time"
+                );
+            }
             let file = args.out.join(format!("{}-{size}.txt", probe.name()));
             std::fs::write(&file, &report).unwrap();
             println!("{report}");
