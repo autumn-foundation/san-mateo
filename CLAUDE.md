@@ -31,7 +31,7 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo-harvest` | autumn-harvest 0.11 activities and workflows. Feature `agent`: the harvest-agent grant tool and its connect wait (`agent.rs`, ADR 0020). |
 | `crates/san-mateo-camel` | rust-camel 0.72 `san-mateo:` component: proxy calls, and event sources into inbound webhooks (`webhook.rs`, ADR 0024). |
 | `crates/san-mateo-python` | PyO3 bindings: the `san-mateo` wheel on PyPI. Python package in `python/san_mateo`, pytest tests in `tests/`. ADR 0019. |
-| `crates/*/examples/` | Runnable examples: `embedded`, `autumn_app`, `harvest_workflow`. |
+| `crates/*/examples/` | Runnable examples: `embedded`, `desktop` (SQLite desktop and edge recipe, ADR 0026), `autumn_app`, `harvest_workflow`. |
 | `examples/harvest-camel` | The `harvest_camel` example. A separate workspace (ADR 0006). |
 | `xtask/` | `cargo xtask`: every CI step with logic, the pre-commit gate and the manual release. Built on smop. ADR 0015, `docs/xtask.md`. |
 | `CHANGELOG.md` | Release notes: versions, breaking changes, upgrade steps. |

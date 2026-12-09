@@ -32,6 +32,14 @@ const EXAMPLES: &[Example] = &[
         readme: "cargo run --locked -p san-mateo --example embedded",
     },
     Example {
+        name: "desktop",
+        manifest: "crates/san-mateo-sqlite/Cargo.toml",
+        target: "[[example]]",
+        source: "crates/san-mateo-sqlite/examples/desktop.rs",
+        ci: &["cargo run --locked -p san-mateo-sqlite --example desktop"],
+        readme: "cargo run --locked -p san-mateo-sqlite --example desktop",
+    },
+    Example {
         name: "autumn_app",
         manifest: "crates/autumn-plugin-san-mateo/Cargo.toml",
         target: "[[example]]",
