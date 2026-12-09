@@ -28,6 +28,7 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo/openapi.yaml` | OpenAPI 3.1 document. `tests/openapi.rs` checks it against `ROUTES`. |
 | `crates/san-mateo-postgres` | `PgStore` (diesel-async) and SQL migrations. |
 | `crates/san-mateo-sqlite` | `SqliteStore` (rusqlite, bundled) and SQL migrations. ADR 0007. `with_connector`: a new connection from the app for each operation. ADR 0008. |
+| `crates/san-mateo-workers` | Cloudflare Workers: `DoStore` (Durable Object SQLite, the SQL of `SqliteStore` over the `sql` shim), `FetchTransport`, `WorkerRuntime`. ADR 0029. |
 | `crates/san-mateo-server` | The `san-mateo` binary. Env config and the `SAN_MATEO_CONFIG` file. Feature `sqlite`. |
 | `crates/autumn-plugin-san-mateo` | autumn-web 0.11 plugin. |
 | `crates/san-mateo-harvest` | autumn-harvest 0.11 activities and workflows. Feature `agent`: the harvest-agent grant tool and its connect wait (`agent.rs`, ADR 0020). |
@@ -35,6 +36,7 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo-python` | PyO3 bindings: the `san-mateo` wheel on PyPI. Python package in `python/san_mateo`, pytest tests in `tests/`. ADR 0019. |
 | `crates/*/examples/` | Runnable examples: `embedded`, `desktop` (SQLite desktop and edge recipe, ADR 0026), `autumn_app`, `harvest_workflow`. |
 | `examples/harvest-camel` | The `harvest_camel` example. A separate workspace (ADR 0006). |
+| `examples/workers` | The `workers` example: a Worker with one Durable Object. A separate workspace, wasm32 only. `cargo xtask workers` runs it under `wrangler dev`. ADR 0029. |
 | `xtask/` | `cargo xtask`: every CI step with logic, the pre-commit gate and the manual release. Built on smop. ADR 0015, `docs/xtask.md`. |
 | `CHANGELOG.md` | Release notes: versions, breaking changes, upgrade steps. |
 | `docs/` | `plan.md`, `examples-plan.md`, `sqlite-connector-plan.md`, `ac-evidence.md`, ADRs. |
@@ -50,7 +52,8 @@ SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo test --work
 cargo test -p san-mateo-server --features sqlite
 cargo llvm-cov --workspace --summary-only
 cargo xtask verus                     # or: verus verus/policy.rs
-cargo xtask wasm                      # the core on wasm32, both signature backends
+cargo xtask wasm                      # the core, san-mateo-workers and the workers example on wasm32
+cargo xtask workers                   # the workers example in a real Durable Object (node, worker-build)
 cargo run --locked -p san-mateo --example embedded
 cargo xtask smoke-autumn-app
 DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo run --locked -p san-mateo-harvest --example harvest_workflow
@@ -117,6 +120,9 @@ SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo test --lock
   `serde_json::from_slice` (CodeQL `rust/unsafe-deserialization`).
 - An MCP tool calls one REST route as the caller. Do not give a tool its
   own access path.
+- `DoStore` (`san-mateo-workers`) has the SQL of `SqliteStore`. Change
+  both. A Durable Object takes integers only up to 2^53 - 1: no
+  `i64::MIN` or `i64::MAX` sentinel. The host test executor refuses them too.
 - Do not copy Nango code or data. Read only the Nango file format.
 - Do mutation tests on a `git clone` in the scratchpad. Never in the repo.
 - Webhooks are at least once. Do not claim exactly once.
@@ -126,3 +132,6 @@ SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo test --lock
 - After a dependency change in `san-mateo` or `san-mateo-camel`, update
   `examples/harvest-camel/Cargo.lock`:
   `cargo update --manifest-path examples/harvest-camel/Cargo.toml -p san-mateo -p san-mateo-camel`.
+  After one in `san-mateo` or `san-mateo-workers`, update
+  `examples/workers/Cargo.lock` too:
+  `cargo update --manifest-path examples/workers/Cargo.toml -p san-mateo -p san-mateo-workers`.

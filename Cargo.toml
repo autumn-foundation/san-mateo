@@ -8,6 +8,7 @@ members = [
     "crates/san-mateo-harvest",
     "crates/san-mateo-camel",
     "crates/san-mateo-python",
+    "crates/san-mateo-workers",
     "xtask",
 ]
 # The harvest-camel example is its own workspace. See ADR 0006.

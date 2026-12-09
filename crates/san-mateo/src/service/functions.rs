@@ -879,7 +879,7 @@ impl SanMateo {
             loop {
                 // A stop also ends a tick. Refreshes and syncs that started
                 // go on as tracked tasks.
-                let tick = std::pin::pin!(san.tick(settings));
+                let tick = std::pin::pin!(san.background_tick(settings));
                 if let Either::Left(_) = select(std::pin::pin!(token.cancelled()), tick).await {
                     break;
                 }
@@ -902,9 +902,14 @@ impl SanMateo {
         }
     }
 
-    /// One tick of the background loops. Errors go to the log. Syncs run as
+    /// Runs one tick of the background loops: the refresh sweep, the sync
+    /// scheduler and the session purge. Errors go to the log. Syncs run as
     /// tracked tasks, so a slow sync does not stop the next tick.
-    async fn tick(&self, settings: BackgroundSettings) {
+    ///
+    /// [`Self::start_background`] calls it in a loop. A host with no long
+    /// task calls it from a timer, such as the alarm of a Durable Object
+    /// (ADR 0029).
+    pub async fn background_tick(&self, settings: BackgroundSettings) {
         if let Err(e) = self
             .refresh_due(settings.refresh_within, settings.refresh_batch)
             .await

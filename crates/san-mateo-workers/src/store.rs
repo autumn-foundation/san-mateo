@@ -1,0 +1,2000 @@
+//! [`DoStore`]: the statements of `SqliteStore` on an [`Exec`].
+//!
+//! Each statement is the statement of `san-mateo-sqlite`. Keep the two
+//! stores in step: a change to one is a change to the other.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use san_mateo::records::{
+    Change, Cursor, LastAction, RecordQuery, RecordState, classify_delete, classify_upsert,
+    next_write_time,
+};
+use san_mateo::store::{
+    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
+    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
+    McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, Store,
+    SyncStateRow, Upserted,
+};
+use san_mateo::{Error, Result};
+use uuid::Uuid;
+
+use san_mateo_sqlite::MIGRATIONS;
+
+use crate::rows::{self, ConnectionDb, SessionData, SyncData};
+use crate::sql::{self, Connection, Exec, OptionalExtension, Row, ToSql, Type, params, write_tx};
+
+/// A San Mateo store on the SQL storage of a Durable Object, or on any
+/// other [`Exec`].
+///
+/// It has the tables and the statements of `SqliteStore`. Each operation
+/// is synchronous on the [`Exec`]. Each write runs in one transaction.
+#[derive(Clone)]
+pub struct DoStore {
+    exec: Arc<dyn Exec>,
+}
+
+impl std::fmt::Debug for DoStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DoStore").finish_non_exhaustive()
+    }
+}
+
+/// Maps a database error. The message stays in the store error, which the
+/// API does not show to callers.
+fn db(e: impl std::fmt::Display) -> Error {
+    Error::Store(format!("sqlite: {e}"))
+}
+
+fn unknown_connection(id: Uuid) -> Error {
+    Error::UnknownConnection(id.to_string())
+}
+
+/// The columns of `sm_connections`, in the order of [`read_connection`].
+const CONNECTION_COLUMNS: &str = "id, environment, provider_config_key, connection_id, provider, \
+     credentials, credentials_expires_at, connection_config, metadata, tags, end_user, \
+     end_user_id, webhook_url_override, created_at, updated_at, last_fetched_at, \
+     last_refresh_success, last_refresh_failure, refresh_attempts, refresh_exhausted, version";
+
+/// The columns of `sm_records`, in the order of [`read_record`].
+const RECORD_COLUMNS: &str =
+    "id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at";
+
+/// The columns of `sm_oauth_sessions`, in the order of [`read_oauth`].
+const OAUTH_COLUMNS: &str = "state_hash, environment, provider_config_key, connection_id, \
+     connect_session_id, code_verifier, connection_config, redirect_uri, created_at, expires_at";
+
+/// The columns of `sm_connect_sessions`, in the order of [`read_session`].
+const SESSION_COLUMNS: &str = "id, environment, token_hash, data, created_at, expires_at";
+
+/// The columns of `sm_integrations`, in the order of [`read_integration`].
+const INTEGRATION_COLUMNS: &str = "environment, unique_key, provider, display_name, client_id, \
+     client_secret, scopes, custom, created_at, updated_at, webhook_secret, \
+     allow_unverified_webhooks";
+
+/// The largest integer that a Durable Object takes as a parameter. A JS
+/// number keeps an integer exactly only up to 2^53 - 1.
+const JS_SAFE: i64 = (1 << 53) - 1;
+
+/// Returns a time as microseconds since the Unix epoch.
+///
+/// A Durable Object refuses an integer past [`JS_SAFE`], so the value
+/// saturates there. That bound is about the year 2255 (and 1685 below the
+/// epoch). The saturation keeps the order of times, so a sentinel such as
+/// `DateTime::MAX_UTC` or `i64::MIN` still sorts after or before each real
+/// time. Two times past the bound compare as equal.
+const fn us(t: DateTime<Utc>) -> i64 {
+    let v = t.timestamp_micros();
+    if v > JS_SAFE {
+        JS_SAFE
+    } else if v < -JS_SAFE {
+        -JS_SAFE
+    } else {
+        v
+    }
+}
+
+fn conversion(
+    idx: usize,
+    ty: Type,
+    e: impl std::error::Error + Send + Sync + 'static,
+) -> sql::Error {
+    sql::Error::FromSqlConversionFailure(idx, ty, Box::new(e))
+}
+
+/// A stored time is out of the range of [`DateTime`].
+#[derive(Debug)]
+struct TimeOutOfRange;
+
+impl std::fmt::Display for TimeOutOfRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a stored time is out of range")
+    }
+}
+
+impl std::error::Error for TimeOutOfRange {}
+
+fn time_of(idx: usize, v: i64) -> sql::Result<DateTime<Utc>> {
+    DateTime::<Utc>::from_timestamp_micros(v)
+        .ok_or_else(|| conversion(idx, Type::Integer, TimeOutOfRange))
+}
+
+fn get_time(row: &Row<'_>, idx: usize) -> sql::Result<DateTime<Utc>> {
+    time_of(idx, row.get(idx)?)
+}
+
+fn get_opt_time(row: &Row<'_>, idx: usize) -> sql::Result<Option<DateTime<Utc>>> {
+    row.get::<_, Option<i64>>(idx)?
+        .map(|v| time_of(idx, v))
+        .transpose()
+}
+
+fn uuid_of(idx: usize, v: &str) -> sql::Result<Uuid> {
+    Uuid::parse_str(v).map_err(|e| conversion(idx, Type::Text, e))
+}
+
+fn get_uuid(row: &Row<'_>, idx: usize) -> sql::Result<Uuid> {
+    uuid_of(idx, &row.get::<_, String>(idx)?)
+}
+
+fn get_json<T: serde::de::DeserializeOwned>(row: &Row<'_>, idx: usize) -> sql::Result<T> {
+    let text: String = row.get(idx)?;
+    serde_json::from_str(&text).map_err(|e| conversion(idx, Type::Text, e))
+}
+
+fn get_opt_json<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    idx: usize,
+) -> sql::Result<Option<T>> {
+    row.get::<_, Option<String>>(idx)?
+        .map(|text| serde_json::from_str(&text).map_err(|e| conversion(idx, Type::Text, e)))
+        .transpose()
+}
+
+fn read_integration(r: &Row<'_>) -> sql::Result<IntegrationRow> {
+    Ok(IntegrationRow {
+        environment: r.get(0)?,
+        unique_key: r.get(1)?,
+        provider: r.get(2)?,
+        display_name: r.get(3)?,
+        client_id: r.get(4)?,
+        client_secret: r.get(5)?,
+        scopes: get_json(r, 6)?,
+        custom: get_json(r, 7)?,
+        created_at: get_time(r, 8)?,
+        updated_at: get_time(r, 9)?,
+        webhook_secret: r.get(10)?,
+        allow_unverified_webhooks: r.get(11)?,
+    })
+}
+
+fn read_connection(r: &Row<'_>) -> sql::Result<ConnectionRow> {
+    Ok(ConnectionRow {
+        id: get_uuid(r, 0)?,
+        environment: r.get(1)?,
+        provider_config_key: r.get(2)?,
+        connection_id: r.get(3)?,
+        provider: r.get(4)?,
+        credentials: r.get(5)?,
+        credentials_expires_at: get_opt_time(r, 6)?,
+        connection_config: get_json(r, 7)?,
+        metadata: get_json(r, 8)?,
+        tags: get_json(r, 9)?,
+        end_user: get_opt_json(r, 10)?,
+        // Column 11 is `end_user_id`, a copy of `end_user.id` for the filter.
+        webhook_url_override: r.get(12)?,
+        created_at: get_time(r, 13)?,
+        updated_at: get_time(r, 14)?,
+        last_fetched_at: get_opt_time(r, 15)?,
+        last_refresh_success: get_opt_time(r, 16)?,
+        last_refresh_failure: get_opt_time(r, 17)?,
+        refresh_attempts: r.get(18)?,
+        refresh_exhausted: r.get(19)?,
+        version: r.get(20)?,
+    })
+}
+
+fn read_session(r: &Row<'_>) -> sql::Result<ConnectSessionRow> {
+    let d: SessionData = get_json(r, 3)?;
+    Ok(d.into_row(
+        get_uuid(r, 0)?,
+        r.get(1)?,
+        r.get(2)?,
+        get_time(r, 4)?,
+        get_time(r, 5)?,
+    ))
+}
+
+fn read_oauth(r: &Row<'_>) -> sql::Result<OAuthSessionRow> {
+    Ok(OAuthSessionRow {
+        state_hash: r.get(0)?,
+        environment: r.get(1)?,
+        provider_config_key: r.get(2)?,
+        connection_id: r.get(3)?,
+        connect_session_id: r
+            .get::<_, Option<String>>(4)?
+            .map(|v| uuid_of(4, &v))
+            .transpose()?,
+        code_verifier: r.get(5)?,
+        connection_config: get_json(r, 6)?,
+        redirect_uri: r.get(7)?,
+        created_at: get_time(r, 8)?,
+        expires_at: get_time(r, 9)?,
+    })
+}
+
+fn read_record(r: &Row<'_>) -> sql::Result<RecordRow> {
+    Ok(RecordRow {
+        id: get_uuid(r, 0)?,
+        external_id: r.get(1)?,
+        data: r.get(2)?,
+        data_hash: r.get(3)?,
+        created_at: get_time(r, 4)?,
+        updated_at: get_time(r, 5)?,
+        deleted_at: get_opt_time(r, 6)?,
+        pruned_at: get_opt_time(r, 7)?,
+    })
+}
+
+impl DoStore {
+    /// Makes a store on `exec`. Call [`DoStore::migrate`] before the first
+    /// use.
+    #[must_use]
+    pub fn new(exec: Arc<dyn Exec>) -> Self {
+        Self { exec }
+    }
+
+    /// Runs `f`, one `SELECT` statement.
+    #[expect(
+        clippy::unused_async,
+        reason = "the same shape as the writes of SqliteStore"
+    )]
+    async fn read<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Connection) -> sql::Result<T>,
+    {
+        let mut c = Connection::new(Arc::clone(&self.exec));
+        f(&mut c).map_err(db)
+    }
+
+    /// Runs `f`, which can write, in one transaction. A transaction from
+    /// [`write_tx`] that does not commit rolls back, and `f` still gives
+    /// its value.
+    #[expect(clippy::unused_async, reason = "the same shape as the reads")]
+    async fn write<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> sql::Result<T> + Send + 'static,
+    {
+        let out = Arc::new(std::sync::Mutex::new(None));
+        let slot = Arc::clone(&out);
+        let exec = Arc::clone(&self.exec);
+        let result = self.exec.transaction(Box::new(move || {
+            let mut c = Connection::new(exec);
+            let v = f(&mut c)?;
+            let roll_back = c.must_roll_back();
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(v);
+            if roll_back {
+                Err(sql::Error::Rollback)
+            } else {
+                Ok(())
+            }
+        }));
+        let value = out
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        match (result, value) {
+            (Ok(()) | Err(sql::Error::Rollback), Some(v)) => Ok(v),
+            (Err(e), _) => Err(db(e)),
+            (Ok(()), None) => Err(db("the write gave no value")),
+        }
+    }
+
+    /// Applies the migrations that are not applied yet. Returns the versions
+    /// that it applied. The write lock makes concurrent calls safe, also
+    /// from two processes.
+    ///
+    /// # Errors
+    ///
+    /// [`san_mateo::Error::Store`] when a migration fails.
+    pub async fn migrate(&self) -> Result<Vec<&'static str>> {
+        self.write(|c| {
+            let tx = write_tx(c)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS sm_schema_migrations \
+                 (version TEXT PRIMARY KEY NOT NULL, applied_at INTEGER NOT NULL) STRICT",
+            )?;
+            let applied: Vec<String> = tx
+                .prepare("SELECT version FROM sm_schema_migrations")?
+                .query_map(params![], |r| r.get(0))?
+                .collect::<sql::Result<_>>()?;
+            let mut done = Vec::new();
+            for (version, sql) in MIGRATIONS {
+                if applied.iter().any(|a| a == version) {
+                    continue;
+                }
+                tx.execute_batch(sql)?;
+                tx.execute(
+                    "INSERT INTO sm_schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    params![version, us(Utc::now())],
+                )?;
+                done.push(*version);
+            }
+            tx.commit()?;
+            Ok(done)
+        })
+        .await
+    }
+}
+
+/// Returns `true` when the connection exists.
+fn connection_exists(c: &Connection, id: Uuid) -> sql::Result<bool> {
+    c.query_row(
+        "SELECT 1 FROM sm_connections WHERE id = ?1",
+        [id.to_string()],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|f| f.is_some())
+}
+
+/// Deletes connections and their records and sync states. The foreign keys
+/// do the same. These statements make the rule clear in the code.
+fn delete_connections(c: &Connection, ids: &[String]) -> sql::Result<()> {
+    for id in ids {
+        c.execute("DELETE FROM sm_records WHERE connection = ?1", [id])?;
+        c.execute("DELETE FROM sm_sync_states WHERE connection = ?1", [id])?;
+        c.execute("DELETE FROM sm_connections WHERE id = ?1", [id])?;
+    }
+    Ok(())
+}
+
+fn select_connection_by_key(
+    c: &Connection,
+    env: &str,
+    key: &str,
+    cid: &str,
+) -> sql::Result<Option<ConnectionRow>> {
+    c.query_row(
+        &format!(
+            "SELECT {CONNECTION_COLUMNS} FROM sm_connections \
+             WHERE environment = ?1 AND provider_config_key = ?2 AND connection_id = ?3"
+        ),
+        params![env, key, cid],
+        read_connection,
+    )
+    .optional()
+}
+
+/// Returns the write time of a record batch. See [`next_write_time`].
+fn write_time(
+    c: &Connection,
+    connection: &str,
+    model: &str,
+    now: DateTime<Utc>,
+) -> sql::Result<DateTime<Utc>> {
+    let newest: Option<i64> = c.query_row(
+        "SELECT max(updated_at) FROM sm_records WHERE connection = ?1 AND model = ?2",
+        params![connection, model],
+        |r| r.get(0),
+    )?;
+    let newest = newest.map(|v| time_of(0, v)).transpose()?;
+    Ok(next_write_time(now, newest))
+}
+
+/// Reads the state of a record.
+fn record_state(
+    c: &Connection,
+    connection: &str,
+    model: &str,
+    id: &str,
+) -> sql::Result<Option<RecordState>> {
+    c.query_row(
+        "SELECT data_hash, deleted_at FROM sm_records \
+         WHERE connection = ?1 AND model = ?2 AND id = ?3",
+        params![connection, model, id],
+        |r| {
+            Ok(RecordState {
+                data_hash: r.get(0)?,
+                deleted: r.get::<_, Option<i64>>(1)?.is_some(),
+            })
+        },
+    )
+    .optional()
+}
+
+/// Writes one record. Returns its change. The caller holds the write lock.
+fn upsert_record(
+    c: &Connection,
+    connection: &str,
+    model: &str,
+    w: &RecordWrite,
+    at: i64,
+) -> sql::Result<Change> {
+    let id = w.id.to_string();
+    let state = record_state(c, connection, model, &id)?;
+    let change = classify_upsert(state.as_ref(), &w.data_hash);
+    match (change, state) {
+        (Change::Added, None) => {
+            c.execute(
+                "INSERT INTO sm_records \
+                 (connection, model, id, external_id, data, data_hash, created_at, updated_at, deleted_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, NULL)",
+                params![connection, model, id, w.external_id, w.data, w.data_hash, at],
+            )?;
+        }
+        // A record that comes back after a delete is new again.
+        (Change::Added, Some(_)) => {
+            c.execute(
+                "UPDATE sm_records SET external_id = ?4, data = ?5, data_hash = ?6, \
+                 created_at = ?7, updated_at = ?7, deleted_at = NULL, pruned_at = NULL \
+                 WHERE connection = ?1 AND model = ?2 AND id = ?3",
+                params![
+                    connection,
+                    model,
+                    id,
+                    w.external_id,
+                    w.data,
+                    w.data_hash,
+                    at
+                ],
+            )?;
+        }
+        (Change::Updated, _) => {
+            c.execute(
+                "UPDATE sm_records SET data = ?4, data_hash = ?5, updated_at = ?6, pruned_at = NULL \
+                 WHERE connection = ?1 AND model = ?2 AND id = ?3",
+                params![connection, model, id, w.data, w.data_hash, at],
+            )?;
+        }
+        // Pruned data comes back. The time does not change.
+        (Change::Unchanged, _) => {
+            c.execute(
+                "UPDATE sm_records SET data = ?4, pruned_at = NULL \
+                 WHERE connection = ?1 AND model = ?2 AND id = ?3 AND data = ''",
+                params![connection, model, id, w.data],
+            )?;
+        }
+        _ => {}
+    }
+    Ok(change)
+}
+
+/// Adds a sync state, or changes the stored one with `merge`. Returns
+/// `false` when the connection does not exist.
+fn write_sync_state(
+    c: &mut Connection,
+    row: &SyncStateRow,
+    merge: impl FnOnce(SyncData) -> SyncData,
+) -> sql::Result<bool> {
+    let tx = write_tx(c)?;
+    let conn = row.connection.to_string();
+    if !connection_exists(&tx, row.connection)? {
+        return Ok(false);
+    }
+    let stored: Option<SyncData> = tx
+        .query_row(
+            "SELECT data FROM sm_sync_states WHERE connection = ?1 AND sync_name = ?2",
+            params![conn, row.sync_name],
+            |r| get_json(r, 0),
+        )
+        .optional()?;
+    let data = stored.map_or_else(|| SyncData::of(row), merge);
+    let text = serde_json::to_string(&data).map_err(|e| conversion(0, Type::Text, e))?;
+    tx.execute(
+        "INSERT INTO sm_sync_states (connection, sync_name, data) VALUES (?1, ?2, ?3) \
+         ON CONFLICT (connection, sync_name) DO UPDATE SET data = excluded.data",
+        params![conn, row.sync_name, text],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+#[async_trait]
+impl Store for DoStore {
+    async fn insert_integration(&self, row: IntegrationRow) -> Result<()> {
+        let (scopes, custom) = (rows::json(&row.scopes)?, rows::json(&row.custom)?);
+        let key = row.unique_key.clone();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    &format!(
+                        "INSERT INTO sm_integrations ({INTEGRATION_COLUMNS}) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+                         ON CONFLICT DO NOTHING"
+                    ),
+                    params![
+                        row.environment,
+                        row.unique_key,
+                        row.provider,
+                        row.display_name,
+                        row.client_id,
+                        row.client_secret,
+                        scopes,
+                        custom,
+                        us(row.created_at),
+                        us(row.updated_at),
+                        row.webhook_secret,
+                        row.allow_unverified_webhooks,
+                    ],
+                )
+            })
+            .await?;
+        if n == 0 {
+            return Err(Error::Conflict(format!("integration {key} exists")));
+        }
+        Ok(())
+    }
+
+    async fn update_integration(&self, row: IntegrationRow) -> Result<bool> {
+        let (scopes, custom) = (rows::json(&row.scopes)?, rows::json(&row.custom)?);
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sm_integrations SET provider = ?3, display_name = ?4, client_id = ?5, \
+                     client_secret = ?6, scopes = ?7, custom = ?8, created_at = ?9, updated_at = ?10, \
+                     webhook_secret = ?11, allow_unverified_webhooks = ?12 \
+                     WHERE environment = ?1 AND unique_key = ?2",
+                    params![
+                        row.environment,
+                        row.unique_key,
+                        row.provider,
+                        row.display_name,
+                        row.client_id,
+                        row.client_secret,
+                        scopes,
+                        custom,
+                        us(row.created_at),
+                        us(row.updated_at),
+                        row.webhook_secret,
+                        row.allow_unverified_webhooks,
+                    ],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn get_integration(&self, env: &str, key: &str) -> Result<Option<IntegrationRow>> {
+        let (env, key) = (env.to_owned(), key.to_owned());
+        self.read(move |c| {
+            c.query_row(
+                &format!(
+                    "SELECT {INTEGRATION_COLUMNS} FROM sm_integrations \
+                     WHERE environment = ?1 AND unique_key = ?2"
+                ),
+                params![env, key],
+                read_integration,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn list_integrations(&self, env: &str) -> Result<Vec<IntegrationRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {INTEGRATION_COLUMNS} FROM sm_integrations \
+                 WHERE environment = ?1 ORDER BY unique_key"
+            ))?
+            .query_map([env], read_integration)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn delete_integration(&self, env: &str, key: &str) -> Result<bool> {
+        let (env, key) = (env.to_owned(), key.to_owned());
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            let n = tx.execute(
+                "DELETE FROM sm_integrations WHERE environment = ?1 AND unique_key = ?2",
+                params![env, key],
+            )?;
+            if n == 0 {
+                return Ok(false);
+            }
+            let ids: Vec<String> = tx
+                .prepare(
+                    "SELECT id FROM sm_connections \
+                     WHERE environment = ?1 AND provider_config_key = ?2",
+                )?
+                .query_map(params![env, key], |r| r.get(0))?
+                .collect::<sql::Result<_>>()?;
+            delete_connections(&tx, &ids)?;
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn upsert_connection(&self, row: ConnectionRow) -> Result<Upserted> {
+        let new = ConnectionDb::from_row(&row)?;
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            // The write lock holds from here to the commit, so this check
+            // and the write see the same row.
+            let created = select_connection_by_key(
+                &tx,
+                &new.environment,
+                &new.provider_config_key,
+                &new.connection_id,
+            )?
+            .is_none();
+            // A replace keeps `id` and `created_at`, and adds one to
+            // `version`.
+            let stored = tx.query_row(
+                &format!(
+                    "INSERT INTO sm_connections ({CONNECTION_COLUMNS}) VALUES \
+                     (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
+                     ?17, ?18, ?19, ?20, ?21) \
+                     ON CONFLICT (environment, provider_config_key, connection_id) DO UPDATE \
+                     SET {}, version = sm_connections.version + 1 \
+                     RETURNING {CONNECTION_COLUMNS}",
+                    rows::connection_change(true)
+                ),
+                new.params().as_slice(),
+                read_connection,
+            )?;
+            tx.commit()?;
+            Ok(Upserted {
+                row: stored,
+                created,
+            })
+        })
+        .await
+    }
+
+    async fn get_connection(
+        &self,
+        env: &str,
+        key: &str,
+        connection_id: &str,
+    ) -> Result<Option<ConnectionRow>> {
+        let (env, key, cid) = (env.to_owned(), key.to_owned(), connection_id.to_owned());
+        self.read(move |c| select_connection_by_key(c, &env, &key, &cid))
+            .await
+    }
+
+    async fn list_connections(
+        &self,
+        env: &str,
+        filter: &ConnectionFilter,
+    ) -> Result<Vec<ConnectionRow>> {
+        let mut sql =
+            format!("SELECT {CONNECTION_COLUMNS} FROM sm_connections WHERE environment = ?");
+        let mut args: Vec<String> = vec![env.to_owned()];
+        for (column, value) in [
+            ("provider_config_key", &filter.provider_config_key),
+            ("connection_id", &filter.connection_id),
+            ("end_user_id", &filter.end_user_id),
+        ] {
+            if let Some(v) = value {
+                // `column` is fixed text, so this SQL has no caller input.
+                sql.push_str(" AND ");
+                sql.push_str(column);
+                sql.push_str(" = ?");
+                args.push(v.clone());
+            }
+        }
+        if let Some((key, value)) = &filter.connection_config {
+            // `json_each` reads the top-level keys, so a dot in the key is
+            // not a path. Only text and numbers match.
+            sql.push_str(
+                " AND EXISTS (SELECT 1 FROM json_each(sm_connections.connection_config) AS j \
+                 WHERE j.key = ? AND j.type IN ('text', 'integer', 'real') \
+                 AND CAST(j.value AS TEXT) = ?)",
+            );
+            args.push(key.clone());
+            args.push(value.clone());
+        }
+        sql.push_str(" ORDER BY created_at, id");
+        self.read(move |c| {
+            c.prepare(&sql)?
+                .query_map(sql::params_from_iter(args), read_connection)?
+                .collect()
+        })
+        .await
+    }
+
+    async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>> {
+        let new = ConnectionDb::from_row(row)?;
+        self.write(move |c| {
+            // `?21` is the version that the caller read. Parameter `?14`
+            // (`created_at`) is not used: a write keeps it.
+            c.query_row(
+                &format!(
+                    "UPDATE sm_connections SET {}, version = ?21 + 1 \
+                     WHERE id = ?1 AND version = ?21 RETURNING {CONNECTION_COLUMNS}",
+                    rows::connection_change(false)
+                ),
+                new.params().as_slice(),
+                read_connection,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn touch_connection(&self, id: Uuid, at: DateTime<Utc>) -> Result<()> {
+        self.write(move |c| {
+            c.execute(
+                "UPDATE sm_connections SET last_fetched_at = ?2 WHERE id = ?1",
+                params![id.to_string(), us(at)],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_connection(
+        &self,
+        env: &str,
+        key: &str,
+        connection_id: &str,
+    ) -> Result<Option<ConnectionRow>> {
+        let (env, key, cid) = (env.to_owned(), key.to_owned(), connection_id.to_owned());
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            let found = select_connection_by_key(&tx, &env, &key, &cid)?;
+            if let Some(r) = &found {
+                delete_connections(&tx, &[r.id.to_string()])?;
+            }
+            tx.commit()?;
+            Ok(found)
+        })
+        .await
+    }
+
+    async fn connections_expiring_before(
+        &self,
+        before: DateTime<Utc>,
+        after: Option<(DateTime<Utc>, Uuid)>,
+        limit: usize,
+    ) -> Result<Vec<ConnectionRow>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read(move |c| {
+            let base = format!(
+                "SELECT {CONNECTION_COLUMNS} FROM sm_connections \
+                 WHERE refresh_exhausted = 0 AND credentials_expires_at < ?1"
+            );
+            let order = "ORDER BY credentials_expires_at, id LIMIT ?2";
+            if let Some((t, id)) = after {
+                c.prepare(&format!(
+                    "{base} AND (credentials_expires_at > ?3 \
+                     OR (credentials_expires_at = ?3 AND id > ?4)) {order}"
+                ))?
+                .query_map(
+                    params![us(before), limit, us(t), id.to_string()],
+                    read_connection,
+                )?
+                .collect()
+            } else {
+                c.prepare(&format!("{base} {order}"))?
+                    .query_map(params![us(before), limit], read_connection)?
+                    .collect()
+            }
+        })
+        .await
+    }
+
+    async fn try_lease(
+        &self,
+        name: &str,
+        owner: &str,
+        now: DateTime<Utc>,
+        ttl_ms: u64,
+    ) -> Result<bool> {
+        let ttl = chrono::Duration::milliseconds(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
+        let until = now
+            .checked_add_signed(ttl)
+            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        let (name, owner) = (name.to_owned(), owner.to_owned());
+        self.write(move |c| {
+            c.query_row(
+                "INSERT INTO sm_leases (name, owner, until) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, until = excluded.until \
+                 WHERE sm_leases.owner = excluded.owner OR sm_leases.until <= ?4 \
+                 RETURNING name",
+                params![name, owner, us(until), us(now)],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|got| got.is_some())
+        })
+        .await
+    }
+
+    async fn release_lease(&self, name: &str, owner: &str) -> Result<()> {
+        let (name, owner) = (name.to_owned(), owner.to_owned());
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM sm_leases WHERE name = ?1 AND owner = ?2",
+                params![name, owner],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn insert_connect_session(&self, row: ConnectSessionRow) -> Result<()> {
+        let data = rows::json(&SessionData::of(&row))?;
+        self.write(move |c| {
+            c.execute(
+                &format!(
+                    "INSERT INTO sm_connect_sessions ({SESSION_COLUMNS}) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+                ),
+                params![
+                    row.id.to_string(),
+                    row.environment,
+                    row.token_hash,
+                    data,
+                    us(row.created_at),
+                    us(row.expires_at),
+                ],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn get_connect_session(&self, token_hash: &str) -> Result<Option<ConnectSessionRow>> {
+        let token_hash = token_hash.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                &format!("SELECT {SESSION_COLUMNS} FROM sm_connect_sessions WHERE token_hash = ?1"),
+                [token_hash],
+                read_session,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn get_connect_session_by_id(&self, id: Uuid) -> Result<Option<ConnectSessionRow>> {
+        self.read(move |c| {
+            c.query_row(
+                &format!("SELECT {SESSION_COLUMNS} FROM sm_connect_sessions WHERE id = ?1"),
+                [id.to_string()],
+                read_session,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn delete_connect_session(&self, id: Uuid) -> Result<bool> {
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "DELETE FROM sm_connect_sessions WHERE id = ?1",
+                    [id.to_string()],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn insert_oauth_session(&self, row: OAuthSessionRow) -> Result<()> {
+        let config = rows::json(&row.connection_config)?;
+        self.write(move |c| {
+            c.execute(
+                &format!(
+                    "INSERT INTO sm_oauth_sessions ({OAUTH_COLUMNS}) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+                ),
+                params![
+                    row.state_hash,
+                    row.environment,
+                    row.provider_config_key,
+                    row.connection_id,
+                    row.connect_session_id.map(|id| id.to_string()),
+                    row.code_verifier,
+                    config,
+                    row.redirect_uri,
+                    us(row.created_at),
+                    us(row.expires_at),
+                ],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn take_oauth_session(&self, state_hash: &str) -> Result<Option<OAuthSessionRow>> {
+        let state_hash = state_hash.to_owned();
+        self.write(move |c| {
+            c.query_row(
+                &format!(
+                    "DELETE FROM sm_oauth_sessions WHERE state_hash = ?1 RETURNING {OAUTH_COLUMNS}"
+                ),
+                [state_hash],
+                read_oauth,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn insert_mcp_auth_request(&self, row: McpAuthRequestRow) -> Result<()> {
+        let approval = row.approval.as_ref().map(rows::json).transpose()?;
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    &format!(
+                        "INSERT INTO sm_mcp_auth_requests ({MCP_AUTH_COLUMNS}) VALUES (?1, ?2, \
+                         ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) \
+                         ON CONFLICT DO NOTHING"
+                    ),
+                    params![
+                        row.id.to_string(),
+                        row.environment,
+                        row.client_id,
+                        row.client_name,
+                        row.redirect_uri,
+                        row.code_challenge,
+                        row.resource,
+                        row.scope,
+                        row.state,
+                        us(row.created_at),
+                        us(row.expires_at),
+                        row.decided_at.map(us),
+                        approval,
+                        row.code_hash,
+                        row.code_expires_at.map(us),
+                        row.code_used_at.map(us),
+                        row.client_refresh,
+                    ],
+                )
+            })
+            .await?;
+        if n == 0 {
+            return Err(Error::Conflict("the sign-in exists".to_owned()));
+        }
+        Ok(())
+    }
+
+    async fn get_mcp_auth_request(&self, env: &str, id: Uuid) -> Result<Option<McpAuthRequestRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                &format!(
+                    "SELECT {MCP_AUTH_COLUMNS} FROM sm_mcp_auth_requests \
+                     WHERE id = ?1 AND environment = ?2"
+                ),
+                params![id.to_string(), env],
+                read_mcp_auth,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn decide_mcp_auth_request(
+        &self,
+        env: &str,
+        id: Uuid,
+        decision: McpAuthDecision,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let env = env.to_owned();
+        let approval = decision.approval.as_ref().map(rows::json).transpose()?;
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sm_mcp_auth_requests SET decided_at = ?3, approval = ?4, \
+                     code_hash = ?5, code_expires_at = ?6 \
+                     WHERE id = ?1 AND environment = ?2 AND decided_at IS NULL \
+                     AND expires_at > ?3",
+                    params![
+                        id.to_string(),
+                        env,
+                        us(at),
+                        approval,
+                        decision.code_hash,
+                        decision.code_expires_at.map(us),
+                    ],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn take_mcp_auth_code(
+        &self,
+        code_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<McpAuthRequestRow>> {
+        let hash = code_hash.to_owned();
+        self.write(move |c| {
+            c.query_row(
+                &format!(
+                    "UPDATE sm_mcp_auth_requests SET code_used_at = ?2 \
+                     WHERE code_hash = ?1 AND code_used_at IS NULL AND code_expires_at > ?2 \
+                     RETURNING {MCP_AUTH_COLUMNS}"
+                ),
+                params![hash, us(at)],
+                read_mcp_auth,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn insert_mcp_refresh_family(
+        &self,
+        row: McpRefreshFamilyRow,
+        token_hash: &str,
+    ) -> Result<()> {
+        let approval = rows::json(&row.approval)?;
+        let hash = token_hash.to_owned();
+        let done = self
+            .write(move |c| {
+                let tx = write_tx(c)?;
+                let a = tx.execute(
+                    &format!(
+                        "INSERT INTO sm_mcp_refresh_families ({FAMILY_COLUMNS}) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING"
+                    ),
+                    params![
+                        row.id.to_string(),
+                        row.environment,
+                        row.client_id,
+                        row.client_name,
+                        row.resource,
+                        approval,
+                        row.access_id.map(|a| a.to_string()),
+                        us(row.created_at),
+                        us(row.expires_at),
+                        row.revoked_at.map(us),
+                    ],
+                )?;
+                let b = tx.execute(
+                    "INSERT INTO sm_mcp_refresh_tokens (token_hash, family_id, created_at) \
+                     VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                    params![hash, row.id.to_string(), us(row.created_at)],
+                )?;
+                if a == 0 || b == 0 {
+                    // The transaction rolls back when it drops.
+                    return Ok(false);
+                }
+                tx.commit()?;
+                Ok(true)
+            })
+            .await?;
+        if done {
+            Ok(())
+        } else {
+            Err(Error::Conflict(
+                "the refresh token family exists".to_owned(),
+            ))
+        }
+    }
+
+    async fn rotate_mcp_refresh_token(
+        &self,
+        env: &str,
+        old_hash: &str,
+        new_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<McpRefreshRotation> {
+        let (env, old_hash, new_hash) = (env.to_owned(), old_hash.to_owned(), new_hash.to_owned());
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            let found: Option<(String, Option<i64>)> = tx
+                .query_row(
+                    "SELECT family_id, used_at FROM sm_mcp_refresh_tokens WHERE token_hash = ?1",
+                    [&old_hash],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((family, used)) = found else {
+                return Ok(McpRefreshRotation::Unknown);
+            };
+            let fam = tx
+                .query_row(
+                    &format!(
+                        "SELECT {FAMILY_COLUMNS} FROM sm_mcp_refresh_families \
+                         WHERE id = ?1 AND environment = ?2"
+                    ),
+                    params![family, env],
+                    read_family,
+                )
+                .optional()?;
+            let Some(mut row) = fam else {
+                return Ok(McpRefreshRotation::Unknown);
+            };
+            // Clone class "MCP refresh rotation" (ADR 0018). The same decision is in
+            // `MemoryStore`, `PgStore` and `DoStore`: a used token revokes its
+            // family first, then a revoked or expired family gives `Unknown`, then a
+            // current token rotates. Change all three together. The conformance case
+            // `mcp_refresh_rotation_checks_reuse_first` fails if they drift.
+            if used.is_some() {
+                if row.revoked_at.is_none() {
+                    tx.execute(
+                        "UPDATE sm_mcp_refresh_families SET revoked_at = ?2 WHERE id = ?1",
+                        params![family, us(at)],
+                    )?;
+                    tx.commit()?;
+                    row.revoked_at = Some(at);
+                }
+                return Ok(McpRefreshRotation::Reused(row));
+            }
+            if row.revoked_at.is_some() || row.expires_at <= at {
+                return Ok(McpRefreshRotation::Unknown);
+            }
+            tx.execute(
+                "UPDATE sm_mcp_refresh_tokens SET used_at = ?2 WHERE token_hash = ?1",
+                params![old_hash, us(at)],
+            )?;
+            tx.execute(
+                "INSERT INTO sm_mcp_refresh_tokens (token_hash, family_id, created_at) \
+                 VALUES (?1, ?2, ?3)",
+                params![new_hash, family, us(at)],
+            )?;
+            tx.commit()?;
+            Ok(McpRefreshRotation::Rotated(row))
+        })
+        .await
+    }
+
+    async fn set_mcp_refresh_access(&self, family: Uuid, access_id: Uuid) -> Result<()> {
+        self.write(move |c| {
+            c.execute(
+                "UPDATE sm_mcp_refresh_families SET access_id = ?2 WHERE id = ?1",
+                params![family.to_string(), access_id.to_string()],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn revoke_mcp_refresh_family(
+        &self,
+        env: &str,
+        token_hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<McpRefreshFamilyRow>> {
+        let (env, hash) = (env.to_owned(), token_hash.to_owned());
+        self.write(move |c| {
+            c.query_row(
+                &format!(
+                    "UPDATE sm_mcp_refresh_families SET revoked_at = ?3 \
+                     WHERE id IN (SELECT family_id FROM sm_mcp_refresh_tokens \
+                     WHERE token_hash = ?1) AND environment = ?2 AND revoked_at IS NULL \
+                     RETURNING {FAMILY_COLUMNS}"
+                ),
+                params![hash, env, us(at)],
+                read_family,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn use_assertion(
+        &self,
+        key_hash: &str,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let key_hash = key_hash.to_owned();
+        let n = self
+            .write(move |c| {
+                // One statement: a kept use wins, an expired use is replaced.
+                c.execute(
+                    "INSERT INTO sm_assertion_uses (key_hash, expires_at) VALUES (?1, ?2) \
+                     ON CONFLICT (key_hash) DO UPDATE SET expires_at = excluded.expires_at \
+                     WHERE sm_assertion_uses.expires_at <= ?3",
+                    params![key_hash, us(expires_at), us(now)],
+                )
+            })
+            .await?;
+        Ok(n == 1)
+    }
+
+    async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64> {
+        let n = self
+            .write(move |c| {
+                let tx = write_tx(c)?;
+                let now = us(now);
+                let a = tx.execute(
+                    "DELETE FROM sm_connect_sessions WHERE expires_at <= ?1",
+                    [now],
+                )?;
+                let b = tx.execute(
+                    "DELETE FROM sm_oauth_sessions WHERE expires_at <= ?1",
+                    [now],
+                )?;
+                let d = tx.execute(
+                    "DELETE FROM sm_mcp_auth_requests WHERE expires_at <= ?1 \
+                     AND (code_expires_at IS NULL OR code_expires_at <= ?1)",
+                    [now],
+                )?;
+                // The tokens of a family go with it (`ON DELETE CASCADE`).
+                let e = tx.execute(
+                    "DELETE FROM sm_mcp_refresh_families WHERE expires_at <= ?1",
+                    [now],
+                )?;
+                tx.execute("DELETE FROM sm_leases WHERE until <= ?1", [now])?;
+                tx.execute(
+                    "DELETE FROM sm_assertion_uses WHERE expires_at <= ?1",
+                    [now],
+                )?;
+                tx.commit()?;
+                Ok(a + b + d + e)
+            })
+            .await?;
+        Ok(u64::try_from(n).unwrap_or(u64::MAX))
+    }
+
+    async fn upsert_records(
+        &self,
+        connection: Uuid,
+        model: &str,
+        rows: Vec<RecordWrite>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(String, Change)>> {
+        let model = model.to_owned();
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            if !connection_exists(&tx, connection)? {
+                return Ok(None);
+            }
+            let conn = connection.to_string();
+            let at = us(write_time(&tx, &conn, &model, now)?);
+            let mut done = Vec::with_capacity(rows.len());
+            for w in &rows {
+                let change = upsert_record(&tx, &conn, &model, w, at)?;
+                done.push((w.external_id.clone(), change));
+            }
+            tx.commit()?;
+            Ok(Some(done))
+        })
+        .await?
+        .ok_or_else(|| unknown_connection(connection))
+    }
+
+    async fn delete_records(
+        &self,
+        connection: Uuid,
+        model: &str,
+        ids: Vec<(Uuid, String)>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(String, Change)>> {
+        let model = model.to_owned();
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            if !connection_exists(&tx, connection)? {
+                return Ok(None);
+            }
+            let conn = connection.to_string();
+            let at = us(write_time(&tx, &conn, &model, now)?);
+            let mut done = Vec::with_capacity(ids.len());
+            for (id, external) in ids {
+                let id = id.to_string();
+                let change = classify_delete(record_state(&tx, &conn, &model, &id)?.as_ref());
+                if change == Change::Deleted {
+                    tx.execute(
+                        "UPDATE sm_records SET deleted_at = ?4, updated_at = ?4 \
+                         WHERE connection = ?1 AND model = ?2 AND id = ?3",
+                        params![conn, model, id, at],
+                    )?;
+                }
+                done.push((external, change));
+            }
+            tx.commit()?;
+            Ok(Some(done))
+        })
+        .await?
+        .ok_or_else(|| unknown_connection(connection))
+    }
+
+    async fn prune_records(
+        &self,
+        connection: Uuid,
+        model: &str,
+        until: Cursor,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<(u64, bool)> {
+        let model = model.to_owned();
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            if !connection_exists(&tx, connection)? {
+                return Ok(None);
+            }
+            let conn = connection.to_string();
+            let id = until.id.to_string();
+            // The same `(updated_at, id)` order as `list_records`.
+            let due = "connection = ?1 AND model = ?2 AND data <> '' \
+                       AND (updated_at < ?3 OR (updated_at = ?3 AND id <= ?4))";
+            let n = tx.execute(
+                &format!(
+                    "UPDATE sm_records SET data = '', pruned_at = ?6 WHERE rowid IN \
+                     (SELECT rowid FROM sm_records WHERE {due} ORDER BY updated_at, id LIMIT ?5)"
+                ),
+                params![
+                    conn,
+                    model,
+                    until.updated_at_us,
+                    id,
+                    i64::from(limit),
+                    us(now)
+                ],
+            )?;
+            let more: bool = tx.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM sm_records WHERE {due})"),
+                params![conn, model, until.updated_at_us, id],
+                |r| r.get(0),
+            )?;
+            tx.commit()?;
+            Ok(Some((u64::try_from(n).unwrap_or(u64::MAX), more)))
+        })
+        .await?
+        .ok_or_else(|| unknown_connection(connection))
+    }
+
+    async fn purge_records(&self, connection: Uuid, model: &str) -> Result<u64> {
+        let model = model.to_owned();
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            if !connection_exists(&tx, connection)? {
+                return Ok(None);
+            }
+            let n = tx.execute(
+                "DELETE FROM sm_records WHERE connection = ?1 AND model = ?2",
+                params![connection.to_string(), model],
+            )?;
+            tx.commit()?;
+            Ok(Some(u64::try_from(n).unwrap_or(u64::MAX)))
+        })
+        .await?
+        .ok_or_else(|| unknown_connection(connection))
+    }
+
+    async fn list_records(&self, connection: Uuid, query: &RecordQuery) -> Result<Vec<RecordRow>> {
+        let mut sql =
+            format!("SELECT {RECORD_COLUMNS} FROM sm_records WHERE connection = ? AND model = ?");
+        let mut args: Vec<Box<dyn ToSql + Send>> = vec![
+            Box::new(connection.to_string()),
+            Box::new(query.model.clone()),
+        ];
+        if let Some(cur) = query.cursor {
+            sql.push_str(" AND (updated_at > ? OR (updated_at = ? AND id > ?))");
+            args.push(Box::new(cur.updated_at_us));
+            args.push(Box::new(cur.updated_at_us));
+            args.push(Box::new(cur.id.to_string()));
+        }
+        if let Some(t) = query.modified_after_us {
+            sql.push_str(" AND updated_at >= ?");
+            args.push(Box::new(t));
+        }
+        if !query.external_ids.is_empty() {
+            let marks = vec!["?"; query.external_ids.len()].join(", ");
+            sql.push_str(" AND external_id IN (");
+            sql.push_str(&marks);
+            sql.push(')');
+            for e in &query.external_ids {
+                args.push(Box::new(e.clone()));
+            }
+        }
+        if !query.filter.is_empty() {
+            // The parts are fixed text, so this SQL has no caller input.
+            let parts: Vec<&str> = query
+                .filter
+                .iter()
+                .map(|a| match a {
+                    LastAction::Deleted => "(deleted_at IS NOT NULL)",
+                    LastAction::Added => "(deleted_at IS NULL AND created_at = updated_at)",
+                    LastAction::Updated => "(deleted_at IS NULL AND created_at <> updated_at)",
+                })
+                .collect();
+            sql.push_str(" AND (");
+            sql.push_str(&parts.join(" OR "));
+            sql.push(')');
+        }
+        sql.push_str(" ORDER BY updated_at, id LIMIT ?");
+        args.push(Box::new(i64::from(query.limit) + 1));
+        self.read(move |c| {
+            c.prepare(&sql)?
+                .query_map(
+                    sql::params_from_iter(args.iter().map(|a| a.as_ref() as &dyn ToSql)),
+                    read_record,
+                )?
+                .collect()
+        })
+        .await
+    }
+
+    async fn put_sync_state(&self, row: SyncStateRow) -> Result<()> {
+        let id = row.connection;
+        let written = self
+            .write(move |c| {
+                // `paused`, `frequency_override_ms` and `checkpoint` have
+                // their own writes: keep the stored values.
+                write_sync_state(c, &row, |old| SyncData {
+                    paused: old.paused,
+                    frequency_override_ms: old.frequency_override_ms,
+                    checkpoint: old.checkpoint,
+                    ..SyncData::of(&row)
+                })
+            })
+            .await?;
+        if written {
+            Ok(())
+        } else {
+            Err(unknown_connection(id))
+        }
+    }
+
+    async fn set_sync_paused(&self, row: SyncStateRow) -> Result<()> {
+        let id = row.connection;
+        let written = self
+            .write(move |c| {
+                let paused = row.paused;
+                write_sync_state(c, &row, |old| SyncData { paused, ..old })
+            })
+            .await?;
+        if written {
+            Ok(())
+        } else {
+            Err(unknown_connection(id))
+        }
+    }
+
+    async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
+        let id = row.connection;
+        let written = self
+            .write(move |c| {
+                let f = row.frequency_override_ms;
+                write_sync_state(c, &row, |old| SyncData {
+                    frequency_override_ms: f,
+                    ..old
+                })
+            })
+            .await?;
+        if written {
+            Ok(())
+        } else {
+            Err(unknown_connection(id))
+        }
+    }
+
+    async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()> {
+        let id = row.connection;
+        let written = self
+            .write(move |c| {
+                let cp = row.checkpoint.clone();
+                write_sync_state(c, &row, |old| SyncData {
+                    checkpoint: cp,
+                    ..old
+                })
+            })
+            .await?;
+        if written {
+            Ok(())
+        } else {
+            Err(unknown_connection(id))
+        }
+    }
+
+    async fn get_sync_state(
+        &self,
+        connection: Uuid,
+        sync_name: &str,
+    ) -> Result<Option<SyncStateRow>> {
+        let name = sync_name.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                "SELECT data FROM sm_sync_states WHERE connection = ?1 AND sync_name = ?2",
+                params![connection.to_string(), name],
+                |r| get_json::<SyncData>(r, 0),
+            )
+            .optional()
+            .map(|d| d.map(|d| d.into_row(connection, name)))
+        })
+        .await
+    }
+
+    async fn list_sync_states(&self, connection: Uuid) -> Result<Vec<SyncStateRow>> {
+        self.read(move |c| {
+            c.prepare(
+                "SELECT sync_name, data FROM sm_sync_states \
+                 WHERE connection = ?1 ORDER BY sync_name",
+            )?
+            .query_map([connection.to_string()], |r| {
+                let name: String = r.get(0)?;
+                let d: SyncData = get_json(r, 1)?;
+                Ok(d.into_row(connection, name))
+            })?
+            .collect()
+        })
+        .await
+    }
+
+    async fn list_integration_sync_states(
+        &self,
+        env: &str,
+        integration: &str,
+        sync_name: &str,
+    ) -> Result<Vec<SyncStateRow>> {
+        let (env, integration, name) =
+            (env.to_owned(), integration.to_owned(), sync_name.to_owned());
+        self.read(move |c| {
+            // The key index of `sm_connections` finds the connections. The
+            // primary key of `sm_sync_states` finds the state of each one.
+            c.prepare(
+                "SELECT s.connection, s.data FROM sm_connections AS c \
+                 JOIN sm_sync_states AS s ON s.connection = c.id AND s.sync_name = ?3 \
+                 WHERE c.environment = ?1 AND c.provider_config_key = ?2",
+            )?
+            .query_map(params![env, integration, name], |r| {
+                let d: SyncData = get_json(r, 1)?;
+                Ok(d.into_row(get_uuid(r, 0)?, name.clone()))
+            })?
+            .collect()
+        })
+        .await
+    }
+    async fn insert_api_key(&self, row: ApiKeyRow) -> Result<()> {
+        let scopes = rows::json(&row.scopes)?;
+        let name = row.display_name.clone();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "INSERT INTO sm_api_keys (id, environment, display_name, key_hash, scopes, \
+                     created_at, last_used_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                     ON CONFLICT DO NOTHING",
+                    params![
+                        row.id.to_string(),
+                        row.environment,
+                        row.display_name,
+                        row.key_hash,
+                        scopes,
+                        us(row.created_at),
+                        row.last_used_at.map(us),
+                        row.expires_at.map(us),
+                    ],
+                )
+            })
+            .await?;
+        if n == 0 {
+            return Err(Error::Conflict(format!("API key {name} exists")));
+        }
+        Ok(())
+    }
+
+    async fn list_api_keys(&self, env: &str) -> Result<Vec<ApiKeyRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {API_KEY_COLUMNS} FROM sm_api_keys WHERE environment = ?1 \
+                 ORDER BY created_at, id"
+            ))?
+            .query_map([env], read_api_key)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn get_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKeyRow>> {
+        let hash = key_hash.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                &format!("SELECT {API_KEY_COLUMNS} FROM sm_api_keys WHERE key_hash = ?1"),
+                [hash],
+                read_api_key,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn delete_api_key(&self, env: &str, id: Uuid) -> Result<bool> {
+        let env = env.to_owned();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "DELETE FROM sm_api_keys WHERE environment = ?1 AND id = ?2",
+                    params![env, id.to_string()],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn touch_api_key(&self, id: Uuid, at: DateTime<Utc>) -> Result<()> {
+        self.write(move |c| {
+            c.execute(
+                "UPDATE sm_api_keys SET last_used_at = ?2 WHERE id = ?1",
+                params![id.to_string(), us(at)],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn insert_grant(&self, row: GrantRow) -> Result<()> {
+        let integrations = rows::json(&row.integrations)?;
+        let id = row.id;
+        let parent = row.parent_id;
+        let outcome = self
+            .write(move |c| {
+                let tx = write_tx(c)?;
+                if let Some(parent) = row.parent_id {
+                    let found: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM sm_grants WHERE id = ?1 AND environment = ?2",
+                            params![parent.to_string(), row.environment],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if found.is_none() {
+                        return Ok(GrantInsert::UnknownParent);
+                    }
+                }
+                let n = tx.execute(
+                    "INSERT INTO sm_grants (id, environment, parent_id, display_name, \
+                     end_user_id, token_hash, integrations, expires_at, max_uses, uses, \
+                     created_at, revoked_at, last_used_at, require_purpose) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                     ON CONFLICT DO NOTHING",
+                    params![
+                        row.id.to_string(),
+                        row.environment,
+                        row.parent_id.map(|p| p.to_string()),
+                        row.display_name,
+                        row.end_user_id,
+                        row.token_hash,
+                        integrations,
+                        us(row.expires_at),
+                        row.max_uses.map(count),
+                        count(row.uses),
+                        us(row.created_at),
+                        row.revoked_at.map(us),
+                        row.last_used_at.map(us),
+                        row.require_purpose,
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(if n == 0 {
+                    GrantInsert::Conflict
+                } else {
+                    GrantInsert::Done
+                })
+            })
+            .await?;
+        match outcome {
+            GrantInsert::Done => Ok(()),
+            GrantInsert::Conflict => Err(Error::Conflict(format!("grant {id} exists"))),
+            GrantInsert::UnknownParent => Err(Error::UnknownGrant(
+                parent.map(|p| p.to_string()).unwrap_or_default(),
+            )),
+        }
+    }
+
+    async fn get_grant(&self, env: &str, id: Uuid) -> Result<Option<GrantRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                &format!(
+                    "SELECT {GRANT_COLUMNS} FROM sm_grants WHERE id = ?1 AND environment = ?2"
+                ),
+                params![id.to_string(), env],
+                read_grant,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn get_grant_by_hash(&self, token_hash: &str) -> Result<Option<GrantRow>> {
+        let hash = token_hash.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                &format!("SELECT {GRANT_COLUMNS} FROM sm_grants WHERE token_hash = ?1"),
+                [hash],
+                read_grant,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn list_grants(&self, env: &str) -> Result<Vec<GrantRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {GRANT_COLUMNS} FROM sm_grants WHERE environment = ?1 \
+                 ORDER BY created_at, id"
+            ))?
+            .query_map([env], read_grant)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+        let env = env.to_owned();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sm_grants SET revoked_at = COALESCE(revoked_at, ?3) \
+                     WHERE id = ?1 AND environment = ?2",
+                    params![id.to_string(), env, us(at)],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn charge_grants(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<bool> {
+        let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            for id in &ids {
+                let n = tx.execute(
+                    "UPDATE sm_grants SET uses = uses + 1, last_used_at = ?2 \
+                     WHERE id = ?1 AND revoked_at IS NULL \
+                     AND (max_uses IS NULL OR uses < max_uses)",
+                    params![id, us(at)],
+                )?;
+                if n == 0 {
+                    // Dropping the transaction rolls back the charges so far.
+                    return Ok(false);
+                }
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO sm_grant_calls (id, environment, grant_id, integration, \
+                 connection_id, method, path, status, verdict, at, goal, intent) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    row.id.to_string(),
+                    row.environment,
+                    row.grant_id.to_string(),
+                    row.integration,
+                    row.connection_id,
+                    row.method,
+                    row.path,
+                    row.status,
+                    row.verdict,
+                    us(row.at),
+                    row.goal,
+                    row.intent,
+                ],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn list_grant_calls(
+        &self,
+        env: &str,
+        grant_id: Uuid,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {GRANT_CALL_COLUMNS} FROM sm_grant_calls \
+                 WHERE environment = ?1 AND grant_id = ?2 ORDER BY at DESC, id DESC LIMIT ?3"
+            ))?
+            .query_map(params![env, grant_id.to_string(), limit], read_grant_call)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn list_environment_grant_calls(
+        &self,
+        env: &str,
+        after: Option<(DateTime<Utc>, Uuid)>,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>> {
+        let env = env.to_owned();
+        // No cursor: the first row of all. A text id sorts as its bytes.
+        let (after_at, after_id) = after.map_or((-JS_SAFE, String::new()), |(at, id)| {
+            (us(at), id.to_string())
+        });
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {GRANT_CALL_COLUMNS} FROM sm_grant_calls \
+                 WHERE environment = ?1 AND (at > ?2 OR (at = ?2 AND id > ?3)) \
+                 ORDER BY at, id LIMIT ?4"
+            ))?
+            .query_map(params![env, after_at, after_id, limit], read_grant_call)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                "SELECT environment, webhook_signing_key, updated_at \
+                 FROM sm_environment_states WHERE environment = ?1",
+                [env],
+                |r| {
+                    Ok(EnvironmentStateRow {
+                        environment: r.get(0)?,
+                        webhook_signing_key: r.get(1)?,
+                        updated_at: get_time(r, 2)?,
+                    })
+                },
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn put_environment_state(&self, row: EnvironmentStateRow) -> Result<()> {
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO sm_environment_states (environment, webhook_signing_key, updated_at) \
+                 VALUES (?1, ?2, ?3) ON CONFLICT (environment) DO UPDATE SET \
+                 webhook_signing_key = excluded.webhook_signing_key, \
+                 updated_at = excluded.updated_at",
+                params![row.environment, row.webhook_signing_key, us(row.updated_at)],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+}
+
+const GRANT_COLUMNS: &str = "id, environment, parent_id, display_name, end_user_id, token_hash, \
+     integrations, expires_at, max_uses, uses, created_at, revoked_at, last_used_at, \
+     require_purpose";
+
+const GRANT_CALL_COLUMNS: &str = "id, environment, grant_id, integration, connection_id, method, \
+     path, status, verdict, at, goal, intent";
+
+fn read_grant_call(r: &Row<'_>) -> sql::Result<GrantCallRow> {
+    Ok(GrantCallRow {
+        id: get_uuid(r, 0)?,
+        environment: r.get(1)?,
+        grant_id: get_uuid(r, 2)?,
+        integration: r.get(3)?,
+        connection_id: r.get(4)?,
+        method: r.get(5)?,
+        path: r.get(6)?,
+        status: r.get(7)?,
+        verdict: r.get(8)?,
+        at: get_time(r, 9)?,
+        goal: r.get(10)?,
+        intent: r.get(11)?,
+    })
+}
+
+/// The result of a grant insert inside its transaction.
+enum GrantInsert {
+    Done,
+    Conflict,
+    UnknownParent,
+}
+
+/// A count as SQLite stores it. A count past `i64::MAX` saturates.
+fn count(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+fn read_grant(r: &Row<'_>) -> sql::Result<GrantRow> {
+    let parent: Option<String> = r.get(2)?;
+    let parent_id = parent
+        .map(|p| {
+            Uuid::parse_str(&p).map_err(|e| {
+                sql::Error::FromSqlConversionFailure(2, sql::types::Type::Text, Box::new(e))
+            })
+        })
+        .transpose()?;
+    let max_uses: Option<i64> = r.get(8)?;
+    let uses: i64 = r.get(9)?;
+    Ok(GrantRow {
+        id: get_uuid(r, 0)?,
+        environment: r.get(1)?,
+        parent_id,
+        display_name: r.get(3)?,
+        end_user_id: r.get(4)?,
+        token_hash: r.get(5)?,
+        integrations: get_json(r, 6)?,
+        expires_at: get_time(r, 7)?,
+        max_uses: max_uses.map(|n| u64::try_from(n).unwrap_or(0)),
+        uses: u64::try_from(uses).unwrap_or(0),
+        created_at: get_time(r, 10)?,
+        revoked_at: get_opt_time(r, 11)?,
+        last_used_at: get_opt_time(r, 12)?,
+        require_purpose: r.get(13)?,
+    })
+}
+
+const API_KEY_COLUMNS: &str =
+    "id, environment, display_name, key_hash, scopes, created_at, last_used_at, expires_at";
+
+fn read_api_key(r: &Row<'_>) -> sql::Result<ApiKeyRow> {
+    Ok(ApiKeyRow {
+        id: get_uuid(r, 0)?,
+        environment: r.get(1)?,
+        display_name: r.get(2)?,
+        key_hash: r.get(3)?,
+        scopes: get_json(r, 4)?,
+        created_at: get_time(r, 5)?,
+        last_used_at: get_opt_time(r, 6)?,
+        expires_at: get_opt_time(r, 7)?,
+    })
+}
+
+const MCP_AUTH_COLUMNS: &str = "id, environment, client_id, client_name, redirect_uri, \
+     code_challenge, resource, scope, state, created_at, expires_at, decided_at, approval, \
+     code_hash, code_expires_at, code_used_at, client_refresh";
+
+fn read_mcp_auth(r: &Row<'_>) -> sql::Result<McpAuthRequestRow> {
+    Ok(McpAuthRequestRow {
+        id: get_uuid(r, 0)?,
+        environment: r.get(1)?,
+        client_id: r.get(2)?,
+        client_name: r.get(3)?,
+        redirect_uri: r.get(4)?,
+        code_challenge: r.get(5)?,
+        resource: r.get(6)?,
+        scope: r.get(7)?,
+        state: r.get(8)?,
+        created_at: get_time(r, 9)?,
+        expires_at: get_time(r, 10)?,
+        decided_at: get_opt_time(r, 11)?,
+        approval: get_opt_json(r, 12)?,
+        code_hash: r.get(13)?,
+        code_expires_at: get_opt_time(r, 14)?,
+        code_used_at: get_opt_time(r, 15)?,
+        client_refresh: r.get(16)?,
+    })
+}
+
+const FAMILY_COLUMNS: &str = "id, environment, client_id, client_name, resource, approval, \
+     access_id, created_at, expires_at, revoked_at";
+
+fn read_family(r: &Row<'_>) -> sql::Result<McpRefreshFamilyRow> {
+    let access: Option<String> = r.get(6)?;
+    Ok(McpRefreshFamilyRow {
+        id: get_uuid(r, 0)?,
+        environment: r.get(1)?,
+        client_id: r.get(2)?,
+        client_name: r.get(3)?,
+        resource: r.get(4)?,
+        approval: get_json(r, 5)?,
+        access_id: access.map(|a| uuid_of(6, &a)).transpose()?,
+        created_at: get_time(r, 7)?,
+        expires_at: get_time(r, 8)?,
+        revoked_at: get_opt_time(r, 9)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_saturates_in_the_js_safe_range() {
+        assert_eq!(us(DateTime::<Utc>::MAX_UTC), JS_SAFE);
+        assert_eq!(us(DateTime::<Utc>::MIN_UTC), -JS_SAFE);
+        let now = Utc::now();
+        assert_eq!(us(now), now.timestamp_micros());
+        assert!(us(now) < us(DateTime::<Utc>::MAX_UTC));
+    }
+}

@@ -1,0 +1,53 @@
+# The `workers` example: San Mateo in a Cloudflare Worker, with the store
+# in the SQLite of a Durable Object (ADR 0029). It is a separate workspace:
+# it builds only for `wasm32-unknown-unknown`, with `worker-build`. See
+# docs/adr/0006-runnable-examples.md.
+#
+# `cargo xtask workers` builds it, runs it under `wrangler dev` and checks
+# it. After a change to a dependency of `san-mateo` or `san-mateo-workers`,
+# update the lock file of this workspace:
+#   cargo update --manifest-path examples/workers/Cargo.toml -p san-mateo -p san-mateo-workers
+[package]
+name = "san-mateo-example-workers"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# The route `POST /__conformance`: the store conformance suite on the
+# storage of a Durable Object. `cargo xtask workers` turns it on. Never
+# deploy it.
+conformance = ["san-mateo/test-support"]
+
+[dependencies]
+san-mateo = { path = "../../crates/san-mateo", default-features = false, features = ["rustcrypto"] }
+san-mateo-workers = { path = "../../crates/san-mateo-workers" }
+worker = "0.9"
+axum = { version = "0.8", default-features = false }
+http = "1"
+tower = { version = "0.5", features = ["util"] }
+wasm-bindgen = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+
+# The lints of the main workspace, less `missing_docs`: the
+# `#[durable_object]` macro adds public items with no docs, and the example
+# has no public API.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"

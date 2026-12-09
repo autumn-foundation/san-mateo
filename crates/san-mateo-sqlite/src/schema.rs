@@ -1,0 +1,57 @@
+//! The SQLite schema. `SqliteStore` and other stores on SQLite, such as
+//! the Durable Object store of `san-mateo-workers`, apply the same
+//! migrations. This module needs no feature.
+
+/// The embedded migrations: (version, SQL), in order.
+pub const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "20261106200622_san_mateo_init",
+        include_str!("../migrations/20261106200622_san_mateo_init/up.sql"),
+    ),
+    (
+        "20261206120000_record_pruned_at",
+        include_str!("../migrations/20261206120000_record_pruned_at/up.sql"),
+    ),
+    (
+        "20261206130000_integration_webhooks",
+        include_str!("../migrations/20261206130000_integration_webhooks/up.sql"),
+    ),
+    (
+        "20261206140000_api_keys",
+        include_str!("../migrations/20261206140000_api_keys/up.sql"),
+    ),
+    (
+        "20261206150000_grants",
+        include_str!("../migrations/20261206150000_grants/up.sql"),
+    ),
+    (
+        "20261207014123_mcp_auth",
+        include_str!("../migrations/20261207014123_mcp_auth/up.sql"),
+    ),
+    (
+        "20261207141434_mcp_refresh",
+        include_str!("../migrations/20261207141434_mcp_refresh/up.sql"),
+    ),
+    (
+        "20261207201012_assertion_uses",
+        include_str!("../migrations/20261207201012_assertion_uses/up.sql"),
+    ),
+    (
+        "20261208014003_grant_call_audit_index",
+        include_str!("../migrations/20261208014003_grant_call_audit_index/up.sql"),
+    ),
+    (
+        "20261208162600_grant_call_purpose",
+        include_str!("../migrations/20261208162600_grant_call_purpose/up.sql"),
+    ),
+];
+
+/// Returns all migrations as one SQL text. Tests and tools can run it.
+#[must_use]
+pub fn full_migrations_sql() -> String {
+    MIGRATIONS
+        .iter()
+        .map(|(_, sql)| *sql)
+        .collect::<Vec<_>>()
+        .join("\n")
+}

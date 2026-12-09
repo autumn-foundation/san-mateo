@@ -262,6 +262,34 @@ each step and checks it. See [ADR 0026](docs/adr/0026-desktop-and-edge-recipe.md
 - With a lost key, each connection fails with `decryption_failed`. The
   user must connect again.
 
+### Cloudflare Workers
+
+San Mateo runs in a Cloudflare Worker. The crate `san-mateo-workers` has
+the three parts that the portable core (ADR 0028) needs there:
+
+| Part | What it does |
+|---|---|
+| `DoStore` | The store, on the SQLite of a Durable Object. It runs the SQL and the migrations of `SqliteStore`, and each write in `transactionSync`. |
+| `FetchTransport` | Outbound calls with `fetch`. It never follows a redirect. It has a time limit and a body size limit. |
+| `WorkerRuntime` | Tasks with `spawn_local`, and Worker timers. |
+
+The [`workers`](examples/workers/src/lib.rs) example sends each request to
+one Durable Object. The object serves the REST API, and its alarm runs
+`SanMateo::background_tick`. The key ring comes from a Worker secret,
+never from storage.
+
+```sh
+cd examples/workers
+npx wrangler secret put SAN_MATEO_KEY          # 32 random bytes in base64
+npx wrangler secret put SAN_MATEO_SECRET_KEY
+npx wrangler deploy
+```
+
+Set `SAN_MATEO_SERVER_URL` in `wrangler.toml` to the URL of the Worker.
+`cargo xtask workers` runs the store conformance suite in a real Durable
+Object under `wrangler dev`. KV is not a store: it has no compare-and-swap.
+See [ADR 0029](docs/adr/0029-workers-on-durable-object-sqlite.md).
+
 ## Integrations in TOML
 
 An app that embeds San Mateo, the server, and a client of the server
@@ -514,6 +542,7 @@ each PR and each week.
 | [`autumn_app`](crates/autumn-plugin-san-mateo/examples/autumn_app/main.rs) | An autumn-web app with the plugin. A route with `SanMateoService`. Config in `autumn.toml`. | No |
 | [`harvest_workflow`](crates/san-mateo-harvest/examples/harvest_workflow.rs) | Your harvest workflow calls `san_mateo_proxy`. harvest retries a `POST` after a 503, with one idempotency key. | Yes |
 | [`harvest_camel`](examples/harvest-camel/src/main.rs) | harvest activities call camel routes with harvest-camel. The routes call `san-mateo:`. harvest retries a 503. It does not retry a 404. | Yes |
+| [`workers`](examples/workers/src/lib.rs) | San Mateo in a Cloudflare Worker, with the store in a Durable Object. `cargo xtask workers` runs it under `wrangler dev`. | No |
 
 Run them from the repository root:
 
@@ -531,6 +560,9 @@ docker run -d -e POSTGRES_USER=sm -e POSTGRES_PASSWORD=sm -e POSTGRES_DB=sm_test
 export DATABASE_URL=postgres://sm:sm@localhost:5432/sm_test
 cargo run --locked -p san-mateo-harvest --example harvest_workflow
 cargo run --locked --manifest-path examples/harvest-camel/Cargo.toml
+
+# Needs node and worker-build (cargo install worker-build --locked).
+cargo xtask workers
 ```
 
 - `autumn_app` serves until Ctrl-C. `cargo xtask smoke-autumn-app`
@@ -538,6 +570,8 @@ cargo run --locked --manifest-path examples/harvest-camel/Cargo.toml
 - `harvest_camel` is a separate cargo workspace, because harvest-camel turns
   on the autumn-web default features. See
   [ADR 0006](docs/adr/0006-runnable-examples.md).
+- `workers` is a separate cargo workspace too, because it builds only for
+  `wasm32-unknown-unknown`. See [ADR 0029](docs/adr/0029-workers-on-durable-object-sqlite.md).
 
 ## Differences from Nango
 
