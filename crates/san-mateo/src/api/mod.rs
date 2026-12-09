@@ -1388,12 +1388,16 @@ struct ImportBody {
 
 async fn import_connection(
     Env(env): Env,
+    Caller(caller): Caller,
     State(san): State<SanMateo>,
     body: Bytes,
 ) -> ApiResult<axum::Json<Value>> {
     let b: ImportBody = body_json(&body)?;
+    // The route scope is `connections:create`. To replace a connection that
+    // exists is an update, so it needs `connections:update` too.
+    let may_replace = caller.scopes.require(CONNECTIONS_UPDATE).is_ok();
     let c = san
-        .import_connection(
+        .import_connection_as(
             &env,
             ImportConnection {
                 connection_id: b.connection_id,
@@ -1411,6 +1415,7 @@ async fn import_connection(
                 }),
                 webhook_url_override: b.webhook_url_override,
             },
+            may_replace,
         )
         .await?;
     Ok(axum::Json(connection_json(&c)))

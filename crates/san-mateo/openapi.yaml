@@ -470,6 +470,9 @@ paths:
       operationId: importConnection
       x-scope: "environment:connections:create"
       summary: Imports a connection with existing credentials.
+      description: >-
+        To replace a connection that exists, the API key must also have the
+        scope `environment:connections:update`. Without it, the reply is 403.
       requestBody:
         required: true
         content:
@@ -494,6 +497,7 @@ paths:
               schema: { $ref: "#/components/schemas/Connection" }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
   /connections/metadata:
     post:

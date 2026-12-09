@@ -23,6 +23,10 @@ and delete with no restart.
   `environment:actions:*` scopes give `environment:tools:call`.
 - Each route in `api::ROUTES` names its scope. The OpenAPI document shows
   it in `x-scope`. A route that is not in the list needs full access.
+- A check that depends on the request goes in the handler, after the route
+  check. `include=credentials` needs `*:read_credentials`. A
+  `POST /connections` import that replaces a connection that exists needs
+  `environment:connections:update`: a replace is an update, not a create.
 - `policy::scope_grants` decides each check. Verus proves that a scope
   stays in its resource, that only a `*_credentials` scope covers a
   credentials action, that only full access covers full access, and that

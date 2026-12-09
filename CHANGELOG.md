@@ -131,6 +131,19 @@ version change can break the API.
 - **`trace` feature of `san-mateo-sqlite`**: turns on `rusqlite/trace`
   for statement profiles.
 
+### Security
+
+- **A create key cannot replace a connection.** `POST /connections`
+  replaced a connection that exists: its credentials, connection config,
+  end user and webhook URL. A key with only
+  `environment:connections:create` could do this. Now the import refuses a
+  connection that exists with 403 unless the key also has
+  `environment:connections:update` (or full access). A new connection
+  needs only the create scope, as before. `SanMateo::import_connection` in
+  Rust and Python still replaces: it has no key. Upgrade: give
+  `environment:connections:update` to a key that imports again to replace
+  credentials.
+
 ### Breaking changes
 
 - `TrustedIssuer` and `TrustedIssuerSettings` have the new field
