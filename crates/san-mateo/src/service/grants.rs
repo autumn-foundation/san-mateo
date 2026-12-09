@@ -33,8 +33,9 @@ use crate::policy::{
     purpose_check,
 };
 use crate::proxy::{ProxyRequest, ProxyResponse};
+use crate::purpose::CallPurpose;
 use crate::secret::Secret;
-use crate::store::{ConnectionFilter, GrantCallRow, GrantIntegration, GrantRow};
+use crate::store::{ConnectionFilter, ConnectionRow, GrantCallRow, GrantIntegration, GrantRow};
 
 /// The prefix of a grant token.
 pub const GRANT_TOKEN_PREFIX: &str = "smg_";
@@ -134,6 +135,27 @@ pub struct GrantIntegrationView {
     /// integration with no connection, a grant chain that is not revoked
     /// or expired, and an environment with a grant connect URL.
     pub connect_url: Option<String>,
+}
+
+/// What [`SanMateo::grant_preflight`] finds: whether a call would go
+/// through now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrantCheck {
+    /// The `GRANT_*` verdict that [`SanMateo::grant_proxy`] would give now.
+    pub verdict: u8,
+    /// Whether the end user has a working connection for the integration.
+    /// `None` when the grant does not list the integration.
+    pub connected: Option<bool>,
+    /// The fewest calls that a grant of the chain has left. `None`: no limit.
+    pub calls_left: Option<u64>,
+}
+
+impl GrantCheck {
+    /// `true` when the call would go through.
+    #[must_use]
+    pub const fn allowed(&self) -> bool {
+        self.verdict == GRANT_ALLOW
+    }
 }
 
 /// A new grant and its token. The token shows only this one time.
@@ -553,19 +575,7 @@ impl SanMateo {
             .split_once('?')
             .map_or(request.endpoint.as_str(), |(p, _)| p)
             .to_owned();
-        let filter = ConnectionFilter {
-            provider_config_key: Some(integration.to_owned()),
-            end_user_id: Some(grant.end_user_id.clone()),
-            ..ConnectionFilter::default()
-        };
-        let connection = self
-            .inner
-            .store
-            .list_connections(&env, &filter)
-            .await?
-            .into_iter()
-            .filter(|c| !c.refresh_exhausted)
-            .max_by_key(|c| (c.created_at, c.id));
+        let connection = self.grant_connection(&grant, integration).await?;
         let now = self.now();
         let mut log = GrantCallRow {
             id: self.inner.entropy.uuid(),
@@ -581,36 +591,18 @@ impl SanMateo {
             goal: purpose.goal,
             intent: purpose.intent,
         };
-        // The store filter already picks the end user. The kernel checks it
-        // again, so a store bug cannot lend one end user's account.
-        let same_end_user = connection.as_ref().is_some_and(|c| {
-            c.end_user
-                .as_ref()
-                .is_some_and(|u| u.id == grant.end_user_id)
-        });
-        for g in &chain {
-            let entry = g.integrations.iter().find(|i| i.key == integration);
-            let verdict = grant_check(
-                g.revoked_at.is_some(),
-                ms(now),
-                ms(g.expires_at),
-                g.uses,
-                g.max_uses.unwrap_or(u64::MAX),
-                same_end_user,
-                entry.is_some(),
-                entry.is_some_and(|i| i.write),
-                needs_write,
-            );
-            let verdict = if verdict == GRANT_ALLOW {
-                purpose_check(g.require_purpose, log.goal.is_some(), log.intent.is_some())
-            } else {
-                verdict
-            };
-            if verdict != GRANT_ALLOW {
-                log.verdict = verdict;
-                self.log_grant_call(log).await;
-                return Err(Error::GrantRefused(verdict));
-            }
+        let verdict = chain_verdict(
+            &chain,
+            now,
+            integration,
+            same_end_user(&grant, connection.as_ref()),
+            needs_write,
+            (log.goal.is_some(), log.intent.is_some()),
+        );
+        if verdict != GRANT_ALLOW {
+            log.verdict = verdict;
+            self.log_grant_call(log).await;
+            return Err(Error::GrantRefused(verdict));
         }
         let Some(connection) = connection else {
             log.verdict = GRANT_OTHER_END_USER;
@@ -631,11 +623,129 @@ impl SanMateo {
         result
     }
 
+    /// Tells the holder of `token` whether a `method` call to `integration`
+    /// with `purpose` would go through now. This is the preflight of
+    /// [`SanMateo::grant_proxy`]: it gives the same verdict, but it sends
+    /// nothing upstream, charges no call and writes no call log entry.
+    ///
+    /// The verdict is advice. A call of another holder of the chain can use
+    /// the last call between the check and the call, and the proxy decides
+    /// again at each call.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unauthorized`] for a token that is not valid, and
+    /// [`Error::Invalid`] for a goal or an intent that is too long or has a
+    /// control character.
+    pub async fn grant_preflight(
+        &self,
+        token: &str,
+        integration: &str,
+        method: &str,
+        purpose: CallPurpose,
+    ) -> Result<GrantCheck> {
+        let grant = self.grant_by_token(token).await?;
+        let purpose = purpose.checked()?;
+        let chain = self.grant_chain(&grant).await?;
+        let connection = self.grant_connection(&grant, integration).await?;
+        let mut verdict = chain_verdict(
+            &chain,
+            self.now(),
+            integration,
+            same_end_user(&grant, connection.as_ref()),
+            method_needs_write(method),
+            (purpose.goal.is_some(), purpose.intent.is_some()),
+        );
+        if verdict == GRANT_ALLOW && connection.is_none() {
+            verdict = GRANT_OTHER_END_USER;
+        }
+        // `GET /grant` shows the connection state of each integration of the
+        // grant. Show it here for those integrations only, so that a check
+        // tells nothing about the other connections of the end user.
+        let listed = grant.integrations.iter().any(|i| i.key == integration);
+        Ok(GrantCheck {
+            verdict,
+            connected: listed.then_some(connection.is_some()),
+            calls_left: chain
+                .iter()
+                .filter_map(|g| g.max_uses.map(|m| m.saturating_sub(g.uses)))
+                .min(),
+        })
+    }
+
+    /// The newest connection of the end user of `grant` for `integration`
+    /// that still works.
+    async fn grant_connection(
+        &self,
+        grant: &GrantRow,
+        integration: &str,
+    ) -> Result<Option<ConnectionRow>> {
+        let filter = ConnectionFilter {
+            provider_config_key: Some(integration.to_owned()),
+            end_user_id: Some(grant.end_user_id.clone()),
+            ..ConnectionFilter::default()
+        };
+        Ok(self
+            .inner
+            .store
+            .list_connections(&grant.environment, &filter)
+            .await?
+            .into_iter()
+            .filter(|c| !c.refresh_exhausted)
+            .max_by_key(|c| (c.created_at, c.id)))
+    }
+
     async fn log_grant_call(&self, row: GrantCallRow) {
         if let Err(e) = self.inner.store.insert_grant_call(row).await {
             tracing::warn!(code = e.code(), "a grant call log entry was not written");
         }
     }
+}
+
+/// Whether `connection` belongs to the end user of `grant`. The store
+/// filter already picks the end user. The kernel checks it again, so a store
+/// bug cannot lend one end user's account.
+fn same_end_user(grant: &GrantRow, connection: Option<&ConnectionRow>) -> bool {
+    connection.is_some_and(|c| {
+        c.end_user
+            .as_ref()
+            .is_some_and(|u| u.id == grant.end_user_id)
+    })
+}
+
+/// The verdict of the chain for one call: the first refusal, root first,
+/// or [`GRANT_ALLOW`] when each grant allows the call.
+fn chain_verdict(
+    chain: &[GrantRow],
+    now: DateTime<Utc>,
+    integration: &str,
+    same_end_user: bool,
+    needs_write: bool,
+    (has_goal, has_intent): (bool, bool),
+) -> u8 {
+    for g in chain {
+        let entry = g.integrations.iter().find(|i| i.key == integration);
+        let verdict = grant_check(
+            g.revoked_at.is_some(),
+            ms(now),
+            ms(g.expires_at),
+            g.uses,
+            g.max_uses.unwrap_or(u64::MAX),
+            same_end_user,
+            entry.is_some(),
+            entry.is_some_and(|i| i.write),
+            needs_write,
+        );
+        let verdict = if verdict == GRANT_ALLOW {
+            purpose_check(g.require_purpose, has_goal, has_intent)
+        } else {
+            verdict
+        };
+        if verdict != GRANT_ALLOW {
+            return verdict;
+        }
+    }
+    GRANT_ALLOW
 }
 
 #[cfg(test)]

@@ -8,6 +8,13 @@ version change can break the API.
 
 ### Added
 
+- **Grant preflight.** `POST /grant/check` tells the holder of a grant
+  token if a call would go through now, before it makes the call. The
+  reply has `allowed`, `refusal` (the error code that `/grant/proxy` would
+  give), `connected` and `calls_left` (the fewest calls of the chain). The
+  check sends nothing upstream, charges no call and writes no call log
+  entry. The grant MCP server has a `grant_check` tool. In Rust:
+  `SanMateo::grant_preflight`. See ADR 0027.
 - **Desktop and edge recipe.** The `desktop` example of `san-mateo-sqlite`
   runs San Mateo in a desktop app and on an edge node. The OAuth redirect
   comes back to a loopback listener that serves only the callback

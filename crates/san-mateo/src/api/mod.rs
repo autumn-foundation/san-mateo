@@ -165,6 +165,7 @@ pub const ROUTES: &[RouteSpec] = &[
     open("POST", "/grants/narrow"),
     open("ANY", "/grant/proxy/{key}/{*path}"),
     open("GET", "/grant"),
+    open("POST", "/grant/check"),
     open("POST", "/grant/mcp"),
     open("GET", "/.well-known/oauth-protected-resource/mcp"),
     open("GET", "/.well-known/oauth-protected-resource/grant/mcp"),
@@ -298,6 +299,7 @@ pub fn router(san: SanMateo) -> Router {
         .route("/audit/ocsf", get(grants::audit_ocsf))
         .route("/grant/proxy/{key}/{*path}", any(grants::grant_proxy))
         .route("/grant", get(grants::view_grant))
+        .route("/grant/check", post(grants::check_grant))
         .merge(mcp_oauth::routes(&san))
         .with_state(san)
 }

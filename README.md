@@ -641,6 +641,12 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   grant of it. A revoked grant stops each grant under it.
 - **Call log.** `GET /grants/{id}/calls` lists each call, allowed or
   refused, with its verdict. It holds no body, header or query string.
+- **Preflight.** `POST /grant/check` with the grant token and
+  `{"integration": "github", "method": "POST"}` tells if the call would go
+  through now: `allowed`, `refusal` (the error code of the proxy),
+  `connected` and `calls_left`. Nothing goes upstream, no call is charged
+  and the call log gets no entry. See
+  [ADR 0027](docs/adr/0027-grant-preflight.md).
 - **Proofs.** `verus/policy.rs` proves that a grant never reaches another
   end user, that a read grant never writes, that expiry and exhaustion are
   final, and that a chain allows only what its root allows.
@@ -678,8 +684,8 @@ See [ADR 0023](docs/adr/0023-goal-and-intent.md).
 
 An agent can use its grant through MCP: `POST /grant/mcp` with
 `Authorization: Bearer <grant token>`. The tools are `grant_get`
-(`GET /grant`), `proxy` (`/grant/proxy`) and `grant_narrow`
-(`POST /grants/narrow`). Each tool calls its route with the same token, so
+(`GET /grant`), `proxy` (`/grant/proxy`), `grant_check`
+(`POST /grant/check`) and `grant_narrow` (`POST /grants/narrow`). Each tool calls its route with the same token, so
 a tool can do only what the grant allows.
 
 When the end user has no connection for an integration of the grant, the
