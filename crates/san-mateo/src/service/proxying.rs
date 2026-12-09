@@ -47,17 +47,13 @@ impl SanMateo {
                 false,
             ),
         };
-        let provider_host = provider_base
-            .ok()
-            .flatten()
-            .as_deref()
-            .and_then(px::host_of);
         let mut query = px::provider_query(provider, &vars)?;
         query.extend(request.params.iter().cloned());
-        let url = px::add_query(&px::join_url(&base, &request.endpoint)?, &query)?;
-        px::check_upstream(
-            &url,
-            provider_host.as_deref(),
+        let url = px::upstream_url(
+            &base,
+            &request.endpoint,
+            &query,
+            provider_base.ok().flatten().as_deref(),
             is_override,
             &self.inner.config.proxy,
         )?;
