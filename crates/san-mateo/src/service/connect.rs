@@ -1191,6 +1191,23 @@ impl SanMateo {
         env: &str,
         input: ImportConnection,
     ) -> Result<Connection> {
+        self.import_connection_as(env, input, true).await
+    }
+
+    /// Imports a connection. When `may_replace` is `false`, the import
+    /// refuses a connection that exists: to replace its credentials is an
+    /// update, not a create (ADR 0011).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::import_connection`]. [`Error::Forbidden`] when
+    /// `may_replace` is `false` and the connection exists.
+    pub(crate) async fn import_connection_as(
+        &self,
+        env: &str,
+        input: ImportConnection,
+        may_replace: bool,
+    ) -> Result<Connection> {
         let integration = self
             .integration_row(env, &input.provider_config_key)
             .await?;
@@ -1215,6 +1232,18 @@ impl SanMateo {
             None => self.inner.entropy.uuid().to_string(),
         };
         let key = ConnectionKey::new(&input.provider_config_key, connection_id);
+        if !may_replace
+            && self
+                .inner
+                .store
+                .get_connection(env, &key.provider_config_key, &key.connection_id)
+                .await?
+                .is_some()
+        {
+            return Err(Error::Forbidden(
+                "the connection exists: to replace it, the API key must have the scope environment:connections:update".to_owned(),
+            ));
+        }
         self.save_connection(
             env,
             &key,
