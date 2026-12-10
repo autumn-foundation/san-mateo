@@ -8,6 +8,11 @@
 //!   30 seconds.
 //! - `sync_status`: `GET /sync/status` for the largest integration, through
 //!   the router.
+//! - `proxy`: `GET /proxy/contacts` through the router: an app reads five
+//!   pages, one each second, for each of 20 connections of four
+//!   integrations (100 calls).
+//! - `connections`: `GET /connections` (the list) and `GET /connection/{id}`
+//!   for 20 connections, through the router.
 //!
 //! The counters do not use the clock:
 //!
@@ -51,9 +56,10 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncC
 use san_mateo::clock::{ManualClock, SeqEntropy};
 use san_mateo::credentials::OAuth2Credentials;
 use san_mateo::store::{SyncCounts, SyncStateRow, SyncStatus};
+use san_mateo::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError};
 use san_mateo::{
-    Catalog, Credentials, EndUser, EnvironmentConfig, ImportConnection, KeyRing, MemoryTransport,
-    NewIntegration, Registry, SanMateo, Secret, Store, SyncContext, SyncFunction, SyncSpec,
+    Catalog, Credentials, EndUser, EnvironmentConfig, ImportConnection, KeyRing, NewIntegration,
+    Registry, SanMateo, Secret, Store, SyncContext, SyncFunction, SyncSpec,
 };
 use san_mateo_postgres::PgStore;
 use san_mateo_sqlite::SqliteStore;
@@ -176,6 +182,19 @@ fn registry() -> Registry {
     r
 }
 
+/// The fake provider API. It gives the same small reply to each call.
+struct Upstream;
+
+#[async_trait]
+impl HttpTransport for Upstream {
+    async fn send(&self, _request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        Ok(HttpResponse::json(
+            200,
+            &json!({"results": [{"id": "c-1"}], "next": null}),
+        ))
+    }
+}
+
 fn service(store: Arc<dyn Store>, clock: Arc<ManualClock>) -> SanMateo {
     SanMateo::builder()
         .server_url("https://sm.example.com")
@@ -184,7 +203,7 @@ fn service(store: Arc<dyn Store>, clock: Arc<ManualClock>) -> SanMateo {
         .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
         .store(store)
         .key_ring(KeyRing::new("k1", [7; 32]).unwrap())
-        .transport(Arc::new(MemoryTransport::new()))
+        .transport(Arc::new(Upstream))
         .clock(clock)
         .entropy(Arc::new(SeqEntropy::default()))
         .registry(registry())
@@ -374,6 +393,8 @@ struct Stat {
     full_scan: u64,
     sort: u64,
     autoindex: u64,
+    /// Postgres WAL bytes. SQLite: zero.
+    wal_bytes: u64,
 }
 
 type Profile = BTreeMap<String, Stat>;
@@ -417,6 +438,8 @@ struct PgStat {
     calls: i64,
     #[diesel(sql_type = BigInt)]
     blocks: i64,
+    #[diesel(sql_type = BigInt)]
+    wal_bytes: i64,
 }
 
 #[derive(QueryableByName)]
@@ -459,7 +482,8 @@ impl Probe {
                 let mut c = AsyncPgConnection::establish(url).await.unwrap();
                 let rows: Vec<PgStat> = diesel::sql_query(
                     "SELECT query, calls::bigint AS calls, \
-                     (shared_blks_hit + shared_blks_read)::bigint AS blocks \
+                     (shared_blks_hit + shared_blks_read)::bigint AS blocks, \
+                     wal_bytes::bigint AS wal_bytes \
                      FROM pg_stat_statements \
                      WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) \
                      AND query NOT LIKE '%pg_stat_statements%'",
@@ -474,6 +498,7 @@ impl Probe {
                             Stat {
                                 calls: r.calls as u64,
                                 cost: r.blocks as u64,
+                                wal_bytes: r.wal_bytes as u64,
                                 ..Stat::default()
                             },
                         )
@@ -662,6 +687,93 @@ async fn sync_status(san: &SanMateo) -> (String, String) {
     (digest(&body), format!("entries: {n}"))
 }
 
+/// The connections that the request workloads call: five of each of the
+/// first four integrations (two OAuth 2, two API key), in a fixed order.
+async fn callers(san: &SanMateo) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for i in 0..4 {
+        let conns = san
+            .store()
+            .list_connections(
+                PROD,
+                &san_mateo::store::ConnectionFilter {
+                    provider_config_key: Some(key(i)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let step = (conns.len() / 5).max(1);
+        for c in conns.iter().step_by(step).take(5) {
+            out.push((key(i), c.connection_id.clone()));
+        }
+    }
+    out
+}
+
+async fn call(san: &SanMateo, req: http::Request<axum::body::Body>) -> (u16, axum::body::Bytes) {
+    let res = san_mateo::api::router(san.clone())
+        .oneshot(req)
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, body)
+}
+
+/// Pages that the app reads for each connection in the `proxy` workload.
+const PAGES: usize = 5;
+
+async fn proxy(
+    san: &SanMateo,
+    clock: &ManualClock,
+    targets: &[(String, String)],
+) -> (String, String) {
+    let mut all = Vec::new();
+    for (key, conn) in targets {
+        for page in 0..PAGES {
+            clock.advance(chrono::Duration::seconds(1));
+            let req = http::Request::get(format!("/proxy/contacts?page={page}"))
+                .header("authorization", format!("Bearer {PROD_SECRET}"))
+                .header("connection-id", conn)
+                .header("provider-config-key", key)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, body) = call(san, req).await;
+            assert_eq!(status, 200, "GET /proxy failed");
+            all.extend_from_slice(&body);
+        }
+    }
+    (digest(&all), format!("requests: {}", targets.len() * PAGES))
+}
+
+async fn connections(san: &SanMateo, targets: &[(String, String)]) -> (String, String) {
+    let req = http::Request::get("/connections")
+        .header("authorization", format!("Bearer {PROD_SECRET}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let (status, first) = call(san, req).await;
+    assert_eq!(status, 200, "GET /connections failed");
+    let v: serde_json::Value = serde_json::from_slice(&first).unwrap();
+    let listed = v["connections"].as_array().map_or(0, Vec::len);
+    let mut all = first.to_vec();
+    for (key, conn) in targets {
+        let req = http::Request::get(format!("/connection/{conn}?provider_config_key={key}"))
+            .header("authorization", format!("Bearer {PROD_SECRET}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = call(san, req).await;
+        assert_eq!(status, 200, "GET /connection failed");
+        all.extend_from_slice(&body);
+    }
+    (
+        digest(&all),
+        format!("listed: {listed}; reads: {}", targets.len()),
+    )
+}
+
 async fn measure<F, Fut>(probe: &Probe, f: F) -> Measured
 where
     F: FnOnce() -> Fut,
@@ -690,9 +802,10 @@ fn render(title: &str, m: &Measured, unit: &str) -> String {
     };
     writeln!(out, "## {title}").unwrap();
     writeln!(out, "result digest: {}  ({})", m.digest, m.note).unwrap();
+    let wal: u64 = m.profile.values().map(|s| s.wal_bytes).sum();
     writeln!(
         out,
-        "statements: {calls}  {unit}: {cost}  distinct texts: {}",
+        "statements: {calls}  {unit}: {cost}  distinct texts: {}  wal bytes: {wal}",
         m.profile.len()
     )
     .unwrap();
@@ -771,6 +884,19 @@ struct TickReads {
     integration_reads: u64,
 }
 
+/// Counts the `UPDATE` statements on `sm_connections` in a profile.
+fn connection_writes(profile: &Profile) -> u64 {
+    profile
+        .iter()
+        .filter(|(sql, _)| {
+            sql.replace('"', "")
+                .to_lowercase()
+                .starts_with("update sm_connections")
+        })
+        .map(|(_, s)| s.calls)
+        .sum()
+}
+
 /// Counts the scheduler reads in a profile. It reads the SQL text of both
 /// stores (SQLite text, and diesel text with quoted names).
 fn tick_reads(profile: &Profile) -> TickReads {
@@ -822,6 +948,12 @@ async fn run_one(probe: &Probe, total: usize) -> (String, TickReads) {
     // The tick changed the state of the due syncs: measure the status after
     // it, in the same way on each run.
     let status_m = measure(probe, || sync_status(&san)).await;
+    let targets = callers(&san).await;
+    let proxy_m = measure(probe, || proxy(&san, &clock, &targets)).await;
+    let proxy_writes = connection_writes(&proxy_m.profile);
+    // The reads come later than the proxy calls, in the same way on each run.
+    clock.advance(chrono::Duration::minutes(5));
+    let conns_m = measure(probe, || connections(&san, &targets)).await;
     let mut out = String::new();
     writeln!(
         out,
@@ -853,6 +985,24 @@ async fn run_one(probe: &Probe, total: usize) -> (String, TickReads) {
     out.push_str(&render(
         "workload GET /sync/status?provider_config_key=app-00",
         &status_m,
+        unit,
+    ));
+    out.push('\n');
+    out.push_str(&render(
+        "workload GET /proxy/contacts: 5 pages x 20 connections (4 integrations)",
+        &proxy_m,
+        unit,
+    ));
+    writeln!(
+        out,
+        "\nproxy connection writes: {proxy_writes} for {} calls",
+        targets.len() * PAGES
+    )
+    .unwrap();
+    out.push('\n');
+    out.push_str(&render(
+        "workload GET /connections + GET /connection/{id} x20",
+        &conns_m,
         unit,
     ));
     (out, reads)
