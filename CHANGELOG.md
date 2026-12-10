@@ -163,6 +163,16 @@ version change can break the API.
 - **`trace` feature of `san-mateo-sqlite`**: turns on `rusqlite/trace`
   for statement profiles.
 
+### Changed
+
+- **The proxy opens the integration client secret only when it uses it.**
+  An `OAUTH2` proxy call reads the integration row and opens its client
+  secret only when a provider proxy template reads `${clientId}` or
+  `${clientSecret}`. `OAUTH1` calls always open it. Thus a client secret
+  that does not open no longer stops an `OAUTH2` call that does not use
+  it. The proxy workload does 10.1 % fewer instructions for each call
+  (`docs/perf/proxy_load/README.md`).
+
 ### Security
 
 - **A create key cannot replace a connection.** `POST /connections`
