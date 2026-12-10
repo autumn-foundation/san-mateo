@@ -449,6 +449,29 @@ fn render_map(
     Ok(out)
 }
 
+/// Returns `true` when a provider proxy template reads the integration client.
+///
+/// The templates are `base_url`, `headers` and `query`. The client paths are
+/// `clientId` and `clientSecret`. A template with bad syntax also gives
+/// `true`, so that the render gives the syntax error as before.
+#[must_use]
+pub fn reads_client(provider: &Provider) -> bool {
+    let Some(proxy) = provider.proxy.as_ref() else {
+        return false;
+    };
+    proxy
+        .base_url
+        .iter()
+        .chain(proxy.headers.values())
+        .chain(proxy.query.values())
+        .filter(|t| crate::template::has_placeholders(t))
+        .any(|t| {
+            crate::template::paths(t).map_or(true, |paths| {
+                paths.iter().any(|p| p == "clientId" || p == "clientSecret")
+            })
+        })
+}
+
 /// Renders the provider `proxy.headers` with `vars`. It skips a header with
 /// a missing value.
 ///
@@ -835,6 +858,68 @@ mod tests {
         proxy.query.insert("key".into(), "${apiKey}".into());
         p.proxy = Some(proxy);
         p
+    }
+
+    #[test]
+    fn reads_client_only_for_client_placeholders() {
+        let with = |base: Option<&str>, headers: &[(&str, &str)], query: &[(&str, &str)]| {
+            let mut p = Provider::default();
+            let mut proxy = crate::provider::ProxyConfig {
+                base_url: base.map(str::to_owned),
+                ..crate::provider::ProxyConfig::default()
+            };
+            for (k, v) in headers {
+                proxy.headers.insert((*k).to_owned(), (*v).to_owned());
+            }
+            for (k, v) in query {
+                proxy.query.insert((*k).to_owned(), (*v).to_owned());
+            }
+            p.proxy = Some(proxy);
+            p
+        };
+        assert!(!reads_client(&Provider::default()));
+        assert!(!reads_client(&with(
+            Some("https://api.example.com"),
+            &[("x-v", "1")],
+            &[]
+        )));
+        assert!(!reads_client(&with(
+            Some("https://${connectionConfig.subdomain}.example.com"),
+            &[("authorization", "Bearer ${accessToken}")],
+            &[("account", "${connectionConfig.clientId}")],
+        )));
+        assert!(!reads_client(&with(None, &[("x", "${clientIds}")], &[])));
+        assert!(reads_client(&with(
+            Some("https://${clientId}.example.com"),
+            &[],
+            &[]
+        )));
+        assert!(reads_client(&with(
+            None,
+            &[("x-api-key", "${clientId}:${clientSecret}")],
+            &[]
+        )));
+        assert!(reads_client(&with(
+            None,
+            &[],
+            &[("key", "${ clientSecret }")]
+        )));
+        assert!(reads_client(&with(
+            None,
+            &[(
+                "authorization",
+                "Basic ${base64(${clientId}:${clientSecret})}"
+            )],
+            &[],
+        )));
+        assert!(reads_client(&with(
+            None,
+            &[("x", "${apiKey} || ${clientId}")],
+            &[]
+        )));
+        // A template that does not parse keeps the old path: the render
+        // gives the syntax error.
+        assert!(reads_client(&with(None, &[("x", "${")], &[])));
     }
 
     #[test]

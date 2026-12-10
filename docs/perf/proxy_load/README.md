@@ -68,3 +68,24 @@ The client work is 9,321 instructions for each call, 8.7 % of the call
 | `SanMateo::client_secret` (AES-GCM open of the secret) | 5,173 |
 | `SanMateo::integration_row` (store read and row clone) | 2,553 |
 | `credentials::add_client_vars` | 1,595 |
+
+## After: open the client secret only when a template reads it
+
+`proxy::reads_client` finds a `${clientId}` or `${clientSecret}` path in
+the provider proxy templates. `SanMateo::proxy` reads the integration row
+and opens the client secret for an `OAUTH2` connection only when it gives
+`true`. `OAUTH1` connections always open it, because the signature uses it.
+A template with bad syntax also gives `true`, so the render gives the same
+syntax error as before. The test
+`proxy_opens_the_client_secret_only_for_a_client_template` shows both paths.
+
+| Counter | Baseline | After | Change |
+|---|---|---|---|
+| Instructions | 107,642 | 96,756 | -10.1 % |
+| Heap blocks | 169 | 149 | -11.8 % |
+| Heap bytes | 16,884 | 16,554 | -2.0 % |
+
+A second run gave 96,762 instructions and 148 heap blocks. A provider with
+placeholders that do not read the client parses each such template one more
+time for the check. A provider that reads the client does the same work as
+before, and the check.

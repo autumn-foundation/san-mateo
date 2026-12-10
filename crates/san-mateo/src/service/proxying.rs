@@ -93,11 +93,14 @@ impl SanMateo {
         let retry = provider.proxy.as_ref().and_then(|p| p.retry.as_ref());
         // OAuth2 templates can use the integration client, as in Nango. Client
         // credentials connections hold their own client. OAuth1 signs with
-        // the integration client.
-        let (client_id, client_secret) = if matches!(
-            conn.credentials,
-            crate::Credentials::OAuth2(_) | crate::Credentials::OAuth1(_)
-        ) {
+        // the integration client. Open the client secret only when a step
+        // uses it: most OAuth2 providers have no template that reads it.
+        let needs_client = match conn.credentials {
+            crate::Credentials::OAuth1(_) => true,
+            crate::Credentials::OAuth2(_) => px::reads_client(&provider),
+            _ => false,
+        };
+        let (client_id, client_secret) = if needs_client {
             let integration = self.integration_row(env, &key.provider_config_key).await?;
             let secret = self.client_secret(&integration)?;
             (integration.client_id, secret)
