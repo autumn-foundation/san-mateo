@@ -1,5 +1,5 @@
 //! Pure policy functions: token expiry, refresh gate, failure count, retry
-//! decision, backoff, refresh lease and the SSRF IP classes.
+//! decision, backoff, refresh lease, read time and the SSRF IP classes.
 //!
 //! `verus/policy.rs` holds the spec and the proofs. Keep the bodies the same.
 //! The test `verus_bodies_match` compares them.
@@ -580,6 +580,28 @@ pub const fn grant_narrow_purpose(parent: bool, asked: bool) -> bool {
     parent || asked
 }
 
+// ---------------------------------------------------------------- read time
+
+/// Shortest time between two writes of the read time (`last_fetched_at`)
+/// of a connection: 60 seconds.
+pub const READ_TIME_INTERVAL_MS: u64 = 60_000;
+
+/// Returns `true` when a read of a connection must write its read time.
+///
+/// `has_last` is true when the row has a stored read time, `last_ms`. A
+/// read writes when the row has no read time, when the stored time is
+/// `interval_ms` or more in the past, or when it is in the future (the
+/// clock went back). The Verus spec proves that when a read does not write,
+/// the stored time is at most `interval_ms` older than the read.
+#[must_use]
+pub const fn read_time_due(now_ms: u64, has_last: bool, last_ms: u64, interval_ms: u64) -> bool {
+    if !has_last || now_ms < last_ms {
+        true
+    } else {
+        now_ms - last_ms >= interval_ms
+    }
+}
+
 // ------------------------------------------------------------- OCSF outcome
 
 /// OCSF `status_id` Success.
@@ -973,6 +995,7 @@ mod tests {
             "ocsf_outcome",
             "purpose_check",
             "grant_narrow_purpose",
+            "read_time_due",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }
@@ -1000,6 +1023,32 @@ mod tests {
         // A change in the code is still seen.
         let changed = code.replace("i += 1", "i += 2");
         assert_ne!(body(spec, "g", true), body(&changed, "g", false));
+    }
+
+    #[test]
+    fn read_time_due_cases() {
+        let i = READ_TIME_INTERVAL_MS;
+        assert!(read_time_due(5, false, 0, i), "no stored time");
+        assert!(read_time_due(0, false, 0, i), "no stored time at zero");
+        assert!(!read_time_due(1_000, true, 1_000, i), "same instant");
+        assert!(!read_time_due(1_000 + i - 1, true, 1_000, i), "last ms");
+        assert!(read_time_due(1_000 + i, true, 1_000, i), "at the interval");
+        assert!(read_time_due(999, true, 1_000, i), "clock went back");
+        assert!(read_time_due(u64::MAX, true, 0, i), "no overflow");
+        assert!(read_time_due(7, true, 7, 0), "no interval: each read");
+    }
+
+    proptest! {
+        #[test]
+        fn read_time_lag_is_bounded(now in any::<u64>(), has in any::<bool>(), last in any::<u64>(), i in 0_u64..10_000_000) {
+            let due = read_time_due(now, has, last, i);
+            if !due {
+                prop_assert!(has && last <= now && now - last < i);
+            }
+            if !has || i == 0 {
+                prop_assert!(due);
+            }
+        }
     }
 
     #[test]

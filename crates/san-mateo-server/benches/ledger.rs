@@ -922,7 +922,7 @@ fn tick_reads(profile: &Profile) -> TickReads {
     reads
 }
 
-async fn run_one(probe: &Probe, total: usize) -> (String, TickReads) {
+async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64) {
     let store = open(probe).await;
     let clock = Arc::new(ManualClock::new(t0()));
     let san = service(store, clock.clone());
@@ -1005,7 +1005,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, TickReads) {
         &conns_m,
         unit,
     ));
-    (out, reads)
+    (out, reads, proxy_writes)
 }
 
 struct Args {
@@ -1073,7 +1073,7 @@ async fn main() {
             other => panic!("unknown store {other}: use sqlite, postgres or all"),
         };
         for &size in &args.sizes {
-            let (report, reads) = run_one(&probe, size).await;
+            let (report, reads, proxy_writes) = run_one(&probe, size).await;
             if args.check {
                 // The scheduler reads each synced integration and its
                 // connections one time in each environment, not one time
@@ -1086,6 +1086,12 @@ async fn main() {
                         integration_reads: once,
                     },
                     "the sync scheduler reads an integration more than one time"
+                );
+                // The pages of one connection come in one minute: the
+                // proxy writes the read time one time for each connection.
+                assert!(
+                    proxy_writes <= 20,
+                    "the proxy wrote the read time {proxy_writes} times for 20 connections"
                 );
             }
             let file = args.out.join(format!("{}-{size}.txt", probe.name()));

@@ -674,6 +674,7 @@ async fn reads_do_not_change_the_row_version() {
         &format!("{API}/v3/deals"),
         HttpResponse::new(200, "[]"),
     );
+    let first = now(&h) + chrono::Duration::seconds(1);
     for _ in 0..3 {
         h.clock.advance(chrono::Duration::seconds(1));
         h.san
@@ -692,7 +693,9 @@ async fn reads_do_not_change_the_row_version() {
         .unwrap()
         .unwrap();
     assert_eq!(after.version, before.version, "a read is not a CAS write");
-    assert_eq!(after.last_fetched_at, Some(now(&h)));
+    // The first read wrote the read time. The next reads come in the same
+    // minute, so they do not write it (`policy::READ_TIME_INTERVAL_MS`).
+    assert_eq!(after.last_fetched_at, Some(first));
 }
 
 #[tokio::test(start_paused = true)]

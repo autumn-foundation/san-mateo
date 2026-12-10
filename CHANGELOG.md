@@ -163,6 +163,19 @@ version change can break the API.
 - **`trace` feature of `san-mateo-sqlite`**: turns on `rusqlite/trace`
   for statement profiles.
 
+### Changed
+
+- **A connection read writes its read time at most one time a minute.**
+  Each `GET /connection/{id}`, each proxy call and each
+  `SanMateo::get_connection` wrote `last_fetched_at`: one database write
+  for each proxy call. Now a read writes it only when the stored time is
+  60 seconds old or more (`policy::READ_TIME_INTERVAL_MS`), or when the
+  row has none. A read still gives its own time in `last_fetched_at`. The
+  stored time can be up to 60 seconds older than the last read. In the
+  ledger profile (100 proxy calls, 5 pages for each of 20 connections),
+  the writes go from 100 to 20: Postgres buffers -42 %, WAL bytes -37 %,
+  SQLite VM steps -35 % (`docs/perf/ledger/proxy-*`).
+
 ### Security
 
 - **A create key cannot replace a connection.** `POST /connections`

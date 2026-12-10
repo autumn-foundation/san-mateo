@@ -31,3 +31,4 @@ statement count is the count of store operations.
 | `scheduler-baseline/` | Before the change to the sync scheduler: it reads the integration two times and lists its connections one time for each auto-start sync. |
 | `scheduler-after/` | After the change: the scheduler reads each integration and lists its connections one time in each environment, for all its auto-start syncs. |
 | `proxy-baseline/` | Before the change to the read time: each proxy call and each connection read writes `last_fetched_at` (100 writes for 100 proxy calls). |
+| `proxy-after/` | After the change: a read writes the read time only when the stored time is 60 seconds old or more (`policy::read_time_due`). 20 writes for 100 proxy calls. |
