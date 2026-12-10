@@ -175,6 +175,17 @@ version change can break the API.
   Rust and Python still replaces: it has no key. Upgrade: give
   `environment:connections:update` to a key that imports again to replace
   credentials.
+- **A key with an expiry cannot make access that lives longer.** An MCP
+  sign-in access token is an API key with an expiry. It could make an API
+  key with no expiry (`POST /environments/{env}/api-keys`), a grant of up
+  to 366 days (`POST /grants`), or approve a new MCP sign-in of up to 366
+  days (`POST /oauth2/requests/{id}/approve`). Thus a one-hour token gave
+  itself access for a year. Now the new key gets the expiry of the caller
+  key, and the life of a grant, an approved access token and an approved
+  refresh life stop at that expiry. A key with no expiry, and the secret
+  key of the configuration, work as before. The Rust API has
+  `SanMateo::create_api_key_as` and `SanMateo::create_grant_as`, and
+  `Principal` has a new field `expires_at`.
 
 ### Breaking changes
 

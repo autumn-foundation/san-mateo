@@ -25,7 +25,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use super::{SanMateo, invalid};
+use super::{Principal, SanMateo, invalid};
 use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
 use crate::policy::{
@@ -257,6 +257,23 @@ pub(super) fn narrow_integrations(
 }
 
 impl SanMateo {
+    /// Adds a root grant as `principal`, as `POST /grants`. A caller key
+    /// with an expiry cuts the life of the grant to that expiry, so a
+    /// short-lived key cannot make a grant that lives longer.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::create_grant`].
+    pub async fn create_grant_as(
+        &self,
+        principal: &Principal,
+        mut spec: GrantSpec,
+    ) -> Result<GrantCreated> {
+        check_ttl(spec.expires_in_ms)?;
+        spec.expires_in_ms = principal.life_within(self.now(), spec.expires_in_ms);
+        self.create_grant(&principal.environment, spec).await
+    }
+
     /// Adds a root grant. Each integration must exist in the environment.
     ///
     /// # Errors
