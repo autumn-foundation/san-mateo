@@ -1120,3 +1120,199 @@ async fn the_client_can_revoke_its_sign_in() {
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
+
+// ------------------------------------------- what a sign-in token can make
+
+/// Signs in to `/mcp` with `scopes` for one hour, with no refresh. Returns
+/// the access token: an API key that expires in one hour.
+async fn hour_token(h: &Harness, scopes: &[&str]) -> String {
+    let body = sign_in(h, &[], &json!({"scopes": scopes, "expires_in_ms": HOUR_MS})).await;
+    assert_eq!(body["expires_in"], 3600, "{body}");
+    s(&body, "access_token")
+}
+
+/// Approves the request `id` as `auth`. Returns the code.
+async fn code_as(h: &Harness, id: &str, auth: &str, body: &Value) -> String {
+    let r = post_json(h, &format!("/oauth2/requests/{id}/approve"), auth, body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    query_of(r.body["redirect_to"].as_str().unwrap())["code"].clone()
+}
+
+/// Moves the clock past the end of the one-hour token.
+fn after_the_hour(h: &Harness) {
+    h.clock.advance(chrono::Duration::minutes(61));
+}
+
+#[tokio::test]
+async fn a_sign_in_token_cannot_make_an_api_key_that_outlives_it() {
+    let h = ready().await;
+    serve_client(&h, &client_doc());
+    let access = hour_token(&h, &["environment:*"]).await;
+    let r = post_json(
+        &h,
+        "/environments/dev/api-keys",
+        &access,
+        &json!({"display_name": "child"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let child = r.body["data"]["secret"].as_str().unwrap().to_owned();
+    let r = get(&h, "/environments/dev/api-keys", Some(&child)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    after_the_hour(&h);
+    assert_eq!(
+        get(&h, "/environments/dev/api-keys", Some(&access))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let r = get(&h, "/environments/dev/api-keys", Some(&child)).await;
+    assert_eq!(
+        r.status,
+        StatusCode::UNAUTHORIZED,
+        "a key made by a one-hour token works after that hour"
+    );
+}
+
+#[tokio::test]
+async fn a_sign_in_token_cannot_make_a_grant_that_outlives_it() {
+    let h = ready().await;
+    serve_client(&h, &client_doc());
+    let access = hour_token(&h, &["environment:mcp", "environment:grants:create"]).await;
+    let r = post_json(
+        &h,
+        "/grants",
+        &access,
+        &json!({
+            "display_name": "child",
+            "end_user_id": end_user().id,
+            "integrations": [{"key": "crm", "write": false}],
+            "expires_in_ms": 30 * DAY_MS,
+        }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let grant = r.body["data"]["token"].as_str().unwrap().to_owned();
+    assert_eq!(get(&h, "/grant", Some(&grant)).await.status, StatusCode::OK);
+
+    after_the_hour(&h);
+    let r = get(&h, "/grant", Some(&grant)).await;
+    assert_ne!(
+        r.status,
+        StatusCode::OK,
+        "a grant made by a one-hour token works after that hour: {}",
+        r.body["data"]["expires_at"]
+    );
+}
+
+#[tokio::test]
+async fn a_sign_in_token_cannot_approve_a_sign_in_that_outlives_it() {
+    let h = ready().await;
+    serve_client(&h, &refresh_doc());
+    let access = hour_token(
+        &h,
+        &[
+            "environment:mcp",
+            "environment:mcp_sign_ins:read",
+            "environment:mcp_sign_ins:write",
+            "environment:grants:create",
+        ],
+    )
+    .await;
+
+    // The token approves a new `/mcp` sign-in for one day, with a refresh
+    // life of 30 days.
+    let id = authorize(&h, &mcp_resource()).await;
+    let code = code_as(
+        &h,
+        &id,
+        &access,
+        &json!({
+            "scopes": ["environment:mcp"],
+            "expires_in_ms": DAY_MS,
+            "refresh_for_ms": 30 * DAY_MS,
+        }),
+    )
+    .await;
+    let resource = mcp_resource();
+    let r = token(&h, &exchange(&code, &resource)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let next = s(&r.body, "access_token");
+    let next_refresh = s(&r.body, "refresh_token");
+
+    // And a grant sign-in for 30 days.
+    let id = authorize(&h, &grant_resource()).await;
+    let code = code_as(
+        &h,
+        &id,
+        &access,
+        &json!({
+            "end_user_id": end_user().id,
+            "integrations": [{"key": "crm", "write": false}],
+            "expires_in_ms": 30 * DAY_MS,
+        }),
+    )
+    .await;
+    let resource = grant_resource();
+    let r = token(&h, &exchange(&code, &resource)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let grant = s(&r.body, "access_token");
+
+    after_the_hour(&h);
+    assert_eq!(
+        tools_list(&h, "/mcp", &next).await.status,
+        StatusCode::UNAUTHORIZED,
+        "an access token approved by a one-hour token works after that hour"
+    );
+    let r = refresh(&h, &next_refresh, CLIENT).await;
+    assert_eq!(
+        r.status,
+        StatusCode::BAD_REQUEST,
+        "a refresh token approved by a one-hour token works after that hour"
+    );
+    assert_ne!(
+        get(&h, "/grant", Some(&grant)).await.status,
+        StatusCode::OK,
+        "a grant approved by a one-hour token works after that hour"
+    );
+}
+
+#[tokio::test]
+async fn a_key_with_no_expiry_still_makes_long_lived_access() {
+    let h = ready().await;
+    serve_client(&h, &client_doc());
+    let r = post_json(
+        &h,
+        "/grants",
+        SECRET,
+        &json!({
+            "display_name": "backend grant",
+            "end_user_id": end_user().id,
+            "integrations": [{"key": "crm", "write": false}],
+            "expires_in_ms": 30 * DAY_MS,
+        }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let grant = r.body["data"]["token"].as_str().unwrap().to_owned();
+    let r = post_json(
+        &h,
+        "/environments/dev/api-keys",
+        SECRET,
+        &json!({"display_name": "backend key"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body["data"]["expires_at"].is_null(), "{}", r.body);
+    let key = r.body["data"]["secret"].as_str().unwrap().to_owned();
+
+    h.clock.advance(chrono::Duration::days(29));
+    assert_eq!(get(&h, "/grant", Some(&grant)).await.status, StatusCode::OK);
+    assert_eq!(
+        get(&h, "/environments/dev/api-keys", Some(&key))
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
