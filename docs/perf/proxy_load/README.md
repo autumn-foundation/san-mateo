@@ -42,3 +42,29 @@ compares it with the old path of four parses.
 
 `url::ParseOptions::parse` is now 4,120 instructions for each call (from
 15,500), all from `proxy::join_url_parsed`.
+
+## Baseline: the proxy opens the integration client secret on each call (main @ 42028df)
+
+For an `OAUTH2` or `OAUTH1` connection, `SanMateo::proxy` reads the
+integration row and opens its sealed client secret before each call. It
+then adds `clientId` and `clientSecret` to the template values. Only
+OAuth 1.0a signs with the client. An `OAUTH2` call uses the client only
+when a provider template (`proxy.base_url`, `proxy.headers` or
+`proxy.query`) reads `${clientId}` or `${clientSecret}`. In the Nango
+`providers.yaml` at the pinned commit, 3 of 307 `OAUTH2` providers do that.
+The `crm` provider of this workload does not.
+
+| Counter | Value for each call |
+|---|---|
+| Instructions | 107,642 |
+| Heap blocks | 169 |
+| Heap bytes | 16,884 |
+
+The client work is 9,321 instructions for each call, 8.7 % of the call
+(callgrind, inclusive):
+
+| Function | Instructions for each call |
+|---|---|
+| `SanMateo::client_secret` (AES-GCM open of the secret) | 5,173 |
+| `SanMateo::integration_row` (store read and row clone) | 2,553 |
+| `credentials::add_client_vars` | 1,595 |
