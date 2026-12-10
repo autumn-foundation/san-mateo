@@ -1138,6 +1138,16 @@ async fn code_as(h: &Harness, id: &str, auth: &str, body: &Value) -> String {
     query_of(r.body["redirect_to"].as_str().unwrap())["code"].clone()
 }
 
+/// Returns `true` when the grant of `token` has expired: `GET /grant`
+/// shows the grant, and the proxy refuses it after `expires_at`.
+async fn grant_ended(h: &Harness, token: &str) -> bool {
+    let r = get(h, "/grant", Some(token)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let end = chrono::DateTime::parse_from_rfc3339(r.body["data"]["expires_at"].as_str().unwrap())
+        .unwrap();
+    end <= now(h)
+}
+
 /// Moves the clock past the end of the one-hour token.
 fn after_the_hour(h: &Harness) {
     h.clock.advance(chrono::Duration::minutes(61));
@@ -1197,12 +1207,9 @@ async fn a_sign_in_token_cannot_make_a_grant_that_outlives_it() {
     assert_eq!(get(&h, "/grant", Some(&grant)).await.status, StatusCode::OK);
 
     after_the_hour(&h);
-    let r = get(&h, "/grant", Some(&grant)).await;
-    assert_ne!(
-        r.status,
-        StatusCode::OK,
-        "a grant made by a one-hour token works after that hour: {}",
-        r.body["data"]["expires_at"]
+    assert!(
+        grant_ended(&h, &grant).await,
+        "a grant made by a one-hour token works after that hour"
     );
 }
 
@@ -1271,9 +1278,8 @@ async fn a_sign_in_token_cannot_approve_a_sign_in_that_outlives_it() {
         StatusCode::BAD_REQUEST,
         "a refresh token approved by a one-hour token works after that hour"
     );
-    assert_ne!(
-        get(&h, "/grant", Some(&grant)).await.status,
-        StatusCode::OK,
+    assert!(
+        grant_ended(&h, &grant).await,
         "a grant approved by a one-hour token works after that hour"
     );
 }
