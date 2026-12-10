@@ -57,6 +57,11 @@ pub use mcp_auth::{
     McpSignIn, McpSignInStatus, McpToken, McpTokenError, McpTokenRequest,
 };
 mod modes;
+mod plan;
+pub use plan::{
+    IntegrationPlan, IntegrationsPlan, PLAN_SHOWN_CONNECTIONS, PlanAction, ScopeGaps, SecretPlan,
+    ShortConnection,
+};
 
 pub use modes::APP_LINK;
 mod proxying;

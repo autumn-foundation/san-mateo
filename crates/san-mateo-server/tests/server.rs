@@ -620,3 +620,87 @@ async fn an_environment_can_have_an_mcp_login_page() {
         .unwrap_err();
     assert!(e.to_string().contains("OAuth login URL"), "{e}");
 }
+
+/// Runs `san-mateo plan` and returns the exit code and the text.
+async fn run_plan(pairs: &[(&str, &str)]) -> (u8, String) {
+    let mut out = Vec::new();
+    let code = san_mateo_server::plan_exit_code(env(pairs), &mut out).await;
+    (code, String::from_utf8(out).unwrap())
+}
+
+#[tokio::test]
+async fn plan_exit_codes() {
+    assert_eq!(run_plan(&[]).await.0, 2, "bad config");
+    assert_eq!(run_plan(&base()).await, (2, String::new()), "no file");
+
+    let path = temp_file("plan", CONFIG_FILE);
+    let mut e = base();
+    e.extend([
+        ("SAN_MATEO_CONFIG", path.as_str()),
+        ("GH_CLIENT_SECRET", "gh-secret-value"),
+    ]);
+    let (code, text) = run_plan(&e).await;
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("+ gh (github): create"), "{text}");
+    assert!(text.contains("1 to create"), "{text}");
+    assert!(!text.contains("gh-secret-value"));
+
+    let path = temp_file(
+        "plan-unknown",
+        &CONFIG_FILE.replace("provider = \"github\"", "provider = \"no-such\""),
+    );
+    let mut e = base();
+    e.extend([
+        ("SAN_MATEO_CONFIG", path.as_str()),
+        ("GH_CLIENT_SECRET", "gh-secret-value"),
+    ]);
+    let (code, text) = run_plan(&e).await;
+    assert_eq!(code, 3, "{text}");
+    assert!(text.contains("no such provider"), "{text}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn plan_reads_the_store_that_build_wrote_and_writes_nothing() {
+    let path = temp_file("plan-sqlite", CONFIG_FILE);
+    let dir = std::path::Path::new(&path).parent().unwrap().to_owned();
+    let url = format!("sqlite://{}", dir.join("plan.db").display());
+    let mut e = base();
+    e.extend([
+        ("SAN_MATEO_CONFIG", path.as_str()),
+        ("GH_CLIENT_SECRET", "gh-secret-value"),
+        ("SAN_MATEO_DATABASE_URL", url.as_str()),
+    ]);
+    // A plan runs no migration: a new file has no tables.
+    let (code, _) = run_plan(&e).await;
+    assert_eq!(code, 1);
+
+    build(&ServerConfig::from_env(env(&e)).unwrap())
+        .await
+        .unwrap();
+    let (code, text) = run_plan(&e).await;
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("= gh (github): unchanged; secret same"),
+        "{text}"
+    );
+
+    let wider = temp_file(
+        "plan-sqlite-wider",
+        &CONFIG_FILE.replace("[\"repo\"]", "[\"repo\", \"gist\"]"),
+    );
+    let mut e2 = e.clone();
+    e2.retain(|(k, _)| *k != "SAN_MATEO_CONFIG");
+    e2.push(("SAN_MATEO_CONFIG", wider.as_str()));
+    let (code, text) = run_plan(&e2).await;
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("~ gh (github): update; scopes +gist"),
+        "{text}"
+    );
+    // The plan wrote nothing: the old file still has no change.
+    let (code, text) = run_plan(&e).await;
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("0 to update, 1 unchanged"), "{text}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -8,6 +8,16 @@ version change can break the API.
 
 ### Added
 
+- **See the plan before you apply.** `SanMateo::plan_integrations` shows
+  what `apply_integrations` would do with a `[san_mateo]` table, and
+  writes nothing: the action for each integration (create, update,
+  unchanged, a provider conflict, an unknown provider), the client id
+  and scope changes, and the secret (keep, same, write, missing). It
+  reads the granted scopes of each `OAUTH2` connection and names the
+  connections that need a reconnect for a scope of the table. It also
+  lists the stored integrations that the table does not hold. The server
+  runs it as `san-mateo plan` (exit code 0, or 3 when apply would fail).
+  See ADR 0030.
 - **Cloudflare Workers.** The new crate `san-mateo-workers` runs San
   Mateo in a Worker. `DoStore` keeps the store in the SQLite of a Durable
   Object, with the SQL and the migrations of `SqliteStore`, and runs each
