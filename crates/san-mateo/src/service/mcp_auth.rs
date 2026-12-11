@@ -234,6 +234,28 @@ impl McpApproval {
         }
     }
 
+    /// Cuts each life of the approval to the expiry of the approver key,
+    /// so an approval cannot give access that lives longer than the
+    /// approver.
+    fn within(mut self, principal: &Principal, now: DateTime<Utc>) -> Self {
+        match &mut self {
+            Self::Mcp {
+                expires_in_ms,
+                refresh_for_ms,
+                ..
+            }
+            | Self::Grant {
+                expires_in_ms,
+                refresh_for_ms,
+                ..
+            } => {
+                *expires_in_ms = principal.life_within(now, *expires_in_ms);
+                *refresh_for_ms = refresh_for_ms.map(|ms| principal.life_within(now, ms));
+            }
+        }
+        self
+    }
+
     const fn endpoint(&self) -> McpEndpoint {
         match self {
             Self::Mcp { .. } => McpEndpoint::Management,
@@ -695,6 +717,10 @@ impl SanMateo {
         self.check_approval(principal, &row, &approval).await?;
         let code = format!("{MCP_CODE_PREFIX}{}", self.random_token(32));
         let now = self.now();
+        // The exchange can come up to the code life later, and each life
+        // starts at the exchange. So the lives end at the approver expiry
+        // also for the last exchange.
+        let approval = approval.within(principal, now + Duration::milliseconds(MCP_CODE_TTL_MS));
         let approval =
             serde_json::to_value(&approval).map_err(|e| Error::Internal(e.to_string()))?;
         self.decide(

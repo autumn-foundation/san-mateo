@@ -402,6 +402,24 @@ mod tests {
         );
     }
 
+    /// The description in `openapi.yaml` of `/grant/mcp` names each tool of the list.
+    #[test]
+    fn the_openapi_document_names_each_tool() {
+        let doc = crate::api::OPENAPI_YAML;
+        let start = doc.find("\n  /grant/mcp:").unwrap_or(doc.len());
+        let rest = &doc[start..];
+        let end = rest[1..].find("\n  /").map_or(rest.len(), |i| i + 1);
+        let section = &rest[..end];
+        assert!(!section.is_empty(), "the document has no /grant/mcp path");
+        for tool in tools()["tools"].as_array().into_iter().flatten() {
+            let name = tool["name"].as_str().unwrap_or_default();
+            assert!(
+                section.contains(name),
+                "the /grant/mcp description does not name the tool {name}"
+            );
+        }
+    }
+
     #[test]
     fn a_proxy_call_stays_on_the_grant_route() {
         let Ok((key, call)) = proxy_call(&args(&json!({

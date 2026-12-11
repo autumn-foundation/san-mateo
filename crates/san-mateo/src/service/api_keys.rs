@@ -30,6 +30,22 @@ pub struct Principal {
     pub scopes: ScopeSet,
     /// The id of a stored API key. `None` for the key in the configuration.
     pub api_key: Option<Uuid>,
+    /// The expiry of the key. `None`: no expiry. An MCP sign-in token has
+    /// one (ADR 0018).
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl Principal {
+    /// Returns a life of `ms` from `now`, cut so that it does not end
+    /// after the expiry of the key. A key cannot make access that lives
+    /// longer than the key. The result is at least 1.
+    #[must_use]
+    pub fn life_within(&self, now: DateTime<Utc>, ms: u64) -> u64 {
+        self.expires_at.map_or(ms, |end| {
+            let left = u64::try_from((end - now).num_milliseconds()).unwrap_or(0);
+            ms.min(left).max(1)
+        })
+    }
 }
 
 /// An environment API key, with no secret.
@@ -87,6 +103,7 @@ impl SanMateo {
                 environment: env.id.clone(),
                 scopes: ScopeSet::full(),
                 api_key: None,
+                expires_at: None,
             });
         }
         let deny = || Error::Unauthorized("the secret key is not valid".to_owned());
@@ -120,6 +137,7 @@ impl SanMateo {
             environment: row.environment,
             scopes,
             api_key: Some(row.id),
+            expires_at: row.expires_at,
         })
     }
 
@@ -135,6 +153,39 @@ impl SanMateo {
         env: &str,
         display_name: &str,
         scopes: Option<Vec<String>>,
+    ) -> Result<ApiKeyCreated> {
+        self.insert_api_key(env, display_name, scopes, None).await
+    }
+
+    /// Adds an API key as `principal`, as `POST
+    /// /environments/{env}/api-keys`. A caller key with an expiry gives
+    /// the new key the same expiry, so a short-lived key cannot make a key
+    /// that lives longer.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::create_api_key`].
+    pub async fn create_api_key_as(
+        &self,
+        principal: &Principal,
+        display_name: &str,
+        scopes: Option<Vec<String>>,
+    ) -> Result<ApiKeyCreated> {
+        self.insert_api_key(
+            &principal.environment,
+            display_name,
+            scopes,
+            principal.expires_at,
+        )
+        .await
+    }
+
+    async fn insert_api_key(
+        &self,
+        env: &str,
+        display_name: &str,
+        scopes: Option<Vec<String>>,
+        expires_at: Option<DateTime<Utc>>,
     ) -> Result<ApiKeyCreated> {
         self.environment(env)?;
         if display_name.is_empty() || display_name.chars().count() > 255 {
@@ -155,7 +206,7 @@ impl SanMateo {
             scopes,
             created_at: self.now(),
             last_used_at: None,
-            expires_at: None,
+            expires_at,
         };
         self.inner.store.insert_api_key(row.clone()).await?;
         Ok(ApiKeyCreated {
@@ -259,5 +310,50 @@ impl SanMateo {
                     .map_err(|_| Error::Crypto)
             })
             .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Duration, TimeZone, Utc};
+
+    use super::Principal;
+    use crate::scopes::ScopeSet;
+
+    fn principal(expires_in_ms: Option<i64>) -> (Principal, chrono::DateTime<Utc>) {
+        let now = Utc
+            .timestamp_opt(1_700_000_000, 0)
+            .single()
+            .unwrap_or_default();
+        let p = Principal {
+            environment: "dev".to_owned(),
+            scopes: ScopeSet::full(),
+            api_key: None,
+            expires_at: expires_in_ms.map(|ms| now + Duration::milliseconds(ms)),
+        };
+        (p, now)
+    }
+
+    #[test]
+    fn a_key_with_no_expiry_keeps_each_life() {
+        let (p, now) = principal(None);
+        assert_eq!(p.life_within(now, 5), 5);
+        assert_eq!(p.life_within(now, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn a_life_stops_at_the_expiry_of_the_key() {
+        let (p, now) = principal(Some(1_000));
+        assert_eq!(p.life_within(now, 999), 999);
+        assert_eq!(p.life_within(now, 1_000), 1_000);
+        assert_eq!(p.life_within(now, 1_001), 1_000);
+        assert_eq!(p.life_within(now + Duration::milliseconds(400), 5_000), 600);
+    }
+
+    #[test]
+    fn a_life_at_or_after_the_expiry_is_one_ms() {
+        let (p, now) = principal(Some(1_000));
+        assert_eq!(p.life_within(now + Duration::milliseconds(1_000), 5_000), 1);
+        assert_eq!(p.life_within(now + Duration::days(1), 5_000), 1);
     }
 }

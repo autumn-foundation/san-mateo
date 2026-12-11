@@ -53,7 +53,10 @@ signs in the person and approves each request.
   `environment:mcp_sign_ins:write`). The app has 10 minutes. For `/mcp`
   the approval names scopes and a lifetime. The scopes must include
   `environment:mcp`, and the caller must have each one, so an approval
-  cannot widen the access of the app. For
+  cannot widen the access of the app. When the caller key has an expiry,
+  each life of the approval (`expires_in_ms`, `refresh_for_ms`) stops at
+  that expiry, so an approval cannot live longer than its approver. The
+  same rule applies to a key or a grant that the caller key makes. For
   `/grant/mcp` it names the end user, the integrations and a lifetime: the
   same input as a root grant, and the caller needs
   `environment:grants:create`. The reply has the URL to send the browser

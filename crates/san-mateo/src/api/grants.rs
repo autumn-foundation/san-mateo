@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    ApiError, ApiResult, Env, body_json, header_str, invalid, proxy_request, proxy_response,
-    query_get, query_pairs, rfc3339,
+    ApiError, ApiResult, Caller, Env, body_json, header_str, invalid, proxy_request,
+    proxy_response, query_get, query_pairs, rfc3339,
 };
 use crate::error::Error;
 use crate::purpose::{CallPurpose, GOAL_HEADER, INTENT_HEADER};
@@ -111,14 +111,15 @@ struct NarrowGrantBody {
 }
 
 pub(super) async fn create_grant(
-    Env(env): Env,
+    Env(_): Env,
+    Caller(caller): Caller,
     State(san): State<SanMateo>,
     body: Bytes,
 ) -> ApiResult<axum::Json<Value>> {
     let b: CreateGrantBody = body_json(&body)?;
     let created = san
-        .create_grant(
-            &env,
+        .create_grant_as(
+            &caller,
             GrantSpec {
                 display_name: b.display_name,
                 end_user_id: b.end_user_id,

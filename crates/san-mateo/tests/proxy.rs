@@ -610,6 +610,51 @@ async fn oauth_templates_see_the_integration_client() {
     );
 }
 
+/// Seals the client secret of an integration with another key, so that it
+/// does not open.
+async fn break_client_secret(h: &Harness, key: &str) {
+    use san_mateo::Store as _;
+    let mut row = h.store.get_integration("dev", key).await.unwrap().unwrap();
+    let other = san_mateo::KeyRing::new("k1", [7; 32]).unwrap();
+    row.client_secret = Some(other.seal(b"other", b"other").unwrap());
+    assert!(h.store.update_integration(row).await.unwrap());
+}
+
+/// The proxy opens the integration client secret only when a provider
+/// template reads `clientId` or `clientSecret`.
+#[tokio::test]
+async fn proxy_opens_the_client_secret_only_for_a_client_template() {
+    let h = ready().await;
+    let key = crm(&h).await;
+    break_client_secret(&h, "crm").await;
+    h.http.reply(
+        "GET",
+        &format!("{API}/v3/contacts"),
+        HttpResponse::json(200, &json!({"ok": true})),
+    );
+    let res = h
+        .san
+        .proxy("dev", &key, ProxyRequest::get("/v3/contacts"))
+        .await
+        .unwrap();
+    assert_eq!(res.status, 200);
+
+    let h = shop_harness().await;
+    let key = shop_connection(&h, "s1", json!({}), None).await;
+    break_client_secret(&h, "shop").await;
+    let err = h
+        .san
+        .proxy("dev", &key, ProxyRequest::get("/v1/orders"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Crypto), "{err:?}");
+    assert!(
+        h.http
+            .requests_to("https://api.shop.example.com/v1/orders")
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn link_pagination_stays_on_known_hosts() {
     let h = ready().await;

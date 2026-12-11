@@ -692,13 +692,16 @@ struct CreateApiKeyBody {
 
 async fn create_api_key(
     Env(env): Env,
+    Caller(caller): Caller,
     State(san): State<SanMateo>,
     Path(path_env): Path<String>,
     body: Bytes,
 ) -> ApiResult<axum::Json<Value>> {
     same_environment(&env, &path_env)?;
     let b: CreateApiKeyBody = body_json(&body)?;
-    let created = san.create_api_key(&env, &b.display_name, b.scopes).await?;
+    let created = san
+        .create_api_key_as(&caller, &b.display_name, b.scopes)
+        .await?;
     let mut v = api_key_json(&created.key);
     v["secret"] = json!(created.secret.expose());
     Ok(axum::Json(json!({ "data": v })))

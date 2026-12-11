@@ -8,6 +8,16 @@ version change can break the API.
 
 ### Added
 
+- **See the plan before you apply.** `SanMateo::plan_integrations` shows
+  what `apply_integrations` would do with a `[san_mateo]` table, and
+  writes nothing: the action for each integration (create, update,
+  unchanged, a provider conflict, an unknown provider), the client id
+  and scope changes, and the secret (keep, same, write, missing). It
+  reads the granted scopes of each `OAUTH2` connection and names the
+  connections that need a reconnect for a scope of the table. It also
+  lists the stored integrations that the table does not hold. The server
+  runs it as `san-mateo plan` (exit code 0, or 3 when apply would fail).
+  See ADR 0030.
 - **Cloudflare Workers.** The new crate `san-mateo-workers` runs San
   Mateo in a Worker. `DoStore` keeps the store in the SQLite of a Durable
   Object, with the SQL and the migrations of `SqliteStore`, and runs each
@@ -175,6 +185,13 @@ version change can break the API.
   ledger profile (100 proxy calls, 5 pages for each of 20 connections),
   the writes go from 100 to 20: Postgres buffers -42 %, WAL bytes -37 %,
   SQLite VM steps -35 % (`docs/perf/ledger/proxy-*`).
+- **The proxy opens the integration client secret only when it uses it.**
+  An `OAUTH2` proxy call reads the integration row and opens its client
+  secret only when a provider proxy template reads `${clientId}` or
+  `${clientSecret}`. `OAUTH1` calls always open it. Thus a client secret
+  that does not open no longer stops an `OAUTH2` call that does not use
+  it. The proxy workload does 10.1 % fewer instructions for each call
+  (`docs/perf/proxy_load/README.md`).
 
 ### Security
 
@@ -188,6 +205,17 @@ version change can break the API.
   Rust and Python still replaces: it has no key. Upgrade: give
   `environment:connections:update` to a key that imports again to replace
   credentials.
+- **A key with an expiry cannot make access that lives longer.** An MCP
+  sign-in access token is an API key with an expiry. It could make an API
+  key with no expiry (`POST /environments/{env}/api-keys`), a grant of up
+  to 366 days (`POST /grants`), or approve a new MCP sign-in of up to 366
+  days (`POST /oauth2/requests/{id}/approve`). Thus a one-hour token gave
+  itself access for a year. Now the new key gets the expiry of the caller
+  key, and the life of a grant, an approved access token and an approved
+  refresh life stop at that expiry. A key with no expiry, and the secret
+  key of the configuration, work as before. The Rust API has
+  `SanMateo::create_api_key_as` and `SanMateo::create_grant_as`, and
+  `Principal` has a new field `expires_at`.
 
 ### Breaking changes
 
