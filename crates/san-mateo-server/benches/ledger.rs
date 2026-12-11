@@ -13,6 +13,12 @@
 //!   integrations (100 calls).
 //! - `connections`: `GET /connections` (the list) and `GET /connection/{id}`
 //!   for 20 connections, through the router.
+//! - `records`: `SanMateo::save_records` and `SanMateo::delete_records`,
+//!   one batch of each for 20 connections, as a sync run sends them. Each
+//!   connection has 400 records before: 40 are deleted and 10 are pruned.
+//!   The save batch has 100 records (10 pruned and the same, 50 the same,
+//!   25 changed, 10 deleted and back, 5 new). The delete batch has 20 (10
+//!   live, 5 deleted, 5 unknown).
 //!
 //! The counters do not use the clock:
 //!
@@ -508,6 +514,16 @@ impl Probe {
         }
     }
 
+    /// Updates the planner statistics on Postgres, as autovacuum does
+    /// after a large write. Without it, the plans use the statistics of
+    /// an empty table.
+    async fn analyze(&self) {
+        if let Self::Postgres { url } = self {
+            let mut c = AsyncPgConnection::establish(url).await.unwrap();
+            c.batch_execute("ANALYZE").await.unwrap();
+        }
+    }
+
     /// The plans of the statements that the workloads repeat.
     async fn plans(&self, sample: uuid::Uuid) -> String {
         let id = sample.to_string();
@@ -774,6 +790,111 @@ async fn connections(san: &SanMateo, targets: &[(String, String)]) -> (String, S
     )
 }
 
+/// The model of the `records` workload.
+const MODEL: &str = "contacts-model";
+/// Records of each connection before the `records` workload.
+const SEEDED: usize = 400;
+/// Record batches of the `records` workload: a save and a delete batch for
+/// each of 20 connections.
+const RECORD_BATCHES: u64 = 40;
+
+fn record(n: usize, version: u32) -> serde_json::Value {
+    json!({"id": format!("r-{n:04}"), "name": format!("Contact {n}"), "email": format!("c{n}@example.com"), "v": version})
+}
+
+fn records(range: std::ops::Range<usize>, version: u32) -> Vec<serde_json::Value> {
+    range.map(|n| record(n, version)).collect()
+}
+
+/// Gives each target connection [`SEEDED`] records: 40 deleted, the oldest
+/// 10 pruned.
+async fn seed_records(san: &SanMateo, clock: &ManualClock, targets: &[(String, String)]) {
+    for (key, conn) in targets {
+        let k = san_mateo::ConnectionKey::new(key, conn);
+        for start in (0..SEEDED).step_by(100) {
+            clock.advance(chrono::Duration::seconds(1));
+            san.save_records(PROD, &k, MODEL, records(start..start + 100, 0))
+                .await
+                .unwrap();
+        }
+        clock.advance(chrono::Duration::seconds(1));
+        san.delete_records(PROD, &k, MODEL, records(SEEDED - 40..SEEDED, 0))
+            .await
+            .unwrap();
+        let page = san
+            .list_records(
+                PROD,
+                &k,
+                san_mateo::RecordsRequest {
+                    model: MODEL.to_owned(),
+                    limit: Some(10),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let cursor = page.next_cursor.unwrap();
+        san.prune_records(PROD, &k, MODEL, &cursor, None)
+            .await
+            .unwrap();
+    }
+}
+
+/// One save batch and one delete batch for each target connection.
+async fn write_records(
+    san: &SanMateo,
+    clock: &ManualClock,
+    targets: &[(String, String)],
+) -> (String, String) {
+    let mut out = String::new();
+    for (key, conn) in targets {
+        let k = san_mateo::ConnectionKey::new(key, conn);
+        clock.advance(chrono::Duration::seconds(1));
+        let mut batch = records(0..60, 0);
+        batch.extend(records(60..85, 1));
+        batch.extend(records(SEEDED - 40..SEEDED - 30, 0));
+        batch.extend(records(SEEDED..SEEDED + 5, 0));
+        let saved = san.save_records(PROD, &k, MODEL, batch).await.unwrap();
+        clock.advance(chrono::Duration::seconds(1));
+        let mut gone = records(85..95, 0);
+        gone.extend(records(SEEDED - 30..SEEDED - 25, 0));
+        gone.extend(records(SEEDED + 100..SEEDED + 105, 0));
+        let deleted = san.delete_records(PROD, &k, MODEL, gone).await.unwrap();
+        writeln!(out, "{key}/{conn} save {saved:?} delete {deleted:?}").unwrap();
+    }
+    (
+        digest(out.as_bytes()),
+        format!(
+            "save batches: {n} x 100; delete batches: {n} x 20",
+            n = targets.len()
+        ),
+    )
+}
+
+/// A digest of all records of the target connections, with their data and
+/// metadata, in cursor order.
+async fn record_state(san: &SanMateo, targets: &[(String, String)]) -> String {
+    let mut out = Vec::new();
+    for (key, conn) in targets {
+        let k = san_mateo::ConnectionKey::new(key, conn);
+        let page = san
+            .list_records(
+                PROD,
+                &k,
+                san_mateo::RecordsRequest {
+                    model: MODEL.to_owned(),
+                    limit: Some(10_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(page.next_cursor.is_none() || page.records.len() < 10_000);
+        out.extend_from_slice(&serde_json::to_vec(&page.records).unwrap());
+    }
+    digest(&out)
+}
+
 async fn measure<F, Fut>(probe: &Probe, f: F) -> Measured
 where
     F: FnOnce() -> Fut,
@@ -922,7 +1043,7 @@ fn tick_reads(profile: &Profile) -> TickReads {
     reads
 }
 
-async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64) {
+async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64, u64) {
     let store = open(probe).await;
     let clock = Arc::new(ManualClock::new(t0()));
     let san = service(store, clock.clone());
@@ -954,6 +1075,12 @@ async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64) {
     // The reads come later than the proxy calls, in the same way on each run.
     clock.advance(chrono::Duration::minutes(5));
     let conns_m = measure(probe, || connections(&san, &targets)).await;
+    seed_records(&san, &clock, &targets).await;
+    probe.analyze().await;
+    clock.advance(chrono::Duration::minutes(5));
+    let records_m = measure(probe, || write_records(&san, &clock, &targets)).await;
+    let records_after = record_state(&san, &targets).await;
+    let record_stmts: u64 = records_m.profile.values().map(|s| s.calls).sum();
     let mut out = String::new();
     writeln!(
         out,
@@ -1005,7 +1132,20 @@ async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64) {
         &conns_m,
         unit,
     ));
-    (out, reads, proxy_writes)
+    out.push('\n');
+    out.push_str(&render(
+        "workload records: save 100 + delete 20, for 20 connections",
+        &records_m,
+        unit,
+    ));
+    writeln!(
+        out,
+        "\nrecord state digest after the workload: {records_after}\n\
+         record statements: {record_stmts} for {} batches",
+        targets.len() * 2
+    )
+    .unwrap();
+    (out, reads, proxy_writes, record_stmts)
 }
 
 struct Args {
@@ -1073,7 +1213,15 @@ async fn main() {
             other => panic!("unknown store {other}: use sqlite, postgres or all"),
         };
         for &size in &args.sizes {
-            let (report, reads, proxy_writes) = run_one(&probe, size).await;
+            let (report, reads, proxy_writes, record_stmts) = run_one(&probe, size).await;
+            if matches!(probe, Probe::Postgres { .. }) {
+                // Postgres reads and writes a record batch with a fixed
+                // count of statements, not some for each record.
+                assert!(
+                    record_stmts <= RECORD_BATCHES * 13,
+                    "Postgres sent {record_stmts} statements for {RECORD_BATCHES} record batches"
+                );
+            }
             if args.check {
                 // The scheduler reads each synced integration and its
                 // connections one time in each environment, not one time

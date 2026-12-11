@@ -1,0 +1,29 @@
+                                                                    QUERY PLAN                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------
+ LockRows (actual rows=100 loops=1)
+   Buffers: shared hit=429
+   InitPlan 1 (returns $0)
+     ->  Limit (actual rows=100 loops=1)
+           Buffers: shared hit=31
+           ->  Sort (actual rows=100 loops=1)
+                 Sort Key: sm_records_1.external_id
+                 Sort Method: top-N heapsort  Memory: 34kB
+                 Buffers: shared hit=31
+                 ->  Bitmap Heap Scan on sm_records sm_records_1 (actual rows=405 loops=1)
+                       Recheck Cond: (connection = '26c912f6-24a8-48a7-bb45-5d75de214045'::uuid)
+                       Heap Blocks: exact=20
+                       Buffers: shared hit=28
+                       ->  Bitmap Index Scan on sm_records_pkey (actual rows=469 loops=1)
+                             Index Cond: (connection = '26c912f6-24a8-48a7-bb45-5d75de214045'::uuid)
+                             Buffers: shared hit=8
+   ->  Sort (actual rows=100 loops=1)
+         Sort Key: sm_records.id
+         Sort Method: quicksort  Memory: 36kB
+         Buffers: shared hit=329
+         ->  Index Scan using sm_records_pkey on sm_records (actual rows=100 loops=1)
+               Index Cond: ((connection = '26c912f6-24a8-48a7-bb45-5d75de214045'::uuid) AND (model = 'contacts-model'::text) AND (id = ANY ($0)))
+               Buffers: shared hit=326
+ Planning:
+   Buffers: shared hit=181
+(25 rows)
+
