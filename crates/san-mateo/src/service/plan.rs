@@ -342,7 +342,12 @@ impl SanMateo {
 
     /// Compares the granted scopes of each connection of `key` with
     /// `wanted`.
-    async fn scope_gaps(&self, env: &str, key: &str, wanted: &[String]) -> Result<ScopeGaps> {
+    pub(super) async fn scope_gaps(
+        &self,
+        env: &str,
+        key: &str,
+        wanted: &[String],
+    ) -> Result<ScopeGaps> {
         let filter = ConnectionFilter {
             provider_config_key: Some(key.to_owned()),
             ..ConnectionFilter::default()

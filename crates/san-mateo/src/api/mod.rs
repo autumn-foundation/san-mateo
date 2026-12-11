@@ -106,6 +106,7 @@ pub const ROUTES: &[RouteSpec] = &[
         "/integrations/{key}",
         "environment:integrations:delete",
     ),
+    r("GET", "/integrations/{key}/scope-gaps", CONNECTIONS_LIST),
     r("POST", "/connect/sessions", CONNECT_SESSIONS),
     r("POST", "/connect/sessions/reconnect", CONNECT_SESSIONS),
     open("GET", "/connect/session"),
@@ -201,13 +202,9 @@ fn route_scope(method: &Method, path: &str) -> Option<&'static str> {
         .and_then(|r| r.scope)
 }
 
-/// Returns the API router.
-pub fn router(san: SanMateo) -> Router {
+/// The routes of `/integrations`.
+fn integration_routes() -> Router<SanMateo> {
     Router::new()
-        .route("/health", get(health))
-        .route("/openapi.yaml", get(openapi))
-        .route("/providers", get(list_providers))
-        .route("/providers/{name}", get(get_provider))
         .route(
             "/integrations",
             get(list_integrations).post(create_integration),
@@ -218,6 +215,20 @@ pub fn router(san: SanMateo) -> Router {
                 .patch(update_integration)
                 .delete(delete_integration),
         )
+        .route(
+            "/integrations/{key}/scope-gaps",
+            get(integration_scope_gaps),
+        )
+}
+
+/// Returns the API router.
+pub fn router(san: SanMateo) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/openapi.yaml", get(openapi))
+        .route("/providers", get(list_providers))
+        .route("/providers/{name}", get(get_provider))
+        .merge(integration_routes())
         .route("/connect/sessions", post(create_session))
         .route(
             "/connect/sessions/reconnect",
@@ -904,6 +915,29 @@ async fn get_integration(
     Ok(axum::Json(
         json!({ "data": integration_json(&i, mode_of(&san, &i.provider).as_deref(), include) }),
     ))
+}
+
+/// `GET /integrations/{key}/scope-gaps`: the connections that lack a
+/// scope of the integration. ADR 0031.
+async fn integration_scope_gaps(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(key): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    let g = san.integration_scope_gaps(&env, &key).await?;
+    let short: Vec<Value> = g
+        .gaps
+        .short
+        .iter()
+        .map(|s| json!({ "connection_id": s.connection_id, "missing_scopes": s.missing }))
+        .collect();
+    Ok(axum::Json(json!({ "data": {
+        "integration": g.integration,
+        "scopes": g.scopes,
+        "connections": g.gaps.connections,
+        "unknown": g.gaps.unknown,
+        "short": short,
+    } })))
 }
 
 #[derive(Deserialize)]
