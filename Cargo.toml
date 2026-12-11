@@ -88,4 +88,4 @@ autumn-harvest-agent = { git = "https://github.com/autumn-foundation/autumn-harv
 # The WASM sandbox crate of feature `wasm-functions` is not on crates.io
 # yet (autumn-harvest #3087, PR #3089). Drop it with the two lines above.
 # ADR 0032.
-autumn-harvest-wasm = { git = "https://github.com/autumn-foundation/autumn-harvest", rev = "15e122f28a865d890310e8bfd309664c6f6cd204" }
+autumn-harvest-wasm = { git = "https://github.com/autumn-foundation/autumn-harvest", rev = "07a4e045d8c099a623ceb8d291c16b54aa984f77" }

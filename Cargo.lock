@@ -425,7 +425,7 @@ dependencies = [
 [[package]]
 name = "autumn-harvest-wasm"
 version = "0.11.0"
-source = "git+https://github.com/autumn-foundation/autumn-harvest?rev=15e122f28a865d890310e8bfd309664c6f6cd204#15e122f28a865d890310e8bfd309664c6f6cd204"
+source = "git+https://github.com/autumn-foundation/autumn-harvest?rev=07a4e045d8c099a623ceb8d291c16b54aa984f77#07a4e045d8c099a623ceb8d291c16b54aa984f77"
 dependencies = [
  "lru",
  "rand 0.10.3",
