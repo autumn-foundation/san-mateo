@@ -32,8 +32,16 @@ impl SanMateo {
         request: &ProxyRequest,
         client: (Option<&str>, Option<&str>),
     ) -> Result<Prepared> {
-        let mut vars = Self::vars_for(&conn.credentials, &conn.connection_config, &conn.metadata);
-        crate::credentials::add_client_vars(&mut vars, client.0, client.1);
+        // A template with no placeholder does not read the values. Most
+        // OAuth2 providers have no placeholder: do not make the values for them.
+        let vars = if px::reads_vars(provider) {
+            let mut vars =
+                Self::vars_for(&conn.credentials, &conn.connection_config, &conn.metadata);
+            crate::credentials::add_client_vars(&mut vars, client.0, client.1);
+            vars
+        } else {
+            Value::Null
+        };
         let provider_base = provider
             .base_url()
             .map(|b| crate::template::render_url(b, &vars))

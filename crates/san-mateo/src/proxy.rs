@@ -449,6 +449,29 @@ fn render_map(
     Ok(out)
 }
 
+/// Returns the provider proxy templates: `base_url`, `headers` and `query`.
+fn proxy_templates(provider: &Provider) -> impl Iterator<Item = &String> {
+    provider.proxy.iter().flat_map(|proxy| {
+        proxy
+            .base_url
+            .iter()
+            .chain(proxy.headers.values())
+            .chain(proxy.query.values())
+    })
+}
+
+/// Returns `true` when a provider proxy template has a `${` placeholder.
+///
+/// The templates are `base_url`, `headers` and `query`. When it gives
+/// `false`, each template gives the same text for all template values, so
+/// the proxy does not make the values. A template with bad syntax in a
+/// placeholder gives `true`, so that the render gives the syntax error as
+/// before.
+#[must_use]
+pub fn reads_vars(provider: &Provider) -> bool {
+    proxy_templates(provider).any(|t| crate::template::has_placeholders(t))
+}
+
 /// Returns `true` when a provider proxy template reads the integration client.
 ///
 /// The templates are `base_url`, `headers` and `query`. The client paths are
@@ -456,14 +479,7 @@ fn render_map(
 /// `true`, so that the render gives the syntax error as before.
 #[must_use]
 pub fn reads_client(provider: &Provider) -> bool {
-    let Some(proxy) = provider.proxy.as_ref() else {
-        return false;
-    };
-    proxy
-        .base_url
-        .iter()
-        .chain(proxy.headers.values())
-        .chain(proxy.query.values())
+    proxy_templates(provider)
         .filter(|t| crate::template::has_placeholders(t))
         .any(|t| {
             crate::template::paths(t).map_or(true, |paths| {
@@ -920,6 +936,45 @@ mod tests {
         // A template that does not parse keeps the old path: the render
         // gives the syntax error.
         assert!(reads_client(&with(None, &[("x", "${")], &[])));
+    }
+
+    #[test]
+    fn reads_vars_only_for_placeholders() {
+        let with = |base: Option<&str>, headers: &[(&str, &str)], query: &[(&str, &str)]| {
+            let mut p = Provider::default();
+            let mut proxy = crate::provider::ProxyConfig {
+                base_url: base.map(str::to_owned),
+                ..crate::provider::ProxyConfig::default()
+            };
+            for (k, v) in headers {
+                proxy.headers.insert((*k).to_owned(), (*v).to_owned());
+            }
+            for (k, v) in query {
+                proxy.query.insert((*k).to_owned(), (*v).to_owned());
+            }
+            p.proxy = Some(proxy);
+            p
+        };
+        assert!(!reads_vars(&Provider::default()));
+        assert!(!reads_vars(&with(
+            Some("https://api.example.com"),
+            &[("x-v", "1 || 2")],
+            &[("a", "$x {y}")]
+        )));
+        assert!(reads_vars(&with(
+            Some("https://${connectionConfig.subdomain}.example.com"),
+            &[],
+            &[]
+        )));
+        assert!(reads_vars(&with(
+            Some("https://api.example.com"),
+            &[("authorization", "Bearer ${accessToken}")],
+            &[]
+        )));
+        assert!(reads_vars(&with(None, &[], &[("key", "${apiKey}")])));
+        // A template with bad syntax reads the values, so that the render
+        // gives the syntax error as before.
+        assert!(reads_vars(&with(None, &[("x", "${")], &[])));
     }
 
     #[test]

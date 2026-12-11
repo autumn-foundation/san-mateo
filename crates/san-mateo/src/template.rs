@@ -709,4 +709,25 @@ mod tests {
         assert!(has_placeholders("${x}"));
         assert!(!has_placeholders("x"));
     }
+
+    proptest::proptest! {
+        /// A template with no `${` gives the same text, or the same error,
+        /// for all values. The proxy does not make the values for it.
+        #[test]
+        fn a_template_without_placeholders_does_not_read_the_values(
+            template in "[a-z:/. |${}()-]{0,24}",
+        ) {
+            proptest::prop_assume!(!has_placeholders(&template));
+            let v = vars();
+            let text = |r: Result<String>| r.map_err(|e| e.to_string());
+            proptest::prop_assert_eq!(
+                text(render(&template, &Value::Null)),
+                text(render(&template, &v))
+            );
+            proptest::prop_assert_eq!(
+                text(render_url(&template, &Value::Null)),
+                text(render_url(&template, &v))
+            );
+        }
+    }
 }
