@@ -1,7 +1,8 @@
-//! `cargo xtask camel`: checks of the harvest-camel example workspace.
+//! `cargo xtask camel`: the gates of the harvest-camel example workspace.
 //!
 //! The example is a separate workspace (ADR 0006), so the root gates do not
-//! see it.
+//! see it. Each step of the CI job `example-harvest-camel` is one command
+//! here.
 
 use std::path::Path;
 
@@ -19,20 +20,59 @@ const SINGLE: &[&str] = &[
     "autumn-harvest",
 ];
 
-/// The checks of `cargo xtask camel`.
-#[derive(Debug, Clone, Copy, Subcommand)]
+/// The gates of `cargo xtask camel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
 pub enum Check {
     /// Fail when `examples/harvest-camel/Cargo.lock` is out of date.
     Lock,
     /// Fail when the example locks two versions of camel or autumn-harvest.
     OneVersion,
+    /// Move the example lock file to the newest compatible dependencies.
+    Update,
+    /// Check the format of the example.
+    Fmt,
+    /// Run clippy on every target of the example, warnings denied.
+    Clippy,
+    /// Run the tests of the example.
+    Test,
+    /// Run the example as a user does. Needs `DATABASE_URL`.
+    Run,
+    /// Check every target of the example with Rust 1.97, its MSRV.
+    Msrv,
 }
 
-/// Runs one check.
+/// The cargo arguments of each gate that is one cargo call, with the
+/// manifest of the example last.
+const fn cargo_args(check: Check) -> Option<&'static [&'static str]> {
+    Some(match check {
+        Check::Update => &["update"],
+        Check::Fmt => &["fmt", "--check"],
+        Check::Clippy => &["clippy", "--locked", "--all-targets"],
+        Check::Test => &["test", "--locked"],
+        Check::Run => &["run", "--locked"],
+        Check::Msrv => &["check", "--locked", "--all-targets"],
+        Check::Lock | Check::OneVersion => return None,
+    })
+}
+
+/// Runs one gate.
 pub fn run(root: &Path, check: Check) -> Result<()> {
     match check {
         Check::Lock => lock(root),
         Check::OneVersion => one_version(root),
+        _ => {
+            let fixed = cargo_args(check).context("a gate with no cargo call")?;
+            let mut args: Vec<&str> = fixed.to_vec();
+            args.extend(["--manifest-path", MANIFEST]);
+            if check == Check::Clippy {
+                args.extend(["--", "-D", "warnings"]);
+            }
+            if check == Check::Msrv {
+                crate::gates::cargo_with(root, crate::gates::MSRV_WORKSPACE, &args)
+            } else {
+                sh::cargo().args(args).dir(root).echo().run()
+            }
+        }
     }
 }
 
@@ -125,6 +165,22 @@ mod tests {
         let hint = lock_hint("error: the lock file needs to be updated").unwrap();
         assert!(hint.contains("cargo update --manifest-path examples/harvest-camel/Cargo.toml"));
         assert!(lock_hint("error: other").is_none());
+    }
+
+    #[test]
+    fn each_gate_has_one_runner() {
+        for check in [
+            Check::Update,
+            Check::Fmt,
+            Check::Clippy,
+            Check::Test,
+            Check::Run,
+            Check::Msrv,
+        ] {
+            assert!(cargo_args(check).is_some(), "{check:?}");
+        }
+        assert!(cargo_args(Check::Lock).is_none());
+        assert!(cargo_args(Check::OneVersion).is_none());
     }
 
     #[test]

@@ -40,9 +40,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo xtask clippy
       - name: Docs build with no warnings
-        run: cargo doc --workspace --no-deps --lib --examples
-        env:
-          RUSTDOCFLAGS: -D warnings
+        run: cargo xtask doc
 
   test:
     needs: clippy
@@ -77,18 +75,13 @@ jobs:
       - name: Get the Nango catalog
         run: cargo xtask nango-catalog
       # The SQLite store tests need no service. The server runs with its
-      # `sqlite` feature here and without it in the next step. The `agent`
-      # feature of san-mateo-harvest turns on its grant tool tests.
+      # `sqlite` feature here and without it in the next step.
       - name: Test with coverage (fail under 85% lines)
-        run: cargo llvm-cov --workspace --exclude xtask --all-targets --features san-mateo-server/sqlite,san-mateo-harvest/agent --fail-under-lines 85 --lcov --output-path lcov.info
-      # xtask drives tools, so the coverage bound leaves it out. Its tests
-      # still run here: they hold the repository guards (ADR 0015).
-      - name: xtask tests
-        run: cargo test --locked -p xtask
-      - name: Server tests without the sqlite feature
-        run: cargo test -p san-mateo-server --all-targets
-      - name: Doc tests
-        run: cargo test --workspace --doc
+        run: cargo xtask coverage --fail-under 85 --lcov lcov.info
+      # xtask (the repository guards, ADR 0015), the server without its
+      # `sqlite` feature, and the doctests.
+      - name: Tests that coverage leaves out
+        run: cargo xtask test-rest
       - uses: actions/upload-artifact@v4
         with:
           name: lcov
@@ -127,15 +120,15 @@ jobs:
           save-if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
       - name: Newest compatible dependencies (weekly and manual runs)
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        run: cargo update
+        run: cargo xtask update
       - name: "example: embedded"
-        run: cargo run --locked -p san-mateo --example embedded
+        run: cargo xtask example embedded
       - name: "example: desktop (SQLite, loopback OAuth, edge copy)"
-        run: cargo run --locked -p san-mateo-sqlite --example desktop
+        run: cargo xtask example desktop
       - name: "example: autumn_app (boot, dev and prod, SIGTERM)"
         run: cargo xtask smoke-autumn-app
       - name: "example: harvest_workflow"
-        run: cargo run --locked -p san-mateo-harvest --example harvest_workflow
+        run: cargo xtask example harvest-workflow
       - name: "example: harvest_workflow, two runs at the same time"
         run: cargo xtask harvest-workflow-twice
       - name: "README quick start: the server (clean room)"
@@ -164,7 +157,6 @@ jobs:
     env:
       DATABASE_URL: postgres://sm:sm@127.0.0.1:5432/sm_test
       SAN_MATEO_TEST_DATABASE_URL: postgres://sm:sm@127.0.0.1:5432/sm_test
-      MANIFEST: examples/harvest-camel/Cargo.toml
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -182,18 +174,18 @@ jobs:
           save-if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
       - name: Newest compatible dependencies (weekly and manual runs)
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        run: cargo update --manifest-path "$MANIFEST"
+        run: cargo xtask camel update
       - name: The lock file is up to date
         run: cargo xtask camel lock
-      - run: cargo fmt --manifest-path "$MANIFEST" --check
-      - run: cargo clippy --locked --manifest-path "$MANIFEST" --all-targets -- -D warnings
-      - run: cargo test --locked --manifest-path examples/harvest-camel/Cargo.toml
+      - run: cargo xtask camel fmt
+      - run: cargo xtask camel clippy
+      - run: cargo xtask camel test
       - name: "example: harvest_camel"
-        run: cargo run --locked --manifest-path examples/harvest-camel/Cargo.toml
+        run: cargo xtask camel run
       - name: One version each of camel and autumn-harvest
         run: cargo xtask camel one-version
       - name: MSRV 1.97
-        run: cargo +1.97.0 check --locked --manifest-path "$MANIFEST" --all-targets
+        run: cargo xtask camel msrv
 
   # The Workers example in a real Durable Object (ADR 0029). `wrangler dev`
   # runs workerd on the runner. Nothing deploys.
@@ -218,8 +210,8 @@ jobs:
         with:
           node-version: 22
       - name: Install worker-build
-        run: cargo install worker-build --locked --version 0.9.0
-      - run: cargo fmt --manifest-path examples/workers/Cargo.toml --check
+        run: cargo xtask install-worker-build
+      - run: cargo xtask workers-fmt
       - name: "example: workers"
         run: cargo xtask workers
 
@@ -287,12 +279,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The core crates keep Rust 1.89. autumn-web 0.11 and autumn-harvest
       # 0.11 need Rust 1.97, so the plugin and the harvest crate need it too.
-      # camel 0.72 needs Rust 1.96, so san-mateo-camel is checked by the
-      # 1.97 step only.
-      - name: MSRV 1.89 (core crates)
-        run: cargo +1.89.0 check --locked --all-targets -p san-mateo -p san-mateo-postgres -p san-mateo-sqlite -p san-mateo-server --features san-mateo-server/sqlite
-      - name: MSRV 1.97 (workspace)
-        run: cargo +1.97.0 check --workspace --all-targets --locked
+      - name: MSRV 1.89 (core crates) and 1.97 (workspace)
+        run: cargo xtask msrv
 
   wasm:
     needs: fmt

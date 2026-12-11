@@ -13,6 +13,7 @@ use smop::prelude::*;
 
 mod bench;
 mod camel;
+mod gates;
 mod http1;
 mod ledger;
 mod nango;
@@ -43,6 +44,25 @@ enum Command {
     Clippy,
     /// Run every test of the workspace.
     Test,
+    /// Build the docs of every library and example, warnings denied.
+    Doc,
+    /// Run the tests under `cargo llvm-cov`, write an lcov report and fail
+    /// under the line bound.
+    Coverage(gates::CoverageArgs),
+    /// Run the tests that the coverage run leaves out: xtask, the server
+    /// without its `sqlite` feature, and the doctests.
+    TestRest,
+    /// Run one example of the root workspace as a user does.
+    Example {
+        /// The example to run.
+        #[arg(value_enum)]
+        name: gates::Example,
+    },
+    /// Move the root lock file to the newest compatible dependencies.
+    Update,
+    /// Check the core crates with Rust 1.89 and the workspace with Rust
+    /// 1.97. Both toolchains must be in rustup.
+    Msrv,
     /// Count the instructions and heap allocations of one call of a
     /// workload, with valgrind callgrind and DHAT.
     Bench(bench::Args),
@@ -83,6 +103,10 @@ enum Command {
     /// store conformance suite in a Durable Object, an API check and a
     /// restart (ADR 0029). Needs node and worker-build.
     Workers,
+    /// Install worker-build at the version that `cargo xtask workers` pins.
+    InstallWorkerBuild,
+    /// Check the format of the `workers` example workspace.
+    WorkersFmt,
 }
 
 /// The repository root: the parent of this crate's manifest directory.
@@ -125,6 +149,12 @@ fn run(command: Command) -> Result<()> {
         Command::Fmt => cargo(FMT),
         Command::Clippy => cargo(CLIPPY),
         Command::Test => cargo(TEST),
+        Command::Doc => gates::doc(&root),
+        Command::Coverage(args) => gates::coverage(&root, &args),
+        Command::TestRest => gates::test_rest(&root),
+        Command::Example { name } => gates::example(&root, name),
+        Command::Update => gates::update(&root),
+        Command::Msrv => gates::msrv(&root),
         Command::Bench(args) => bench::run(&root, &args),
         Command::PreCommit => {
             cargo(FMT)?;
@@ -142,6 +172,8 @@ fn run(command: Command) -> Result<()> {
         Command::Python(command) => python::run(&root, command),
         Command::Wasm => wasm::run(),
         Command::Workers => workers::run(&root),
+        Command::InstallWorkerBuild => workers::install_worker_build(),
+        Command::WorkersFmt => workers::fmt(&root),
     }
 }
 

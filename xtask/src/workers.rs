@@ -247,6 +247,39 @@ fn need_worker_build() -> Result<()> {
         })
 }
 
+/// Installs the pinned `worker-build`, unless that version is on `PATH`.
+pub fn install_worker_build() -> Result<()> {
+    let installed = sh::cmd("worker-build")
+        .arg("--version")
+        .quiet()
+        .output()
+        .ok();
+    if installed.is_some_and(|version| version.contains(WORKER_BUILD)) {
+        println!("worker-build {WORKER_BUILD} is installed");
+        return Ok(());
+    }
+    sh::cargo()
+        .args([
+            "install",
+            "worker-build",
+            "--locked",
+            "--version",
+            WORKER_BUILD,
+        ])
+        .echo()
+        .run()
+}
+
+/// Checks the format of the `workers` example, a separate workspace.
+pub fn fmt(root: &Path) -> Result<()> {
+    sh::cargo()
+        .args(["fmt", "--check", "--manifest-path"])
+        .arg(Path::new(EXAMPLE_DIR).join("Cargo.toml"))
+        .dir(root)
+        .echo()
+        .run()
+}
+
 /// Runs every check. The gate runs only on Unix: it stops `workerd`
 /// through the process group of `wrangler dev`.
 pub fn run(root: &Path) -> Result<()> {
