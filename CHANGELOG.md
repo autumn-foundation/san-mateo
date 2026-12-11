@@ -216,6 +216,13 @@ version change can break the API.
   key of the configuration, work as before. The Rust API has
   `SanMateo::create_api_key_as` and `SanMateo::create_grant_as`, and
   `Principal` has a new field `expires_at`.
+- **A refresh does not reset the call limit of a grant sign-in.** A
+  `/grant/mcp` sign-in with `max_uses` and a refresh token got a new root
+  grant with the full `max_uses` at each refresh. Thus a client that
+  refreshed got more calls than the app approved, until the end of the
+  sign-in. Now the grant of a refresh has only the calls that the old
+  grant had left. The old grant is revoked before the count, so no call
+  can come between.
 
 ### Breaking changes
 
