@@ -21,6 +21,7 @@ mod quickstart;
 mod release;
 mod repo;
 mod smoke;
+mod steps;
 mod verus;
 mod wasm;
 mod workers;
@@ -83,6 +84,32 @@ enum Command {
     /// store conformance suite in a Durable Object, an API check and a
     /// restart (ADR 0029). Needs node and worker-build.
     Workers,
+    /// Build the docs with warnings denied.
+    Doc,
+    /// Run the tests with coverage and fail under 85 % of the lines.
+    Coverage,
+    /// Run the xtask tests: the repository guards.
+    SelfCheck,
+    /// Run the server tests without the sqlite feature.
+    ServerTest,
+    /// Run the doc tests.
+    Doctest,
+    /// Move to the newest compatible dependencies (`cargo update`).
+    LatestDeps,
+    /// Run the `embedded` example.
+    ExampleEmbedded,
+    /// Run the `desktop` example.
+    ExampleDesktop,
+    /// Run the `harvest_workflow` example. Needs `DATABASE_URL`.
+    ExampleHarvestWorkflow,
+    /// Install the pinned `worker-build` for `cargo xtask workers`.
+    WorkersSetup,
+    /// Check the format of the `workers` example.
+    WorkersFmt,
+    /// Check the core crates with Rust 1.89.
+    MsrvCore,
+    /// Check the workspace with Rust 1.97.
+    Msrv,
 }
 
 /// The repository root: the parent of this crate's manifest directory.
@@ -143,6 +170,19 @@ fn run(command: Command) -> Result<()> {
         Command::Python(command) => python::run(&root, command),
         Command::Wasm => wasm::run(),
         Command::Workers => workers::run(&root),
+        Command::Doc => steps::DOC.run(&root),
+        Command::Coverage => steps::COVERAGE.run(&root),
+        Command::SelfCheck => steps::SELF_CHECK.run(&root),
+        Command::ServerTest => steps::SERVER_TEST.run(&root),
+        Command::Doctest => steps::DOCTEST.run(&root),
+        Command::LatestDeps => steps::LATEST_DEPS.run(&root),
+        Command::ExampleEmbedded => steps::EXAMPLE_EMBEDDED.run(&root),
+        Command::ExampleDesktop => steps::EXAMPLE_DESKTOP.run(&root),
+        Command::ExampleHarvestWorkflow => steps::EXAMPLE_HARVEST_WORKFLOW.run(&root),
+        Command::WorkersSetup => steps::WORKERS_SETUP.run(&root),
+        Command::WorkersFmt => steps::WORKERS_FMT.run(&root),
+        Command::MsrvCore => steps::MSRV_CORE.run(&root),
+        Command::Msrv => steps::MSRV.run(&root),
     }
 }
 

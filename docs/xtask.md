@@ -1,6 +1,6 @@
 # `cargo xtask`
 
-Each CI step with logic and each repeatable local task is a command of the
+Each CI step and each repeatable local task is a command of the
 `xtask` crate, built on [smop](https://crates.io/crates/smop). See
 [ADR 0015](adr/0015-xtask-automation.md). The alias in `.cargo/config.toml`
 runs it with `--locked`.
@@ -11,11 +11,25 @@ runs it with `--locked`.
 | `cargo xtask clippy` | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
 | `cargo xtask test` | `cargo test --workspace` |
 | `cargo xtask bench [WORKLOAD] [--calls N]` | Runs a workload (a bench target, default `proxy_load`) under valgrind callgrind and DHAT, with no calls and with `N` calls (default 200). Prints the instructions, heap blocks and heap bytes of one call, and keeps the profiles in `target/bench/WORKLOAD`. Instruction counts change by less than 1 % between runs. Clock time is not a measure on a shared machine. Needs `valgrind`. |
+| `cargo xtask doc` | `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --lib --examples` |
+| `cargo xtask coverage` | `cargo llvm-cov --workspace --exclude xtask --all-targets --features san-mateo-server/sqlite,san-mateo-harvest/agent --fail-under-lines 85 --lcov --output-path lcov.info`. xtask drives tools, so the bound leaves it out. |
+| `cargo xtask self-check` | `cargo test --locked -p xtask`: the repository guards. Each `run:` step of a workflow must be one `cargo xtask` command that exists. |
+| `cargo xtask server-test` | `cargo test -p san-mateo-server --all-targets`: the server tests without the `sqlite` feature. |
+| `cargo xtask doctest` | `cargo test --workspace --doc` |
+| `cargo xtask latest-deps` | `cargo update`. Weekly and manual CI runs use the newest compatible dependencies. |
+| `cargo xtask example-embedded` | `cargo run --locked -p san-mateo --example embedded` |
+| `cargo xtask example-desktop` | `cargo run --locked -p san-mateo-sqlite --example desktop` |
+| `cargo xtask example-harvest-workflow` | `cargo run --locked -p san-mateo-harvest --example harvest_workflow`. Needs `DATABASE_URL`. |
+| `cargo xtask workers-setup` | `cargo install worker-build --locked --version 0.9.0` |
+| `cargo xtask workers-fmt` | `cargo fmt --manifest-path examples/workers/Cargo.toml --check` |
+| `cargo xtask msrv-core` | `cargo +1.89.0 check --locked --all-targets` on the core crates and the server with `sqlite`. |
+| `cargo xtask msrv` | `cargo +1.97.0 check --workspace --all-targets --locked`. autumn-web 0.11 and autumn-harvest 0.11 need Rust 1.97. |
 | `cargo xtask pre-commit` | `fmt`, then `clippy`, then `test`. The hook in `.githooks/pre-commit` runs it. |
 | `cargo xtask smoke-autumn-app` | Builds the `autumn_app` example and boots it in the dev and prod profiles with random secrets. Checks the routes, the connect page and the health report over HTTP, then wants exit code 0 after SIGTERM. A boot with no encryption key must fail and name the variable. No log may show a secret. Unix only. |
 | `cargo xtask harvest-workflow-twice` | Runs two `harvest_workflow` examples at the same time on `DATABASE_URL`. Both must pass. |
 | `cargo xtask quickstart` | Follows the README section "Quick start: the server" in one `sh` session with a clean environment. It types each `sh` block as the README shows it. Two changes only: the `cargo run` line goes to the background, and the proxy block (it needs a browser sign-in at a real provider) is skipped. Each request block must exit 0 with `"data"` and no `"error"` in its replies, and SIGTERM must stop the server with exit code 0. Prints the blocks, the command lines, the failures and the minutes. The masked log is in `target/quickstart/session.log`. Needs port 3003, `openssl` and `curl`. Unix only. |
 | `cargo xtask camel lock` | Fails when `examples/harvest-camel/Cargo.lock` is out of date, and prints the `cargo update` command. |
+| `cargo xtask camel latest-deps`, `fmt`, `clippy`, `test`, `run`, `msrv` | `cargo update`, `fmt --check`, `clippy -D warnings`, `test`, `run` and `+1.97.0 check` on `examples/harvest-camel/Cargo.toml`. `test` needs `SAN_MATEO_TEST_DATABASE_URL` and `run` needs `DATABASE_URL`. |
 | `cargo xtask camel one-version` | Fails when the harvest-camel example locks two versions of a camel crate or of `autumn-harvest`. |
 | `cargo xtask nango-catalog [--out FILE]` | Downloads the Nango `providers.yaml` at the pinned commit for the AC1 parse test. In GitHub Actions it sets `SAN_MATEO_NANGO_PROVIDERS` through `GITHUB_ENV`. Elsewhere it prints the `export` line. |
 | `cargo xtask verus [--src DIR]` | Builds Verus at the pinned commit in `~/verus-src` (z3 from the pinned PyPI wheel, SHA-256 checked) and verifies `verus/policy.rs`. Set `VERUS` and `VERUS_Z3_PATH` to use a local build, or `VERUS_Z3_WHEEL` to use a wheel on disk. |

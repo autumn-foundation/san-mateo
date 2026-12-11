@@ -1029,11 +1029,14 @@ See [ADR 0022](docs/adr/0022-ocsf-audit-export.md).
 ## Development
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo test --workspace
-cargo llvm-cov --workspace --fail-under-lines 85
+cargo xtask fmt
+cargo xtask clippy
+SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo xtask test
+SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo xtask coverage
 ```
+
+CI runs each gate as one `cargo xtask` command. [docs/xtask.md](docs/xtask.md)
+lists the commands.
 
 - The Postgres tests run only when `SAN_MATEO_TEST_DATABASE_URL` is set.
   The SQLite tests always run. They use files in a temporary directory.

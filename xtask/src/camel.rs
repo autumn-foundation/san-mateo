@@ -1,4 +1,4 @@
-//! `cargo xtask camel`: checks of the harvest-camel example workspace.
+//! `cargo xtask camel`: the gates of the harvest-camel example workspace.
 //!
 //! The example is a separate workspace (ADR 0006), so the root gates do not
 //! see it.
@@ -6,6 +6,8 @@
 use std::path::Path;
 
 use smop::prelude::*;
+
+use crate::steps;
 
 /// The manifest of the example workspace, from the repository root.
 pub const MANIFEST: &str = "examples/harvest-camel/Cargo.toml";
@@ -26,6 +28,18 @@ pub enum Check {
     Lock,
     /// Fail when the example locks two versions of camel or autumn-harvest.
     OneVersion,
+    /// Move the example to the newest compatible dependencies.
+    LatestDeps,
+    /// Check the format of the example.
+    Fmt,
+    /// Run clippy on the example with warnings denied.
+    Clippy,
+    /// Run the tests of the example. Needs `SAN_MATEO_TEST_DATABASE_URL`.
+    Test,
+    /// Run the `harvest_camel` example. Needs `DATABASE_URL`.
+    Run,
+    /// Check the example with Rust 1.97.
+    Msrv,
 }
 
 /// Runs one check.
@@ -33,6 +47,12 @@ pub fn run(root: &Path, check: Check) -> Result<()> {
     match check {
         Check::Lock => lock(root),
         Check::OneVersion => one_version(root),
+        Check::LatestDeps => steps::CAMEL_LATEST_DEPS.run(root),
+        Check::Fmt => steps::CAMEL_FMT.run(root),
+        Check::Clippy => steps::CAMEL_CLIPPY.run(root),
+        Check::Test => steps::CAMEL_TEST.run(root),
+        Check::Run => steps::CAMEL_RUN.run(root),
+        Check::Msrv => steps::CAMEL_MSRV.run(root),
     }
 }
 
