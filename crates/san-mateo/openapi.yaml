@@ -1113,6 +1113,9 @@ paths:
       operationId: createApiKey
       x-scope: "environment:*"
       summary: Creates an API key. The secret shows only in this reply.
+      description: |
+        When the caller key has an expiry (an MCP sign-in token), the new
+        key gets the same expiry. A key cannot make a key that lives longer.
       requestBody:
         required: true
         content:
@@ -1282,6 +1285,8 @@ paths:
         A grant lets an agent call the connections of one end user through
         `/grant/proxy`. It lists integrations, each read only or with write
         access. It expires, it can have a call budget, and it can be revoked.
+        When the caller key has an expiry (an MCP sign-in token), the grant
+        expires no later than that key.
       requestBody:
         required: true
         content:
