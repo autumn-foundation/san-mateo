@@ -1832,4 +1832,72 @@ proof fn lemma_a_call_with_no_purpose_is_never_a_success(has_status: bool, statu
 {
 }
 
+// ------------------------------------------------------------ WASM functions
+
+/// Host capability of a WASM function: calls through the proxy.
+pub const FN_CAP_PROXY: u8 = 1;
+/// Host capability of a WASM function: saves and deletes records.
+pub const FN_CAP_RECORDS: u8 = 2;
+/// Host capability of a WASM function: reads and writes its checkpoint.
+pub const FN_CAP_CHECKPOINT: u8 = 4;
+/// Host capability of a WASM function: reads the connection metadata.
+pub const FN_CAP_METADATA: u8 = 8;
+/// The capabilities that a sync can hold.
+pub const FN_SYNC_CAPS: u8 = 15;
+/// The capabilities that an action can hold: the proxy and the metadata.
+pub const FN_ACTION_CAPS: u8 = 9;
+
+/// Returns the host capabilities that a WASM function gets (ADR 0032).
+pub fn function_grants(is_sync: bool, declared: u8) -> (r: u8)
+    ensures
+        r & !declared == 0,
+        !is_sync ==> r & (FN_CAP_RECORDS | FN_CAP_CHECKPOINT) == 0,
+        is_sync ==> r == declared & FN_SYNC_CAPS,
+        !is_sync ==> r == declared & FN_ACTION_CAPS,
+{
+    proof {
+        assert((declared & 15u8) & !declared == 0) by (bit_vector);
+        assert((declared & 9u8) & !declared == 0) by (bit_vector);
+        assert((declared & 9u8) & (2u8 | 4u8) == 0) by (bit_vector);
+    }
+    if is_sync {
+        declared & FN_SYNC_CAPS
+    } else {
+        declared & FN_ACTION_CAPS
+    }
+}
+
+/// Returns `true` when `grants` holds the one capability `cap`.
+pub fn function_may(grants: u8, cap: u8) -> (r: bool)
+    ensures
+        r ==> cap != 0,
+        r ==> cap & !grants == 0,
+        r <==> (cap != 0 && grants & cap == cap),
+{
+    proof {
+        assert(grants & cap == cap ==> cap & !grants == 0) by (bit_vector);
+    }
+    cap != 0 && grants & cap == cap
+}
+
+/// An action never gets the record or the checkpoint capability, whatever
+/// it asks for.
+proof fn lemma_an_action_never_writes_records(declared: u8)
+    ensures
+        !(function_grants_spec(false, declared) & FN_CAP_RECORDS == FN_CAP_RECORDS),
+        !(function_grants_spec(false, declared) & FN_CAP_CHECKPOINT == FN_CAP_CHECKPOINT),
+{
+    assert((declared & 9u8) & 2u8 != 2u8) by (bit_vector);
+    assert((declared & 9u8) & 4u8 != 4u8) by (bit_vector);
+}
+
+/// `function_grants` as a spec.
+pub open spec fn function_grants_spec(is_sync: bool, declared: u8) -> u8 {
+    if is_sync {
+        declared & FN_SYNC_CAPS
+    } else {
+        declared & FN_ACTION_CAPS
+    }
+}
+
 } // verus!

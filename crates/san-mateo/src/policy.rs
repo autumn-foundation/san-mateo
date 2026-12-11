@@ -633,6 +633,43 @@ pub const fn ocsf_outcome(verdict: u8, has_status: bool, status: u16) -> (u8, u8
     }
 }
 
+// ------------------------------------------------------------ WASM functions
+
+/// Host capability of a WASM function: calls through the proxy.
+pub const FN_CAP_PROXY: u8 = 1;
+/// Host capability of a WASM function: saves and deletes records.
+pub const FN_CAP_RECORDS: u8 = 2;
+/// Host capability of a WASM function: reads and writes its checkpoint.
+pub const FN_CAP_CHECKPOINT: u8 = 4;
+/// Host capability of a WASM function: reads the connection metadata.
+pub const FN_CAP_METADATA: u8 = 8;
+/// The capabilities that a sync can hold.
+pub const FN_SYNC_CAPS: u8 = 15;
+/// The capabilities that an action can hold: the proxy and the metadata.
+pub const FN_ACTION_CAPS: u8 = 9;
+
+/// Returns the host capabilities that a WASM function gets (ADR 0032).
+///
+/// `declared` is the set that the function asks for. The result is the
+/// part of it that the kind of the function allows. The Verus spec proves
+/// that the result holds no capability that the function did not ask for,
+/// and that an action never writes records or a checkpoint.
+#[must_use]
+pub const fn function_grants(is_sync: bool, declared: u8) -> u8 {
+    if is_sync {
+        declared & FN_SYNC_CAPS
+    } else {
+        declared & FN_ACTION_CAPS
+    }
+}
+
+/// Returns `true` when `grants` holds the one capability `cap`. The Verus
+/// spec proves that no capability outside `grants` passes.
+#[must_use]
+pub const fn function_may(grants: u8, cap: u8) -> bool {
+    cap != 0 && grants & cap == cap
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -921,7 +958,31 @@ mod tests {
         assert_eq!(grant_narrow_limits(100, 5, 100, 5), (100, 5));
     }
 
+    #[test]
+    fn an_action_gets_only_the_proxy_and_metadata() {
+        assert_eq!(function_grants(false, 0xff), FN_CAP_PROXY | FN_CAP_METADATA);
+        assert_eq!(function_grants(true, 0xff), FN_SYNC_CAPS);
+        assert_eq!(function_grants(true, FN_CAP_PROXY), FN_CAP_PROXY);
+        assert!(!function_may(FN_SYNC_CAPS, 0), "no capability is no call");
+    }
+
     proptest! {
+        #[test]
+        fn a_function_never_gets_more_than_it_declares_or_its_kind_allows(
+            is_sync: bool, declared: u8, cap in 0u8..16,
+        ) {
+            let grants = function_grants(is_sync, declared);
+            let kind = if is_sync { FN_SYNC_CAPS } else { FN_ACTION_CAPS };
+            prop_assert_eq!(grants & !(declared & kind), 0);
+            if function_may(grants, cap) {
+                prop_assert!(cap != 0 && declared & cap == cap && kind & cap == cap);
+            }
+            if !is_sync {
+                prop_assert!(!function_may(grants, FN_CAP_RECORDS));
+                prop_assert!(!function_may(grants, FN_CAP_CHECKPOINT));
+            }
+        }
+
         #[test]
         fn grant_allows_only_when_every_condition_holds(
             revoked: bool, now: u64, exp: u64, uses: u64, max: u64,
@@ -996,6 +1057,8 @@ mod tests {
             "purpose_check",
             "grant_narrow_purpose",
             "read_time_due",
+            "function_grants",
+            "function_may",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }

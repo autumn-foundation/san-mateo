@@ -48,6 +48,10 @@ rustls-pki-types = { version = "1", optional = true, features = ["std"] }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
+# Feature `wasm-functions`: syncs and actions as WASM guests in the
+# autumn-harvest sandbox (ADR 0032). Native only: wasmtime has no
+# WebAssembly port.
+autumn-harvest-wasm = { version = "0.11.0", optional = true }
 # Feature `rustcrypto`: pure Rust signatures. `rsa` 0.10 has the
 # constant-time fix of RUSTSEC-2023-0071.
 rsa = { version = "0.10", optional = true, default-features = false, features = ["std", "encoding", "pkcs1v15"] }
@@ -72,6 +76,9 @@ reqwest = ["dep:reqwest", "dep:rustls", "dep:webpki-roots", "aws-lc"]
 aws-lc = ["dep:aws-lc-rs", "dep:rustls-pki-types"]
 # Signatures in pure Rust, for WebAssembly hosts (ADR 0028).
 rustcrypto = ["dep:rsa", "dep:p256"]
+# Syncs and actions as WASM guests (ADR 0032). It needs Rust 1.97, the
+# minimum of wasmtime 50. Off by default.
+wasm-functions = ["dep:autumn-harvest-wasm"]
 # Exposes the store conformance suite for other `Store` crates.
 test-support = []
 
@@ -82,6 +89,8 @@ test = true
 
 [dev-dependencies]
 proptest.workspace = true
+# Assembles the WAT guests of `tests/wasm_functions.rs`.
+wat = "1"
 rcgen.workspace = true
 tokio-rustls.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
