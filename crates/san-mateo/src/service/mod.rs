@@ -65,6 +65,8 @@ pub use plan::{
 
 pub use modes::APP_LINK;
 mod proxying;
+mod scope_gaps;
+pub use scope_gaps::IntegrationScopeGaps;
 mod records;
 
 /// The prefix of a connect session token.

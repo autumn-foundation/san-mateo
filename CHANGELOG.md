@@ -8,6 +8,13 @@ version change can break the API.
 
 ### Added
 
+- **The scope gaps of an integration.** `GET
+  /integrations/{key}/scope-gaps` (scope
+  `environment:connections:list`) and
+  `SanMateo::integration_scope_gaps` name the `OAUTH2` connections whose
+  granted scopes lack a scope of the integration, with the missing
+  scopes. After a scope change, call `POST /connect/sessions/reconnect`
+  for each of them. The reply holds no credential value. See ADR 0031.
 - **See the plan before you apply.** `SanMateo::plan_integrations` shows
   what `apply_integrations` would do with a `[san_mateo]` table, and
   writes nothing: the action for each integration (create, update,

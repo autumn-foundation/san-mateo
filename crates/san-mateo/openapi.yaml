@@ -200,6 +200,46 @@ paths:
         "200": { $ref: "#/components/responses/Success" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /integrations/{key}/scope-gaps:
+    parameters:
+      - $ref: "#/components/parameters/IntegrationKey"
+    get:
+      tags: [Integrations]
+      operationId: getIntegrationScopeGaps
+      x-scope: "environment:connections:list"
+      summary: Returns the connections that lack a scope of the integration.
+      description: >-
+        Compares the granted `scope` of each OAUTH2 connection with the
+        scopes of the integration. A connection in `short` needs a
+        reconnect (`POST /connect/sessions/reconnect`) to get the missing
+        scopes. The reply holds no credential value. ADR 0031.
+      responses:
+        "200":
+          description: The scope gaps.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [integration, scopes, connections, unknown, short]
+                    properties:
+                      integration: { type: string }
+                      scopes: { type: array, items: { type: string } }
+                      connections: { type: integer, description: The number of connections of the integration. }
+                      unknown: { type: integer, description: The OAUTH2 connections with no `scope` in the token reply. }
+                      short:
+                        type: array
+                        items:
+                          type: object
+                          required: [connection_id, missing_scopes]
+                          properties:
+                            connection_id: { type: string }
+                            missing_scopes: { type: array, items: { type: string } }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /connect/sessions:
     post:
       tags: [Connect]

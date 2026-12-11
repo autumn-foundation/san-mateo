@@ -370,6 +370,23 @@ plan for environment prod
 
 See [ADR 0030](docs/adr/0030-integrations-plan.md).
 
+After a scope change is live, `GET /integrations/{key}/scope-gaps` (or
+`SanMateo::integration_scope_gaps`) names the connections that still
+lack a scope of the integration. Send each of those end users a link from
+`POST /connect/sessions/reconnect`:
+
+```json
+{ "data": {
+  "integration": "github",
+  "scopes": ["repo", "gist"],
+  "connections": 40,
+  "unknown": 0,
+  "short": [{ "connection_id": "u-17", "missing_scopes": ["gist"] }]
+} }
+```
+
+See [ADR 0031](docs/adr/0031-integration-scope-gaps.md).
+
 A client of a hosted San Mateo names the remote. The remote keeps the
 client secrets, so the client file has no `client_id`, `client_secret_env`,
 `scopes`, `bind` or `catalog`:
