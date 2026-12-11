@@ -1066,6 +1066,56 @@ async fn a_grant_sign_in_refreshes_to_a_new_grant() {
     assert!(r.body["data"]["revoked_at"].is_null());
 }
 
+/// Warden: an agent with a grant sign-in that allows 2 calls must not get
+/// more calls with a refresh. Before the fix, each refresh made a new root
+/// grant with the full `max_uses` of the approval, so the agent got 2 more
+/// calls each time it refreshed, until the end of the sign-in.
+#[tokio::test]
+async fn a_refresh_does_not_reset_the_call_limit_of_a_grant_sign_in() {
+    const NOTES: &str = "https://api.crm.example.com/v3/notes";
+    let h = ready().await;
+    connect_crm(&h, "at-1", None, None).await;
+    h.http
+        .reply("GET", NOTES, HttpResponse::json(200, &json!([])));
+    serve_client(&h, &refresh_doc());
+    let id = authorize(&h, &grant_resource()).await;
+    let code = code_for(
+        &h,
+        &id,
+        &json!({
+            "end_user_id": end_user().id,
+            "integrations": [{"key": "crm", "write": false}],
+            "expires_in_ms": HOUR_MS,
+            "refresh_for_ms": DAY_MS,
+            "max_uses": 2,
+        }),
+    )
+    .await;
+    let resource = grant_resource();
+    let body = token(&h, &exchange(&code, &resource)).await.body;
+    let mut access = s(&body, "access_token");
+    let mut refresh_token = s(&body, "refresh_token");
+    let mut allowed = 0;
+    // Three rounds: one call, then a refresh. The approval allows 2 calls.
+    for _ in 0..3 {
+        let r = get(&h, "/grant/proxy/crm/v3/notes", Some(&access)).await;
+        if r.status == StatusCode::OK {
+            allowed += 1;
+        } else {
+            assert_eq!(r.body["error"]["code"], "grant_exhausted", "{}", r.body);
+        }
+        let r = refresh(&h, &refresh_token, CLIENT).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        access = s(&r.body, "access_token");
+        refresh_token = s(&r.body, "refresh_token");
+    }
+    assert_eq!(allowed, 2, "a refresh gave the agent more calls");
+    assert_eq!(h.http.requests_to(NOTES).len(), 2);
+    // The last access token shows no call left.
+    let r = get(&h, "/grant", Some(&access)).await;
+    assert_eq!(r.body["data"]["max_uses"], 0, "{}", r.body);
+}
+
 #[tokio::test]
 async fn the_client_can_revoke_its_sign_in() {
     let h = ready().await;

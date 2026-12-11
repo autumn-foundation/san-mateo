@@ -74,7 +74,9 @@ signs in the person and approves each request.
   (MCP SEP-2207). Each access token then lives `expires_in_ms`, but never
   past the end of the sign-in. A refresh rotates the refresh token, and
   removes the old access token: the old API key is deleted, or the old
-  grant is revoked. A second use of a used refresh token revokes the
+  grant is revoked. The `max_uses` of a grant approval is for the whole
+  sign-in: the grant of a refresh has only the calls that the old grant
+  had left. A second use of a used refresh token revokes the
   sign-in and its access token (OAuth 2.1, section 4.3.1). The store keeps
   only the lookup hash of each refresh token.
   `POST /oauth2/<env>/revoke` (RFC 7009) revokes a sign-in by its refresh

@@ -205,7 +205,8 @@ pub enum McpApproval {
         integrations: Vec<GrantIntegration>,
         /// The life of the grant, in milliseconds.
         expires_in_ms: u64,
-        /// The most calls. `None`: no limit.
+        /// The most calls of the whole sign-in. A refresh does not reset
+        /// the count. `None`: no limit.
         max_uses: Option<u64>,
         /// The life of the whole sign-in, in milliseconds. `None`: no
         /// refresh token.
@@ -892,6 +893,37 @@ impl SanMateo {
         Ok(())
     }
 
+    /// The approval for the next access token of `family`. A grant approval
+    /// with `max_uses` keeps only the calls that the old grant has left, so
+    /// a refresh gives no new calls. Call it after [`Self::drop_access`]:
+    /// the store charges no call to a revoked grant, so the count is final.
+    /// With no old grant, no call is left.
+    ///
+    /// # Errors
+    ///
+    /// Store errors.
+    async fn calls_left(
+        &self,
+        family: &McpRefreshFamilyRow,
+        mut approval: McpApproval,
+    ) -> Result<McpApproval> {
+        if let McpApproval::Grant {
+            max_uses: Some(max),
+            ..
+        } = &mut approval
+        {
+            let old = match family.access_id {
+                Some(id) => self.inner.store.get_grant(&family.environment, id).await?,
+                None => None,
+            };
+            *max = old.map_or(0, |g| {
+                g.max_uses
+                    .map_or(*max, |m| m.min(*max).saturating_sub(g.uses))
+            });
+        }
+        Ok(approval)
+    }
+
     /// Changes a refresh token for new tokens (`grant_type=refresh_token`).
     /// The refresh token rotates. A used token, another client or another
     /// resource revokes the sign-in.
@@ -956,6 +988,7 @@ impl SanMateo {
         let left = u64::try_from((family.expires_at - now).num_milliseconds()).unwrap_or(0);
         let life = approval.expires_in_ms().min(left).max(1);
         self.drop_access(&family, now).await?;
+        let approval = self.calls_left(&family, approval).await?;
         let mut token = self
             .mint(env, &family.client_name, &approval, life, now)
             .await?;
