@@ -37,7 +37,7 @@ Style for all docs and comments: ASD-STE100.
 | `crates/*/examples/` | Runnable examples: `embedded`, `desktop` (SQLite desktop and edge recipe, ADR 0026), `autumn_app`, `harvest_workflow`. |
 | `examples/harvest-camel` | The `harvest_camel` example. A separate workspace (ADR 0006). |
 | `examples/workers` | The `workers` example: a Worker with one Durable Object. A separate workspace, wasm32 only. `cargo xtask workers` runs it under `wrangler dev`. ADR 0029. |
-| `xtask/` | `cargo xtask`: every CI step with logic, the pre-commit gate and the manual release. Built on smop. ADR 0015, `docs/xtask.md`. |
+| `xtask/` | `cargo xtask`: every CI step, the pre-commit gate and the manual release. Built on smop. ADR 0015, `docs/xtask.md`. |
 | `CHANGELOG.md` | Release notes: versions, breaking changes, upgrade steps. |
 | `docs/` | `plan.md`, `examples-plan.md`, `sqlite-connector-plan.md`, `ac-evidence.md`, ADRs. |
 
@@ -46,31 +46,42 @@ Style for all docs and comments: ASD-STE100.
 ```bash
 git config core.hooksPath .githooks   # pre-commit: cargo xtask pre-commit
 cargo xtask pre-commit                # fmt, clippy, test
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo test --workspace
+cargo xtask fmt
+cargo xtask clippy
+cargo xtask doc
+SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo xtask test
+SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo xtask coverage
+cargo xtask self-check                # the xtask tests: the repository guards
+cargo xtask server-test               # the server tests without the sqlite feature
+cargo xtask doctest
 cargo test -p san-mateo-server --features sqlite
-cargo llvm-cov --workspace --summary-only
 cargo xtask verus                     # or: verus verus/policy.rs
 cargo xtask wasm                      # the core, san-mateo-workers and the workers example on wasm32
+cargo xtask workers-setup             # installs the pinned worker-build
 cargo xtask workers                   # the workers example in a real Durable Object (node, worker-build)
-cargo run --locked -p san-mateo --example embedded
+cargo xtask msrv-core                 # Rust 1.89, the core crates
+cargo xtask msrv                      # Rust 1.97, the workspace
+cargo xtask example-embedded
+cargo xtask example-desktop
 cargo xtask smoke-autumn-app
-DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo run --locked -p san-mateo-harvest --example harvest_workflow
-DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo run --locked --manifest-path examples/harvest-camel/Cargo.toml
+DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo xtask example-harvest-workflow
 cargo xtask python test --coverage 85  # Python bindings: maturin develop + pytest
 cargo xtask python wheel --manylinux 2_28 --sdist
 # The separate workspace: the root commands do not see it.
-cargo fmt --manifest-path examples/harvest-camel/Cargo.toml --check
-cargo clippy --locked --manifest-path examples/harvest-camel/Cargo.toml --all-targets -- -D warnings
-SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo test --locked --manifest-path examples/harvest-camel/Cargo.toml
+cargo xtask camel lock
+cargo xtask camel fmt
+cargo xtask camel clippy
+SAN_MATEO_TEST_DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo xtask camel test
+DATABASE_URL=postgres://sm:sm@localhost/sm_test cargo xtask camel run
+cargo xtask camel msrv
 ```
 
 ## Rules
 
-- A task that repeats, and each CI step with logic, is a `cargo xtask`
-  command built on smop. Do not add a shell or Python script, or a
-  multi-line `run: |` step. The xtask tests fail on one. A one-off can stay
+- A task that repeats, and each CI step, is a `cargo xtask` command built
+  on smop. Each `run:` step is one `cargo xtask <command>` line. Do not
+  add a shell or Python script, or a raw cargo step. The xtask tests fail
+  on one. A one-off can stay
   a script outside the repo. ADR 0015.
 - A release is `cargo xtask release`, run by hand. Never add a release or
   publish job, or a publish token, to CI. The PyPI upload is

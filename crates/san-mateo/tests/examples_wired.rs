@@ -16,7 +16,8 @@ struct Example {
     /// The target header: `[[example]]` or `[[bin]]`.
     target: &'static str,
     source: &'static str,
-    /// Commands that the CI workflow must run.
+    /// The `cargo xtask` commands that the CI workflow must run. The tests
+    /// of `xtask/src/steps.rs` check that each one runs the README command.
     ci: &'static [&'static str],
     /// The command that the README must show.
     readme: &'static str,
@@ -32,7 +33,7 @@ const EXAMPLES: &[Example] = &[
         manifest: "crates/san-mateo/Cargo.toml",
         target: "[[example]]",
         source: "crates/san-mateo/examples/embedded.rs",
-        ci: &["cargo run --locked -p san-mateo --example embedded"],
+        ci: &["cargo xtask example-embedded"],
         readme: "cargo run --locked -p san-mateo --example embedded",
         gate: None,
     },
@@ -41,7 +42,7 @@ const EXAMPLES: &[Example] = &[
         manifest: "crates/san-mateo-sqlite/Cargo.toml",
         target: "[[example]]",
         source: "crates/san-mateo-sqlite/examples/desktop.rs",
-        ci: &["cargo run --locked -p san-mateo-sqlite --example desktop"],
+        ci: &["cargo xtask example-desktop"],
         readme: "cargo run --locked -p san-mateo-sqlite --example desktop",
         gate: None,
     },
@@ -59,7 +60,7 @@ const EXAMPLES: &[Example] = &[
         manifest: "crates/san-mateo-harvest/Cargo.toml",
         target: "[[example]]",
         source: "crates/san-mateo-harvest/examples/harvest_workflow.rs",
-        ci: &["cargo run --locked -p san-mateo-harvest --example harvest_workflow"],
+        ci: &["cargo xtask example-harvest-workflow"],
         readme: "cargo run --locked -p san-mateo-harvest --example harvest_workflow",
         gate: None,
     },
@@ -69,10 +70,7 @@ const EXAMPLES: &[Example] = &[
         target: "[[bin]]",
         source: "examples/harvest-camel/src/main.rs",
         // The root jobs do not see this workspace, so CI must run its tests.
-        ci: &[
-            "cargo test --locked --manifest-path examples/harvest-camel/Cargo.toml",
-            "cargo run --locked --manifest-path examples/harvest-camel/Cargo.toml",
-        ],
+        ci: &["cargo xtask camel test", "cargo xtask camel run"],
         readme: "cargo run --locked --manifest-path examples/harvest-camel/Cargo.toml",
         gate: None,
     },

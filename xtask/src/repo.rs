@@ -2,6 +2,8 @@
 //!
 //! - CI runs no shell or Python script. A repeatable task is a command of
 //!   `cargo xtask` (ADR 0015).
+//! - Each `run:` step of a workflow is one `cargo xtask` command, and the
+//!   command exists. The workflows hold no other logic.
 //! - CI has no release or publish path. A release is a manual local
 //!   command, `cargo xtask release`.
 
@@ -162,6 +164,69 @@ mod tests {
                     "{}: move the script to cargo xtask",
                     path.display()
                 );
+            }
+        }
+    }
+
+    /// The `cargo xtask` command of a `run:` line, or `None` for another
+    /// line.
+    fn run_value(line: &str) -> Option<&str> {
+        let step = line.trim_start().trim_start_matches("- ");
+        step.strip_prefix("run:")
+            .map(|v| v.trim().trim_matches('"'))
+    }
+
+    /// Checks that `value` names a command of the xtask CLI. Gives the
+    /// fault, or `None`.
+    fn xtask_fault(value: &str) -> Option<String> {
+        use smop::cli::clap::CommandFactory;
+        let Some(rest) = value.strip_prefix("cargo xtask ") else {
+            return Some(format!("`{value}` is not one `cargo xtask` command"));
+        };
+        if ["&&", "||", ";", "|", "$("]
+            .iter()
+            .any(|op| rest.contains(op))
+        {
+            return Some(format!("`{value}` holds more than one command"));
+        }
+        let cli = crate::Cli::command();
+        let mut words = rest.split_whitespace();
+        let name = words.next().unwrap_or_default();
+        let Some(command) = cli.find_subcommand(name) else {
+            return Some(format!("`cargo xtask {name}` does not exist"));
+        };
+        if command.has_subcommands() {
+            let sub = words.next().unwrap_or_default();
+            if command.find_subcommand(sub).is_none() {
+                return Some(format!("`cargo xtask {name} {sub}` does not exist"));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn the_run_guard_finds_each_fault() {
+        assert_eq!(xtask_fault("cargo xtask fmt"), None);
+        assert_eq!(xtask_fault("cargo xtask camel msrv"), None);
+        assert_eq!(xtask_fault("cargo xtask python wheel --sdist"), None);
+        assert!(xtask_fault("cargo test --workspace").is_some());
+        assert!(xtask_fault("cargo xtask nothing").is_some());
+        assert!(xtask_fault("cargo xtask camel nothing").is_some());
+        assert!(xtask_fault("cargo xtask fmt && rm -rf x").is_some());
+        assert_eq!(
+            run_value("      - run: cargo xtask doc"),
+            Some("cargo xtask doc")
+        );
+        assert_eq!(run_value("        name: x"), None);
+    }
+
+    #[test]
+    fn each_run_step_is_one_xtask_command() {
+        for (path, text) in workflows() {
+            for value in text.lines().filter_map(run_value) {
+                if let Some(fault) = xtask_fault(value) {
+                    panic!("{}: {fault}", path.display());
+                }
             }
         }
     }
