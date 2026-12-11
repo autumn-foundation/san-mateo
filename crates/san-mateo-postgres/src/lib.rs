@@ -430,6 +430,176 @@ async fn upsert_record(
     Err(diesel::result::Error::RollbackTransaction)
 }
 
+/// The stored state of one record of a batch.
+#[derive(QueryableByName)]
+struct BatchState {
+    #[diesel(sql_type = diesel::sql_types::Uuid)]
+    id: Uuid,
+    #[diesel(sql_type = Text)]
+    data_hash: String,
+    #[diesel(sql_type = Bool)]
+    deleted: bool,
+    #[diesel(sql_type = Bool)]
+    pruned: bool,
+}
+
+/// The id of a row that a batch statement wrote.
+#[derive(QueryableByName)]
+struct WrittenId {
+    #[diesel(sql_type = diesel::sql_types::Uuid)]
+    id: Uuid,
+}
+
+type UuidArray = diesel::sql_types::Array<diesel::sql_types::Uuid>;
+type TextArray = diesel::sql_types::Array<Text>;
+
+/// Returns `true` when an id occurs more than one time. `order` is the id
+/// order of `ids`.
+fn repeats(order: &[usize], ids: &[Uuid]) -> bool {
+    order
+        .windows(2)
+        .any(|w| matches!((ids.get(w[0]), ids.get(w[1])), (Some(a), Some(b)) if a == b))
+}
+
+/// Reads the states of the records of a batch in one statement, and locks
+/// their rows in id order. The value is `(state, pruned)`.
+async fn record_states(
+    c: &mut AsyncPgConnection,
+    connection: Uuid,
+    model: &str,
+    ids: &[Uuid],
+) -> diesel::QueryResult<std::collections::HashMap<Uuid, (RecordState, bool)>> {
+    let rows: Vec<BatchState> = diesel::sql_query(
+        "SELECT id, data_hash, deleted_at IS NOT NULL AS deleted, data = '' AS pruned \
+         FROM sm_records WHERE connection = $1 AND model = $2 AND id = ANY($3) \
+         ORDER BY id FOR UPDATE",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(connection)
+    .bind::<Text, _>(model)
+    .bind::<UuidArray, _>(ids)
+    .load(c)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.id,
+                (
+                    RecordState {
+                        data_hash: r.data_hash,
+                        deleted: r.deleted,
+                    },
+                    r.pruned,
+                ),
+            )
+        })
+        .collect())
+}
+
+/// The writes of one record batch, by statement.
+#[derive(Default)]
+struct BatchWrites<'a> {
+    /// New records.
+    insert: Vec<&'a RecordWrite>,
+    /// Deleted records that come back: new again.
+    revive: Vec<&'a RecordWrite>,
+    /// Records with new data.
+    update: Vec<&'a RecordWrite>,
+    /// Pruned records with the same data: the data comes back.
+    restore: Vec<&'a RecordWrite>,
+}
+
+fn column<'a, T>(rows: &[&'a RecordWrite], f: impl Fn(&'a RecordWrite) -> T) -> Vec<T> {
+    rows.iter().map(|w| f(w)).collect()
+}
+
+/// Writes a record batch with one statement for each class of change.
+/// Each id occurs one time. The caller holds the row locks
+/// ([`record_states`]) and the batch lock ([`lock_records`]). Returns the
+/// ids that the insert did not write.
+async fn write_batch(
+    c: &mut AsyncPgConnection,
+    connection: Uuid,
+    model: &str,
+    w: &BatchWrites<'_>,
+    at: DateTime<Utc>,
+) -> diesel::QueryResult<Vec<Uuid>> {
+    let mut lost = Vec::new();
+    if !w.insert.is_empty() {
+        let ids = column(&w.insert, |r| r.id);
+        let written: Vec<WrittenId> = diesel::sql_query(
+            "INSERT INTO sm_records (connection, model, id, external_id, data, data_hash, \
+             created_at, updated_at, deleted_at, pruned_at) \
+             SELECT $1, $2, u.id, u.external_id, u.data, u.data_hash, $3, $3, NULL, NULL \
+             FROM unnest($4, $5, $6, $7) AS u (id, external_id, data, data_hash) \
+             ON CONFLICT DO NOTHING RETURNING id",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(connection)
+        .bind::<Text, _>(model)
+        .bind::<Timestamptz, _>(at)
+        .bind::<UuidArray, _>(&ids)
+        .bind::<TextArray, _>(column(&w.insert, |r| r.external_id.as_str()))
+        .bind::<TextArray, _>(column(&w.insert, |r| r.data.as_str()))
+        .bind::<TextArray, _>(column(&w.insert, |r| r.data_hash.as_str()))
+        .load(c)
+        .await?;
+        if written.len() != ids.len() {
+            let written: std::collections::HashSet<Uuid> =
+                written.into_iter().map(|r| r.id).collect();
+            lost = ids.into_iter().filter(|id| !written.contains(id)).collect();
+        }
+    }
+    if !w.revive.is_empty() {
+        diesel::sql_query(
+            "UPDATE sm_records AS r SET external_id = u.external_id, data = u.data, \
+             data_hash = u.data_hash, created_at = $3, updated_at = $3, deleted_at = NULL, \
+             pruned_at = NULL \
+             FROM unnest($4, $5, $6, $7) AS u (id, external_id, data, data_hash) \
+             WHERE r.connection = $1 AND r.model = $2 AND r.id = u.id",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(connection)
+        .bind::<Text, _>(model)
+        .bind::<Timestamptz, _>(at)
+        .bind::<UuidArray, _>(column(&w.revive, |r| r.id))
+        .bind::<TextArray, _>(column(&w.revive, |r| r.external_id.as_str()))
+        .bind::<TextArray, _>(column(&w.revive, |r| r.data.as_str()))
+        .bind::<TextArray, _>(column(&w.revive, |r| r.data_hash.as_str()))
+        .execute(c)
+        .await?;
+    }
+    if !w.update.is_empty() {
+        diesel::sql_query(
+            "UPDATE sm_records AS r SET data = u.data, data_hash = u.data_hash, \
+             updated_at = $3, pruned_at = NULL \
+             FROM unnest($4, $5, $6) AS u (id, data, data_hash) \
+             WHERE r.connection = $1 AND r.model = $2 AND r.id = u.id",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(connection)
+        .bind::<Text, _>(model)
+        .bind::<Timestamptz, _>(at)
+        .bind::<UuidArray, _>(column(&w.update, |r| r.id))
+        .bind::<TextArray, _>(column(&w.update, |r| r.data.as_str()))
+        .bind::<TextArray, _>(column(&w.update, |r| r.data_hash.as_str()))
+        .execute(c)
+        .await?;
+    }
+    if !w.restore.is_empty() {
+        // Pruned data comes back. The time does not change.
+        diesel::sql_query(
+            "UPDATE sm_records AS r SET data = u.data, pruned_at = NULL \
+             FROM unnest($3, $4) AS u (id, data) \
+             WHERE r.connection = $1 AND r.model = $2 AND r.id = u.id AND r.data = ''",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(connection)
+        .bind::<Text, _>(model)
+        .bind::<UuidArray, _>(column(&w.restore, |r| r.id))
+        .bind::<TextArray, _>(column(&w.restore, |r| r.data.as_str()))
+        .execute(c)
+        .await?;
+    }
+    Ok(lost)
+}
+
 #[async_trait]
 impl Store for PgStore {
     async fn insert_integration(&self, row: IntegrationRow) -> Result<()> {
@@ -1137,12 +1307,43 @@ impl Store for PgStore {
                 return Ok(None);
             }
             let at = lock_records(c, connection, &model, now).await?;
+            let ids: Vec<Uuid> = rows.iter().map(|w| w.id).collect();
             let mut done = Vec::with_capacity(rows.len());
+            if repeats(&order, &ids) {
+                // A later write of an id sees the earlier one: one at a time.
+                for w in order.iter().filter_map(|&i| rows.get(i)) {
+                    done.push((
+                        w.external_id.clone(),
+                        upsert_record(c, connection, &model, w, at).await?,
+                    ));
+                }
+                return Ok(Some(in_input_order(&order, done)));
+            }
+            let states = record_states(c, connection, &model, &ids).await?;
+            let mut writes = BatchWrites::default();
             for w in order.iter().filter_map(|&i| rows.get(i)) {
-                done.push((
-                    w.external_id.clone(),
-                    upsert_record(c, connection, &model, w, at).await?,
-                ));
+                let state = states.get(&w.id);
+                let change = classify_upsert(state.map(|(s, _)| s), &w.data_hash);
+                match (change, state) {
+                    (Change::Added, None) => writes.insert.push(w),
+                    (Change::Added, Some(_)) => writes.revive.push(w),
+                    (Change::Updated, _) => writes.update.push(w),
+                    (Change::Unchanged, Some((_, true))) => writes.restore.push(w),
+                    _ => {}
+                }
+                done.push((w.external_id.clone(), change));
+            }
+            let lost = write_batch(c, connection, &model, &writes, at).await?;
+            // A concurrent insert of the same record won: write it one at a
+            // time, as `upsert_record` does.
+            for w in writes.insert.iter().filter(|w| lost.contains(&w.id)) {
+                let change = upsert_record(c, connection, &model, w, at).await?;
+                let pos = order
+                    .iter()
+                    .position(|&i| rows.get(i).is_some_and(|r| r.id == w.id));
+                if let Some(slot) = pos.and_then(|p| done.get_mut(p)) {
+                    slot.1 = change;
+                }
             }
             Ok::<_, diesel::result::Error>(Some(in_input_order(&order, done)))
         })
@@ -1167,7 +1368,32 @@ impl Store for PgStore {
                 return Ok(None);
             }
             let at = lock_records(c, connection, &model, now).await?;
+            let keys: Vec<Uuid> = ids.iter().map(|(id, _)| *id).collect();
             let mut done = Vec::with_capacity(ids.len());
+            if !repeats(&order, &keys) {
+                let states = record_states(c, connection, &model, &keys).await?;
+                let mut gone = Vec::new();
+                for (id, external) in order.iter().filter_map(|&i| ids.get(i)) {
+                    let change = classify_delete(states.get(id).map(|(s, _)| s));
+                    if change == Change::Deleted {
+                        gone.push(*id);
+                    }
+                    done.push((external.clone(), change));
+                }
+                if !gone.is_empty() {
+                    diesel::update(
+                        r::sm_records
+                            .filter(r::connection.eq(connection))
+                            .filter(r::model.eq(&model))
+                            .filter(r::id.eq_any(&gone)),
+                    )
+                    .set((r::deleted_at.eq(Some(at)), r::updated_at.eq(at)))
+                    .execute(c)
+                    .await?;
+                }
+                return Ok(Some(in_input_order(&order, done)));
+            }
+            // A later delete of an id sees the earlier one: one at a time.
             for (id, external) in order.iter().filter_map(|&i| ids.get(i)) {
                 let state = record_state(c, connection, &model, *id).await?;
                 let change = classify_delete(state.as_ref());

@@ -794,6 +794,9 @@ async fn connections(san: &SanMateo, targets: &[(String, String)]) -> (String, S
 const MODEL: &str = "contacts-model";
 /// Records of each connection before the `records` workload.
 const SEEDED: usize = 400;
+/// Record batches of the `records` workload: a save and a delete batch for
+/// each of 20 connections.
+const RECORD_BATCHES: u64 = 40;
 
 fn record(n: usize, version: u32) -> serde_json::Value {
     json!({"id": format!("r-{n:04}"), "name": format!("Contact {n}"), "email": format!("c{n}@example.com"), "v": version})
@@ -1040,7 +1043,7 @@ fn tick_reads(profile: &Profile) -> TickReads {
     reads
 }
 
-async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64) {
+async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64, u64) {
     let store = open(probe).await;
     let clock = Arc::new(ManualClock::new(t0()));
     let san = service(store, clock.clone());
@@ -1142,7 +1145,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64) {
         targets.len() * 2
     )
     .unwrap();
-    (out, reads, proxy_writes)
+    (out, reads, proxy_writes, record_stmts)
 }
 
 struct Args {
@@ -1210,7 +1213,15 @@ async fn main() {
             other => panic!("unknown store {other}: use sqlite, postgres or all"),
         };
         for &size in &args.sizes {
-            let (report, reads, proxy_writes) = run_one(&probe, size).await;
+            let (report, reads, proxy_writes, record_stmts) = run_one(&probe, size).await;
+            if matches!(probe, Probe::Postgres { .. }) {
+                // Postgres reads and writes a record batch with a fixed
+                // count of statements, not some for each record.
+                assert!(
+                    record_stmts <= RECORD_BATCHES * 13,
+                    "Postgres sent {record_stmts} statements for {RECORD_BATCHES} record batches"
+                );
+            }
             if args.check {
                 // The scheduler reads each synced integration and its
                 // connections one time in each environment, not one time

@@ -182,6 +182,18 @@ version change can break the API.
 
 ### Changed
 
+- **`PgStore` writes a record batch with a fixed count of statements.**
+  `upsert_records` and `delete_records` read and locked each record with
+  one statement, then wrote it with another: two round trips for each
+  record. Now one statement reads and locks all the records of the batch
+  (in id order, as before), and one statement writes each class of change
+  (added, added again after a delete, updated, pruned data back; deleted).
+  A batch that holds an id two times still goes one record at a time. The
+  results do not change. In the ledger profile (20 save batches of 100
+  records and 20 delete batches of 20), the statements go from 4922 to
+  462 and the buffers from 27,800 to 23,000 (-17 %)
+  (`docs/perf/ledger/records-*`). `SqliteStore` and `DoStore` do not
+  change: they send no statement over a network.
 - **A connection read writes its read time at most one time a minute.**
   Each `GET /connection/{id}`, each proxy call and each
   `SanMateo::get_connection` wrote `last_fetched_at`: one database write
