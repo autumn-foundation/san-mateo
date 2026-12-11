@@ -39,6 +39,12 @@
 //! `SAN_MATEO_PROVIDERS_FILE`. A server is not a client of another server,
 //! so the file cannot have `remote`.
 //!
+//! `san-mateo plan` reads the same variables and writes the plan of the
+//! file to stdout: what the next start would do to each integration, and
+//! the connections that lack a scope of the file. It runs no migration and
+//! writes nothing. The exit code is 0 when apply can run, 3 when apply
+//! would fail. See [`plan`] and ADR 0030.
+//!
 //! ```toml
 //! [san_mateo]
 //! environment = "dev"
@@ -63,8 +69,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use san_mateo::{
-    BackgroundSettings, Catalog, EnvironmentConfig, Error, KeyExchange, KeyRing, MemoryStore,
-    ProxySettings, Result, SanMateo, Secret, Settings, Store, WebhookSettings,
+    BackgroundSettings, Catalog, EnvironmentConfig, Error, IntegrationsPlan, KeyExchange, KeyRing,
+    MemoryStore, ProxySettings, Result, SanMateo, Secret, Settings, Store, WebhookSettings,
 };
 use san_mateo_postgres::PgStore;
 
@@ -395,6 +401,51 @@ pub fn parse_store_url(url: &str) -> Result<StoreUrl> {
 /// `SAN_MATEO_CONFIG` is not valid. Fails
 /// for a SQLite URL when the build has no `sqlite` feature.
 pub async fn build(config: &ServerConfig) -> Result<SanMateo> {
+    let san = open(config, true).await?;
+    if let Some(settings) = &config.settings {
+        let applied = san
+            .apply_integrations(settings.environment(), &settings.integrations, |var| {
+                integration_secret(config, var)
+            })
+            .await?;
+        tracing::info!(
+            count = applied.len(),
+            "integrations from SAN_MATEO_CONFIG applied"
+        );
+    }
+    Ok(san)
+}
+
+/// Returns what [`build`] would do to the integrations of
+/// `SAN_MATEO_CONFIG`, and the connections that lack a scope of the file.
+/// It runs no migration and writes nothing. `None` when no file is set.
+///
+/// # Errors
+///
+/// The errors of [`build`] other than those of apply, and the errors of
+/// [`SanMateo::plan_integrations`].
+pub async fn plan(config: &ServerConfig) -> Result<Option<IntegrationsPlan>> {
+    let Some(settings) = &config.settings else {
+        return Ok(None);
+    };
+    let san = open(config, false).await?;
+    san.plan_integrations(settings.environment(), &settings.integrations, |var| {
+        integration_secret(config, var)
+    })
+    .await
+    .map(Some)
+}
+
+fn integration_secret(config: &ServerConfig, var: &str) -> Option<String> {
+    config
+        .integration_secrets
+        .get(var)
+        .map(|s| s.expose().to_owned())
+}
+
+/// Opens the service: the catalog, the store and the key ring. With
+/// `migrate`, it applies the database migrations.
+async fn open(config: &ServerConfig, migrate: bool) -> Result<SanMateo> {
     let mut catalog = Catalog::builtin()?;
     if let Some(path) = &config.providers_file {
         catalog = catalog.merge(Catalog::from_yaml_file(path)?);
@@ -410,8 +461,10 @@ pub async fn build(config: &ServerConfig) -> Result<SanMateo> {
     let store: Arc<dyn Store> = match url {
         Some(StoreUrl::Postgres(url)) => {
             let pg = PgStore::connect(&url, 16)?;
-            let applied = pg.migrate().await?;
-            tracing::info!(count = applied.len(), "database migrations applied");
+            if migrate {
+                let applied = pg.migrate().await?;
+                tracing::info!(count = applied.len(), "database migrations applied");
+            }
             Arc::new(pg)
         }
         #[cfg(feature = "sqlite")]
@@ -422,8 +475,10 @@ pub async fn build(config: &ServerConfig) -> Result<SanMateo> {
                 tracing::warn!("sqlite::memory: data stays in memory and is lost at exit");
                 san_mateo_sqlite::SqliteStore::open_in_memory()?
             };
-            let applied = sqlite.migrate().await?;
-            tracing::info!(count = applied.len(), "database migrations applied");
+            if migrate {
+                let applied = sqlite.migrate().await?;
+                tracing::info!(count = applied.len(), "database migrations applied");
+            }
             Arc::new(sqlite)
         }
         #[cfg(not(feature = "sqlite"))]
@@ -446,20 +501,6 @@ pub async fn build(config: &ServerConfig) -> Result<SanMateo> {
         .key_ring(config.key_ring()?)
         .tls_key_exchange(config.tls_key_exchange)
         .build()?;
-    if let Some(settings) = &config.settings {
-        let applied = san
-            .apply_integrations(settings.environment(), &settings.integrations, |var| {
-                config
-                    .integration_secrets
-                    .get(var)
-                    .map(|s| s.expose().to_owned())
-            })
-            .await?;
-        tracing::info!(
-            count = applied.len(),
-            "integrations from SAN_MATEO_CONFIG applied"
-        );
-    }
     Ok(san)
 }
 
@@ -535,6 +576,42 @@ pub async fn main_exit_code(
         Ok(()) => 0,
         Err(e) => {
             tracing::error!(code = e.code(), error = %e, "the server stopped with an error");
+            1
+        }
+    }
+}
+
+/// Runs `san-mateo plan`.
+///
+/// Reads the settings with `get`, then writes the plan of
+/// `SAN_MATEO_CONFIG` to `out`. Returns the exit code: 0 when apply
+/// can run, 3 when apply would fail (a provider conflict, an unknown
+/// provider), 1 when the plan fails, 2 when the settings are wrong or no
+/// file is set.
+pub async fn plan_exit_code(
+    get: impl Fn(&str) -> Option<String>,
+    out: &mut impl std::io::Write,
+) -> u8 {
+    let config = match ServerConfig::from_env(get) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("san-mateo: {e}");
+            return 2;
+        }
+    };
+    match plan(&config).await {
+        Ok(Some(p)) => {
+            if writeln!(out, "{p}").is_err() {
+                return 1;
+            }
+            if p.can_apply() { 0 } else { 3 }
+        }
+        Ok(None) => {
+            eprintln!("san-mateo: set SAN_MATEO_CONFIG to plan its integrations");
+            2
+        }
+        Err(e) => {
+            eprintln!("san-mateo: the plan failed: {e}");
             1
         }
     }

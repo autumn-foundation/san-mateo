@@ -330,6 +330,46 @@ The server reads the file of `SAN_MATEO_CONFIG` at each start.
 `SAN_MATEO_BIND` wins over `bind`, and a relative `catalog` path starts at
 the directory of the file.
 
+### See the plan before you apply
+
+`plan_integrations` takes the same arguments as `apply_integrations` and
+writes nothing. For each integration it shows the action (`create`,
+`update`, `unchanged`, or a fact that makes apply fail), the client id
+and scope changes, and what happens to the secret. It also reads the
+granted scopes of each connection and names the connections that need a
+reconnect for a scope of the file.
+
+```rust,no_run
+use san_mateo::{SanMateo, Settings};
+
+# async fn demo(san: SanMateo, file: &str) -> san_mateo::Result<()> {
+let settings = Settings::from_document_str(file)?;
+let plan = san
+    .plan_integrations(settings.environment(), &settings.integrations, |var| {
+        std::env::var(var).ok()
+    })
+    .await?;
+println!("{plan}");
+assert!(plan.can_apply());
+# Ok(())
+# }
+```
+
+The server does the same with `san-mateo plan`. Run it with the
+environment of the server. It runs no migration. The exit code is 0 when
+apply can run and 3 when apply would fail:
+
+```text
+plan for environment prod
+~ github (github): update; scopes +gist; secret same
+    2 of 40 connections need a reconnect for a scope: u-17 (gist) u-31 (gist)
+= linear (linear): unchanged
+  legacy-crm: stored, not in the table (apply keeps it)
+0 to create, 1 to update, 1 unchanged, 0 that fail
+```
+
+See [ADR 0030](docs/adr/0030-integrations-plan.md).
+
 A client of a hosted San Mateo names the remote. The remote keeps the
 client secrets, so the client file has no `client_id`, `client_secret_env`,
 `scopes`, `bind` or `catalog`:
