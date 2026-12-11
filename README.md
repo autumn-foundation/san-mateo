@@ -239,6 +239,36 @@ An action is also a tool: `POST /connections/{id}/tools/{name}/calls` with
 The [`embedded`](crates/san-mateo/examples/embedded.rs) example is a full
 app that you can run. See [Examples](#examples).
 
+### Syncs and actions in WASM
+
+With the feature `wasm-functions`, a sync or an action can be a WASM
+module that runs in the sandbox of `autumn-harvest-wasm`. The module never
+sees a token. It calls the proxy, the record store, its checkpoint and the
+connection metadata through host calls, and each call runs as the
+connection of the run. It gets only the capabilities that it declares, and
+an action never writes records or a checkpoint. Each run has fuel, memory,
+wall-clock and host-call limits.
+
+```rust,no_run
+# #[cfg(feature = "wasm-functions")]
+# fn demo(spec: san_mateo::SyncSpec, bytes: &[u8]) -> san_mateo::Result<()> {
+use san_mateo::Registry;
+use san_mateo::wasm::{WasmCapability, WasmHost, WasmSync};
+
+let host = WasmHost::new();
+let module = host.load(bytes)?;
+let registry = Registry::new().sync(
+    WasmSync::new(spec, module)
+        .capabilities(&[WasmCapability::Proxy, WasmCapability::Records]),
+);
+# let _ = registry;
+# Ok(())
+# }
+```
+
+See [ADR 0032](docs/adr/0032-wasm-functions.md) for the guest ABI and the
+host calls.
+
 ### Desktop apps and edge nodes
 
 San Mateo runs inside a desktop app (for example a Tauri app) and on an

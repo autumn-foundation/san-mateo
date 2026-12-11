@@ -7,7 +7,7 @@ Style for all docs and comments: ASD-STE100.
 
 | Path | Contents |
 |---|---|
-| `crates/san-mateo/src/policy.rs` | Verified core: token expiry, refresh gate, failure count, retry decision, backoff, refresh lease, read time interval, SSRF IP classes, inbound webhook decision, scope relation, grant check, JWT assertion check, OCSF outcome, call purpose check. Pure. |
+| `crates/san-mateo/src/policy.rs` | Verified core: token expiry, refresh gate, failure count, retry decision, backoff, refresh lease, read time interval, SSRF IP classes, inbound webhook decision, scope relation, grant check, JWT assertion check, OCSF outcome, call purpose check, function capability grants. Pure. |
 | `verus/policy.rs` | Verus spec and proofs for `policy.rs`. Make the same change in both files. |
 | `crates/san-mateo/src/crypto.rs` | `KeyRing`: AES-256-GCM with row AAD, lookup HMAC. |
 | `crates/san-mateo/src/provider.rs`, `providers/` | Nango-format catalog and the built-in providers. |
@@ -22,6 +22,7 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo/src/caller.rs` | `ProviderCaller`: `GrantCaller` (same process) and `RemoteClient` (hosted). ADR 0017. |
 | `crates/san-mateo/src/proxy.rs` | Upstream URL, auth headers, header rules, SSRF checks. |
 | `crates/san-mateo/src/purpose.rs` | `CallPurpose`: the goal and the intent of a grant call, their limits and their headers. ADR 0023. |
+| `crates/san-mateo/src/wasm.rs` | Feature `wasm-functions`: `WasmSync` and `WasmAction`, syncs and actions as WASM guests in the `autumn-harvest-wasm` sandbox. ADR 0032. |
 | `crates/san-mateo/src/store/` | `Store` trait, `MemoryStore`, `conformance` suite. |
 | `crates/san-mateo/src/service/` | `SanMateo` facade: connect, auth modes (`modes.rs`), integrations, connections and refresh, proxy, records, functions, inbound webhooks, API keys, MCP sign-in (`mcp_auth.rs`, ADR 0018), ID-JAG grant (`id_jag.rs`, ADR 0021), OCSF audit export (`audit.rs`, ADR 0022). |
 | `crates/san-mateo/src/api/` | axum router (`ROUTES` with a scope for each route), connect page, OAuth result page, MCP server (`mcp.rs`, ADR 0013), MCP sign-in routes (`mcp_oauth.rs`, ADR 0018), API key reach (`reach.rs`, ADR 0025). |

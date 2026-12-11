@@ -8,6 +8,15 @@ version change can break the API.
 
 ### Added
 
+- **Syncs and actions in WASM.** The new feature `wasm-functions` adds
+  `san_mateo::wasm`: `WasmHost`, `WasmSync` and `WasmAction` run a WASM
+  module in the `autumn-harvest-wasm` sandbox. The module reaches San Mateo
+  only through seven host calls (`proxy`, `batch_save`, `batch_delete`, the
+  checkpoint calls and `metadata`), never sees a token, and gets only the
+  capabilities that it declares. An action never writes records or a
+  checkpoint (`policy::function_grants`, proved in Verus). Each run has
+  fuel, memory, wall-clock and host-call limits. The feature needs Rust
+  1.97. See ADR 0032.
 - **The scope gaps of an integration.** `GET
   /integrations/{key}/scope-gaps` (scope
   `environment:connections:list`) and

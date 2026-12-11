@@ -63,6 +63,8 @@ pub mod store;
 pub mod template;
 pub mod tokens;
 pub mod transport;
+#[cfg(feature = "wasm-functions")]
+pub mod wasm;
 pub mod webhook;
 
 pub use credentials::Credentials;

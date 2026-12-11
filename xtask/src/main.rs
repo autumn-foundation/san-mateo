@@ -111,12 +111,13 @@ const CLIPPY: &[&str] = &[
 ];
 
 /// The arguments of the test run. The `agent` feature turns on the grant
-/// tool tests of san-mateo-harvest, as in CI.
+/// tool tests of san-mateo-harvest. The `wasm-functions` feature turns on
+/// the WASM function tests of san-mateo (ADR 0032).
 const TEST: &[&str] = &[
     "test",
     "--workspace",
     "--features",
-    "san-mateo-harvest/agent",
+    "san-mateo-harvest/agent,san-mateo/wasm-functions",
 ];
 
 fn run(command: Command) -> Result<()> {
