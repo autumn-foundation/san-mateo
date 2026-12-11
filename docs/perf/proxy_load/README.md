@@ -42,3 +42,50 @@ compares it with the old path of four parses.
 
 `url::ParseOptions::parse` is now 4,120 instructions for each call (from
 15,500), all from `proxy::join_url_parsed`.
+
+## Baseline: the proxy opens the integration client secret on each call (main @ 42028df)
+
+For an `OAUTH2` or `OAUTH1` connection, `SanMateo::proxy` reads the
+integration row and opens its sealed client secret before each call. It
+then adds `clientId` and `clientSecret` to the template values. Only
+OAuth 1.0a signs with the client. An `OAUTH2` call uses the client only
+when a provider template (`proxy.base_url`, `proxy.headers` or
+`proxy.query`) reads `${clientId}` or `${clientSecret}`. In the Nango
+`providers.yaml` at the pinned commit, 3 of 307 `OAUTH2` providers do that.
+The `crm` provider of this workload does not.
+
+| Counter | Value for each call |
+|---|---|
+| Instructions | 107,642 |
+| Heap blocks | 169 |
+| Heap bytes | 16,884 |
+
+The client work is 9,321 instructions for each call, 8.7 % of the call
+(callgrind, inclusive):
+
+| Function | Instructions for each call |
+|---|---|
+| `SanMateo::client_secret` (AES-GCM open of the secret) | 5,173 |
+| `SanMateo::integration_row` (store read and row clone) | 2,553 |
+| `credentials::add_client_vars` | 1,595 |
+
+## After: open the client secret only when a template reads it
+
+`proxy::reads_client` finds a `${clientId}` or `${clientSecret}` path in
+the provider proxy templates. `SanMateo::proxy` reads the integration row
+and opens the client secret for an `OAUTH2` connection only when it gives
+`true`. `OAUTH1` connections always open it, because the signature uses it.
+A template with bad syntax also gives `true`, so the render gives the same
+syntax error as before. The test
+`proxy_opens_the_client_secret_only_for_a_client_template` shows both paths.
+
+| Counter | Baseline | After | Change |
+|---|---|---|---|
+| Instructions | 107,642 | 96,756 | -10.1 % |
+| Heap blocks | 169 | 149 | -11.8 % |
+| Heap bytes | 16,884 | 16,554 | -2.0 % |
+
+A second run gave 96,762 instructions and 148 heap blocks. A provider with
+placeholders that do not read the client parses each such template one more
+time for the check. A provider that reads the client does the same work as
+before, and the check.
