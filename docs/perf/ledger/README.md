@@ -32,3 +32,4 @@ statement count is the count of store operations.
 | `scheduler-after/` | After the change: the scheduler reads each integration and lists its connections one time in each environment, for all its auto-start syncs. |
 | `proxy-baseline/` | Before the change to the read time: each proxy call and each connection read writes `last_fetched_at` (100 writes for 100 proxy calls). |
 | `proxy-after/` | After the change: a read writes the read time only when the stored time is 60 seconds old or more (`policy::read_time_due`). 20 writes for 100 proxy calls. |
+| `records-baseline/` | Before the change to the record batches on Postgres: two statements for each record of a save batch (read and lock, then write) and for each id of a delete batch. 4,922 statements for 40 batches. |

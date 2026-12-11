@@ -53,6 +53,8 @@ where
     purge_expired(make().await).await;
     record_upsert_classes(make().await).await;
     record_deletes(make().await).await;
+    record_batch_mixes_all_classes(make().await).await;
+    record_batch_repeats_an_id(make().await).await;
     record_listing(make().await).await;
     record_times_only_go_up(make().await).await;
     writes_for_an_unknown_connection_fail(make().await).await;
@@ -772,6 +774,220 @@ pub async fn record_deletes(s: Arc<dyn Store>) {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].deleted_at, Some(t(2)));
     assert_eq!(rows[0].updated_at, t(2));
+}
+
+/// One batch with each class of change, in an order that is not the id
+/// order. The results come in input order, and each row gets the write of
+/// its class only.
+pub async fn record_batch_mixes_all_classes(s: Arc<dyn Store>) {
+    let conn = new_connection(&s).await;
+    s.upsert_records(conn, "m", vec![write(conn, "a", "a")], t(1))
+        .await
+        .unwrap();
+    s.upsert_records(
+        conn,
+        "m",
+        ["b", "c", "d", "e"]
+            .iter()
+            .map(|x| write(conn, x, x))
+            .collect(),
+        t(2),
+    )
+    .await
+    .unwrap();
+    let id = |x: &str| crate::records::record_id(conn, "m", x);
+    s.delete_records(conn, "m", vec![(id("e"), "e".to_owned())], t(3))
+        .await
+        .unwrap();
+    let a = list_model(&s, conn, "m").await.remove(0);
+    assert_eq!(a.external_id, "a");
+    assert_eq!(
+        s.prune_records(conn, "m", cursor_of(&a), 100, t(4))
+            .await
+            .unwrap(),
+        (1, false)
+    );
+    let got = s
+        .upsert_records(
+            conn,
+            "m",
+            vec![
+                write(conn, "f", "f"),
+                write(conn, "e", "e"),
+                write(conn, "d", "d2"),
+                write(conn, "a", "a"),
+                write(conn, "b", "b"),
+                write(conn, "c", "c2"),
+            ],
+            t(5),
+        )
+        .await
+        .unwrap();
+    let names = |v: &[(&str, Change)]| -> Vec<(String, Change)> {
+        v.iter().map(|(n, c)| ((*n).to_owned(), *c)).collect()
+    };
+    assert_eq!(
+        got,
+        names(&[
+            ("f", Change::Added),
+            ("e", Change::Added),
+            ("d", Change::Updated),
+            ("a", Change::Unchanged),
+            ("b", Change::Unchanged),
+            ("c", Change::Updated),
+        ])
+    );
+    let rows: BTreeMap<String, super::RecordRow> = list_model(&s, conn, "m")
+        .await
+        .into_iter()
+        .map(|r| (r.external_id.clone(), r))
+        .collect();
+    let state = |x: &str| {
+        let r = &rows[x];
+        (
+            r.data.clone(),
+            r.data_hash.clone(),
+            r.created_at,
+            r.updated_at,
+            r.deleted_at,
+            r.pruned_at,
+        )
+    };
+    let data = |x: &str, h: &str| format!("sm1.k.{x}.{h}");
+    // The pruned record gets its data back. Its times do not change.
+    assert_eq!(
+        state("a"),
+        (data("a", "a"), "a".into(), t(1), t(1), None, None)
+    );
+    assert_eq!(
+        state("b"),
+        (data("b", "b"), "b".into(), t(2), t(2), None, None)
+    );
+    assert_eq!(
+        state("c"),
+        (data("c", "c2"), "c2".into(), t(2), t(5), None, None)
+    );
+    assert_eq!(
+        state("d"),
+        (data("d", "d2"), "d2".into(), t(2), t(5), None, None)
+    );
+    // The deleted record is new again.
+    assert_eq!(
+        state("e"),
+        (data("e", "e"), "e".into(), t(5), t(5), None, None)
+    );
+    assert_eq!(
+        state("f"),
+        (data("f", "f"), "f".into(), t(5), t(5), None, None)
+    );
+    let got = s
+        .delete_records(
+            conn,
+            "m",
+            vec![
+                (id("z"), "z".to_owned()),
+                (id("b"), "b".to_owned()),
+                (id("d"), "d".to_owned()),
+            ],
+            t(6),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        names(&[
+            ("z", Change::Ignored),
+            ("b", Change::Deleted),
+            ("d", Change::Deleted),
+        ])
+    );
+    let got = s
+        .delete_records(
+            conn,
+            "m",
+            vec![
+                (id("d"), "d".to_owned()),
+                (id("a"), "a".to_owned()),
+                (id("b"), "b".to_owned()),
+            ],
+            t(7),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        names(&[
+            ("d", Change::Ignored),
+            ("a", Change::Deleted),
+            ("b", Change::Ignored),
+        ])
+    );
+    let rows = list_model(&s, conn, "m").await;
+    assert_eq!(rows.len(), 6, "a delete for an unknown id adds no row");
+    let mut deleted: Vec<_> = rows
+        .iter()
+        .filter(|r| r.deleted_at.is_some())
+        .map(|r| (r.external_id.as_str(), r.deleted_at, r.updated_at))
+        .collect();
+    deleted.sort_unstable();
+    assert_eq!(
+        deleted,
+        vec![
+            ("a", Some(t(7)), t(7)),
+            ("b", Some(t(6)), t(6)),
+            ("d", Some(t(6)), t(6)),
+        ]
+    );
+}
+
+/// A store gets each id of a batch in turn: a later write of the same id
+/// sees the earlier one. (`SanMateo` sends each id one time, but the store
+/// does not need that.)
+pub async fn record_batch_repeats_an_id(s: Arc<dyn Store>) {
+    let conn = new_connection(&s).await;
+    let got = s
+        .upsert_records(
+            conn,
+            "m",
+            vec![
+                write(conn, "x", "1"),
+                write(conn, "y", "y"),
+                write(conn, "x", "2"),
+                write(conn, "x", "2"),
+            ],
+            t(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        vec![
+            ("x".to_owned(), Change::Added),
+            ("y".to_owned(), Change::Added),
+            ("x".to_owned(), Change::Updated),
+            ("x".to_owned(), Change::Unchanged),
+        ]
+    );
+    let rows = list_model(&s, conn, "m").await;
+    let x = rows.iter().find(|r| r.external_id == "x").unwrap();
+    assert_eq!((x.data_hash.as_str(), x.created_at), ("2", t(1)));
+    let id = crate::records::record_id(conn, "m", "x");
+    let got = s
+        .delete_records(
+            conn,
+            "m",
+            vec![(id, "x".to_owned()), (id, "x".to_owned())],
+            t(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        vec![
+            ("x".to_owned(), Change::Deleted),
+            ("x".to_owned(), Change::Ignored),
+        ]
+    );
 }
 
 pub async fn record_listing(s: Arc<dyn Store>) {
