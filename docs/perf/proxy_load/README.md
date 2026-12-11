@@ -89,3 +89,33 @@ A second run gave 96,762 instructions and 148 heap blocks. A provider with
 placeholders that do not read the client parses each such template one more
 time for the check. A provider that reads the client does the same work as
 before, and the check.
+
+## Baseline: the proxy makes the template values on each call (main @ b924c2f)
+
+`SanMateo::prepare` makes the template values (`vars_for`) for each call. It
+copies the credentials, `raw`, the connection config (two times) and the
+metadata into a new JSON value. It then drops the value. The values are
+necessary only when a provider proxy template (`proxy.base_url`,
+`proxy.headers` or `proxy.query`) has a `${` placeholder. The `crm`
+provider of this workload has no placeholder. In the Nango
+`providers.yaml` at the pinned commit, 203 of 307 `OAUTH2` providers with a
+proxy base URL (381 of 1,008 for all modes) have no placeholder in these
+templates.
+
+| Counter | Value for each call |
+|---|---|
+| Instructions | 96,652 |
+| Heap blocks | 148 |
+| Heap bytes | 16,538 |
+
+The template values are 6,486 instructions for each call, 6.7 % of the call
+(callgrind, inclusive):
+
+| Function | Instructions for each call |
+|---|---|
+| `SanMateo::vars_for` (with `Credentials::template_vars`) | 4,114 |
+| `drop` of the values | 2,413 |
+
+DHAT gives 14 heap blocks (2,006 bytes) for each call under `vars_for`.
+This workload has an empty connection config, no metadata and a small
+`raw`. A real token reply in `raw` makes the copy larger.
