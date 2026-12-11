@@ -69,10 +69,7 @@ const EXAMPLES: &[Example] = &[
         target: "[[bin]]",
         source: "examples/harvest-camel/src/main.rs",
         // The root jobs do not see this workspace, so CI must run its tests.
-        ci: &[
-            "cargo xtask camel test",
-            "cargo xtask camel run",
-        ],
+        ci: &["cargo xtask camel test", "cargo xtask camel run"],
         readme: "cargo run --locked --manifest-path examples/harvest-camel/Cargo.toml",
         gate: None,
     },
