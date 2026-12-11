@@ -1704,6 +1704,67 @@ proof fn lemma_other_end_user_is_never_a_success(
 }
 
 
+// ---------------------------------------------------------------- read time
+
+/// Shortest time between two writes of the read time (`last_fetched_at`)
+/// of a connection: 60 seconds.
+pub const READ_TIME_INTERVAL_MS: u64 = 60_000;
+
+/// Spec: a read writes the read time when the row has none, when the stored
+/// time is in the future, or when it is `interval` or more in the past.
+pub open spec fn spec_read_time_due(now: int, has_last: bool, last: int, interval: int) -> bool {
+    !has_last || now < last || now - last >= interval
+}
+
+/// Returns `true` when a read of a connection must write its read time.
+pub fn read_time_due(now_ms: u64, has_last: bool, last_ms: u64, interval_ms: u64) -> (r: bool)
+    ensures
+        r == spec_read_time_due(now_ms as int, has_last, last_ms as int, interval_ms as int),
+        !r ==> has_last && last_ms <= now_ms && now_ms - last_ms < interval_ms,
+        !has_last ==> r,
+{
+    if !has_last || now_ms < last_ms {
+        true
+    } else {
+        now_ms - last_ms >= interval_ms
+    }
+}
+
+/// The stored read time is never more than `interval` older than a read:
+/// a read that does not write sees a stored time in `[now - interval, now]`.
+proof fn lemma_read_time_lag_is_bounded(now: int, has_last: bool, last: int, interval: int)
+    requires
+        !spec_read_time_due(now, has_last, last, interval),
+    ensures
+        has_last,
+        now - interval < last <= now,
+{
+}
+
+/// The first read of a connection always writes its read time.
+proof fn lemma_first_read_writes(now: int, last: int, interval: int)
+    ensures
+        spec_read_time_due(now, false, last, interval),
+{
+}
+
+/// With no interval, each read writes, as before the interval.
+proof fn lemma_zero_interval_writes_each_read(now: int, has_last: bool, last: int)
+    ensures
+        spec_read_time_due(now, has_last, last, 0),
+{
+}
+
+/// When a read writes at `t1`, each read in `(t1, t1 + interval)` does not
+/// write, and the first read at `t1 + interval` or later writes again.
+proof fn lemma_one_write_each_interval(t1: int, t2: int, interval: int)
+    requires
+        t1 <= t2,
+    ensures
+        spec_read_time_due(t2, true, t1, interval) == (t2 - t1 >= interval),
+{
+}
+
 // ---------------------------------------------------------- call purpose
 
 /// The grant asks for a goal and an intent, and the call has none.

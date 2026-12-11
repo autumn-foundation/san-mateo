@@ -12,7 +12,8 @@ Each file is one store at one fixture size. A file has:
    (`EXPLAIN QUERY PLAN` on SQLite, `EXPLAIN (ANALYZE, BUFFERS)` on
    Postgres).
 3. For each workload: a digest of its result, the statement count, the total
-   cost, and the top 10 statements by cost and by calls.
+   cost, the WAL bytes (Postgres only), and the top 10 statements by cost and
+   by calls.
 
 The cost unit is VM steps on SQLite (`SQLITE_STMTSTATUS_VM_STEP`) and shared
 buffers (hit + read) on Postgres (`pg_stat_statements`). These counters do
@@ -29,3 +30,5 @@ statement count is the count of store operations.
 | `after/` | After `Store::list_integration_sync_states`: one read of the sync states of an integration in place of one read for each connection. |
 | `scheduler-baseline/` | Before the change to the sync scheduler: it reads the integration two times and lists its connections one time for each auto-start sync. |
 | `scheduler-after/` | After the change: the scheduler reads each integration and lists its connections one time in each environment, for all its auto-start syncs. |
+| `proxy-baseline/` | Before the change to the read time: each proxy call and each connection read writes `last_fetched_at` (100 writes for 100 proxy calls). |
+| `proxy-after/` | After the change: a read writes the read time only when the stored time is 60 seconds old or more (`policy::read_time_due`). 20 writes for 100 proxy calls. |

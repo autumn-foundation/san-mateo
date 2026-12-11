@@ -256,8 +256,17 @@ impl SanMateo {
             _ => (row, creds),
         };
         let now = self.now();
-        // Best effort. The read time does not change the row version.
-        if let Err(e) = self.inner.store.touch_connection(row.id, now).await {
+        // Best effort. The read time does not change the row version. A
+        // read writes it at most one time in `READ_TIME_INTERVAL_MS`, so a
+        // burst of proxy calls is not a burst of writes.
+        let last = row.last_fetched_at.map(crate::clock::to_ms);
+        if policy::read_time_due(
+            crate::clock::to_ms(now),
+            last.is_some(),
+            last.unwrap_or(0),
+            policy::READ_TIME_INTERVAL_MS,
+        ) && let Err(e) = self.inner.store.touch_connection(row.id, now).await
+        {
             tracing::debug!(code = e.code(), "the read time was not stored");
         }
         row.last_fetched_at = Some(now);

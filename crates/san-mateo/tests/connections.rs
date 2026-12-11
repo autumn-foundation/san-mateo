@@ -269,6 +269,41 @@ async fn get_returns_fresh_credentials_without_a_refresh() {
 }
 
 #[tokio::test]
+async fn a_read_writes_the_read_time_at_most_one_time_a_minute() {
+    let h = ready().await;
+    let conn = connect_crm(&h, "at-1", Some("rt-1"), Some(3_600)).await;
+    let stored = || async {
+        h.store
+            .get_connection("dev", "crm", &conn.connection_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_fetched_at
+    };
+    assert_eq!(stored().await, None, "no read yet");
+    // The first read writes the read time.
+    let first = now(&h);
+    let got = read(&h, &conn.key()).await.unwrap();
+    assert_eq!(got.last_fetched_at, Some(first));
+    assert_eq!(stored().await, Some(first));
+    // The reads in the next 59.999 s give their own time, but do not write it.
+    for ms in [1_000, 30_000, 28_999] {
+        h.clock.advance(chrono::Duration::milliseconds(ms));
+        let got = read(&h, &conn.key()).await.unwrap();
+        assert_eq!(got.last_fetched_at, Some(now(&h)));
+        assert_eq!(stored().await, Some(first), "{ms} ms: not a write");
+    }
+    // At 60 s after the stored time, a read writes again.
+    h.clock.advance(chrono::Duration::milliseconds(1));
+    read(&h, &conn.key()).await.unwrap();
+    assert_eq!(stored().await, Some(first + chrono::Duration::seconds(60)));
+    // A clock that goes back writes the time, as before.
+    h.clock.advance(chrono::Duration::seconds(-10));
+    read(&h, &conn.key()).await.unwrap();
+    assert_eq!(stored().await, Some(now(&h)));
+}
+
+#[tokio::test]
 async fn refresh_inside_the_buffer_keeps_the_old_refresh_token() {
     let h = ready().await;
     let conn = connect_crm(&h, "at-1", Some("rt-1"), Some(3_600)).await;
