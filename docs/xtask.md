@@ -10,7 +10,7 @@ runs it with `--locked`.
 | `cargo xtask fmt` | `cargo fmt --all --check` |
 | `cargo xtask clippy` | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
 | `cargo xtask test` | `cargo test --workspace` |
-| `cargo xtask bench [WORKLOAD] [--calls N]` | Runs a workload (a bench target, default `proxy_load`) under valgrind callgrind and DHAT, with no calls and with `N` calls (default 200). Prints the instructions, heap blocks and heap bytes of one call, and keeps the profiles in `target/bench/WORKLOAD`. Instruction counts change by less than 1 % between runs. Clock time is not a measure on a shared machine. Needs `valgrind`. |
+| `cargo xtask bench [WORKLOAD] [--calls N]` | Runs a workload (a bench target: `proxy_load`, the default, or `records_page`) under valgrind callgrind and DHAT, with no calls and with `N` calls (default 200). Prints the instructions, heap blocks and heap bytes of one call, and keeps the profiles in `target/bench/WORKLOAD`. Instruction counts change by less than 1 % between runs. Clock time is not a measure on a shared machine. Needs `valgrind`. |
 | `cargo xtask doc` | `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --lib --examples` |
 | `cargo xtask coverage` | `cargo llvm-cov --workspace --exclude xtask --all-targets --features san-mateo-server/sqlite,san-mateo-harvest/agent --fail-under-lines 85 --lcov --output-path lcov.info`. xtask drives tools, so the bound leaves it out. |
 | `cargo xtask self-check` | `cargo test --locked -p xtask`: the repository guards. Each `run:` step of a workflow must be one `cargo xtask` command that exists. |
