@@ -86,6 +86,7 @@ assert_is_empty = "allow"
 autumn-harvest = { git = "https://github.com/autumn-foundation/autumn-harvest", rev = "7ef2fb6ea89e0502072b018323a55367076af89e" }
 autumn-harvest-agent = { git = "https://github.com/autumn-foundation/autumn-harvest", rev = "7ef2fb6ea89e0502072b018323a55367076af89e" }
 # The WASM sandbox crate of feature `wasm-functions` is not on crates.io
-# yet (autumn-harvest #3087, PR #3089). Drop it with the two lines above.
+# yet (autumn-harvest #3087, merged to trunk-dev by PR #3089). Drop it with
+# the two lines above.
 # ADR 0032.
-autumn-harvest-wasm = { git = "https://github.com/autumn-foundation/autumn-harvest", rev = "07a4e045d8c099a623ceb8d291c16b54aa984f77" }
+autumn-harvest-wasm = { git = "https://github.com/autumn-foundation/autumn-harvest", rev = "121fbd449b1ede9ca09ca51d38cbb074ccb8ecec" }
