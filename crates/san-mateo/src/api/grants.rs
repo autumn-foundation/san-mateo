@@ -139,7 +139,7 @@ pub(super) async fn list_grants(
 ) -> ApiResult<axum::Json<Value>> {
     let grants = san.list_grants(&env).await?;
     let data: Vec<Value> = grants.iter().map(grant_json).collect();
-    Ok(axum::Json(json!({ "data": data })))
+    Ok(axum::Json(super::list_reply("data", data)))
 }
 
 pub(super) async fn get_grant(
@@ -175,7 +175,7 @@ pub(super) async fn grant_calls(
     };
     let calls = san.grant_calls(&env, grant_id(&id)?, limit).await?;
     let data: Vec<Value> = calls.iter().map(call_json).collect();
-    Ok(axum::Json(json!({ "data": data })))
+    Ok(axum::Json(super::list_reply("data", data)))
 }
 
 /// The default page size of `GET /audit/ocsf`.
@@ -198,9 +198,11 @@ pub(super) async fn audit_ocsf(
     let page = san
         .audit_ocsf(&env, query_get(&pairs, "cursor"), limit)
         .await?;
-    Ok(axum::Json(
-        json!({ "data": page.events, "next_cursor": page.next_cursor }),
-    ))
+    Ok(axum::Json(super::page_reply(
+        "data",
+        page.events,
+        page.next_cursor,
+    )))
 }
 
 /// `GET /grant`: the holder of a grant token reads its grant, which

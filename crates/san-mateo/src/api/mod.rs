@@ -690,7 +690,7 @@ async fn list_api_keys(
         .iter()
         .map(api_key_json)
         .collect();
-    Ok(axum::Json(json!({ "data": keys })))
+    Ok(axum::Json(list_reply("data", keys)))
 }
 
 #[derive(Deserialize)]
@@ -780,7 +780,7 @@ async fn list_providers(_env: Env, State(san): State<SanMateo>) -> axum::Json<Va
             })
         })
         .collect();
-    axum::Json(json!({ "data": list }))
+    axum::Json(list_reply("data", list))
 }
 
 async fn get_provider(
@@ -849,7 +849,7 @@ async fn list_integrations(
         .iter()
         .map(|i| integration_json(i, None, false))
         .collect();
-    Ok(axum::Json(json!({ "data": list })))
+    Ok(axum::Json(list_reply("data", list)))
 }
 
 async fn create_integration(
@@ -1311,7 +1311,7 @@ async fn list_connections(
         .iter()
         .map(summary_json)
         .collect();
-    Ok(axum::Json(json!({ "connections": list })))
+    Ok(axum::Json(list_reply("connections", list)))
 }
 
 fn key_from_query(
@@ -1597,6 +1597,26 @@ fn proxy_request(
     })
 }
 
+/// Makes the reply `{key: [items]}`. It moves the items into the reply.
+///
+/// Do not use `json!` for a list of values: it serializes each value again
+/// into a new `Value`, a deep copy. See `docs/perf/records_page/README.md`.
+fn list_reply(key: &str, items: Vec<Value>) -> Value {
+    let mut body = Map::new();
+    body.insert(key.to_owned(), Value::Array(items));
+    Value::Object(body)
+}
+
+/// Makes the reply `{key: [items], "next_cursor": cursor}` of a page. It
+/// moves the items into the reply, as [`list_reply`] does.
+fn page_reply(key: &str, items: Vec<Value>, next_cursor: Option<String>) -> Value {
+    let mut body = list_reply(key, items);
+    if let Value::Object(m) = &mut body {
+        m.insert("next_cursor".to_owned(), next_cursor.into());
+    }
+    body
+}
+
 /// Turns the reply of the provider into the response of a proxy route.
 fn proxy_response(reply: crate::proxy::ProxyResponse) -> Response {
     let mut res = Response::new(Body::from(reply.body));
@@ -1649,9 +1669,11 @@ async fn list_records(
         ids,
     };
     let page = san.list_records(&env, &key, request).await?;
-    Ok(axum::Json(
-        json!({"records": page.records, "next_cursor": page.next_cursor}),
-    ))
+    Ok(axum::Json(page_reply(
+        "records",
+        page.records,
+        page.next_cursor,
+    )))
 }
 
 #[derive(Deserialize)]
@@ -1905,4 +1927,37 @@ async fn trigger_action(
     Ok(axum::Json(
         san.run_action(&env, &key, &b.action_name, b.input).await?,
     ))
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    fn items() -> Vec<Value> {
+        vec![
+            json!({"id": "a", "n": 1, "tags": ["x"], "_nango_metadata": {"cursor": "c1"}}),
+            json!({"id": "b", "nested": {"deep": [1, 2.5, null, true]}}),
+        ]
+    }
+
+    #[test]
+    fn list_reply_writes_the_bytes_of_json() {
+        let want = json!({ "data": items() });
+        let got = list_reply("data", items());
+        assert_eq!(got.to_string(), want.to_string());
+        assert_eq!(list_reply("data", Vec::new()).to_string(), r#"{"data":[]}"#);
+    }
+
+    #[test]
+    fn page_reply_writes_the_bytes_of_json() {
+        for cursor in [Some("next-1".to_owned()), None] {
+            let want = json!({"records": items(), "next_cursor": cursor.clone()});
+            let got = page_reply("records", items(), cursor);
+            assert_eq!(got.to_string(), want.to_string());
+        }
+        assert_eq!(
+            page_reply("data", Vec::new(), None).to_string(),
+            r#"{"data":[],"next_cursor":null}"#
+        );
+    }
 }

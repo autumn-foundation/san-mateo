@@ -35,3 +35,35 @@ new `Value`: a deep copy of all 100 records. The route then drops the
 original page. The copy and the drop are 26.1 % of the instructions.
 DHAT gives 5,453 heap blocks for each call in `api::list_records` outside
 of the decrypt and the metadata. That is 44.8 % of the blocks.
+
+## After: move the page into the reply
+
+`api::list_reply` and `api::page_reply` move the items into the reply
+object. They write the same bytes as `json!` (tests
+`list_reply_writes_the_bytes_of_json` and
+`page_reply_writes_the_bytes_of_json`). The other list routes that gave a
+`Vec<Value>` to `json!` use them too: `/connections`, `/integrations`,
+`/providers`, the API keys, the grants, the grant calls and the OCSF audit
+page. This workload measures only `/records`.
+
+| Counter | Baseline | After | Change |
+|---|---|---|---|
+| Instructions | 11,953,152 | 8,379,105 | -29.9 % |
+| Heap blocks | 12,182 | 7,081 | -41.9 % |
+| Heap bytes | 1,338,784 | 949,392 | -29.1 % |
+
+The route now drops each record one time, after the write of the reply.
+
+## What is left (after the change)
+
+| Function | Instructions for each call | Part of the call |
+|---|---|---|
+| `SanMateo::record_json` (100 records) | 5,109,043 | 61.0 % |
+| of it: `KeyRing::open_json::<Value>` (decrypt and parse) | 3,863,371 | 46.1 % |
+| `axum::Json::into_response` (write the reply) | 2,663,288 | 31.8 % |
+| drop of the records | 848,453 | 10.1 % |
+
+The route parses each decrypted record into a `Value`, then writes it
+again as JSON. A `RawValue` reply could copy the decrypted bytes and add
+`_nango_metadata` without the parse, the drop and most of the write. That
+changes the public type `RecordPage::records`, so it needs a decision.
