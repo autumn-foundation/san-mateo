@@ -1900,4 +1900,107 @@ pub open spec fn function_grants_spec(is_sync: bool, declared: u8) -> u8 {
     }
 }
 
+// ------------------------------------------------------- connection health
+
+/// Health state: no problem found.
+pub const HEALTH_OK: u8 = 0;
+/// Health state: no caller read the credentials for the idle time.
+pub const HEALTH_IDLE: u8 = 1;
+/// Health state: the stored token is expired. The next read refreshes it.
+pub const HEALTH_EXPIRED: u8 = 2;
+/// Health state: a refresh failed, and no refresh worked after it.
+pub const HEALTH_FAILING: u8 = 3;
+/// Health state: refresh stopped. The end user must connect again.
+pub const HEALTH_EXHAUSTED: u8 = 4;
+
+/// Spec: no bad fact about the connection is true.
+pub open spec fn spec_healthy(exhausted: bool, attempts: int, expired: bool, idle: bool) -> bool {
+    !exhausted && attempts == 0 && !expired && !idle
+}
+
+/// Returns the health state of one connection (ADR 0033).
+pub fn connection_health(exhausted: bool, attempts: u32, expired: bool, idle: bool) -> (r: u8)
+    ensures
+        r <= HEALTH_EXHAUSTED,
+        (r == HEALTH_OK) == spec_healthy(exhausted, attempts as int, expired, idle),
+        (r == HEALTH_EXHAUSTED) == exhausted,
+        (r == HEALTH_FAILING) == (!exhausted && attempts > 0),
+        r == HEALTH_EXPIRED ==> expired,
+        r == HEALTH_IDLE ==> idle,
+{
+    if exhausted {
+        HEALTH_EXHAUSTED
+    } else if attempts > 0 {
+        HEALTH_FAILING
+    } else if expired {
+        HEALTH_EXPIRED
+    } else if idle {
+        HEALTH_IDLE
+    } else {
+        HEALTH_OK
+    }
+}
+
+/// Returns the number of more days with a failed refresh that make a
+/// connection exhausted.
+pub fn failure_days_left(attempts: u32, max_days: u32) -> (r: u32)
+    ensures
+        r <= max_days,
+        (r == 0) == (attempts >= max_days),
+        attempts < max_days ==> r + attempts == max_days,
+{
+    if attempts >= max_days {
+        0
+    } else {
+        max_days - attempts
+    }
+}
+
+/// Spec: the days left before a connection is exhausted.
+pub open spec fn spec_days_left(attempts: int, max_days: int) -> int {
+    if attempts >= max_days {
+        0
+    } else {
+        max_days - attempts
+    }
+}
+
+/// The days left agree with the failure count: the failure that
+/// `record_failure` marks exhausted leaves zero days, and a failure that it
+/// does not mark exhausted leaves at least one day.
+proof fn lemma_days_left_agree_with_record_failure(
+    attempts: u32,
+    last_failure_day: Option<u64>,
+    today: u64,
+    max_days: u32,
+)
+    ensures
+        ({
+            let next = spec_failure_count(attempts as int, last_failure_day, today as int);
+            (next >= max_days) == (spec_days_left(next, max_days as int) == 0)
+        }),
+{
+}
+
+/// A failing connection with `k` days left is not exhausted after fewer
+/// than `k` more days with a failed refresh: each day adds at most one.
+proof fn lemma_failing_stays_out_of_exhausted_for_days_left(attempts: u32, max_days: u32, more: int)
+    requires
+        attempts < max_days,
+        0 <= more < max_days - attempts,
+    ensures
+        attempts + more < max_days,
+{
+}
+
+/// A connection with a failed refresh is never shown as healthy, also when
+/// its token is valid and a caller read it a short time ago.
+proof fn lemma_a_failed_refresh_is_never_healthy(attempts: int, expired: bool, idle: bool)
+    requires
+        attempts > 0,
+    ensures
+        !spec_healthy(false, attempts, expired, idle),
+{
+}
+
 } // verus!

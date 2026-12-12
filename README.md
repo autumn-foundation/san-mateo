@@ -417,6 +417,32 @@ lack a scope of the integration. Send each of those end users a link from
 
 See [ADR 0031](docs/adr/0031-integration-scope-gaps.md).
 
+Which connections are about to break? `GET /health/connections` (scope
+`environment:connections:list`, MCP tool `connections_health`, or
+`SanMateo::connection_health`) gives the state of each connection, worst
+first: `exhausted` (refresh stopped: send a reconnect link), `failing` (a
+refresh failed: `failure_days_left` more days of failures make it
+exhausted), `expired` (the next read refreshes it) and `idle` (no read for
+`idle_days`, default 30, `0` turns it off). It opens no credentials and
+calls no provider:
+
+```json
+{ "data": {
+  "checked_at": "2026-12-12T09:00:00Z",
+  "idle_days": 30,
+  "counts": { "healthy": 37, "idle": 1, "expired": 0, "failing": 1, "exhausted": 1 },
+  "attention": [
+    { "connection_id": "u-9", "provider_config_key": "github", "provider": "github",
+      "state": "exhausted", "next_step": "reconnect",
+      "refresh_attempts": 4, "failure_days_left": 0,
+      "credentials_expires_at": "2026-12-01T10:00:00Z", "last_fetched_at": null,
+      "last_refresh_success": null, "last_refresh_failure": "2026-12-11T08:00:00Z" }
+  ]
+} }
+```
+
+See [ADR 0033](docs/adr/0033-connection-health.md).
+
 A client of a hosted San Mateo names the remote. The remote keeps the
 client secrets, so the client file has no `client_id`, `client_secret_env`,
 `scopes`, `bind` or `catalog`:
