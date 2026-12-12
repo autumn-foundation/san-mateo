@@ -44,6 +44,75 @@ paths:
                 type: object
                 properties:
                   status: { type: string, examples: [ok] }
+  /health/connections:
+    get:
+      tags: [Connections]
+      operationId: getConnectionHealth
+      x-scope: "environment:connections:list"
+      summary: Returns the connections that need a reconnect, a refresh or a review.
+      description: >-
+        Gives the health state of each connection, worst first: `exhausted`
+        (refresh stopped; make a reconnect session), `failing` (a refresh
+        failed; `failure_days_left` days of failures make it exhausted),
+        `expired` (the stored token is expired; the next read refreshes it),
+        `idle` (no caller read the credentials for `idle_days` days). Only
+        the connections that are not healthy are in `attention`. It reads
+        only the refresh columns, opens no credentials, calls no provider
+        and writes nothing. The reply holds no credential value. ADR 0033.
+      parameters:
+        - name: idle_days
+          in: query
+          required: false
+          description: Days with no read that make a connection idle. 0 turns the idle check off. Default 30.
+          schema: { type: integer, minimum: 0, maximum: 36500 }
+        - name: integrationId
+          in: query
+          required: false
+          description: Only the connections of this integration. `provider_config_key` is the same.
+          schema: { type: string }
+      responses:
+        "200":
+          description: The health report.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [checked_at, idle_days, counts, attention]
+                    properties:
+                      checked_at: { type: string, format: date-time }
+                      idle_days: { type: [integer, "null"] }
+                      counts:
+                        type: object
+                        required: [healthy, idle, expired, failing, exhausted]
+                        properties:
+                          healthy: { type: integer }
+                          idle: { type: integer }
+                          expired: { type: integer }
+                          failing: { type: integer }
+                          exhausted: { type: integer }
+                      attention:
+                        type: array
+                        items:
+                          type: object
+                          required: [connection_id, provider_config_key, provider, state, next_step, refresh_attempts, failure_days_left]
+                          properties:
+                            connection_id: { type: string }
+                            provider_config_key: { type: string }
+                            provider: { type: string }
+                            state: { type: string, enum: [idle, expired, failing, exhausted] }
+                            next_step: { type: string, enum: [review, refresh, watch, reconnect] }
+                            refresh_attempts: { type: integer }
+                            failure_days_left: { type: integer }
+                            credentials_expires_at: { type: [string, "null"], format: date-time }
+                            last_fetched_at: { type: [string, "null"], format: date-time }
+                            last_refresh_success: { type: [string, "null"], format: date-time }
+                            last_refresh_failure: { type: [string, "null"], format: date-time }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
   /openapi.yaml:
     get:
       tags: [Health]

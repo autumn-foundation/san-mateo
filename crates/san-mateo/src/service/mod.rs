@@ -64,6 +64,11 @@ pub use plan::{
 };
 
 pub use modes::APP_LINK;
+mod health;
+pub use health::{
+    ConnectionHealth, ConnectionHealthItem, DEFAULT_IDLE_DAYS, HealthCounts, HealthQuery,
+    HealthState, MAX_IDLE_DAYS,
+};
 mod proxying;
 mod scope_gaps;
 pub use scope_gaps::IntegrationScopeGaps;

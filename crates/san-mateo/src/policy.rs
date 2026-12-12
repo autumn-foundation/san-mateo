@@ -670,6 +670,54 @@ pub const fn function_may(grants: u8, cap: u8) -> bool {
     cap != 0 && grants & cap == cap
 }
 
+// ------------------------------------------------------- connection health
+
+/// Health state: no problem found.
+pub const HEALTH_OK: u8 = 0;
+/// Health state: no caller read the credentials for the idle time.
+pub const HEALTH_IDLE: u8 = 1;
+/// Health state: the stored token is expired. The next read refreshes it.
+pub const HEALTH_EXPIRED: u8 = 2;
+/// Health state: a refresh failed, and no refresh worked after it.
+pub const HEALTH_FAILING: u8 = 3;
+/// Health state: refresh stopped. The end user must connect again.
+pub const HEALTH_EXHAUSTED: u8 = 4;
+
+/// Returns the health state of one connection (ADR 0033).
+///
+/// The worst fact wins: exhausted, then failing (`attempts` above zero),
+/// then expired, then idle. The Verus spec proves that the state is
+/// `HEALTH_OK` only when no fact is true, and that an exhausted connection
+/// is always `HEALTH_EXHAUSTED`.
+#[must_use]
+pub const fn connection_health(exhausted: bool, attempts: u32, expired: bool, idle: bool) -> u8 {
+    if exhausted {
+        HEALTH_EXHAUSTED
+    } else if attempts > 0 {
+        HEALTH_FAILING
+    } else if expired {
+        HEALTH_EXPIRED
+    } else if idle {
+        HEALTH_IDLE
+    } else {
+        HEALTH_OK
+    }
+}
+
+/// Returns the number of more days with a failed refresh that make a
+/// connection exhausted. The Verus spec proves that it is zero exactly
+/// when `record_failure` gives an exhausted connection for `attempts`.
+#[must_use]
+// The body is the same text as in the Verus spec.
+#[allow(clippy::implicit_saturating_sub)]
+pub const fn failure_days_left(attempts: u32, max_days: u32) -> u32 {
+    if attempts >= max_days {
+        0
+    } else {
+        max_days - attempts
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1059,6 +1107,8 @@ mod tests {
             "read_time_due",
             "function_grants",
             "function_may",
+            "connection_health",
+            "failure_days_left",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }
@@ -1089,6 +1139,26 @@ mod tests {
     }
 
     #[test]
+    fn the_worst_health_fact_wins() {
+        assert_eq!(connection_health(false, 0, false, false), HEALTH_OK);
+        assert_eq!(connection_health(false, 0, false, true), HEALTH_IDLE);
+        assert_eq!(connection_health(false, 0, true, true), HEALTH_EXPIRED);
+        assert_eq!(connection_health(false, 1, true, true), HEALTH_FAILING);
+        assert_eq!(connection_health(true, 0, false, false), HEALTH_EXHAUSTED);
+        assert_eq!(connection_health(true, 4, true, true), HEALTH_EXHAUSTED);
+    }
+
+    #[test]
+    fn failure_days_left_counts_down_to_zero() {
+        let max = MAX_FAILED_REFRESH_DAYS;
+        assert_eq!(failure_days_left(0, max), 4);
+        assert_eq!(failure_days_left(3, max), 1);
+        assert_eq!(failure_days_left(4, max), 0);
+        assert_eq!(failure_days_left(u32::MAX, max), 0);
+        assert_eq!(failure_days_left(0, 0), 0);
+    }
+
+    #[test]
     fn read_time_due_cases() {
         let i = READ_TIME_INTERVAL_MS;
         assert!(read_time_due(5, false, 0, i), "no stored time");
@@ -1102,6 +1172,24 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn no_days_left_exactly_when_exhausted(attempts in any::<u32>(), max in 0_u32..100) {
+            prop_assert_eq!(failure_days_left(attempts, max) == 0, attempts >= max);
+        }
+
+        #[test]
+        fn a_healthy_connection_has_no_bad_fact(
+            exhausted in any::<bool>(),
+            attempts in 0_u32..10,
+            expired in any::<bool>(),
+            idle in any::<bool>(),
+        ) {
+            let s = connection_health(exhausted, attempts, expired, idle);
+            prop_assert!(s <= HEALTH_EXHAUSTED);
+            prop_assert_eq!(s == HEALTH_OK, !exhausted && attempts == 0 && !expired && !idle);
+            prop_assert_eq!(s == HEALTH_EXHAUSTED, exhausted);
+        }
+
         #[test]
         fn read_time_lag_is_bounded(now in any::<u64>(), has in any::<bool>(), last in any::<u64>(), i in 0_u64..10_000_000) {
             let due = read_time_due(now, has, last, i);

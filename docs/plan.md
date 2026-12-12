@@ -245,8 +245,9 @@ San Mateo uses the same paths and JSON shapes as the Nango public API for:
 `/environments/:env/api-keys/:id`, `/mcp`.
 San Mateo adds `/environments/:env/api-keys/reach` and
 `/environments/:env/api-keys/:id/reach` (the reach of key scopes, ADR 0025),
-and `/integrations/:key/scope-gaps` (the connections that lack a scope of
-the integration, ADR 0031).
+`/integrations/:key/scope-gaps` (the connections that lack a scope of
+the integration, ADR 0031), and `/health/connections` (the connections
+that need a reconnect, a refresh or a review, ADR 0033).
 San Mateo also has `/health`, `/openapi.yaml` (the OpenAPI 3.1 document; `tests/openapi.rs` checks it against `api::ROUTES`) and the
 connect page `/connect`. `api::ROUTES` lists all routes. Differences are in
 `README.md`.
