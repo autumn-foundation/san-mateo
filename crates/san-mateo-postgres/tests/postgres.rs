@@ -452,3 +452,85 @@ async fn the_config_lookup_keeps_the_postgres_number_text() {
     assert!(find("1000").await.is_empty());
     assert!(find("1.500").await.is_empty());
 }
+
+/// The route migration fills the route table for the connections that
+/// exist before it, so their webhooks find them after the upgrade. The test
+/// runs in a schema of its own, so it can stop before the last migration.
+#[tokio::test]
+async fn the_route_migration_fills_the_table_for_old_connections() {
+    use diesel_async::{AsyncConnection as _, AsyncPgConnection, SimpleAsyncConnection as _};
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+        return;
+    };
+    let schema = format!("routes_{}", Uuid::new_v4().simple());
+    let mut admin = AsyncPgConnection::establish(&url).await.unwrap();
+    admin
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{url}{sep}options=-csearch_path%3D{schema}");
+    let (last, before) = san_mateo_postgres::MIGRATIONS.split_last().unwrap();
+    assert_eq!(last.0, "20261212120000_connection_routes");
+    {
+        let mut c = AsyncPgConnection::establish(&scoped).await.unwrap();
+        c.batch_execute(
+            "CREATE TABLE sm_schema_migrations (version TEXT PRIMARY KEY, \
+             applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+        )
+        .await
+        .unwrap();
+        for (version, sql) in before {
+            c.batch_execute(sql).await.unwrap();
+            c.batch_execute(&format!(
+                "INSERT INTO sm_schema_migrations (version) VALUES ('{version}')"
+            ))
+            .await
+            .unwrap();
+        }
+        c.batch_execute(
+            r#"INSERT INTO sm_connections (id, environment, provider_config_key, connection_id,
+               provider, credentials, connection_config, metadata, tags, created_at, updated_at)
+               VALUES
+               (gen_random_uuid(), 'prod', 'hooks', 'c0', 'hooks', 'sm1.k.x',
+                '{"installation_id": 42, "team.id": "T1"}', '{}', '{}', now(), now()),
+               (gen_random_uuid(), 'prod', 'hooks', 'c1', 'hooks', 'sm1.k.x',
+                '{"installation_id": "42"}', '{}', '{}', now() + interval '1 second', now()),
+               (gen_random_uuid(), 'prod', 'hooks', 'c2', 'hooks', 'sm1.k.x',
+                '{"installation_id": 43, "x": {"y": 42}}', '{}', '{}', now(), now()),
+               (gen_random_uuid(), 'prod', 'hooks', 'c3', 'hooks', 'sm1.k.x',
+                '[42]', '{}', '{}', now(), now())"#,
+        )
+        .await
+        .unwrap();
+    }
+    let s = PgStore::connect(&scoped, 2).unwrap();
+    assert_eq!(
+        s.migrate().await.unwrap(),
+        vec!["20261212120000_connection_routes"]
+    );
+    let find = async |key: &str, value: &str| {
+        let filter = san_mateo::store::ConnectionFilter {
+            provider_config_key: Some("hooks".to_owned()),
+            connection_config: Some((key.to_owned(), value.to_owned())),
+            ..Default::default()
+        };
+        s.list_connections("prod", &filter)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.connection_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(find("installation_id", "42").await, vec!["c0", "c1"]);
+    assert_eq!(find("team.id", "T1").await, vec!["c0"]);
+    assert_eq!(find("installation_id", "43").await, vec!["c2"]);
+    assert!(find("x", "42").await.is_empty());
+    assert!(find("0", "42").await.is_empty());
+    drop(s);
+    admin
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}

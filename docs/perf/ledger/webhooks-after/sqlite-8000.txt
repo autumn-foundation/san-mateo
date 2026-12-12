@@ -11,7 +11,8 @@ USE TEMP B-TREE FOR ORDER BY
 SEARCH c USING INDEX sqlite_autoindex_sm_connections_2 (environment=? AND provider_config_key=?)
 SEARCH s USING INDEX sqlite_autoindex_sm_sync_states_1 (connection=? AND sync_name=?)
 -- list_connections by connection config (webhooks)
-SEARCH sm_connections USING INDEX sqlite_autoindex_sm_connections_2 (environment=? AND provider_config_key=?)
+SEARCH r USING INDEX sm_connection_routes_lookup (key=? AND value=?)
+SEARCH sm_connections USING INDEX sqlite_autoindex_sm_connections_1 (id=?)
 SCAN j EXISTS VIRTUAL TABLE INDEX 1:
 USE TEMP B-TREE FOR ORDER BY
 
@@ -151,50 +152,50 @@ record statements: 4880 for 40 batches
 
 ## workload webhooks: 3 API key integrations x (20 known + 4 unknown installations)
 result digest: d3882d6919f8262d  (webhooks: 72; connections found: 60)
-statements: 432  vm_steps: 1008996  distinct texts: 4  wal bytes: 0
+statements: 432  vm_steps: 10384  distinct texts: 4  wal bytes: 0
 
 top 10 by vm_steps:
    calls calls%   vm_steps  cost% fullscan  sort autoix  statement
-      72  16.7%    1005396  99.6%        0    72      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
-      72  16.7%       1800   0.2%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
-     216  50.0%       1080   0.1%        0     0      0  PRAGMA foreign_keys=1
-      72  16.7%        720   0.1%        0     0      0  SELECT environment, webhook_signing_key, updated_at FROM sm_environment_states WHERE environment = ?1
+      72  16.7%       6784  65.3%        0    72      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      72  16.7%       1800  17.3%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+     216  50.0%       1080  10.4%        0     0      0  PRAGMA foreign_keys=1
+      72  16.7%        720   6.9%        0     0      0  SELECT environment, webhook_signing_key, updated_at FROM sm_environment_states WHERE environment = ?1
 
 top 10 by calls:
    calls calls%   vm_steps  cost% fullscan  sort autoix  statement
-     216  50.0%       1080   0.1%        0     0      0  PRAGMA foreign_keys=1
-      72  16.7%       1800   0.2%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
-      72  16.7%        720   0.1%        0     0      0  SELECT environment, webhook_signing_key, updated_at FROM sm_environment_states WHERE environment = ?1
-      72  16.7%    1005396  99.6%        0    72      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+     216  50.0%       1080  10.4%        0     0      0  PRAGMA foreign_keys=1
+      72  16.7%       1800  17.3%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+      72  16.7%        720   6.9%        0     0      0  SELECT environment, webhook_signing_key, updated_at FROM sm_environment_states WHERE environment = ?1
+      72  16.7%       6784  65.3%        0    72      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
 
 statements with full scans, sorts or automatic indexes:
 fullscan=0 sort=72 autoindex=0 calls=72  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user
 
 ## workload imports: 40 new + up to 40 replaced API key connections
 result digest: ffa5594dd8adb1e0  (imports: 40 new, 40 replaced)
-statements: 882  vm_steps: 86590  distinct texts: 8  wal bytes: 0
+statements: 882  vm_steps: 89710  distinct texts: 8  wal bytes: 0
 
 top 10 by vm_steps:
    calls calls%   vm_steps  cost% fullscan  sort autoix  statement
-       1   0.1%      64465  74.4%        0     1      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
-      80   9.1%      13080  15.1%        0     0      0  INSERT INTO sm_connections (id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, met ...
-     160  18.1%       4000   4.6%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
-      80   9.1%       2000   2.3%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
-     321  36.4%       1605   1.9%        0     0      0  PRAGMA foreign_keys=1
+       1   0.1%      64465  71.9%        0     1      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      80   9.1%      16200  18.1%        0     0      0  INSERT INTO sm_connections (id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, met ...
+     160  18.1%       4000   4.5%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      80   9.1%       2000   2.2%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+     321  36.4%       1605   1.8%        0     0      0  PRAGMA foreign_keys=1
       80   9.1%        800   0.9%        0     0      0  SELECT environment, webhook_signing_key, updated_at FROM sm_environment_states WHERE environment = ?1
-      80   9.1%        400   0.5%        0     0      0  BEGIN IMMEDIATE
+      80   9.1%        400   0.4%        0     0      0  BEGIN IMMEDIATE
       80   9.1%        240   0.3%        0     0      0  COMMIT
 
 top 10 by calls:
    calls calls%   vm_steps  cost% fullscan  sort autoix  statement
-     321  36.4%       1605   1.9%        0     0      0  PRAGMA foreign_keys=1
-     160  18.1%       4000   4.6%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
-      80   9.1%        400   0.5%        0     0      0  BEGIN IMMEDIATE
+     321  36.4%       1605   1.8%        0     0      0  PRAGMA foreign_keys=1
+     160  18.1%       4000   4.5%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      80   9.1%        400   0.4%        0     0      0  BEGIN IMMEDIATE
       80   9.1%        240   0.3%        0     0      0  COMMIT
-      80   9.1%      13080  15.1%        0     0      0  INSERT INTO sm_connections (id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, met ...
-      80   9.1%       2000   2.3%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+      80   9.1%      16200  18.1%        0     0      0  INSERT INTO sm_connections (id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, met ...
+      80   9.1%       2000   2.2%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
       80   9.1%        800   0.9%        0     0      0  SELECT environment, webhook_signing_key, updated_at FROM sm_environment_states WHERE environment = ?1
-       1   0.1%      64465  74.4%        0     1      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+       1   0.1%      64465  71.9%        0     1      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
 
 statements with full scans, sorts or automatic indexes:
 fullscan=0 sort=1 autoindex=0 calls=1  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user

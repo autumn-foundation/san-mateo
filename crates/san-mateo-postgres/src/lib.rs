@@ -94,8 +94,8 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/20261208162600_grant_call_purpose/up.sql"),
     ),
     (
-        "20261212120000_connection_config_index",
-        include_str!("../migrations/20261212120000_connection_config_index/up.sql"),
+        "20261212120000_connection_routes",
+        include_str!("../migrations/20261212120000_connection_routes/up.sql"),
     ),
 ];
 
@@ -1917,29 +1917,25 @@ async fn load_connections(
     }
     if let Some((key, value)) = &filter.connection_config {
         use diesel::sql_types::{Bool, Text};
-        // The containment probe finds the candidate rows through the GIN
-        // index `sm_connections_config`: the value as a string and, when
-        // the value is JSON number text, as a number. Each row that the
-        // exact check below accepts contains one of the two, so the probe
-        // drops no row. The exact check then refuses the other rows, for
-        // example `1e3` for the value `1000`.
-        let as_string = diesel::dsl::sql::<Bool>("(connection_config @> jsonb_build_object(")
-            .bind::<Text, _>(key.clone())
-            .sql(", ")
-            .bind::<Text, _>(value.clone())
-            .sql("::text)");
-        q = if is_json_number(value) {
-            q.filter(
-                as_string
-                    .sql(" OR connection_config @> jsonb_build_object(")
-                    .bind::<Text, _>(key.clone())
-                    .sql(", ")
-                    .bind::<Text, _>(value.clone())
-                    .sql("::jsonb))"),
+        // Webhook routing: the route table gives the few connections with
+        // the value (ADR 0033), through `sm_connection_routes_lookup` on the
+        // first 200 characters. The full text must also be the same.
+        q = q.filter(
+            diesel::dsl::sql::<Bool>(
+                "sm_connections.id IN (SELECT r.connection FROM sm_connection_routes AS r \
+                 WHERE left(r.key, 200) = left(",
             )
-        } else {
-            q.filter(as_string.sql(")"))
-        };
+            .bind::<Text, _>(key.clone())
+            .sql(", 200) AND left(r.value, 200) = left(")
+            .bind::<Text, _>(value.clone())
+            .sql(", 200) AND r.key = ")
+            .bind::<Text, _>(key.clone())
+            .sql(" AND r.value = ")
+            .bind::<Text, _>(value.clone())
+            .sql(")"),
+        );
+        // The exact check of each row. The route table holds the same
+        // values, so it refuses no row that the route table gives.
         // `->` reads one top-level key, so a dot in the key is not a
         // path. Only strings and numbers match.
         q = q.filter(
@@ -1955,44 +1951,6 @@ async fn load_connections(
         .select(rows::ConnectionDb::as_select())
         .load(c)
         .await
-}
-
-/// Whether `text` is a JSON number (RFC 8259): an optional minus, an integer
-/// part with no leading zero, an optional fraction and an optional exponent.
-/// Postgres reads the same grammar for `jsonb`.
-fn is_json_number(text: &str) -> bool {
-    fn digits(b: &[u8], mut i: usize) -> usize {
-        while b.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        i
-    }
-    let b = text.as_bytes();
-    let mut i = usize::from(b.first() == Some(&b'-'));
-    match b.get(i) {
-        Some(b'0') => i += 1,
-        Some(b'1'..=b'9') => i = digits(b, i + 1),
-        _ => return false,
-    }
-    if b.get(i) == Some(&b'.') {
-        let end = digits(b, i + 1);
-        if end == i + 1 {
-            return false;
-        }
-        i = end;
-    }
-    if matches!(b.get(i), Some(b'e' | b'E')) {
-        i += 1;
-        if matches!(b.get(i), Some(b'+' | b'-')) {
-            i += 1;
-        }
-        let end = digits(b, i);
-        if end == i {
-            return false;
-        }
-        i = end;
-    }
-    i == b.len()
 }
 
 #[cfg(test)]
@@ -2025,7 +1983,7 @@ mod tests {
     #[test]
     fn records_and_sync_states_cascade_from_connections() {
         let sql = full_migrations_sql();
-        for table in ["sm_records", "sm_sync_states"] {
+        for table in ["sm_records", "sm_sync_states", "sm_connection_routes"] {
             let at = sql
                 .find(&format!("CREATE TABLE IF NOT EXISTS {table}"))
                 .unwrap();
@@ -2042,38 +2000,11 @@ mod tests {
         assert!(PgStore::connect("not a url", 2).is_err());
     }
 
-    #[test]
-    fn json_number_text_follows_the_json_grammar() {
-        for yes in [
-            "0",
-            "-0",
-            "7",
-            "-7",
-            "42",
-            "1.5",
-            "1.50",
-            "-0.25",
-            "1e3",
-            "1E+3",
-            "2.5e-7",
-            "123456789012345678901234567890",
-        ] {
-            assert!(is_json_number(yes), "{yes}");
-        }
-        for no in [
-            "", "-", "+1", "01", "007", "1.", ".5", "1e", "1e+", " 42", "42 ", "0x10", "NaN",
-            "Infinity", "true", "null", "\"42\"", "[42]", "1_000", "١٢",
-        ] {
-            assert!(!is_json_number(no), "{no}");
-        }
-    }
-
     /// The webhook routing lookup reads only the matching rows through the
-    /// GIN index of the connection config, not all connections of the
-    /// integration. The count comes from `pg_stat_xact_user_tables` (this
+    /// route table, not all connections of the integration. The count comes from `pg_stat_xact_user_tables` (this
     /// transaction only), so other tests do not change it.
     #[tokio::test]
-    async fn the_config_lookup_reads_the_gin_index() {
+    async fn the_config_lookup_reads_only_the_matching_rows() {
         use diesel::sql_types::BigInt;
         #[derive(QueryableByName)]
         struct Read {
@@ -2100,7 +2031,9 @@ mod tests {
         .execute(&mut c)
         .await
         .unwrap();
-        c.batch_execute("ANALYZE sm_connections").await.unwrap();
+        c.batch_execute("ANALYZE sm_connections, sm_connection_routes")
+            .await
+            .unwrap();
         let filter = ConnectionFilter {
             provider_config_key: Some("hooks".to_owned()),
             connection_config: Some(("installation_id".to_owned(), "40000077".to_owned())),

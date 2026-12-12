@@ -586,12 +586,14 @@ impl Probe {
                     (
                         "list_connections by connection config (webhooks)",
                         format!(
-                            "SELECT id FROM sm_connections WHERE environment = '{PROD}' \
-                             AND provider_config_key = 'app-01' \
+                            "SELECT sm_connections.id FROM sm_connection_routes AS r \
+                             CROSS JOIN sm_connections ON sm_connections.id = r.connection \
+                             WHERE r.key = 'installation_id' AND r.value = '{v}' \
+                             AND environment = '{PROD}' AND provider_config_key = 'app-01' \
                              AND EXISTS (SELECT 1 FROM json_each(sm_connections.connection_config) AS j \
                              WHERE j.key = 'installation_id' AND j.type IN ('text', 'integer', 'real') \
-                             AND CAST(j.value AS TEXT) = '{}') ORDER BY created_at, id",
-                            installation(1)
+                             AND CAST(j.value AS TEXT) = '{v}') ORDER BY created_at, id",
+                            v = installation(1)
                         ),
                     ),
                 ] {
@@ -639,8 +641,10 @@ impl Probe {
                         format!(
                             "SELECT * FROM sm_connections WHERE environment = '{PROD}' \
                              AND provider_config_key = 'app-01' \
-                             AND (connection_config @> jsonb_build_object('installation_id', '{v}'::text) \
-                             OR connection_config @> jsonb_build_object('installation_id', '{v}'::jsonb)) \
+                             AND sm_connections.id IN (SELECT r.connection FROM sm_connection_routes AS r \
+                             WHERE left(r.key, 200) = left('installation_id', 200) \
+                             AND left(r.value, 200) = left('{v}', 200) \
+                             AND r.key = 'installation_id' AND r.value = '{v}') \
                              AND jsonb_typeof(connection_config -> 'installation_id') \
                              IN ('string', 'number') \
                              AND connection_config ->> 'installation_id' = '{v}' \
@@ -1434,9 +1438,9 @@ async fn main() {
             let (report, reads, proxy_writes, record_stmts, hook_cost) =
                 run_one(&probe, size).await;
             if matches!(probe, Probe::Postgres { .. }) {
-                // The webhook routing reads the GIN index of the connection
-                // config: a few buffers for each webhook at each size, not
-                // all connections of the integration.
+                // The webhook routing reads the route table: a few buffers
+                // for each webhook at each size, not all connections of the
+                // integration.
                 let hooks = (HOOK_INTEGRATIONS.len() * (HOOKS_KNOWN + HOOKS_UNKNOWN)) as u64;
                 assert!(
                     hook_cost <= hooks * 20,
@@ -1447,6 +1451,14 @@ async fn main() {
                 assert!(
                     record_stmts <= RECORD_BATCHES * 13,
                     "Postgres sent {record_stmts} statements for {RECORD_BATCHES} record batches"
+                );
+            }
+            if matches!(probe, Probe::Sqlite { .. }) {
+                // The same on SQLite, in VM steps.
+                let hooks = (HOOK_INTEGRATIONS.len() * (HOOKS_KNOWN + HOOKS_UNKNOWN)) as u64;
+                assert!(
+                    hook_cost <= hooks * 400,
+                    "SQLite ran {hook_cost} VM steps for {hooks} webhooks"
                 );
             }
             if args.check {

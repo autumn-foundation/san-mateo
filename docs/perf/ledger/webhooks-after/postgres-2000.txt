@@ -14,62 +14,63 @@ Planning:
 Sort (actual rows=644 loops=1)
   Sort Key: created_at, id
   Sort Method: quicksort  Memory: 290kB
-  Buffers: shared hit=110
+  Buffers: shared hit=109
   ->  Seq Scan on sm_connections (actual rows=644 loops=1)
         Filter: ((environment = 'prod'::text) AND (provider_config_key = 'app-00'::text))
         Rows Removed by Filter: 1554
-        Buffers: shared hit=110
+        Buffers: shared hit=109
 Planning:
-  Buffers: shared hit=112
+  Buffers: shared hit=105
 -- list_integration_sync_states
 Hash Join (actual rows=644 loops=1)
   Hash Cond: (s.connection = c.id)
-  Buffers: shared hit=319
+  Buffers: shared hit=317
   ->  Seq Scan on sm_sync_states s (actual rows=1298 loops=1)
         Filter: (sync_name = 'contacts'::text)
         Rows Removed by Filter: 2450
-        Buffers: shared hit=209
+        Buffers: shared hit=208
   ->  Hash (actual rows=644 loops=1)
         Buckets: 1024  Batches: 1  Memory Usage: 39kB
-        Buffers: shared hit=110
+        Buffers: shared hit=109
         ->  Seq Scan on sm_connections c (actual rows=644 loops=1)
               Filter: ((environment = 'prod'::text) AND (provider_config_key = 'app-00'::text))
               Rows Removed by Filter: 1554
-              Buffers: shared hit=110
+              Buffers: shared hit=109
 Planning:
   Buffers: shared hit=31
 -- list_connections by connection config (webhooks)
 Sort (actual rows=0 loops=1)
-  Sort Key: created_at, id
+  Sort Key: sm_connections.created_at, sm_connections.id
   Sort Method: quicksort  Memory: 25kB
-  Buffers: shared hit=6
-  ->  Bitmap Heap Scan on sm_connections (actual rows=0 loops=1)
-        Recheck Cond: ((connection_config @> jsonb_build_object('installation_id', '40000001'::text)) OR (connection_config @> jsonb_build_object('installation_id', '40000001'::jsonb)))
-        Filter: ((environment = 'prod'::text) AND (provider_config_key = 'app-01'::text) AND ((connection_config ->> 'installation_id'::text) = '40000001'::text) AND (jsonb_typeof((connection_config -> 'installation_id'::text)) = ANY ('{string,number}'::text[])))
-        Buffers: shared hit=6
-        ->  BitmapOr (actual rows=0 loops=1)
-              Buffers: shared hit=6
-              ->  Bitmap Index Scan on sm_connections_config (actual rows=0 loops=1)
-                    Index Cond: (connection_config @> jsonb_build_object('installation_id', '40000001'::text))
-                    Buffers: shared hit=3
-              ->  Bitmap Index Scan on sm_connections_config (actual rows=0 loops=1)
-                    Index Cond: (connection_config @> jsonb_build_object('installation_id', '40000001'::jsonb))
-                    Buffers: shared hit=3
+  Buffers: shared hit=2
+  ->  Nested Loop (actual rows=0 loops=1)
+        Buffers: shared hit=2
+        ->  HashAggregate (actual rows=0 loops=1)
+              Group Key: r.connection
+              Batches: 1  Memory Usage: 24kB
+              Buffers: shared hit=2
+              ->  Index Scan using sm_connection_routes_lookup on sm_connection_routes r (actual rows=0 loops=1)
+                    Index Cond: (("left"(key, 200) = 'installation_id'::text) AND ("left"(value, 200) = '40000001'::text))
+                    Filter: ((value = '40000001'::text) AND (key = 'installation_id'::text))
+                    Buffers: shared hit=2
+        ->  Index Scan using sm_connections_pkey on sm_connections (never executed)
+              Index Cond: (id = r.connection)
+              Filter: ((environment = 'prod'::text) AND (provider_config_key = 'app-01'::text) AND ((connection_config ->> 'installation_id'::text) = '40000001'::text) AND (jsonb_typeof((connection_config -> 'installation_id'::text)) = ANY ('{string,number}'::text[])))
 Planning:
-  Buffers: shared hit=8
+  Buffers: shared hit=48
 
 ## workload tick
 result digest: cad5ec3d77c56c4c  (syncs run: 21; refreshed: 0; purged: 0)
-statements: 437  buffers: 3997  distinct texts: 21  wal bytes: 28519
+statements: 438  buffers: 3697  distinct texts: 21  wal bytes: 28439
 
 top 10 by buffers:
    calls calls%    buffers  cost% fullscan  sort autoix  statement
-      12   2.7%       2978  74.5%        0     0      0  SELECT "sm_sync_states"."connection", "sm_sync_states"."data" FROM ("sm_sync_states" INNER JOIN "sm_connections" ON ("sm_sync_states"."connection" = " ...
-       6   1.4%        347   8.7%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
-      42   9.6%        301   7.5%        0     0      0  INSERT INTO sm_sync_states (connection, sync_name, data) VALUES ($1, $2, $3) ON CONFLICT (connection, sync_name) DO UPDATE SET data = EXCLUDED.data || ...
-      42   9.6%        168   4.2%        0     0      0  SELECT "sm_connections"."id" FROM "sm_connections" WHERE ("sm_connections"."id" = $1) LIMIT $2 FOR KEY SHARE
-      21   4.8%         89   2.2%        0     0      0  INSERT INTO sm_leases (name, owner, until) VALUES ($1, $2, $3) ON CONFLICT (name) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until WHERE s ...
-      21   4.8%         63   1.6%        0     0      0  SELECT "sm_sync_states"."data" FROM "sm_sync_states" WHERE (("sm_sync_states"."connection" = $1) AND ("sm_sync_states"."sync_name" = $2)) LIMIT $3
+      12   2.7%       2666  72.1%        0     0      0  SELECT "sm_sync_states"."connection", "sm_sync_states"."data" FROM ("sm_sync_states" INNER JOIN "sm_connections" ON ("sm_sync_states"."connection" = " ...
+       6   1.4%        348   9.4%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      42   9.6%        307   8.3%        0     0      0  INSERT INTO sm_sync_states (connection, sync_name, data) VALUES ($1, $2, $3) ON CONFLICT (connection, sync_name) DO UPDATE SET data = EXCLUDED.data || ...
+      42   9.6%        168   4.5%        0     0      0  SELECT "sm_connections"."id" FROM "sm_connections" WHERE ("sm_connections"."id" = $1) LIMIT $2 FOR KEY SHARE
+      21   4.8%         94   2.5%        0     0      0  INSERT INTO sm_leases (name, owner, until) VALUES ($1, $2, $3) ON CONFLICT (name) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until WHERE s ...
+      21   4.8%         63   1.7%        0     0      0  SELECT "sm_sync_states"."data" FROM "sm_sync_states" WHERE (("sm_sync_states"."connection" = $1) AND ("sm_sync_states"."sync_name" = $2)) LIMIT $3
       21   4.8%         42   1.1%        0     0      0  DELETE FROM "sm_leases" WHERE (("sm_leases"."name" = $1) AND ("sm_leases"."owner" = $2))
        6   1.4%          6   0.2%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
        1   0.2%          2   0.1%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
@@ -77,16 +78,16 @@ top 10 by buffers:
 
 top 10 by calls:
    calls calls%    buffers  cost% fullscan  sort autoix  statement
-     152  34.8%          0   0.0%        0     0      0  SELECT $1
+     151  34.5%          0   0.0%        0     0      0  SELECT $1
       42   9.6%          0   0.0%        0     0      0  BEGIN
       42   9.6%          0   0.0%        0     0      0  COMMIT
-      42   9.6%        301   7.5%        0     0      0  INSERT INTO sm_sync_states (connection, sync_name, data) VALUES ($1, $2, $3) ON CONFLICT (connection, sync_name) DO UPDATE SET data = EXCLUDED.data || ...
-      42   9.6%        168   4.2%        0     0      0  SELECT "sm_connections"."id" FROM "sm_connections" WHERE ("sm_connections"."id" = $1) LIMIT $2 FOR KEY SHARE
+      42   9.6%        307   8.3%        0     0      0  INSERT INTO sm_sync_states (connection, sync_name, data) VALUES ($1, $2, $3) ON CONFLICT (connection, sync_name) DO UPDATE SET data = EXCLUDED.data || ...
+      42   9.6%        168   4.5%        0     0      0  SELECT "sm_connections"."id" FROM "sm_connections" WHERE ("sm_connections"."id" = $1) LIMIT $2 FOR KEY SHARE
       21   4.8%         42   1.1%        0     0      0  DELETE FROM "sm_leases" WHERE (("sm_leases"."name" = $1) AND ("sm_leases"."owner" = $2))
-      21   4.8%         89   2.2%        0     0      0  INSERT INTO sm_leases (name, owner, until) VALUES ($1, $2, $3) ON CONFLICT (name) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until WHERE s ...
+      21   4.8%         94   2.5%        0     0      0  INSERT INTO sm_leases (name, owner, until) VALUES ($1, $2, $3) ON CONFLICT (name) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until WHERE s ...
       21   4.8%          0   0.0%        0     0      0  SELECT "sm_environment_states"."environment", "sm_environment_states"."webhook_signing_key", "sm_environment_states"."updated_at" FROM "sm_environment ...
-      21   4.8%         63   1.6%        0     0      0  SELECT "sm_sync_states"."data" FROM "sm_sync_states" WHERE (("sm_sync_states"."connection" = $1) AND ("sm_sync_states"."sync_name" = $2)) LIMIT $3
-      12   2.7%       2978  74.5%        0     0      0  SELECT "sm_sync_states"."connection", "sm_sync_states"."data" FROM ("sm_sync_states" INNER JOIN "sm_connections" ON ("sm_sync_states"."connection" = " ...
+      21   4.8%         63   1.7%        0     0      0  SELECT "sm_sync_states"."data" FROM "sm_sync_states" WHERE (("sm_sync_states"."connection" = $1) AND ("sm_sync_states"."sync_name" = $2)) LIMIT $3
+      12   2.7%       2666  72.1%        0     0      0  SELECT "sm_sync_states"."connection", "sm_sync_states"."data" FROM ("sm_sync_states" INNER JOIN "sm_connections" ON ("sm_sync_states"."connection" = " ...
 
 statements with full scans, sorts or automatic indexes:
 (none)
@@ -95,12 +96,12 @@ scheduler reads: connection lists 6, integration reads 6
 
 ## workload GET /sync/status?provider_config_key=app-00
 result digest: 0b2cd308e4ee5eab  (entries: 1932)
-statements: 12  buffers: 1056  distinct texts: 6  wal bytes: 610
+statements: 12  buffers: 1061  distinct texts: 6  wal bytes: 732
 
 top 10 by buffers:
    calls calls%    buffers  cost% fullscan  sort autoix  statement
-       3  25.0%        949  89.9%        0     0      0  SELECT "sm_sync_states"."connection", "sm_sync_states"."data" FROM ("sm_sync_states" INNER JOIN "sm_connections" ON ("sm_sync_states"."connection" = " ...
-       1   8.3%        106  10.0%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+       3  25.0%        951  89.6%        0     0      0  SELECT "sm_sync_states"."connection", "sm_sync_states"."data" FROM ("sm_sync_states" INNER JOIN "sm_connections" ON ("sm_sync_states"."connection" = " ...
+       1   8.3%        109  10.3%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
        1   8.3%          1   0.1%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
        5  41.7%          0   0.0%        0     0      0  SELECT $1
        1   8.3%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
@@ -109,8 +110,8 @@ top 10 by buffers:
 top 10 by calls:
    calls calls%    buffers  cost% fullscan  sort autoix  statement
        5  41.7%          0   0.0%        0     0      0  SELECT $1
-       3  25.0%        949  89.9%        0     0      0  SELECT "sm_sync_states"."connection", "sm_sync_states"."data" FROM ("sm_sync_states" INNER JOIN "sm_connections" ON ("sm_sync_states"."connection" = " ...
-       1   8.3%        106  10.0%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+       3  25.0%        951  89.6%        0     0      0  SELECT "sm_sync_states"."connection", "sm_sync_states"."data" FROM ("sm_sync_states" INNER JOIN "sm_connections" ON ("sm_sync_states"."connection" = " ...
+       1   8.3%        109  10.3%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
        1   8.3%          1   0.1%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
        1   8.3%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
        1   8.3%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
@@ -120,12 +121,12 @@ statements with full scans, sorts or automatic indexes:
 
 ## workload GET /proxy/contacts: 5 pages x 20 connections (4 integrations)
 result digest: f7999a2f636cffed  (requests: 100)
-statements: 242  buffers: 637  distinct texts: 5  wal bytes: 28932
+statements: 242  buffers: 605  distinct texts: 5  wal bytes: 13804
 
 top 10 by buffers:
    calls calls%    buffers  cost% fullscan  sort autoix  statement
-      20   8.3%        321  50.4%        0     0      0  UPDATE "sm_connections" SET "last_fetched_at" = $1 WHERE ("sm_connections"."id" = $2)
-     100  41.3%        316  49.6%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+     100  41.3%        316  52.2%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      20   8.3%        289  47.8%        0     0      0  UPDATE "sm_connections" SET "last_fetched_at" = $1 WHERE ("sm_connections"."id" = $2)
      120  49.6%          0   0.0%        0     0      0  SELECT $1
        1   0.4%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
        1   0.4%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
@@ -133,8 +134,8 @@ top 10 by buffers:
 top 10 by calls:
    calls calls%    buffers  cost% fullscan  sort autoix  statement
      120  49.6%          0   0.0%        0     0      0  SELECT $1
-     100  41.3%        316  49.6%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
-      20   8.3%        321  50.4%        0     0      0  UPDATE "sm_connections" SET "last_fetched_at" = $1 WHERE ("sm_connections"."id" = $2)
+     100  41.3%        316  52.2%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      20   8.3%        289  47.8%        0     0      0  UPDATE "sm_connections" SET "last_fetched_at" = $1 WHERE ("sm_connections"."id" = $2)
        1   0.4%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
        1   0.4%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
 
@@ -145,13 +146,13 @@ proxy connection writes: 20 for 100 calls
 
 ## workload GET /connections + GET /connection/{id} x20
 result digest: 7c5d56984825f42d  (listed: 2000; reads: 20)
-statements: 84  buffers: 356  distinct texts: 6  wal bytes: 7381
+statements: 84  buffers: 353  distinct texts: 6  wal bytes: 4055
 
 top 10 by buffers:
    calls calls%    buffers  cost% fullscan  sort autoix  statement
-      20  23.8%        186  52.2%        0     0      0  UPDATE "sm_connections" SET "last_fetched_at" = $1 WHERE ("sm_connections"."id" = $2)
-       1   1.2%        110  30.9%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
-      20  23.8%         60  16.9%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      20  23.8%        183  51.8%        0     0      0  UPDATE "sm_connections" SET "last_fetched_at" = $1 WHERE ("sm_connections"."id" = $2)
+       1   1.2%        110  31.2%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      20  23.8%         60  17.0%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
       41  48.8%          0   0.0%        0     0      0  SELECT $1
        1   1.2%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
        1   1.2%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
@@ -159,9 +160,9 @@ top 10 by buffers:
 top 10 by calls:
    calls calls%    buffers  cost% fullscan  sort autoix  statement
       41  48.8%          0   0.0%        0     0      0  SELECT $1
-      20  23.8%         60  16.9%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
-      20  23.8%        186  52.2%        0     0      0  UPDATE "sm_connections" SET "last_fetched_at" = $1 WHERE ("sm_connections"."id" = $2)
-       1   1.2%        110  30.9%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      20  23.8%         60  17.0%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      20  23.8%        183  51.8%        0     0      0  UPDATE "sm_connections" SET "last_fetched_at" = $1 WHERE ("sm_connections"."id" = $2)
+       1   1.2%        110  31.2%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
        1   1.2%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
        1   1.2%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
 
@@ -170,7 +171,7 @@ statements with full scans, sorts or automatic indexes:
 
 ## workload records: save 100 + delete 20, for 20 connections
 result digest: e310022bd40b81ee  (save batches: 20 x 100; delete batches: 20 x 20)
-statements: 462  buffers: 23013  distinct texts: 15  wal bytes: 779065
+statements: 462  buffers: 23013  distinct texts: 15  wal bytes: 779067
 
 top 10 by buffers:
    calls calls%    buffers  cost% fullscan  sort autoix  statement
@@ -206,12 +207,12 @@ record statements: 462 for 40 batches
 
 ## workload webhooks: 3 API key integrations x (20 known + 4 unknown installations)
 result digest: d49f300530cca0fd  (webhooks: 72; connections found: 60)
-statements: 434  buffers: 588  distinct texts: 6  wal bytes: 0
+statements: 434  buffers: 480  distinct texts: 6  wal bytes: 0
 
 top 10 by buffers:
    calls calls%    buffers  cost% fullscan  sort autoix  statement
-      72  16.6%        516  87.8%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
-      72  16.6%         72  12.2%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+      72  16.6%        408  85.0%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      72  16.6%         72  15.0%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
       72  16.6%          0   0.0%        0     0      0  SELECT "sm_environment_states"."environment", "sm_environment_states"."webhook_signing_key", "sm_environment_states"."updated_at" FROM "sm_environment ...
      216  49.8%          0   0.0%        0     0      0  SELECT $1
        1   0.2%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
@@ -220,9 +221,9 @@ top 10 by buffers:
 top 10 by calls:
    calls calls%    buffers  cost% fullscan  sort autoix  statement
      216  49.8%          0   0.0%        0     0      0  SELECT $1
-      72  16.6%        516  87.8%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      72  16.6%        408  85.0%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
       72  16.6%          0   0.0%        0     0      0  SELECT "sm_environment_states"."environment", "sm_environment_states"."webhook_signing_key", "sm_environment_states"."updated_at" FROM "sm_environment ...
-      72  16.6%         72  12.2%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+      72  16.6%         72  15.0%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
        1   0.2%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
        1   0.2%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
 
@@ -231,15 +232,15 @@ statements with full scans, sorts or automatic indexes:
 
 ## workload imports: 40 new + up to 40 replaced API key connections
 result digest: b702ec141d1b2676  (imports: 40 new, 40 replaced)
-statements: 684  buffers: 1640  distinct texts: 9  wal bytes: 59100
+statements: 684  buffers: 1923  distinct texts: 9  wal bytes: 60884
 
 top 10 by buffers:
    calls calls%    buffers  cost% fullscan  sort autoix  statement
-      40   5.8%        646  39.4%        0     0      0  UPDATE "sm_connections" SET "environment" = $1, "provider_config_key" = $2, "connection_id" = $3, "provider" = $4, "credentials" = $5, "credentials_ex ...
-      80  11.7%        613  37.4%        0     0      0  INSERT INTO "sm_connections" ("id", "environment", "provider_config_key", "connection_id", "provider", "credentials", "credentials_expires_at", "conne ...
-      80  11.7%        200  12.2%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
-       1   0.1%        101   6.2%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
-      80  11.7%         80   4.9%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+      80  11.7%        965  50.2%        0     0      0  INSERT INTO "sm_connections" ("id", "environment", "provider_config_key", "connection_id", "provider", "credentials", "credentials_expires_at", "conne ...
+      40   5.8%        576  30.0%        0     0      0  UPDATE "sm_connections" SET "environment" = $1, "provider_config_key" = $2, "connection_id" = $3, "provider" = $4, "credentials" = $5, "credentials_ex ...
+      80  11.7%        200  10.4%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+       1   0.1%        102   5.3%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      80  11.7%         80   4.2%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
       80  11.7%          0   0.0%        0     0      0  SELECT "sm_environment_states"."environment", "sm_environment_states"."webhook_signing_key", "sm_environment_states"."updated_at" FROM "sm_environment ...
      321  46.9%          0   0.0%        0     0      0  SELECT $1
        1   0.1%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
@@ -248,12 +249,12 @@ top 10 by buffers:
 top 10 by calls:
    calls calls%    buffers  cost% fullscan  sort autoix  statement
      321  46.9%          0   0.0%        0     0      0  SELECT $1
-      80  11.7%        613  37.4%        0     0      0  INSERT INTO "sm_connections" ("id", "environment", "provider_config_key", "connection_id", "provider", "credentials", "credentials_expires_at", "conne ...
-      80  11.7%        200  12.2%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      80  11.7%        965  50.2%        0     0      0  INSERT INTO "sm_connections" ("id", "environment", "provider_config_key", "connection_id", "provider", "credentials", "credentials_expires_at", "conne ...
+      80  11.7%        200  10.4%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
       80  11.7%          0   0.0%        0     0      0  SELECT "sm_environment_states"."environment", "sm_environment_states"."webhook_signing_key", "sm_environment_states"."updated_at" FROM "sm_environment ...
-      80  11.7%         80   4.9%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
-      40   5.8%        646  39.4%        0     0      0  UPDATE "sm_connections" SET "environment" = $1, "provider_config_key" = $2, "connection_id" = $3, "provider" = $4, "credentials" = $5, "credentials_ex ...
-       1   0.1%        101   6.2%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      80  11.7%         80   4.2%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+      40   5.8%        576  30.0%        0     0      0  UPDATE "sm_connections" SET "environment" = $1, "provider_config_key" = $2, "connection_id" = $3, "provider" = $4, "credentials" = $5, "credentials_ex ...
+       1   0.1%        102   5.3%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
        1   0.1%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
        1   0.1%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
 

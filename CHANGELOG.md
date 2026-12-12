@@ -191,21 +191,20 @@ version change can break the API.
 
 ### Changed
 
-- **`PgStore` finds the connections of a routed webhook through an index.**
-  An inbound webhook that the provider routes by a connection config
-  value (for example `installation_id`) read all connections of the
-  integration and checked the value of each. The new Postgres migration
-  `20261212120000_connection_config_index` adds a GIN index
-  (`jsonb_path_ops`, `fastupdate = off`) on
-  `sm_connections.connection_config`, and the lookup finds its candidate
-  rows with `@>` through it. The exact check does not change, so the
-  results do not change. In the ledger profile (72 webhooks), the buffers
-  go from 23,448 to 580 at 8,000 connections (-97.5 %). Each connection
-  insert or non-HOT update writes about 10 % more WAL. The migration
-  holds a `SHARE` lock on `sm_connections` while it builds the index
-  (about 0.6 s for 200,000 rows on the test host): writes wait, reads
-  do not. `SqliteStore` and `DoStore` do not change
-  (`docs/perf/ledger/webhooks-*`).
+- **A routed webhook finds its connections through a route table.** An
+  inbound webhook that the provider routes by a connection config value
+  (for example `installation_id`) read all connections of the
+  integration and checked the value of each. The new table
+  `sm_connection_routes` holds each top-level string and number value of
+  each connection config, and triggers keep it in the transaction of
+  each write. `PgStore`, `SqliteStore` and `DoStore` look up the route
+  table first. The exact check does not change, so the results do not
+  change. The migration `20261212120000_connection_routes` (both stores)
+  fills the table for the connections that exist. In the ledger profile
+  (72 webhooks at 8,000 connections), Postgres buffers go from 23,448 to
+  464 and SQLite VM steps from 1,008,996 to 10,384. A connection insert
+  writes about 80 % more WAL on Postgres; a token refresh writes no
+  route row. See ADR 0033 (`docs/perf/ledger/webhooks-*`).
 - **`PgStore` writes a record batch with a fixed count of statements.**
   `upsert_records` and `delete_records` read and locked each record with
   one statement, then wrote it with another: two round trips for each
