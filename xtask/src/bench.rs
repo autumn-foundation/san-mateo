@@ -18,7 +18,7 @@ use smop::prelude::*;
 const CALLS_VARIABLE: &str = "SAN_MATEO_BENCH_CALLS";
 
 /// The workloads, with the package that holds each one.
-const WORKLOADS: &[(&str, &str)] = &[("proxy_load", "san-mateo")];
+const WORKLOADS: &[(&str, &str)] = &[("proxy_load", "san-mateo"), ("records_page", "san-mateo")];
 
 /// Arguments of `cargo xtask bench`.
 #[derive(Debug, clap::Args)]
