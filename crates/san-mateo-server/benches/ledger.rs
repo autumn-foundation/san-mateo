@@ -639,11 +639,13 @@ impl Probe {
                         format!(
                             "SELECT * FROM sm_connections WHERE environment = '{PROD}' \
                              AND provider_config_key = 'app-01' \
+                             AND (connection_config @> jsonb_build_object('installation_id', '{v}'::text) \
+                             OR connection_config @> jsonb_build_object('installation_id', '{v}'::jsonb)) \
                              AND jsonb_typeof(connection_config -> 'installation_id') \
                              IN ('string', 'number') \
-                             AND connection_config ->> 'installation_id' = '{}' \
+                             AND connection_config ->> 'installation_id' = '{v}' \
                              ORDER BY created_at, id",
-                            installation(1)
+                            v = installation(1)
                         ),
                     ),
                 ] {
@@ -1241,7 +1243,7 @@ fn tick_reads(profile: &Profile) -> TickReads {
     reads
 }
 
-async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64, u64) {
+async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64, u64, u64) {
     let store = open(probe).await;
     let clock = Arc::new(ManualClock::new(t0()));
     let san = service(store, clock.clone());
@@ -1282,6 +1284,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64, u64) {
     let hooks = hook_targets(&san).await;
     let hooks_m = measure(probe, || webhooks(&san, &hooks)).await;
     let imports_m = measure(probe, || imports(&san, &clock)).await;
+    let hook_cost: u64 = hooks_m.profile.values().map(|s| s.cost).sum();
     let mut out = String::new();
     writeln!(
         out,
@@ -1360,7 +1363,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64, u64) {
         &imports_m,
         unit,
     ));
-    (out, reads, proxy_writes, record_stmts)
+    (out, reads, proxy_writes, record_stmts, hook_cost)
 }
 
 struct Args {
@@ -1428,8 +1431,17 @@ async fn main() {
             other => panic!("unknown store {other}: use sqlite, postgres or all"),
         };
         for &size in &args.sizes {
-            let (report, reads, proxy_writes, record_stmts) = run_one(&probe, size).await;
+            let (report, reads, proxy_writes, record_stmts, hook_cost) =
+                run_one(&probe, size).await;
             if matches!(probe, Probe::Postgres { .. }) {
+                // The webhook routing reads the GIN index of the connection
+                // config: a few buffers for each webhook at each size, not
+                // all connections of the integration.
+                let hooks = (HOOK_INTEGRATIONS.len() * (HOOKS_KNOWN + HOOKS_UNKNOWN)) as u64;
+                assert!(
+                    hook_cost <= hooks * 20,
+                    "Postgres read {hook_cost} buffers for {hooks} webhooks"
+                );
                 // Postgres reads and writes a record batch with a fixed
                 // count of statements, not some for each record.
                 assert!(
