@@ -8,6 +8,14 @@ version change can break the API.
 
 ### Added
 
+- **The health of your connections.** `GET /health/connections` (scope
+  `environment:connections:list`), the MCP tool `connections_health` and
+  `SanMateo::connection_health` name the connections that need a step,
+  worst first: `exhausted` (reconnect), `failing` (with the days of
+  failed refresh left before it is exhausted), `expired` and `idle` (no
+  read for `idle_days`, default 30). It reads only the refresh columns:
+  no credentials, no provider call, no write. The state rule is
+  `policy::connection_health`, proved in Verus. See ADR 0033.
 - **Syncs and actions in WASM.** The new feature `wasm-functions` adds
   `san_mateo::wasm`: `WasmHost`, `WasmSync` and `WasmAction` run a WASM
   module in the `autumn-harvest-wasm` sandbox. The module reaches San Mateo

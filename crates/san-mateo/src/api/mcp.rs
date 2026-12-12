@@ -166,6 +166,20 @@ pub const TOOLS: &[Tool] = &[
         },
     },
     Tool {
+        name: "connections_health",
+        description: "Lists the connections that need a reconnect, a refresh or a review, worst first. Filters: integration, idle days (0 turns the idle check off).",
+        route: Some(("GET", "/health/connections")),
+        schema: || {
+            obj(
+                &json!({
+                    "integration_id": {"type": "string"},
+                    "idle_days": {"type": "integer", "minimum": 0},
+                }),
+                &[],
+            )
+        },
+    },
+    Tool {
         name: "connections_get",
         description: "Gets a connection with its credentials. Refresh tokens are not in the reply.",
         route: Some(("GET", "/connections/{id}")),
@@ -416,6 +430,19 @@ fn plan(name: &str, args: &Map<String, Value>) -> Result<Call, RpcError> {
             .collect(),
             ..Call::new("GET", "/connections")
         },
+        "connections_health" => {
+            let mut query: Vec<(String, String)> = opt_str(args, "integration_id")
+                .map(|v| ("provider_config_key".to_owned(), v.to_owned()))
+                .into_iter()
+                .collect();
+            if let Some(d) = args.get("idle_days").and_then(Value::as_u64) {
+                query.push(("idle_days".to_owned(), d.to_string()));
+            }
+            Call {
+                query,
+                ..Call::new("GET", "/health/connections")
+            }
+        }
         "connections_get" => {
             let mut query = vec![(
                 "provider_config_key".to_owned(),
