@@ -222,8 +222,9 @@ version change can break the API.
   34 % fewer VM steps and `GET /sync/status` 33 % fewer. The result does
   not change. `DoStore` applies the same migration. An insert of a
   connection writes about 1.5 more pages. Postgres gets the same index, so
-  that all stores have one schema; at 8,000 connections its planner still
-  sorts in memory. See `docs/perf/ledger/list-index-*`.
+  that all stores have one schema. Its reads do not change (the planner
+  still sorts in memory at 8,000 connections), and a connection insert
+  writes about 50 % to 100 % more WAL. See `docs/perf/ledger/list-index-*`.
 - **`PgStore` writes a record batch with a fixed count of statements.**
   `upsert_records` and `delete_records` read and locked each record with
   one statement, then wrote it with another: two round trips for each
