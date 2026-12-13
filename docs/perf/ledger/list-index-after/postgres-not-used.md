@@ -1,6 +1,6 @@
 # Postgres: the same index is not used (negative result)
 
-A first version of the change added `sm_connections_list` (environment,
+The change adds `sm_connections_list` (environment,
 provider_config_key, created_at, id) to `PgStore` too. The ledger bench ran
 with it at 500, 2,000 and 8,000 connections. The list statement did not
 change:
@@ -63,4 +63,6 @@ Planning:
 ```
 
 An index that the planner does not use costs a write on each insert and
-each delete, and gives nothing. So `PgStore` gets no migration.
+each delete. `PgStore` gets the index all the same, so that all stores have
+one schema (Mark's decision on PR 80). If a deployment has much larger
+integrations, the planner can choose the index to skip the sort.

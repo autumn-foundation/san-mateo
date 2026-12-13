@@ -1,5 +1,8 @@
 //! Records: batch save, batch delete and cursor reads.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -30,16 +33,33 @@ fn check_model(model: &str) -> Result<()> {
 
 /// Returns the records with one entry for each external id. A later record
 /// replaces an earlier one. The order of first use stays.
+///
+/// A hash index finds the first use of each id, so the cost is linear in
+/// the batch size. A batch with no duplicate ids comes back as it is.
 fn dedupe(records: Vec<Value>) -> Result<Vec<(String, Value)>> {
-    let mut out: Vec<(String, Value)> = Vec::with_capacity(records.len());
-    for r in records {
-        let id = records::external_id(&r)?;
-        match out.iter_mut().find(|(e, _)| *e == id) {
-            Some(slot) => slot.1 = r,
-            None => out.push((id, r)),
+    let pairs = records
+        .into_iter()
+        .map(|r| Ok((records::external_id(&r)?, r)))
+        .collect::<Result<Vec<_>>>()?;
+    // For each output place, in the order of first use: the index in
+    // `pairs` of the last record with that id.
+    let mut source: Vec<usize> = Vec::with_capacity(pairs.len());
+    let mut place: HashMap<&str, usize> = HashMap::with_capacity(pairs.len());
+    for (i, (id, _)) in pairs.iter().enumerate() {
+        match place.entry(id.as_str()) {
+            Entry::Occupied(e) => source[*e.get()] = i,
+            Entry::Vacant(e) => {
+                e.insert(source.len());
+                source.push(i);
+            }
         }
     }
-    Ok(out)
+    drop(place);
+    if source.len() == pairs.len() {
+        return Ok(pairs);
+    }
+    let mut pairs: Vec<Option<(String, Value)>> = pairs.into_iter().map(Some).collect();
+    Ok(source.into_iter().filter_map(|i| pairs[i].take()).collect())
 }
 
 impl SanMateo {
@@ -233,5 +253,80 @@ impl SanMateo {
             records,
             next_cursor,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// The reference: a linear search for each record.
+    fn dedupe_model(records: Vec<Value>) -> Result<Vec<(String, Value)>> {
+        let mut out: Vec<(String, Value)> = Vec::new();
+        for r in records {
+            let id = records::external_id(&r)?;
+            match out.iter_mut().find(|(e, _)| *e == id) {
+                Some(slot) => slot.1 = r,
+                None => out.push((id, r)),
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn a_later_record_replaces_an_earlier_one_in_the_first_place() {
+        let out = dedupe(vec![
+            json!({"id": "a", "v": 1}),
+            json!({"id": "b", "v": 1}),
+            json!({"id": 7, "v": 1}),
+            json!({"id": "a", "v": 2}),
+            json!({"id": "7", "v": 2}),
+            json!({"id": "a", "v": 3}),
+        ])
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                ("a".to_owned(), json!({"id": "a", "v": 3})),
+                ("b".to_owned(), json!({"id": "b", "v": 1})),
+                ("7".to_owned(), json!({"id": "7", "v": 2})),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_batch_with_no_duplicates_keeps_its_order() {
+        let records: Vec<Value> = (0..50).map(|i| json!({"id": i})).collect();
+        let out = dedupe(records.clone()).unwrap();
+        assert_eq!(out.len(), 50);
+        for (i, (id, r)) in out.iter().enumerate() {
+            assert_eq!(id, &i.to_string());
+            assert_eq!(r, &records[i]);
+        }
+    }
+
+    #[test]
+    fn a_record_with_no_id_fails_the_batch() {
+        assert!(dedupe(vec![json!({"id": "a"}), json!({"name": "x"})]).is_err());
+        assert!(dedupe(vec![json!({"id": "a"}), json!({"id": "a"}), json!(5)]).is_err());
+        assert!(dedupe(Vec::new()).unwrap().is_empty());
+    }
+
+    fn record() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            8 => (0_u8..12, 0_u8..4).prop_map(|(id, v)| json!({"id": format!("r{id}"), "v": v})),
+            2 => (0_u8..12, 0_u8..4).prop_map(|(id, v)| json!({"id": id, "v": v})),
+            1 => Just(json!({"v": 0})),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn dedupe_matches_the_linear_model(records in proptest::collection::vec(record(), 0..40)) {
+            let got = dedupe(records.clone()).ok();
+            let want = dedupe_model(records).ok();
+            prop_assert_eq!(got, want);
+        }
     }
 }

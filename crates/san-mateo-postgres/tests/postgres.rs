@@ -381,3 +381,159 @@ async fn the_schema_cascades_connection_deletes() {
     assert!(s.list_records(conn, &q).await.unwrap().is_empty());
     assert_eq!(s.get_sync_state(conn, "s").await.unwrap(), None);
 }
+
+/// The config lookup keeps the number text of Postgres (`->>`): the GIN
+/// probe finds `1.5` for `1.50` and `1000` for `1e3`, and the exact check
+/// refuses them. These cases are not in the conformance suite, because
+/// SQLite writes the text of a decimal in another way.
+#[tokio::test]
+async fn the_config_lookup_keeps_the_postgres_number_text() {
+    let Some(s) = store().await else { return };
+    let env = format!("env-{}", Uuid::new_v4().simple());
+    for (id, config) in [
+        ("dec", json!({"k": 1.50})),
+        ("exp", json!({"k": 1e3})),
+        (
+            "big",
+            serde_json::from_str::<serde_json::Value>(r#"{"k": 123456789012345678901234567890}"#)
+                .unwrap(),
+        ),
+        ("text", json!({"k": "1.50"})),
+    ] {
+        let mut r = row(&env, id);
+        r.connection_config = config;
+        s.upsert_connection(r).await.unwrap();
+    }
+    let find = async |value: &str| {
+        let filter = san_mateo::store::ConnectionFilter {
+            provider_config_key: Some("gh".to_owned()),
+            connection_config: Some(("k".to_owned(), value.to_owned())),
+            ..Default::default()
+        };
+        let mut ids: Vec<String> = s
+            .list_connections(&env, &filter)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.connection_id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    // Each value matches the text that `->>` gives for the stored number.
+    let text = async |id: &str| {
+        use diesel_async::RunQueryDsl as _;
+        #[derive(diesel::QueryableByName)]
+        struct T {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            t: String,
+        }
+        let mut c = s.pool().get().await.unwrap();
+        diesel::sql_query(
+            "SELECT connection_config ->> 'k' AS t FROM sm_connections \
+             WHERE environment = $1 AND connection_id = $2",
+        )
+        .bind::<diesel::sql_types::Text, _>(&env)
+        .bind::<diesel::sql_types::Text, _>(id)
+        .get_result::<T>(&mut c)
+        .await
+        .unwrap()
+        .t
+    };
+    for id in ["dec", "exp", "big"] {
+        let stored = text(id).await;
+        assert_eq!(find(&stored).await, vec![id.to_owned()], "{id}: {stored}");
+    }
+    // serde_json writes 1.50 as 1.5 and 1e3 as 1000.0.
+    assert_eq!(find("1.5").await, vec!["dec".to_owned()]);
+    assert_eq!(find("1000.0").await, vec!["exp".to_owned()]);
+    assert_eq!(find("1.50").await, vec!["text".to_owned()]);
+    assert!(find("1e3").await.is_empty());
+    assert!(find("1000").await.is_empty());
+    assert!(find("1.500").await.is_empty());
+}
+
+/// The route migration fills the route table for the connections that
+/// exist before it, so their webhooks find them after the upgrade. The test
+/// runs in a schema of its own, so it can stop before the last migration.
+#[tokio::test]
+async fn the_route_migration_fills_the_table_for_old_connections() {
+    use diesel_async::{AsyncConnection as _, AsyncPgConnection, SimpleAsyncConnection as _};
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+        return;
+    };
+    let schema = format!("routes_{}", Uuid::new_v4().simple());
+    let mut admin = AsyncPgConnection::establish(&url).await.unwrap();
+    admin
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{url}{sep}options=-csearch_path%3D{schema}");
+    // The migrations before the route migration. The route migration and
+    // each later one apply after the rows are in.
+    let at = san_mateo_postgres::MIGRATIONS
+        .iter()
+        .position(|(v, _)| *v == "20261212120000_connection_routes")
+        .unwrap();
+    let (before, after) = san_mateo_postgres::MIGRATIONS.split_at(at);
+    let after: Vec<&str> = after.iter().map(|(v, _)| *v).collect();
+    {
+        let mut c = AsyncPgConnection::establish(&scoped).await.unwrap();
+        c.batch_execute(
+            "CREATE TABLE sm_schema_migrations (version TEXT PRIMARY KEY, \
+             applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+        )
+        .await
+        .unwrap();
+        for (version, sql) in before {
+            c.batch_execute(sql).await.unwrap();
+            c.batch_execute(&format!(
+                "INSERT INTO sm_schema_migrations (version) VALUES ('{version}')"
+            ))
+            .await
+            .unwrap();
+        }
+        c.batch_execute(
+            r#"INSERT INTO sm_connections (id, environment, provider_config_key, connection_id,
+               provider, credentials, connection_config, metadata, tags, created_at, updated_at)
+               VALUES
+               (gen_random_uuid(), 'prod', 'hooks', 'c0', 'hooks', 'sm1.k.x',
+                '{"installation_id": 42, "team.id": "T1"}', '{}', '{}', now(), now()),
+               (gen_random_uuid(), 'prod', 'hooks', 'c1', 'hooks', 'sm1.k.x',
+                '{"installation_id": "42"}', '{}', '{}', now() + interval '1 second', now()),
+               (gen_random_uuid(), 'prod', 'hooks', 'c2', 'hooks', 'sm1.k.x',
+                '{"installation_id": 43, "x": {"y": 42}}', '{}', '{}', now(), now()),
+               (gen_random_uuid(), 'prod', 'hooks', 'c3', 'hooks', 'sm1.k.x',
+                '[42]', '{}', '{}', now(), now())"#,
+        )
+        .await
+        .unwrap();
+    }
+    let s = PgStore::connect(&scoped, 2).unwrap();
+    assert_eq!(s.migrate().await.unwrap(), after);
+    let find = async |key: &str, value: &str| {
+        let filter = san_mateo::store::ConnectionFilter {
+            provider_config_key: Some("hooks".to_owned()),
+            connection_config: Some((key.to_owned(), value.to_owned())),
+            ..Default::default()
+        };
+        s.list_connections("prod", &filter)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.connection_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(find("installation_id", "42").await, vec!["c0", "c1"]);
+    assert_eq!(find("team.id", "T1").await, vec!["c0"]);
+    assert_eq!(find("installation_id", "43").await, vec!["c2"]);
+    assert!(find("x", "42").await.is_empty());
+    assert!(find("0", "42").await.is_empty());
+    drop(s);
+    admin
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}

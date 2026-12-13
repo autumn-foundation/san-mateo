@@ -93,6 +93,14 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "20261208162600_grant_call_purpose",
         include_str!("../migrations/20261208162600_grant_call_purpose/up.sql"),
     ),
+    (
+        "20261212120000_connection_routes",
+        include_str!("../migrations/20261212120000_connection_routes/up.sql"),
+    ),
+    (
+        "20261213120000_connection_list_index",
+        include_str!("../migrations/20261213120000_connection_list_index/up.sql"),
+    ),
 ];
 
 /// Returns all migrations as one SQL text. Tests and tools can run it.
@@ -764,39 +772,8 @@ impl Store for PgStore {
         env: &str,
         filter: &ConnectionFilter,
     ) -> Result<Vec<ConnectionRow>> {
-        use schema::sm_connections::dsl as cn;
         let mut c = self.conn().await?;
-        let mut q = cn::sm_connections
-            .filter(cn::environment.eq(env))
-            .into_boxed();
-        if let Some(k) = &filter.provider_config_key {
-            q = q.filter(cn::provider_config_key.eq(k));
-        }
-        if let Some(id) = &filter.connection_id {
-            q = q.filter(cn::connection_id.eq(id));
-        }
-        if let Some(u) = &filter.end_user_id {
-            q = q.filter(cn::end_user_id.eq(u));
-        }
-        if let Some((key, value)) = &filter.connection_config {
-            use diesel::sql_types::{Bool, Text};
-            // `->` reads one top-level key, so a dot in the key is not a
-            // path. Only strings and numbers match.
-            q = q.filter(
-                diesel::dsl::sql::<Bool>("jsonb_typeof(connection_config -> ")
-                    .bind::<Text, _>(key.clone())
-                    .sql(") IN ('string', 'number') AND connection_config ->> ")
-                    .bind::<Text, _>(key.clone())
-                    .sql(" = ")
-                    .bind::<Text, _>(value.clone()),
-            );
-        }
-        let rows: Vec<rows::ConnectionDb> = q
-            .order((cn::created_at.asc(), cn::id.asc()))
-            .select(rows::ConnectionDb::as_select())
-            .load(&mut c)
-            .await
-            .map_err(db)?;
+        let rows = load_connections(&mut c, env, filter).await.map_err(db)?;
         rows.into_iter().map(rows::ConnectionDb::into_row).collect()
     }
 
@@ -1922,6 +1899,64 @@ impl Store for PgStore {
     }
 }
 
+/// The connections of `env` that `filter` selects, in the order
+/// `(created_at, id)`.
+async fn load_connections(
+    c: &mut AsyncPgConnection,
+    env: &str,
+    filter: &ConnectionFilter,
+) -> diesel::QueryResult<Vec<rows::ConnectionDb>> {
+    use schema::sm_connections::dsl as cn;
+    let mut q = cn::sm_connections
+        .filter(cn::environment.eq(env))
+        .into_boxed();
+    if let Some(k) = &filter.provider_config_key {
+        q = q.filter(cn::provider_config_key.eq(k));
+    }
+    if let Some(id) = &filter.connection_id {
+        q = q.filter(cn::connection_id.eq(id));
+    }
+    if let Some(u) = &filter.end_user_id {
+        q = q.filter(cn::end_user_id.eq(u));
+    }
+    if let Some((key, value)) = &filter.connection_config {
+        use diesel::sql_types::{Bool, Text};
+        // Webhook routing: the route table gives the few connections with
+        // the value (ADR 0033), through `sm_connection_routes_lookup` on the
+        // first 200 characters. The full text must also be the same.
+        q = q.filter(
+            diesel::dsl::sql::<Bool>(
+                "sm_connections.id IN (SELECT r.connection FROM sm_connection_routes AS r \
+                 WHERE left(r.key, 200) = left(",
+            )
+            .bind::<Text, _>(key.clone())
+            .sql(", 200) AND left(r.value, 200) = left(")
+            .bind::<Text, _>(value.clone())
+            .sql(", 200) AND r.key = ")
+            .bind::<Text, _>(key.clone())
+            .sql(" AND r.value = ")
+            .bind::<Text, _>(value.clone())
+            .sql(")"),
+        );
+        // The exact check of each row. The route table holds the same
+        // values, so it refuses no row that the route table gives.
+        // `->` reads one top-level key, so a dot in the key is not a
+        // path. Only strings and numbers match.
+        q = q.filter(
+            diesel::dsl::sql::<Bool>("jsonb_typeof(connection_config -> ")
+                .bind::<Text, _>(key.clone())
+                .sql(") IN ('string', 'number') AND connection_config ->> ")
+                .bind::<Text, _>(key.clone())
+                .sql(" = ")
+                .bind::<Text, _>(value.clone()),
+        );
+    }
+    q.order((cn::created_at.asc(), cn::id.asc()))
+        .select(rows::ConnectionDb::as_select())
+        .load(c)
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1952,7 +1987,7 @@ mod tests {
     #[test]
     fn records_and_sync_states_cascade_from_connections() {
         let sql = full_migrations_sql();
-        for table in ["sm_records", "sm_sync_states"] {
+        for table in ["sm_records", "sm_sync_states", "sm_connection_routes"] {
             let at = sql
                 .find(&format!("CREATE TABLE IF NOT EXISTS {table}"))
                 .unwrap();
@@ -1967,5 +2002,65 @@ mod tests {
     #[test]
     fn connect_rejects_a_bad_url() {
         assert!(PgStore::connect("not a url", 2).is_err());
+    }
+
+    /// The webhook routing lookup reads only the matching rows through the
+    /// route table, not all connections of the integration. The count comes from `pg_stat_xact_user_tables` (this
+    /// transaction only), so other tests do not change it.
+    #[tokio::test]
+    async fn the_config_lookup_reads_only_the_matching_rows() {
+        use diesel::sql_types::BigInt;
+        #[derive(QueryableByName)]
+        struct Read {
+            #[diesel(sql_type = BigInt)]
+            n: i64,
+        }
+        let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+            eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+            return;
+        };
+        let store = PgStore::connect(&url, 2).unwrap();
+        store.migrate().await.unwrap();
+        let env = format!("env-{}", Uuid::new_v4().simple());
+        let mut c = store.pool().get().await.unwrap();
+        diesel::sql_query(
+            "INSERT INTO sm_connections (id, environment, provider_config_key, connection_id, \
+             provider, credentials, connection_config, metadata, tags, created_at, updated_at) \
+             SELECT gen_random_uuid(), $1, 'hooks', 'c' || n, 'hooks', 'sm1.k.x', \
+             CASE WHEN n % 10 = 0 THEN '{}'::jsonb \
+             ELSE jsonb_build_object('installation_id', 40000000 + n) END, \
+             '{}', '{}', now(), now() FROM generate_series(1, 3000) AS n",
+        )
+        .bind::<Text, _>(&env)
+        .execute(&mut c)
+        .await
+        .unwrap();
+        c.batch_execute("ANALYZE sm_connections, sm_connection_routes")
+            .await
+            .unwrap();
+        let filter = ConnectionFilter {
+            provider_config_key: Some("hooks".to_owned()),
+            connection_config: Some(("installation_id".to_owned(), "40000077".to_owned())),
+            ..ConnectionFilter::default()
+        };
+        let (rows, read) = c
+            .transaction(async |c| {
+                // The counter can also hold work of this connection that is
+                // not sent to the statistics yet (a `CREATE INDEX` of the
+                // migration): use the change.
+                let rows_read = "SELECT (COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0))::bigint \
+                     AS n FROM pg_stat_xact_user_tables WHERE relname = 'sm_connections'";
+                let before: Read = diesel::sql_query(rows_read).get_result(c).await?;
+                let rows = load_connections(c, &env, &filter).await?;
+                let after: Read = diesel::sql_query(rows_read).get_result(c).await?;
+                Ok::<_, diesel::result::Error>((rows, after.n - before.n))
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].connection_id, "c77");
+        // Installation 40000077 is in this environment and can be in the
+        // environments of other tests: a few rows, not 3,000.
+        assert!(read <= 10, "the lookup read {read} connection rows");
     }
 }

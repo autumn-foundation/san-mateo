@@ -196,40 +196,6 @@ fn read_integration(r: &Row<'_>) -> rusqlite::Result<IntegrationRow> {
     })
 }
 
-/// The SQL and the arguments of [`Store::list_connections`]. The order
-/// `created_at, id` comes from the index `sm_connections_list` when the
-/// filter has an integration key, so SQLite does not sort.
-fn list_connections_sql(env: &str, filter: &ConnectionFilter) -> (String, Vec<String>) {
-    let mut sql = format!("SELECT {CONNECTION_COLUMNS} FROM sm_connections WHERE environment = ?");
-    let mut args: Vec<String> = vec![env.to_owned()];
-    for (column, value) in [
-        ("provider_config_key", &filter.provider_config_key),
-        ("connection_id", &filter.connection_id),
-        ("end_user_id", &filter.end_user_id),
-    ] {
-        if let Some(v) = value {
-            // `column` is fixed text, so this SQL has no caller input.
-            sql.push_str(" AND ");
-            sql.push_str(column);
-            sql.push_str(" = ?");
-            args.push(v.clone());
-        }
-    }
-    if let Some((key, value)) = &filter.connection_config {
-        // `json_each` reads the top-level keys, so a dot in the key is
-        // not a path. Only text and numbers match.
-        sql.push_str(
-            " AND EXISTS (SELECT 1 FROM json_each(sm_connections.connection_config) AS j \
-             WHERE j.key = ? AND j.type IN ('text', 'integer', 'real') \
-             AND CAST(j.value AS TEXT) = ?)",
-        );
-        args.push(key.clone());
-        args.push(value.clone());
-    }
-    sql.push_str(" ORDER BY created_at, id");
-    (sql, args)
-}
-
 fn read_connection(r: &Row<'_>) -> rusqlite::Result<ConnectionRow> {
     Ok(ConnectionRow {
         id: get_uuid(r, 0)?,
@@ -535,6 +501,54 @@ impl SqliteStore {
     }
 }
 
+/// The SQL and the parameters of `list_connections`.
+fn connection_list_sql(env: &str, filter: &ConnectionFilter) -> (String, Vec<String>) {
+    let mut args: Vec<String> = Vec::new();
+    let mut sql = if let Some((key, value)) = &filter.connection_config {
+        // Webhook routing: the route table gives the few connections
+        // with the value (ADR 0033). `CROSS JOIN` makes SQLite read the
+        // route table first, through `sm_connection_routes_lookup`.
+        args.push(key.clone());
+        args.push(value.clone());
+        format!(
+            "SELECT {CONNECTION_COLUMNS} FROM sm_connection_routes AS r \
+             CROSS JOIN sm_connections ON sm_connections.id = r.connection \
+             WHERE r.key = ? AND r.value = ? AND environment = ?"
+        )
+    } else {
+        format!("SELECT {CONNECTION_COLUMNS} FROM sm_connections WHERE environment = ?")
+    };
+    args.push(env.to_owned());
+    for (column, value) in [
+        ("provider_config_key", &filter.provider_config_key),
+        ("connection_id", &filter.connection_id),
+        ("end_user_id", &filter.end_user_id),
+    ] {
+        if let Some(v) = value {
+            // `column` is fixed text, so this SQL has no caller input.
+            sql.push_str(" AND ");
+            sql.push_str(column);
+            sql.push_str(" = ?");
+            args.push(v.clone());
+        }
+    }
+    if let Some((key, value)) = &filter.connection_config {
+        // The exact check of each row. The route table holds the same
+        // values, so it refuses no row that the route table gives.
+        // `json_each` reads the top-level keys, so a dot in the key is
+        // not a path. Only text and numbers match.
+        sql.push_str(
+            " AND EXISTS (SELECT 1 FROM json_each(sm_connections.connection_config) AS j \
+             WHERE j.key = ? AND j.type IN ('text', 'integer', 'real') \
+             AND CAST(j.value AS TEXT) = ?)",
+        );
+        args.push(key.clone());
+        args.push(value.clone());
+    }
+    sql.push_str(" ORDER BY created_at, id");
+    (sql, args)
+}
+
 /// Returns `true` when the connection exists.
 fn connection_exists(c: &Connection, id: Uuid) -> rusqlite::Result<bool> {
     c.query_row(
@@ -546,12 +560,16 @@ fn connection_exists(c: &Connection, id: Uuid) -> rusqlite::Result<bool> {
     .map(|f| f.is_some())
 }
 
-/// Deletes connections and their records and sync states. The foreign keys
+/// Deletes connections and their records, sync states and routes. The foreign keys
 /// do the same. These statements make the rule clear in the code.
 fn delete_connections(c: &Connection, ids: &[String]) -> rusqlite::Result<()> {
     for id in ids {
         c.execute("DELETE FROM sm_records WHERE connection = ?1", [id])?;
         c.execute("DELETE FROM sm_sync_states WHERE connection = ?1", [id])?;
+        c.execute(
+            "DELETE FROM sm_connection_routes WHERE connection = ?1",
+            [id],
+        )?;
         c.execute("DELETE FROM sm_connections WHERE id = ?1", [id])?;
     }
     Ok(())
@@ -870,7 +888,7 @@ impl Store for SqliteStore {
         env: &str,
         filter: &ConnectionFilter,
     ) -> Result<Vec<ConnectionRow>> {
-        let (sql, args) = list_connections_sql(env, filter);
+        let (sql, args) = connection_list_sql(env, filter);
         self.read(move |c| {
             c.prepare(&sql)?
                 .query_map(rusqlite::params_from_iter(args), read_connection)?
@@ -2193,10 +2211,46 @@ mod tests {
         }
     }
 
+    /// The webhook routing lookup reads the route table through its index,
+    /// then each connection by its primary key: no scan of the integration.
+    #[test]
+    fn the_config_lookup_reads_the_route_index() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(&full_migrations_sql()).unwrap();
+        let filter = ConnectionFilter {
+            provider_config_key: Some("hooks".to_owned()),
+            connection_config: Some(("installation_id".to_owned(), "42".to_owned())),
+            ..ConnectionFilter::default()
+        };
+        let (sql, args) = connection_list_sql("prod", &filter);
+        let plan: Vec<String> = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(rusqlite::params_from_iter(args), |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let text = plan.join("\n");
+        assert!(
+            text.contains(
+                "SEARCH r USING COVERING INDEX sm_connection_routes_lookup (key=? AND value=?)"
+            ) || text
+                .contains("SEARCH r USING INDEX sm_connection_routes_lookup (key=? AND value=?)"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "SEARCH sm_connections USING INDEX sqlite_autoindex_sm_connections_1 (id=?)"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("SCAN sm_connections"), "{text}");
+    }
+
     #[test]
     fn records_and_sync_states_cascade_from_connections() {
         let sql = full_migrations_sql();
-        for table in ["sm_records", "sm_sync_states"] {
+        for table in ["sm_records", "sm_sync_states", "sm_connection_routes"] {
             let at = sql
                 .find(&format!("CREATE TABLE IF NOT EXISTS {table}"))
                 .unwrap();
@@ -2224,7 +2278,7 @@ mod tests {
     fn list_plan(filter: &ConnectionFilter) -> Vec<String> {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(&full_migrations_sql()).unwrap();
-        let (sql, args) = list_connections_sql("prod", filter);
+        let (sql, args) = connection_list_sql("prod", filter);
         let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
             .unwrap()

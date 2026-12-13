@@ -199,16 +199,31 @@ version change can break the API.
 
 ### Changed
 
-- **`SqliteStore` lists the connections of an integration without a
-  sort.** The SQLite migration `20261213120000_connection_list_index` adds
-  the index `sm_connections_list` on (environment, provider_config_key,
-  created_at, id). The list of the connections of an integration reads the
-  rows in this order, so SQLite does not sort them in a temporary B-tree.
-  At 8,000 connections, the background tick does 34 % fewer VM steps and
-  `GET /sync/status` 33 % fewer. The result does not change. `DoStore`
-  applies the same migration. An insert of a connection writes about 1.5
-  more pages. `PgStore` does not change: its planner does not use such an
-  index. See `docs/perf/ledger/`.
+- **A routed webhook finds its connections through a route table.** An
+  inbound webhook that the provider routes by a connection config value
+  (for example `installation_id`) read all connections of the
+  integration and checked the value of each. The new table
+  `sm_connection_routes` holds each top-level string and number value of
+  each connection config, and triggers keep it in the transaction of
+  each write. `PgStore`, `SqliteStore` and `DoStore` look up the route
+  table first. The exact check does not change, so the results do not
+  change. The migration `20261212120000_connection_routes` (both stores)
+  fills the table for the connections that exist. In the ledger profile
+  (72 webhooks at 8,000 connections), Postgres buffers go from 23,448 to
+  464 and SQLite VM steps from 1,008,996 to 10,384. A connection insert
+  writes about 80 % more WAL on Postgres; a token refresh writes no
+  route row. See ADR 0033 (`docs/perf/ledger/webhooks-*`).
+- **The connections of an integration come from an index.** The
+  migration `20261213120000_connection_list_index` (both stores) adds the
+  index `sm_connections_list` on (environment, provider_config_key,
+  created_at, id). On SQLite, the list of the connections of an
+  integration reads the rows in this order, so SQLite does not sort them
+  in a temporary B-tree. At 8,000 connections, the background tick does
+  34 % fewer VM steps and `GET /sync/status` 33 % fewer. The result does
+  not change. `DoStore` applies the same migration. An insert of a
+  connection writes about 1.5 more pages. Postgres gets the same index, so
+  that all stores have one schema; at 8,000 connections its planner still
+  sorts in memory. See `docs/perf/ledger/list-index-*`.
 - **`PgStore` writes a record batch with a fixed count of statements.**
   `upsert_records` and `delete_records` read and locked each record with
   one statement, then wrote it with another: two round trips for each
@@ -238,6 +253,15 @@ version change can break the API.
   that does not open no longer stops an `OAUTH2` call that does not use
   it. The proxy workload does 10.1 % fewer instructions for each call
   (`docs/perf/proxy_load/README.md`).
+- **A record batch save or delete is linear in the batch size.** The merge
+  of records with the same id in `save_records` and `delete_records` (and
+  thus the `batch_save` and `batch_delete` of a sync) did a linear search
+  for each record: `n (n - 1) / 2` id compares for a batch of `n`. Now a
+  hash index finds the first use of each id. The results do not change: the
+  order of first use stays and the last record for each id wins. The new
+  workload `cargo xtask bench records_save --size N` does 14.8 % fewer
+  instructions for a batch of 1,000 records and 46.6 % fewer for 5,000
+  (`docs/perf/records_save/README.md`).
 
 ### Security
 
