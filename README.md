@@ -417,6 +417,60 @@ lack a scope of the integration. Send each of those end users a link from
 
 See [ADR 0031](docs/adr/0031-integration-scope-gaps.md).
 
+Which connections are about to break? `GET /health/connections` (scope
+`environment:connections:list`, MCP tool `connections_health`, or
+`SanMateo::connection_health`) gives the state of each connection, worst
+first: `exhausted` (refresh stopped: send a reconnect link), `failing` (a
+refresh failed: `failure_days_left` more days of failures make it
+exhausted), `expired` (the next read refreshes it) and `idle` (no read for
+`idle_days`, default 30, `0` turns it off). It opens no credentials and
+calls no provider:
+
+```json
+{ "data": {
+  "checked_at": "2026-12-12T09:00:00Z",
+  "idle_days": 30,
+  "counts": { "healthy": 37, "idle": 1, "expired": 0, "failing": 1, "exhausted": 1 },
+  "attention": [
+    { "connection_id": "u-9", "provider_config_key": "github", "provider": "github",
+      "state": "exhausted", "next_step": "reconnect",
+      "refresh_attempts": 4, "failure_days_left": 0,
+      "credentials_expires_at": "2026-12-01T10:00:00Z", "last_fetched_at": null,
+      "last_refresh_success": null, "last_refresh_failure": "2026-12-11T08:00:00Z" }
+  ]
+} }
+```
+
+See [ADR 0033](docs/adr/0033-connection-health.md).
+
+Why does a proxy call go to the wrong place, or fail the host check? Put
+`/explain` in front of the proxy path: `GET /explain/proxy/v3/contacts`
+with the same `Connection-Id`, `Provider-Config-Key`, `Base-Url-Override`,
+`Retries` and `San-Mateo-Proxy-*` headers (scope `environment:proxy`, MCP
+tool `proxy_explain`, or `SanMateo::explain_proxy`). San Mateo shows what
+`/proxy` would send, and sends nothing: no provider call, no refresh, no
+write. Each credential value, the integration client and the connection
+config are `REDACTED`:
+
+```json
+{ "data": {
+  "method": "GET",
+  "url": "https://api.crm.example.com/v3/contacts?limit=10",
+  "host": "api.crm.example.com",
+  "allowed": true, "refusal": null,
+  "headers": [
+    { "name": "x-crm-version", "value": "2024-01", "source": "provider" },
+    { "name": "authorization", "value": "Bearer REDACTED", "source": "auth" },
+    { "name": "accept", "value": "application/json", "source": "caller" }
+  ],
+  "signature": null, "refresh_first": false, "refresh_on_401": true,
+  "idempotent": true, "max_attempts": 1, "retry_on": [], "body_bytes": 0
+} }
+```
+
+A refused call gives `allowed: false` and the `refusal` of the proxy, for
+example `forbidden_host`. See [ADR 0034](docs/adr/0034-proxy-explain.md).
+
 A client of a hosted San Mateo names the remote. The remote keeps the
 client secrets, so the client file has no `client_id`, `client_secret_env`,
 `scopes`, `bind` or `catalog`:

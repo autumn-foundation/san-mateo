@@ -85,15 +85,17 @@ pub use runtime::TokioRuntime;
 pub use secret::Secret;
 pub use service::{
     ApiKey, ApiKeyCreated, Background, BackgroundSettings, Config, ConnectOptions, ConnectSession,
-    ConnectSessionCreated, ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary,
-    EnvironmentConfig, GRANT_TOKEN_PREFIX, GetOptions, Grant, GrantCreated, GrantIntegrationView,
-    GrantSpec, GrantView, ImportConnection, InboundReply, InboundReport, Integration,
-    IntegrationPatch, IntegrationPlan, IntegrationScopeGaps, IntegrationsPlan, MAX_GRANT_CALLS,
-    MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest,
-    McpEndpoint, McpSignIn, McpSignInStatus, McpToken, McpTokenError, McpTokenRequest, NarrowSpec,
-    NewIntegration, PlanAction, Principal, PruneOutcome, RecordPage, RecordsRequest, RefreshReport,
-    SanMateo, SanMateoBuilder, ScopeGaps, SecretPlan, ShortConnection, SyncRunReport,
-    SyncStatusEntry, TriggerOptions,
+    ConnectSessionCreated, ConnectSessionInput, Connection, ConnectionHealth, ConnectionHealthItem,
+    ConnectionPatch, ConnectionSummary, EnvironmentConfig, ExplainRefusal, ExplainedHeader,
+    GRANT_TOKEN_PREFIX, GetOptions, Grant, GrantCreated, GrantIntegrationView, GrantSpec,
+    GrantView, HeaderSource, HealthCounts, HealthQuery, HealthState, ImportConnection,
+    InboundReply, InboundReport, Integration, IntegrationPatch, IntegrationPlan,
+    IntegrationScopeGaps, IntegrationsPlan, MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS,
+    McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest, McpEndpoint, McpSignIn, McpSignInStatus,
+    McpToken, McpTokenError, McpTokenRequest, NarrowSpec, NewIntegration, PlanAction, Principal,
+    ProxyExplain, PruneOutcome, RecordPage, RecordsRequest, RefreshReport, SanMateo,
+    SanMateoBuilder, ScopeGaps, SecretPlan, ShortConnection, SyncRunReport, SyncStatusEntry,
+    TriggerOptions,
 };
 pub use settings::{Applied, IntegrationSettings, RemoteSettings, Settings};
 pub use store::{MemoryStore, Store};

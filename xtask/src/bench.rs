@@ -17,8 +17,16 @@ use smop::prelude::*;
 /// The variable that gives the number of calls to a workload.
 const CALLS_VARIABLE: &str = "SAN_MATEO_BENCH_CALLS";
 
+/// The variable that gives the size of the input of one call, for a workload
+/// that reads it.
+const SIZE_VARIABLE: &str = "SAN_MATEO_BENCH_SIZE";
+
 /// The workloads, with the package that holds each one.
-const WORKLOADS: &[(&str, &str)] = &[("proxy_load", "san-mateo"), ("records_page", "san-mateo")];
+const WORKLOADS: &[(&str, &str)] = &[
+    ("proxy_load", "san-mateo"),
+    ("records_page", "san-mateo"),
+    ("records_save", "san-mateo"),
+];
 
 /// Arguments of `cargo xtask bench`.
 #[derive(Debug, clap::Args)]
@@ -29,6 +37,10 @@ pub struct Args {
     /// The number of calls in the measured run.
     #[arg(long, default_value_t = 200)]
     calls: u64,
+    /// The size of the input of one call (`SAN_MATEO_BENCH_SIZE`), for a
+    /// workload that reads it. For example, the records of one batch.
+    #[arg(long)]
+    size: Option<u64>,
 }
 
 /// The counters of one run.
@@ -115,13 +127,15 @@ pub fn executable(json_lines: &str, workload: &str) -> Option<PathBuf> {
 }
 
 /// Runs the workload with `calls` calls under callgrind and DHAT.
-fn measure(exe: &Path, dir: &Path, calls: u64) -> Result<Counters> {
+fn measure(exe: &Path, dir: &Path, calls: u64, size: Option<u64>) -> Result<Counters> {
+    let size = size.map(|n| n.to_string()).unwrap_or_default();
     let cg = dir.join(format!("callgrind.{calls}.out"));
     sh::cmd("valgrind")
         .arg("--tool=callgrind")
         .arg(format!("--callgrind-out-file={}", cg.display()))
         .arg(exe)
         .env(CALLS_VARIABLE, calls.to_string())
+        .env(SIZE_VARIABLE, &size)
         .quiet()
         .capture()?;
     let instructions = callgrind_total(&fs::read_string(&cg)?)
@@ -132,6 +146,7 @@ fn measure(exe: &Path, dir: &Path, calls: u64) -> Result<Counters> {
         .arg(format!("--dhat-out-file={}", dh.display()))
         .arg(exe)
         .env(CALLS_VARIABLE, calls.to_string())
+        .env(SIZE_VARIABLE, &size)
         .quiet()
         .capture()?;
     let (bytes, blocks) =
@@ -160,10 +175,13 @@ pub fn run(root: &Path, args: &Args) -> Result<()> {
     let exe = build(root, package, name)?;
     let dir = root.join("target/bench").join(name);
     fs::create_dir_all(&dir)?;
-    let base = measure(&exe, &dir, 0)?;
-    let full = measure(&exe, &dir, args.calls)?;
+    let base = measure(&exe, &dir, 0, args.size)?;
+    let full = measure(&exe, &dir, args.calls, args.size)?;
     let one = full.per_call(base, args.calls);
-    println!("workload: {name} ({} calls)", args.calls);
+    match args.size {
+        Some(size) => println!("workload: {name} ({} calls, size {size})", args.calls),
+        None => println!("workload: {name} ({} calls)", args.calls),
+    }
     println!("instructions per call: {}", one.instructions);
     println!("heap blocks per call:  {}", one.blocks);
     println!("heap bytes per call:   {}", one.bytes);

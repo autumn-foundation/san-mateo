@@ -108,3 +108,7 @@ harness = false
 [[bench]]
 name = "records_page"
 harness = false
+
+[[bench]]
+name = "records_save"
+harness = false

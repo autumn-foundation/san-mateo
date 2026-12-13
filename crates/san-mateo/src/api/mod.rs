@@ -28,7 +28,7 @@ use crate::proxy::ProxyRequest;
 use crate::secret::Secret;
 use crate::service::{
     APP_LINK, ApiKey, CONNECT_TOKEN_PREFIX, ConnectOptions, ConnectSession, ConnectSessionCreated,
-    ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary, GetOptions,
+    ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary, GetOptions, HealthQuery,
     ImportConnection, InboundReply, Integration, IntegrationPatch, NewIntegration, Principal,
     RecordsRequest, SanMateo, SyncStatusEntry, TriggerOptions,
 };
@@ -121,6 +121,7 @@ pub const ROUTES: &[RouteSpec] = &[
     open("POST", "/auth/two-step/{key}"),
     open("POST", "/auth/jwt/{key}"),
     r("GET", "/connections", CONNECTIONS_LIST),
+    r("GET", "/health/connections", CONNECTIONS_LIST),
     r("POST", "/connections", "environment:connections:create"),
     r("POST", "/connections/metadata", CONNECTIONS_UPDATE),
     r("PATCH", "/connections/metadata", CONNECTIONS_UPDATE),
@@ -131,6 +132,7 @@ pub const ROUTES: &[RouteSpec] = &[
     r("GET", "/connection/{id}", CONNECTIONS_READ_CREDENTIALS),
     r("DELETE", "/connection/{id}", CONNECTIONS_DELETE),
     r("ANY", "/proxy/{*path}", "environment:proxy"),
+    r("ANY", "/explain/proxy/{*path}", "environment:proxy"),
     r("GET", "/records", "environment:records:read"),
     r("PATCH", "/records/prune", "environment:records:write"),
     r("POST", "/sync/trigger", SYNCS_EXECUTE),
@@ -221,10 +223,24 @@ fn integration_routes() -> Router<SanMateo> {
         )
 }
 
+/// The health routes: the server and its connections.
+fn health_routes() -> Router<SanMateo> {
+    Router::new()
+        .route("/health", get(health))
+        .route("/health/connections", get(connection_health))
+}
+
+/// The proxy routes: the call and its explain (ADR 0034).
+fn proxy_routes() -> Router<SanMateo> {
+    Router::new()
+        .route("/proxy/{*path}", any(proxy))
+        .route("/explain/proxy/{*path}", any(explain_proxy))
+}
+
 /// Returns the API router.
 pub fn router(san: SanMateo) -> Router {
     Router::new()
-        .route("/health", get(health))
+        .merge(health_routes())
         .route("/openapi.yaml", get(openapi))
         .route("/providers", get(list_providers))
         .route("/providers/{name}", get(get_provider))
@@ -263,7 +279,7 @@ pub fn router(san: SanMateo) -> Router {
             "/connection/{id}",
             get(get_connection).delete(delete_connection),
         )
-        .route("/proxy/{*path}", any(proxy))
+        .merge(proxy_routes())
         .route("/records", get(list_records))
         .route("/records/prune", patch(prune_records))
         .route("/sync/trigger", post(trigger_syncs))
@@ -940,6 +956,69 @@ async fn integration_scope_gaps(
     } })))
 }
 
+/// `GET /health/connections`: the connections that need a reconnect, a
+/// refresh or a review, worst first. ADR 0033.
+async fn connection_health(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    RawQuery(q): RawQuery,
+) -> ApiResult<axum::Json<Value>> {
+    let pairs = query_pairs(q.as_deref());
+    let idle_days = match query_get(&pairs, "idle_days") {
+        None => crate::service::DEFAULT_IDLE_DAYS,
+        Some(v) => v
+            .parse::<u32>()
+            .ok()
+            .filter(|d| *d <= crate::service::MAX_IDLE_DAYS)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "idle_days must be a whole number from 0 to {}",
+                    crate::service::MAX_IDLE_DAYS
+                ))
+            })?,
+    };
+    let query = HealthQuery {
+        provider_config_key: ["integrationId", "provider_config_key"]
+            .iter()
+            .find_map(|n| query_get(&pairs, n))
+            .map(str::to_owned),
+        idle_after: (idle_days > 0).then(|| chrono::Duration::days(i64::from(idle_days))),
+    };
+    let report = san.connection_health(&env, &query).await?;
+    let c = report.counts;
+    let attention: Vec<Value> = report
+        .attention
+        .iter()
+        .map(|i| {
+            json!({
+                "connection_id": i.connection_id,
+                "provider_config_key": i.provider_config_key,
+                "provider": i.provider,
+                "state": i.state.as_str(),
+                "next_step": i.state.next_step(),
+                "refresh_attempts": i.refresh_attempts,
+                "failure_days_left": i.failure_days_left,
+                "credentials_expires_at": i.credentials_expires_at,
+                "last_fetched_at": i.last_fetched_at,
+                "last_refresh_success": i.last_refresh_success,
+                "last_refresh_failure": i.last_refresh_failure,
+            })
+        })
+        .collect();
+    Ok(axum::Json(json!({ "data": {
+        "checked_at": report.checked_at,
+        "idle_days": (idle_days > 0).then_some(idle_days),
+        "counts": {
+            "healthy": c.healthy,
+            "idle": c.idle,
+            "expired": c.expired,
+            "failing": c.failing,
+            "exhausted": c.exhausted,
+        },
+        "attention": attention,
+    } })))
+}
+
 #[derive(Deserialize)]
 struct UpdateIntegrationBody {
     #[serde(default)]
@@ -1531,16 +1610,39 @@ async fn proxy(
     body: Bytes,
 ) -> ApiResult<Response> {
     let key = connection_from_headers(&headers)?;
-    let path_and_query = uri
-        .path_and_query()
-        .map_or_else(|| uri.path().to_owned(), |p| p.as_str().to_owned());
-    let endpoint = path_and_query
-        .strip_prefix("/proxy")
-        .unwrap_or(&path_and_query)
-        .to_owned();
+    let endpoint = endpoint_after(&uri, "/proxy");
     let request = proxy_request(&method, endpoint, &headers, &body)?;
     let reply = san.proxy(&env, &key, request).await?;
     Ok(proxy_response(reply))
+}
+
+/// `ANY /explain/proxy/{*path}`: what `/proxy/{*path}` would send, with
+/// the same headers, and no send. ADR 0034.
+async fn explain_proxy(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let key = connection_from_headers(&headers)?;
+    let endpoint = endpoint_after(&uri, "/explain/proxy");
+    let request = proxy_request(&method, endpoint, &headers, &body)?;
+    let explain = san.explain_proxy(&env, &key, &request).await?;
+    Ok(axum::Json(json!({ "data": explain })))
+}
+
+/// Returns the upstream path with its query: the request path and query
+/// after the route `prefix`.
+fn endpoint_after(uri: &Uri, prefix: &str) -> String {
+    let path_and_query = uri
+        .path_and_query()
+        .map_or_else(|| uri.path().to_owned(), |p| p.as_str().to_owned());
+    path_and_query
+        .strip_prefix(prefix)
+        .unwrap_or(&path_and_query)
+        .to_owned()
 }
 
 /// Builds the upstream request of a proxy route from the caller request.

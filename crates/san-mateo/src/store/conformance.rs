@@ -43,6 +43,7 @@ where
     connection_touch_keeps_the_version(make().await).await;
     connection_list_filters(make().await).await;
     connection_list_by_config_value(make().await).await;
+    connection_list_by_config_value_edges(make().await).await;
     connection_delete_cascades(make().await).await;
     integration_delete_cascades(make().await).await;
     expiring_connections(make().await).await;
@@ -379,6 +380,85 @@ pub async fn connection_list_by_config_value(s: Arc<dyn Store>) {
             .unwrap()
             .is_empty()
     );
+}
+
+/// The edge cases of the connection config lookup of webhook routing.
+///
+/// The value types that match and do not match, text that must be escaped,
+/// and a value that an update, a replace or a delete changes. All stores
+/// give the same answer. Decimal and very large numbers are not here: their
+/// text is not the same in each store.
+pub async fn connection_list_by_config_value_edges(s: Arc<dyn Store>) {
+    let e = env();
+    let odd = "a\"b\\c ü \u{1f600}";
+    let configs = [
+        ("c1", json!({"k": -7})),
+        ("c2", json!({"k": 0})),
+        ("c3", json!({"k": "042"})),
+        ("c4", json!({"k": true})),
+        ("c5", json!({"k": null})),
+        ("c6", json!({"k": ""})),
+        ("c7", json!({ "k": odd })),
+        ("c8", json!({"k": [42]})),
+        ("c9", json!({"other": 42})),
+        ("c10", json!({"k": 42, "j": "42"})),
+        ("c11", json!({})),
+    ];
+    let mut rows = Vec::new();
+    for (n, (id, config)) in configs.into_iter().enumerate() {
+        let mut r = connection(&e, "hooks", id);
+        r.created_at = t(i64::try_from(n).unwrap());
+        r.connection_config = config;
+        rows.push(s.upsert_connection(r).await.unwrap().row);
+    }
+    let find = async |key: &str, value: &str| {
+        let filter = ConnectionFilter {
+            provider_config_key: Some("hooks".to_owned()),
+            connection_config: Some((key.to_owned(), value.to_owned())),
+            ..ConnectionFilter::default()
+        };
+        s.list_connections(&e, &filter)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.connection_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(find("k", "-7").await, vec!["c1"]);
+    assert_eq!(find("k", "0").await, vec!["c2"]);
+    // A string matches only the same text: "042" is not the number 42.
+    assert_eq!(find("k", "042").await, vec!["c3"]);
+    assert!(find("k", "42.0").await.is_empty());
+    assert!(find("k", " 42").await.is_empty());
+    assert_eq!(find("k", "42").await, vec!["c10"]);
+    assert_eq!(find("j", "42").await, vec!["c10"]);
+    // A boolean, a null and an array never match.
+    assert!(find("k", "true").await.is_empty());
+    assert!(find("k", "null").await.is_empty());
+    assert!(find("k", "[42]").await.is_empty());
+    assert_eq!(find("k", "").await, vec!["c6"]);
+    assert_eq!(find("k", odd).await, vec!["c7"]);
+    assert!(find("missing", "42").await.is_empty());
+    // An update changes the value that matches.
+    let mut changed = rows[9].clone();
+    changed.connection_config = json!({"k": 43});
+    s.update_connection(&changed).await.unwrap().unwrap();
+    assert!(find("k", "42").await.is_empty());
+    assert_eq!(find("k", "43").await, vec!["c10"]);
+    // A replace by upsert changes it too.
+    let mut replaced = connection(&e, "hooks", "c2");
+    replaced.connection_config = json!({"k": "zero"});
+    s.upsert_connection(replaced).await.unwrap();
+    assert!(find("k", "0").await.is_empty());
+    assert_eq!(find("k", "zero").await, vec!["c2"]);
+    // A deleted connection does not match.
+    assert!(
+        s.delete_connection(&e, "hooks", "c1")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(find("k", "-7").await.is_empty());
 }
 
 /// Adds a connection in a new environment and returns its id. Records and

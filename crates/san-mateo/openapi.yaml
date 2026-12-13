@@ -44,6 +44,75 @@ paths:
                 type: object
                 properties:
                   status: { type: string, examples: [ok] }
+  /health/connections:
+    get:
+      tags: [Connections]
+      operationId: getConnectionHealth
+      x-scope: "environment:connections:list"
+      summary: Returns the connections that need a reconnect, a refresh or a review.
+      description: >-
+        Gives the health state of each connection, worst first: `exhausted`
+        (refresh stopped; make a reconnect session), `failing` (a refresh
+        failed; `failure_days_left` days of failures make it exhausted),
+        `expired` (the stored token is expired; the next read refreshes it),
+        `idle` (no caller read the credentials for `idle_days` days). Only
+        the connections that are not healthy are in `attention`. It reads
+        only the refresh columns, opens no credentials, calls no provider
+        and writes nothing. The reply holds no credential value. ADR 0033.
+      parameters:
+        - name: idle_days
+          in: query
+          required: false
+          description: Days with no read that make a connection idle. 0 turns the idle check off. Default 30.
+          schema: { type: integer, minimum: 0, maximum: 36500 }
+        - name: integrationId
+          in: query
+          required: false
+          description: Only the connections of this integration. `provider_config_key` is the same.
+          schema: { type: string }
+      responses:
+        "200":
+          description: The health report.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [checked_at, idle_days, counts, attention]
+                    properties:
+                      checked_at: { type: string, format: date-time }
+                      idle_days: { type: [integer, "null"] }
+                      counts:
+                        type: object
+                        required: [healthy, idle, expired, failing, exhausted]
+                        properties:
+                          healthy: { type: integer }
+                          idle: { type: integer }
+                          expired: { type: integer }
+                          failing: { type: integer }
+                          exhausted: { type: integer }
+                      attention:
+                        type: array
+                        items:
+                          type: object
+                          required: [connection_id, provider_config_key, provider, state, next_step, refresh_attempts, failure_days_left]
+                          properties:
+                            connection_id: { type: string }
+                            provider_config_key: { type: string }
+                            provider: { type: string }
+                            state: { type: string, enum: [idle, expired, failing, exhausted] }
+                            next_step: { type: string, enum: [review, refresh, watch, reconnect] }
+                            refresh_attempts: { type: integer }
+                            failure_days_left: { type: integer }
+                            credentials_expires_at: { type: [string, "null"], format: date-time }
+                            last_fetched_at: { type: [string, "null"], format: date-time }
+                            last_refresh_success: { type: [string, "null"], format: date-time }
+                            last_refresh_failure: { type: [string, "null"], format: date-time }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
   /openapi.yaml:
     get:
       tags: [Health]
@@ -770,6 +839,123 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "502": { $ref: "#/components/responses/Error" }
+  /explain/proxy/{path}:
+    parameters:
+      - name: path
+        in: path
+        required: true
+        description: The upstream path, as for `/proxy/{path}`.
+        schema: { type: string }
+      - $ref: "#/components/parameters/ConnectionIdHeader"
+      - $ref: "#/components/parameters/ProviderConfigKeyHeader"
+      - { name: Retries, in: header, schema: { type: integer, minimum: 0, maximum: 10 } }
+      - { name: Retry-On, in: header, schema: { type: string } }
+      - { name: Base-Url-Override, in: header, schema: { type: string } }
+    get:
+      tags: [Proxy]
+      operationId: explainProxyGet
+      x-scope: "environment:proxy"
+      summary: Explains a proxy GET call. Nothing goes to the provider.
+      description: |
+        What `/proxy/{path}` would send for the same method, path, query and
+        headers: the upstream URL, the headers and their source, the host
+        check, the refresh and the retry plan. San Mateo does not call the
+        provider, does not refresh the token and does not write the read
+        time. Each credential value, the integration client and the
+        connection config are `REDACTED`. An auth header keeps its scheme
+        (`Bearer REDACTED`). Metadata and `host` are in the clear. A call that
+        the proxy refuses gives 200 with `allowed: false` and the `refusal`.
+        ADR 0034.
+      responses:
+        "200": { $ref: "#/components/responses/ProxyExplain" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Proxy]
+      operationId: explainProxyPost
+      x-scope: "environment:proxy"
+      summary: Explains a proxy POST call. Nothing goes to the provider.
+      description: |
+        What `/proxy/{path}` would send for the same method, path, query and
+        headers: the upstream URL, the headers and their source, the host
+        check, the refresh and the retry plan. San Mateo does not call the
+        provider, does not refresh the token and does not write the read
+        time. Each credential value, the integration client and the
+        connection config are `REDACTED`. An auth header keeps its scheme
+        (`Bearer REDACTED`). Metadata and `host` are in the clear. A call that
+        the proxy refuses gives 200 with `allowed: false` and the `refusal`.
+        ADR 0034.
+      responses:
+        "200": { $ref: "#/components/responses/ProxyExplain" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    put:
+      tags: [Proxy]
+      operationId: explainProxyPut
+      x-scope: "environment:proxy"
+      summary: Explains a proxy PUT call. Nothing goes to the provider.
+      description: |
+        What `/proxy/{path}` would send for the same method, path, query and
+        headers: the upstream URL, the headers and their source, the host
+        check, the refresh and the retry plan. San Mateo does not call the
+        provider, does not refresh the token and does not write the read
+        time. Each credential value, the integration client and the
+        connection config are `REDACTED`. An auth header keeps its scheme
+        (`Bearer REDACTED`). Metadata and `host` are in the clear. A call that
+        the proxy refuses gives 200 with `allowed: false` and the `refusal`.
+        ADR 0034.
+      responses:
+        "200": { $ref: "#/components/responses/ProxyExplain" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [Proxy]
+      operationId: explainProxyPatch
+      x-scope: "environment:proxy"
+      summary: Explains a proxy PATCH call. Nothing goes to the provider.
+      description: |
+        What `/proxy/{path}` would send for the same method, path, query and
+        headers: the upstream URL, the headers and their source, the host
+        check, the refresh and the retry plan. San Mateo does not call the
+        provider, does not refresh the token and does not write the read
+        time. Each credential value, the integration client and the
+        connection config are `REDACTED`. An auth header keeps its scheme
+        (`Bearer REDACTED`). Metadata and `host` are in the clear. A call that
+        the proxy refuses gives 200 with `allowed: false` and the `refusal`.
+        ADR 0034.
+      responses:
+        "200": { $ref: "#/components/responses/ProxyExplain" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Proxy]
+      operationId: explainProxyDelete
+      x-scope: "environment:proxy"
+      summary: Explains a proxy DELETE call. Nothing goes to the provider.
+      description: |
+        What `/proxy/{path}` would send for the same method, path, query and
+        headers: the upstream URL, the headers and their source, the host
+        check, the refresh and the retry plan. San Mateo does not call the
+        provider, does not refresh the token and does not write the read
+        time. Each credential value, the integration client and the
+        connection config are `REDACTED`. An auth header keeps its scheme
+        (`Bearer REDACTED`). Metadata and `host` are in the clear. A call that
+        the proxy refuses gives 200 with `allowed: false` and the `refusal`.
+        ADR 0034.
+      responses:
+        "200": { $ref: "#/components/responses/ProxyExplain" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /records:
     get:
       tags: [Records]
@@ -2130,6 +2316,42 @@ components:
             type: object
             properties:
               connections: { type: array, items: { $ref: "#/components/schemas/ConnectionSummary" } }
+    ProxyExplain:
+      description: What the proxy call would send.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: object
+                required: [method, url, host, allowed, refusal, headers, signature, refresh_first, refresh_on_401, idempotent, max_attempts, retry_on, body_bytes]
+                properties:
+                  method: { type: string }
+                  url: { type: [string, "null"], description: "Credential values are REDACTED." }
+                  host: { type: [string, "null"] }
+                  allowed: { type: boolean }
+                  refusal:
+                    type: [object, "null"]
+                    properties:
+                      code: { type: string, examples: [forbidden_host, invalid_template] }
+                      message: { type: string }
+                  headers:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, value, source]
+                      properties:
+                        name: { type: string }
+                        value: { type: string }
+                        source: { type: string, enum: [provider, auth, caller] }
+                  signature: { type: [string, "null"], enum: [oauth1, null] }
+                  refresh_first: { type: boolean }
+                  refresh_on_401: { type: boolean }
+                  idempotent: { type: boolean }
+                  max_attempts: { type: integer, minimum: 1 }
+                  retry_on: { type: array, items: { type: integer } }
+                  body_bytes: { type: integer, minimum: 0 }
   schemas:
     Error:
       type: object
