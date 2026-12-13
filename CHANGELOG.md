@@ -231,6 +231,18 @@ version change can break the API.
 
 ### Security
 
+- **A connection list does not give the shared webhook secret.** For a
+  provider with no signature config, the `webhookSecret` of the connection
+  metadata is the auth of `POST /webhook/{env}/{key}` (ADR 0010). `GET
+  /connections`, `GET /connection`, the MCP tool `connections_list` and
+  `SanMateo::list_connections` gave it, so a key with only
+  `environment:connections:list` could send webhooks that San Mateo
+  accepted as verified. Now a list removes this key from the metadata.
+  `GET /connections/{id}` (scope `environment:connections:read_credentials`)
+  still gives it. Upgrade: a client that writes the listed metadata back
+  with `POST /connections/metadata` (replace) now removes the secret, and
+  the webhooks of that connection fail closed. Use `PATCH` (merge) or send
+  the secret again.
 - **A create key cannot replace a connection.** `POST /connections`
   replaced a connection that exists: its credentials, connection config,
   end user and webhook URL. A key with only
