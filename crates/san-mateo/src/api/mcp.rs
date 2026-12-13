@@ -285,6 +285,27 @@ pub const TOOLS: &[Tool] = &[
             )
         },
     },
+    Tool {
+        name: "proxy_explain",
+        description: "Shows what proxy_request would send: the upstream URL, the headers and their origin, the host check, the refresh and the retries. It sends nothing. Credential values are REDACTED.",
+        route: Some(("ANY", "/explain/proxy/{*path}")),
+        schema: || {
+            obj(
+                &json!({
+                    "integration_id": {"type": "string"},
+                    "connection_id": {"type": "string"},
+                    "method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
+                    "endpoint": {"type": "string"},
+                    "query": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "data": {},
+                    "base_url_override": {"type": "string"},
+                    "retries": {"type": "integer", "minimum": 0, "maximum": 5},
+                }),
+                &["integration_id", "connection_id", "endpoint"],
+            )
+        },
+    },
 ];
 
 /// Returns the scope that a tool needs: the scope of its REST route.
@@ -522,7 +543,8 @@ fn plan_run(name: &str, args: &Map<String, Value>) -> Result<Call, RpcError> {
                 ..Call::new("POST", "/sync/trigger")
             }
         }
-        "proxy_request" => proxy_call(args, connection_headers(args)?)?,
+        "proxy_request" => proxy_call(args, connection_headers(args)?, "/proxy")?,
+        "proxy_explain" => proxy_call(args, connection_headers(args)?, "/explain/proxy")?,
         _ => return Err(bad_params(format!("unknown tool {name}"))),
     })
 }
@@ -530,6 +552,7 @@ fn plan_run(name: &str, args: &Map<String, Value>) -> Result<Call, RpcError> {
 fn proxy_call(
     args: &Map<String, Value>,
     mut headers: Vec<(String, String)>,
+    prefix: &str,
 ) -> Result<Call, RpcError> {
     let method = match opt_str(args, "method")
         .unwrap_or("GET")
@@ -545,7 +568,7 @@ fn proxy_call(
     };
     let endpoint = str_arg(args, "endpoint")?;
     let (path, query) = endpoint.split_once('?').unwrap_or((endpoint, ""));
-    // Each segment is encoded, so the endpoint stays under /proxy.
+    // Each segment is encoded, so the endpoint stays under the prefix.
     let segments: Vec<String> = path
         .split('/')
         .filter(|s| !s.is_empty())
@@ -584,7 +607,7 @@ fn proxy_call(
     }
     Ok(Call {
         method,
-        path: format!("/proxy/{}", segments.join("/")),
+        path: format!("{prefix}/{}", segments.join("/")),
         query: pairs,
         headers,
         body: args.get("data").cloned(),

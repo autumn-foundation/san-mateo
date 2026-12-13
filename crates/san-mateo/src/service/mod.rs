@@ -69,6 +69,8 @@ pub use health::{
     ConnectionHealth, ConnectionHealthItem, DEFAULT_IDLE_DAYS, HealthCounts, HealthQuery,
     HealthState, MAX_IDLE_DAYS,
 };
+mod explain;
+pub use explain::{ExplainRefusal, ExplainedHeader, HeaderSource, ProxyExplain, REDACTED};
 mod proxying;
 mod scope_gaps;
 pub use scope_gaps::IntegrationScopeGaps;

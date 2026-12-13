@@ -8,6 +8,15 @@ version change can break the API.
 
 ### Added
 
+- **See what a proxy call would send.** `ANY /explain/proxy/{path}`
+  (scope `environment:proxy`), the MCP tool `proxy_explain` and
+  `SanMateo::explain_proxy` take the same method, path and headers as
+  `/proxy/{path}` and give the upstream URL, each header with its source
+  (`provider`, `auth` or `caller`), the host check verdict, the refresh
+  plan and the retry plan. Nothing goes to the provider, the token is not
+  refreshed and the read time is not written. Each credential value, the
+  integration client and the connection config are `REDACTED`. See ADR
+  0034.
 - **The health of your connections.** `GET /health/connections` (scope
   `environment:connections:list`), the MCP tool `connections_health` and
   `SanMateo::connection_health` name the connections that need a step,
