@@ -443,6 +443,34 @@ calls no provider:
 
 See [ADR 0033](docs/adr/0033-connection-health.md).
 
+Why does a proxy call go to the wrong place, or fail the host check? Put
+`/explain` in front of the proxy path: `GET /explain/proxy/v3/contacts`
+with the same `Connection-Id`, `Provider-Config-Key`, `Base-Url-Override`,
+`Retries` and `San-Mateo-Proxy-*` headers (scope `environment:proxy`, MCP
+tool `proxy_explain`, or `SanMateo::explain_proxy`). San Mateo shows what
+`/proxy` would send, and sends nothing: no provider call, no refresh, no
+write. Each credential value, the integration client and the connection
+config are `REDACTED`:
+
+```json
+{ "data": {
+  "method": "GET",
+  "url": "https://api.crm.example.com/v3/contacts?limit=10",
+  "host": "api.crm.example.com",
+  "allowed": true, "refusal": null,
+  "headers": [
+    { "name": "x-crm-version", "value": "2024-01", "source": "provider" },
+    { "name": "authorization", "value": "Bearer REDACTED", "source": "auth" },
+    { "name": "accept", "value": "application/json", "source": "caller" }
+  ],
+  "signature": null, "refresh_first": false, "refresh_on_401": true,
+  "idempotent": true, "max_attempts": 1, "retry_on": [], "body_bytes": 0
+} }
+```
+
+A refused call gives `allowed: false` and the `refusal` of the proxy, for
+example `forbidden_host`. See [ADR 0034](docs/adr/0034-proxy-explain.md).
+
 A client of a hosted San Mateo names the remote. The remote keeps the
 client secrets, so the client file has no `client_id`, `client_secret_env`,
 `scopes`, `bind` or `catalog`:

@@ -8,6 +8,15 @@ version change can break the API.
 
 ### Added
 
+- **See what a proxy call would send.** `ANY /explain/proxy/{path}`
+  (scope `environment:proxy`), the MCP tool `proxy_explain` and
+  `SanMateo::explain_proxy` take the same method, path and headers as
+  `/proxy/{path}` and give the upstream URL, each header with its source
+  (`provider`, `auth` or `caller`), the host check verdict, the refresh
+  plan and the retry plan. Nothing goes to the provider, the token is not
+  refreshed and the read time is not written. Each credential value, the
+  integration client and the connection config are `REDACTED`. See ADR
+  0034.
 - **The health of your connections.** `GET /health/connections` (scope
   `environment:connections:list`), the MCP tool `connections_health` and
   `SanMateo::connection_health` name the connections that need a step,
@@ -199,6 +208,20 @@ version change can break the API.
 
 ### Changed
 
+- **A routed webhook finds its connections through a route table.** An
+  inbound webhook that the provider routes by a connection config value
+  (for example `installation_id`) read all connections of the
+  integration and checked the value of each. The new table
+  `sm_connection_routes` holds each top-level string and number value of
+  each connection config, and triggers keep it in the transaction of
+  each write. `PgStore`, `SqliteStore` and `DoStore` look up the route
+  table first. The exact check does not change, so the results do not
+  change. The migration `20261212120000_connection_routes` (both stores)
+  fills the table for the connections that exist. In the ledger profile
+  (72 webhooks at 8,000 connections), Postgres buffers go from 23,448 to
+  464 and SQLite VM steps from 1,008,996 to 10,384. A connection insert
+  writes about 80 % more WAL on Postgres; a token refresh writes no
+  route row. See ADR 0033 (`docs/perf/ledger/webhooks-*`).
 - **`PgStore` writes a record batch with a fixed count of statements.**
   `upsert_records` and `delete_records` read and locked each record with
   one statement, then wrote it with another: two round trips for each
@@ -228,6 +251,15 @@ version change can break the API.
   that does not open no longer stops an `OAUTH2` call that does not use
   it. The proxy workload does 10.1 % fewer instructions for each call
   (`docs/perf/proxy_load/README.md`).
+- **A record batch save or delete is linear in the batch size.** The merge
+  of records with the same id in `save_records` and `delete_records` (and
+  thus the `batch_save` and `batch_delete` of a sync) did a linear search
+  for each record: `n (n - 1) / 2` id compares for a batch of `n`. Now a
+  hash index finds the first use of each id. The results do not change: the
+  order of first use stays and the last record for each id wins. The new
+  workload `cargo xtask bench records_save --size N` does 14.8 % fewer
+  instructions for a batch of 1,000 records and 46.6 % fewer for 5,000
+  (`docs/perf/records_save/README.md`).
 
 ### Security
 

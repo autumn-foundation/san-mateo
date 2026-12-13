@@ -103,3 +103,7 @@ workspace = true
 [[bench]]
 name = "proxy_load"
 harness = false
+
+[[bench]]
+name = "records_save"
+harness = false

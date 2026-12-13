@@ -292,7 +292,7 @@ impl SanMateo {
         self.catalog().require(&row.provider)
     }
 
-    fn needs_refresh(
+    pub(super) fn needs_refresh(
         &self,
         row: &ConnectionRow,
         creds: &Credentials,

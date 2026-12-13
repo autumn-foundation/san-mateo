@@ -422,6 +422,77 @@ async fn the_service_runs_on_sqlite(kind: Kind) {
     );
 }
 
+/// The route migration fills the route table for the connections that
+/// exist before it, so their webhooks find them after the upgrade.
+#[tokio::test]
+async fn the_route_migration_fills_the_table_for_old_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let (last, before) = MIGRATIONS.split_last().unwrap();
+    assert_eq!(last.0, "20261212120000_connection_routes");
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute_batch(
+            "CREATE TABLE sm_schema_migrations \
+             (version TEXT PRIMARY KEY NOT NULL, applied_at INTEGER NOT NULL) STRICT",
+        )
+        .unwrap();
+        for (version, sql) in before {
+            raw.execute_batch(sql).unwrap();
+            raw.execute(
+                "INSERT INTO sm_schema_migrations (version, applied_at) VALUES (?1, 0)",
+                [version],
+            )
+            .unwrap();
+        }
+        for (n, config) in [
+            r#"{"installation_id": 42, "team.id": "T1"}"#,
+            r#"{"installation_id": "42"}"#,
+            r#"{"installation_id": 43, "x": {"y": 42}}"#,
+            "{}",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            raw.execute(
+                "INSERT INTO sm_connections (id, environment, provider_config_key, \
+                 connection_id, provider, credentials, connection_config, metadata, tags, \
+                 created_at, updated_at) \
+                 VALUES (?1, 'prod', 'hooks', ?2, 'hooks', 'sm1.k.x', ?3, '{}', '{}', ?4, ?4)",
+                rusqlite::params![
+                    Uuid::new_v4().to_string(),
+                    format!("c{n}"),
+                    config,
+                    i64::try_from(n).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+    }
+    let s = SqliteStore::open(&path).unwrap();
+    assert_eq!(
+        s.migrate().await.unwrap(),
+        vec!["20261212120000_connection_routes"]
+    );
+    let find = async |key: &str, value: &str| {
+        let filter = san_mateo::store::ConnectionFilter {
+            provider_config_key: Some("hooks".to_owned()),
+            connection_config: Some((key.to_owned(), value.to_owned())),
+            ..Default::default()
+        };
+        s.list_connections("prod", &filter)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.connection_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(find("installation_id", "42").await, vec!["c0", "c1"]);
+    assert_eq!(find("team.id", "T1").await, vec!["c0"]);
+    assert_eq!(find("installation_id", "43").await, vec!["c2"]);
+    assert!(find("x", "42").await.is_empty());
+}
+
 on_each_kind!(
     a_file_store_passes_the_conformance_suite,
     migrations_apply_once_and_are_idempotent,

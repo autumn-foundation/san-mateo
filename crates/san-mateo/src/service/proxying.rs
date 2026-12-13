@@ -19,13 +19,13 @@ use crate::transport::{HttpRequest, TransportError};
 const DEFAULT_MAX_PAGES: u32 = 100;
 
 /// A request after the URL and header rules.
-struct Prepared {
-    url: String,
+pub(super) struct Prepared {
+    pub(super) url: String,
     headers: Vec<(String, String)>,
 }
 
 impl SanMateo {
-    fn prepare(
+    pub(super) fn prepare(
         &self,
         conn: &Connection,
         provider: &Provider,
@@ -73,7 +73,7 @@ impl SanMateo {
         Ok(Prepared { url, headers })
     }
 
-    const fn can_refresh(conn: &Connection) -> bool {
+    pub(super) const fn can_refresh(conn: &Connection) -> bool {
         match &conn.credentials {
             crate::Credentials::OAuth2(o) => o.refresh_token.is_some(),
             crate::Credentials::OAuth2ClientCredentials(_)
@@ -82,6 +82,32 @@ impl SanMateo {
             | crate::Credentials::App(_) => true,
             _ => false,
         }
+    }
+
+    /// Returns the integration client that the proxy uses for a connection:
+    /// the client ID and the client secret.
+    // OAuth2 templates can use the integration client, as in Nango. Client
+    // credentials connections hold their own client. OAuth1 signs with the
+    // integration client. Open the client secret only when a step uses it:
+    // most OAuth2 providers have no template that reads it.
+    pub(super) async fn proxy_client(
+        &self,
+        env: &str,
+        key: &ConnectionKey,
+        conn: &Connection,
+        provider: &Provider,
+    ) -> Result<(Option<String>, Option<crate::secret::Secret>)> {
+        let needs_client = match conn.credentials {
+            crate::Credentials::OAuth1(_) => true,
+            crate::Credentials::OAuth2(_) => px::reads_client(provider),
+            _ => false,
+        };
+        if !needs_client {
+            return Ok((None, None));
+        }
+        let integration = self.integration_row(env, &key.provider_config_key).await?;
+        let secret = self.client_secret(&integration)?;
+        Ok((integration.client_id, secret))
     }
 
     /// Sends a call to the provider of a connection, with its auth.
@@ -99,22 +125,7 @@ impl SanMateo {
         let mut conn = self.get_connection(env, key, GetOptions::default()).await?;
         let provider = self.catalog().require(&conn.provider)?;
         let retry = provider.proxy.as_ref().and_then(|p| p.retry.as_ref());
-        // OAuth2 templates can use the integration client, as in Nango. Client
-        // credentials connections hold their own client. OAuth1 signs with
-        // the integration client. Open the client secret only when a step
-        // uses it: most OAuth2 providers have no template that reads it.
-        let needs_client = match conn.credentials {
-            crate::Credentials::OAuth1(_) => true,
-            crate::Credentials::OAuth2(_) => px::reads_client(&provider),
-            _ => false,
-        };
-        let (client_id, client_secret) = if needs_client {
-            let integration = self.integration_row(env, &key.provider_config_key).await?;
-            let secret = self.client_secret(&integration)?;
-            (integration.client_id, secret)
-        } else {
-            (None, None)
-        };
+        let (client_id, client_secret) = self.proxy_client(env, key, &conn, &provider).await?;
         let client = (
             client_id.as_deref(),
             client_secret.as_ref().map(crate::secret::Secret::expose),
