@@ -132,6 +132,7 @@ pub const ROUTES: &[RouteSpec] = &[
     r("GET", "/connection/{id}", CONNECTIONS_READ_CREDENTIALS),
     r("DELETE", "/connection/{id}", CONNECTIONS_DELETE),
     r("ANY", "/proxy/{*path}", "environment:proxy"),
+    r("ANY", "/explain/proxy/{*path}", "environment:proxy"),
     r("GET", "/records", "environment:records:read"),
     r("PATCH", "/records/prune", "environment:records:write"),
     r("POST", "/sync/trigger", SYNCS_EXECUTE),
@@ -229,6 +230,13 @@ fn health_routes() -> Router<SanMateo> {
         .route("/health/connections", get(connection_health))
 }
 
+/// The proxy routes: the call and its explain (ADR 0034).
+fn proxy_routes() -> Router<SanMateo> {
+    Router::new()
+        .route("/proxy/{*path}", any(proxy))
+        .route("/explain/proxy/{*path}", any(explain_proxy))
+}
+
 /// Returns the API router.
 pub fn router(san: SanMateo) -> Router {
     Router::new()
@@ -271,7 +279,7 @@ pub fn router(san: SanMateo) -> Router {
             "/connection/{id}",
             get(get_connection).delete(delete_connection),
         )
-        .route("/proxy/{*path}", any(proxy))
+        .merge(proxy_routes())
         .route("/records", get(list_records))
         .route("/records/prune", patch(prune_records))
         .route("/sync/trigger", post(trigger_syncs))
@@ -1602,16 +1610,39 @@ async fn proxy(
     body: Bytes,
 ) -> ApiResult<Response> {
     let key = connection_from_headers(&headers)?;
-    let path_and_query = uri
-        .path_and_query()
-        .map_or_else(|| uri.path().to_owned(), |p| p.as_str().to_owned());
-    let endpoint = path_and_query
-        .strip_prefix("/proxy")
-        .unwrap_or(&path_and_query)
-        .to_owned();
+    let endpoint = endpoint_after(&uri, "/proxy");
     let request = proxy_request(&method, endpoint, &headers, &body)?;
     let reply = san.proxy(&env, &key, request).await?;
     Ok(proxy_response(reply))
+}
+
+/// `ANY /explain/proxy/{*path}`: what `/proxy/{*path}` would send, with
+/// the same headers, and no send. ADR 0034.
+async fn explain_proxy(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let key = connection_from_headers(&headers)?;
+    let endpoint = endpoint_after(&uri, "/explain/proxy");
+    let request = proxy_request(&method, endpoint, &headers, &body)?;
+    let explain = san.explain_proxy(&env, &key, &request).await?;
+    Ok(axum::Json(json!({ "data": explain })))
+}
+
+/// Returns the upstream path with its query: the request path and query
+/// after the route `prefix`.
+fn endpoint_after(uri: &Uri, prefix: &str) -> String {
+    let path_and_query = uri
+        .path_and_query()
+        .map_or_else(|| uri.path().to_owned(), |p| p.as_str().to_owned());
+    path_and_query
+        .strip_prefix(prefix)
+        .unwrap_or(&path_and_query)
+        .to_owned()
 }
 
 /// Builds the upstream request of a proxy route from the caller request.

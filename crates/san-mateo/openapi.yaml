@@ -839,6 +839,123 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "502": { $ref: "#/components/responses/Error" }
+  /explain/proxy/{path}:
+    parameters:
+      - name: path
+        in: path
+        required: true
+        description: The upstream path, as for `/proxy/{path}`.
+        schema: { type: string }
+      - $ref: "#/components/parameters/ConnectionIdHeader"
+      - $ref: "#/components/parameters/ProviderConfigKeyHeader"
+      - { name: Retries, in: header, schema: { type: integer, minimum: 0, maximum: 10 } }
+      - { name: Retry-On, in: header, schema: { type: string } }
+      - { name: Base-Url-Override, in: header, schema: { type: string } }
+    get:
+      tags: [Proxy]
+      operationId: explainProxyGet
+      x-scope: "environment:proxy"
+      summary: Explains a proxy GET call. Nothing goes to the provider.
+      description: |
+        What `/proxy/{path}` would send for the same method, path, query and
+        headers: the upstream URL, the headers and their source, the host
+        check, the refresh and the retry plan. San Mateo does not call the
+        provider, does not refresh the token and does not write the read
+        time. Each credential value, the integration client and the
+        connection config are `REDACTED`. An auth header keeps its scheme
+        (`Bearer REDACTED`). Metadata and `host` are in the clear. A call that
+        the proxy refuses gives 200 with `allowed: false` and the `refusal`.
+        ADR 0034.
+      responses:
+        "200": { $ref: "#/components/responses/ProxyExplain" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Proxy]
+      operationId: explainProxyPost
+      x-scope: "environment:proxy"
+      summary: Explains a proxy POST call. Nothing goes to the provider.
+      description: |
+        What `/proxy/{path}` would send for the same method, path, query and
+        headers: the upstream URL, the headers and their source, the host
+        check, the refresh and the retry plan. San Mateo does not call the
+        provider, does not refresh the token and does not write the read
+        time. Each credential value, the integration client and the
+        connection config are `REDACTED`. An auth header keeps its scheme
+        (`Bearer REDACTED`). Metadata and `host` are in the clear. A call that
+        the proxy refuses gives 200 with `allowed: false` and the `refusal`.
+        ADR 0034.
+      responses:
+        "200": { $ref: "#/components/responses/ProxyExplain" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    put:
+      tags: [Proxy]
+      operationId: explainProxyPut
+      x-scope: "environment:proxy"
+      summary: Explains a proxy PUT call. Nothing goes to the provider.
+      description: |
+        What `/proxy/{path}` would send for the same method, path, query and
+        headers: the upstream URL, the headers and their source, the host
+        check, the refresh and the retry plan. San Mateo does not call the
+        provider, does not refresh the token and does not write the read
+        time. Each credential value, the integration client and the
+        connection config are `REDACTED`. An auth header keeps its scheme
+        (`Bearer REDACTED`). Metadata and `host` are in the clear. A call that
+        the proxy refuses gives 200 with `allowed: false` and the `refusal`.
+        ADR 0034.
+      responses:
+        "200": { $ref: "#/components/responses/ProxyExplain" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [Proxy]
+      operationId: explainProxyPatch
+      x-scope: "environment:proxy"
+      summary: Explains a proxy PATCH call. Nothing goes to the provider.
+      description: |
+        What `/proxy/{path}` would send for the same method, path, query and
+        headers: the upstream URL, the headers and their source, the host
+        check, the refresh and the retry plan. San Mateo does not call the
+        provider, does not refresh the token and does not write the read
+        time. Each credential value, the integration client and the
+        connection config are `REDACTED`. An auth header keeps its scheme
+        (`Bearer REDACTED`). Metadata and `host` are in the clear. A call that
+        the proxy refuses gives 200 with `allowed: false` and the `refusal`.
+        ADR 0034.
+      responses:
+        "200": { $ref: "#/components/responses/ProxyExplain" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Proxy]
+      operationId: explainProxyDelete
+      x-scope: "environment:proxy"
+      summary: Explains a proxy DELETE call. Nothing goes to the provider.
+      description: |
+        What `/proxy/{path}` would send for the same method, path, query and
+        headers: the upstream URL, the headers and their source, the host
+        check, the refresh and the retry plan. San Mateo does not call the
+        provider, does not refresh the token and does not write the read
+        time. Each credential value, the integration client and the
+        connection config are `REDACTED`. An auth header keeps its scheme
+        (`Bearer REDACTED`). Metadata and `host` are in the clear. A call that
+        the proxy refuses gives 200 with `allowed: false` and the `refusal`.
+        ADR 0034.
+      responses:
+        "200": { $ref: "#/components/responses/ProxyExplain" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /records:
     get:
       tags: [Records]
@@ -2199,6 +2316,42 @@ components:
             type: object
             properties:
               connections: { type: array, items: { $ref: "#/components/schemas/ConnectionSummary" } }
+    ProxyExplain:
+      description: What the proxy call would send.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: object
+                required: [method, url, host, allowed, refusal, headers, signature, refresh_first, refresh_on_401, idempotent, max_attempts, retry_on, body_bytes]
+                properties:
+                  method: { type: string }
+                  url: { type: [string, "null"], description: "Credential values are REDACTED." }
+                  host: { type: [string, "null"] }
+                  allowed: { type: boolean }
+                  refusal:
+                    type: [object, "null"]
+                    properties:
+                      code: { type: string, examples: [forbidden_host, invalid_template] }
+                      message: { type: string }
+                  headers:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, value, source]
+                      properties:
+                        name: { type: string }
+                        value: { type: string }
+                        source: { type: string, enum: [provider, auth, caller] }
+                  signature: { type: [string, "null"], enum: [oauth1, null] }
+                  refresh_first: { type: boolean }
+                  refresh_on_401: { type: boolean }
+                  idempotent: { type: boolean }
+                  max_attempts: { type: integer, minimum: 1 }
+                  retry_on: { type: array, items: { type: integer } }
+                  body_bytes: { type: integer, minimum: 0 }
   schemas:
     Error:
       type: object
