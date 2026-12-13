@@ -36,3 +36,21 @@ The other top costs at 1,000 records (inclusive, part of the program):
 `records::data_hash` 50.6 % (of which `write_canonical` 19.5 % and the
 soft SHA-256), `KeyRing::seal_json` 11.9 %, `records::record_id` 4.4 %,
 `MemoryStore::upsert_records` 3.5 %.
+
+## After: a hash index in `dedupe`
+
+`dedupe` gets the id of each record, then finds the first use of each id in
+a `HashMap<&str, usize>`. The cost is linear in the batch size. A batch with
+no duplicate ids comes back as it is. A batch with duplicates keeps the
+order of first use and the last record for each id, as before. The proptest
+`dedupe_matches_the_linear_model` compares it with the old linear search.
+
+| Batch size | Instructions before | Instructions after | Change | After, for each record | Heap blocks | Heap bytes |
+|---|---|---|---|---|---|---|
+| 100 | 9,509,202 | 9,381,480 | -1.3 % | 93,815 | 9,327 -> 9,333 | 466,288 -> 478,274 (+2.6 %) |
+| 1,000 | 110,144,452 | 93,877,498 | -14.8 % | 93,877 | 93,033 -> 93,043 | 4,614,207 -> 4,731,887 (+2.6 %) |
+| 5,000 | 889,224,096 | 475,249,700 | -46.6 % | 95,050 | 465,039 -> 465,054 | 23,791,375 -> 24,678,287 (+3.7 %) |
+
+The cost for each record is now about the same at each size. The index
+adds one heap block (and its growth) for each batch: about 24 bytes for
+each record.

@@ -228,6 +228,15 @@ version change can break the API.
   that does not open no longer stops an `OAUTH2` call that does not use
   it. The proxy workload does 10.1 % fewer instructions for each call
   (`docs/perf/proxy_load/README.md`).
+- **A record batch save or delete is linear in the batch size.** The merge
+  of records with the same id in `save_records` and `delete_records` (and
+  thus the `batch_save` and `batch_delete` of a sync) did a linear search
+  for each record: `n (n - 1) / 2` id compares for a batch of `n`. Now a
+  hash index finds the first use of each id. The results do not change: the
+  order of first use stays and the last record for each id wins. The new
+  workload `cargo xtask bench records_save --size N` does 14.8 % fewer
+  instructions for a batch of 1,000 records and 46.6 % fewer for 5,000
+  (`docs/perf/records_save/README.md`).
 
 ### Security
 
