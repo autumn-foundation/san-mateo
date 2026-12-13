@@ -331,6 +331,54 @@ impl DoStore {
     }
 }
 
+/// The SQL and the parameters of `list_connections`.
+fn connection_list_sql(env: &str, filter: &ConnectionFilter) -> (String, Vec<String>) {
+    let mut args: Vec<String> = Vec::new();
+    let mut sql = if let Some((key, value)) = &filter.connection_config {
+        // Webhook routing: the route table gives the few connections
+        // with the value (ADR 0033). `CROSS JOIN` makes SQLite read the
+        // route table first, through `sm_connection_routes_lookup`.
+        args.push(key.clone());
+        args.push(value.clone());
+        format!(
+            "SELECT {CONNECTION_COLUMNS} FROM sm_connection_routes AS r \
+             CROSS JOIN sm_connections ON sm_connections.id = r.connection \
+             WHERE r.key = ? AND r.value = ? AND environment = ?"
+        )
+    } else {
+        format!("SELECT {CONNECTION_COLUMNS} FROM sm_connections WHERE environment = ?")
+    };
+    args.push(env.to_owned());
+    for (column, value) in [
+        ("provider_config_key", &filter.provider_config_key),
+        ("connection_id", &filter.connection_id),
+        ("end_user_id", &filter.end_user_id),
+    ] {
+        if let Some(v) = value {
+            // `column` is fixed text, so this SQL has no caller input.
+            sql.push_str(" AND ");
+            sql.push_str(column);
+            sql.push_str(" = ?");
+            args.push(v.clone());
+        }
+    }
+    if let Some((key, value)) = &filter.connection_config {
+        // The exact check of each row. The route table holds the same
+        // values, so it refuses no row that the route table gives.
+        // `json_each` reads the top-level keys, so a dot in the key is
+        // not a path. Only text and numbers match.
+        sql.push_str(
+            " AND EXISTS (SELECT 1 FROM json_each(sm_connections.connection_config) AS j \
+             WHERE j.key = ? AND j.type IN ('text', 'integer', 'real') \
+             AND CAST(j.value AS TEXT) = ?)",
+        );
+        args.push(key.clone());
+        args.push(value.clone());
+    }
+    sql.push_str(" ORDER BY created_at, id");
+    (sql, args)
+}
+
 /// Returns `true` when the connection exists.
 fn connection_exists(c: &Connection, id: Uuid) -> sql::Result<bool> {
     c.query_row(
@@ -342,12 +390,16 @@ fn connection_exists(c: &Connection, id: Uuid) -> sql::Result<bool> {
     .map(|f| f.is_some())
 }
 
-/// Deletes connections and their records and sync states. The foreign keys
+/// Deletes connections and their records, sync states and routes. The foreign keys
 /// do the same. These statements make the rule clear in the code.
 fn delete_connections(c: &Connection, ids: &[String]) -> sql::Result<()> {
     for id in ids {
         c.execute("DELETE FROM sm_records WHERE connection = ?1", [id])?;
         c.execute("DELETE FROM sm_sync_states WHERE connection = ?1", [id])?;
+        c.execute(
+            "DELETE FROM sm_connection_routes WHERE connection = ?1",
+            [id],
+        )?;
         c.execute("DELETE FROM sm_connections WHERE id = ?1", [id])?;
     }
     Ok(())
@@ -666,34 +718,7 @@ impl Store for DoStore {
         env: &str,
         filter: &ConnectionFilter,
     ) -> Result<Vec<ConnectionRow>> {
-        let mut sql =
-            format!("SELECT {CONNECTION_COLUMNS} FROM sm_connections WHERE environment = ?");
-        let mut args: Vec<String> = vec![env.to_owned()];
-        for (column, value) in [
-            ("provider_config_key", &filter.provider_config_key),
-            ("connection_id", &filter.connection_id),
-            ("end_user_id", &filter.end_user_id),
-        ] {
-            if let Some(v) = value {
-                // `column` is fixed text, so this SQL has no caller input.
-                sql.push_str(" AND ");
-                sql.push_str(column);
-                sql.push_str(" = ?");
-                args.push(v.clone());
-            }
-        }
-        if let Some((key, value)) = &filter.connection_config {
-            // `json_each` reads the top-level keys, so a dot in the key is
-            // not a path. Only text and numbers match.
-            sql.push_str(
-                " AND EXISTS (SELECT 1 FROM json_each(sm_connections.connection_config) AS j \
-                 WHERE j.key = ? AND j.type IN ('text', 'integer', 'real') \
-                 AND CAST(j.value AS TEXT) = ?)",
-            );
-            args.push(key.clone());
-            args.push(value.clone());
-        }
-        sql.push_str(" ORDER BY created_at, id");
+        let (sql, args) = connection_list_sql(env, filter);
         self.read(move |c| {
             c.prepare(&sql)?
                 .query_map(sql::params_from_iter(args), read_connection)?

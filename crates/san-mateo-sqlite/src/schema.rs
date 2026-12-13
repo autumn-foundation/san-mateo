@@ -44,6 +44,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "20261208162600_grant_call_purpose",
         include_str!("../migrations/20261208162600_grant_call_purpose/up.sql"),
     ),
+    (
+        "20261212120000_connection_routes",
+        include_str!("../migrations/20261212120000_connection_routes/up.sql"),
+    ),
 ];
 
 /// Returns all migrations as one SQL text. Tests and tools can run it.

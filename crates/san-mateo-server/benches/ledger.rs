@@ -19,6 +19,15 @@
 //!   The save batch has 100 records (10 pruned and the same, 50 the same,
 //!   25 changed, 10 deleted and back, 5 new). The delete batch has 20 (10
 //!   live, 5 deleted, 5 unknown).
+//! - `webhooks`: `SanMateo::receive_webhook`, as `POST /webhook/{env}/{key}`
+//!   calls it, for the three largest API key integrations. Each integration
+//!   gets 20 webhooks for known installations and 4 for unknown
+//!   installations (72 webhooks). The provider finds the connections by the
+//!   `installation_id` value in their connection config.
+//! - `imports`: `SanMateo::import_connection` for 40 new API key
+//!   connections and 40 known ones (new credentials), as a migration from
+//!   another system does it. It shows the write cost of the
+//!   `sm_connections` indexes.
 //!
 //! The counters do not use the clock:
 //!
@@ -102,6 +111,12 @@ keyed:
         base_url: https://api.keyed.example.com
         headers:
             x-api-key: ${apiKey}
+    inbound_webhook:
+        routing:
+            - pointer: /installation/id
+              connection_config: installation_id
+        event_type:
+            header: x-hook-event
 ";
 
 /// The syncs of each synced integration: name, frequency, auto start.
@@ -225,6 +240,8 @@ struct Fixture {
     paused: usize,
     due: usize,
     end_user_null: usize,
+    /// `prod` API key connections with an `installation_id`.
+    installations: usize,
 }
 
 /// Fills the store. `total` is the number of `prod` connections.
@@ -243,6 +260,8 @@ async fn seed(san: &SanMateo, clock: &ManualClock, total: usize) -> Fixture {
                     provider: if oauth { "crm" } else { "keyed" }.to_owned(),
                     client_id: oauth.then(|| format!("client-{i}")),
                     client_secret: oauth.then(|| Secret::new(format!("secret-{i}"))),
+                    // The API key provider routes webhooks with no signature.
+                    allow_unverified_webhooks: !oauth,
                     ..NewIntegration::default()
                 },
             )
@@ -293,6 +312,15 @@ async fn seed(san: &SanMateo, clock: &ManualClock, total: usize) -> Fixture {
             if rng.chance(50) {
                 metadata.insert("plan".into(), json!(["free", "team", "pro"][n % 3]));
             }
+            // Most API key connections have an installation id, as a JSON
+            // number. Some have no connection config.
+            let mut connection_config = Map::new();
+            if !oauth && rng.chance(90) {
+                connection_config.insert("installation_id".into(), json!(installation(n)));
+                if env == PROD {
+                    fx.installations += 1;
+                }
+            }
             let conn = san
                 .import_connection(
                     env,
@@ -300,7 +328,7 @@ async fn seed(san: &SanMateo, clock: &ManualClock, total: usize) -> Fixture {
                         connection_id: Some(format!("acct-{n:06}")),
                         provider_config_key: key(i),
                         credentials,
-                        connection_config: Map::new(),
+                        connection_config,
                         metadata,
                         tags: BTreeMap::new(),
                         end_user,
@@ -555,6 +583,19 @@ impl Probe {
                              WHERE c.environment = '{PROD}' AND c.provider_config_key = 'app-00'"
                         ),
                     ),
+                    (
+                        "list_connections by connection config (webhooks)",
+                        format!(
+                            "SELECT sm_connections.id FROM sm_connection_routes AS r \
+                             CROSS JOIN sm_connections ON sm_connections.id = r.connection \
+                             WHERE r.key = 'installation_id' AND r.value = '{v}' \
+                             AND environment = '{PROD}' AND provider_config_key = 'app-01' \
+                             AND EXISTS (SELECT 1 FROM json_each(sm_connections.connection_config) AS j \
+                             WHERE j.key = 'installation_id' AND j.type IN ('text', 'integer', 'real') \
+                             AND CAST(j.value AS TEXT) = '{v}') ORDER BY created_at, id",
+                            v = installation(1)
+                        ),
+                    ),
                 ] {
                     writeln!(out, "-- {label}").unwrap();
                     let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
@@ -593,6 +634,22 @@ impl Probe {
                              INNER JOIN sm_connections AS c ON s.connection = c.id \
                              WHERE c.environment = '{PROD}' AND c.provider_config_key = 'app-00' \
                              AND s.sync_name = 'contacts'"
+                        ),
+                    ),
+                    (
+                        "list_connections by connection config (webhooks)",
+                        format!(
+                            "SELECT * FROM sm_connections WHERE environment = '{PROD}' \
+                             AND provider_config_key = 'app-01' \
+                             AND sm_connections.id IN (SELECT r.connection FROM sm_connection_routes AS r \
+                             WHERE left(r.key, 200) = left('installation_id', 200) \
+                             AND left(r.value, 200) = left('{v}', 200) \
+                             AND r.key = 'installation_id' AND r.value = '{v}') \
+                             AND jsonb_typeof(connection_config -> 'installation_id') \
+                             IN ('string', 'number') \
+                             AND connection_config ->> 'installation_id' = '{v}' \
+                             ORDER BY created_at, id",
+                            v = installation(1)
                         ),
                     ),
                 ] {
@@ -787,6 +844,153 @@ async fn connections(san: &SanMateo, targets: &[(String, String)]) -> (String, S
     (
         digest(&all),
         format!("listed: {listed}; reads: {}", targets.len()),
+    )
+}
+
+/// The installation id of the connection with seed number `n`.
+const fn installation(n: usize) -> u64 {
+    40_000_000 + n as u64
+}
+
+/// Webhooks of the `webhooks` workload for each integration: for known
+/// installations and for unknown installations.
+const HOOKS_KNOWN: usize = 20;
+const HOOKS_UNKNOWN: usize = 4;
+/// The integrations of the `webhooks` workload: the three largest API key
+/// integrations.
+const HOOK_INTEGRATIONS: [usize; 3] = [1, 3, 5];
+
+/// The installation ids that the `webhooks` workload sends, for each
+/// integration, in a fixed order.
+async fn hook_targets(san: &SanMateo) -> Vec<(String, Vec<u64>)> {
+    let mut out = Vec::new();
+    for i in HOOK_INTEGRATIONS {
+        let conns = san
+            .store()
+            .list_connections(
+                PROD,
+                &san_mateo::store::ConnectionFilter {
+                    provider_config_key: Some(key(i)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let known: Vec<u64> = conns
+            .iter()
+            .filter_map(|c| c.connection_config.get("installation_id")?.as_u64())
+            .collect();
+        let step = (known.len() / HOOKS_KNOWN).max(1);
+        let mut ids: Vec<u64> = known
+            .iter()
+            .step_by(step)
+            .take(HOOKS_KNOWN)
+            .copied()
+            .collect();
+        ids.extend((0..HOOKS_UNKNOWN).map(|k| 1_000 + k as u64));
+        out.push((key(i), ids));
+    }
+    out
+}
+
+async fn webhooks(san: &SanMateo, targets: &[(String, Vec<u64>)]) -> (String, String) {
+    let mut text = String::new();
+    let (mut sent, mut matched) = (0, 0);
+    for (key, ids) in targets {
+        for id in ids {
+            let request = san_mateo::InboundRequest {
+                headers: [("x-hook-event".to_owned(), "push".to_owned())].into(),
+                query: BTreeMap::new(),
+                body: serde_json::to_vec(&json!({"installation": {"id": id}, "action": "push"}))
+                    .unwrap(),
+            };
+            let reply = san.receive_webhook(PROD, key, request).await.unwrap();
+            let san_mateo::InboundReply::Accepted(report) = reply else {
+                panic!("a webhook got a challenge reply");
+            };
+            sent += 1;
+            matched += report.connections.len();
+            writeln!(
+                text,
+                "{key} {id} {:?} {:?} {} {}",
+                report.connections, report.event_type, report.unverified, report.handlers
+            )
+            .unwrap();
+        }
+    }
+    // The forward events go out in tasks: wait for them, so that their
+    // statements are in the profile on each run.
+    san.flush().await;
+    (
+        digest(text.as_bytes()),
+        format!("webhooks: {sent}; connections found: {matched}"),
+    )
+}
+
+/// New and replaced connections of the `imports` workload.
+const IMPORTS: usize = 40;
+
+async fn imports(san: &SanMateo, clock: &ManualClock) -> (String, String) {
+    let known = san
+        .store()
+        .list_connections(
+            PROD,
+            &san_mateo::store::ConnectionFilter {
+                provider_config_key: Some(key(1)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let step = (known.len() / IMPORTS).max(1);
+    let mut ids: Vec<(String, Map<String, serde_json::Value>)> = known
+        .iter()
+        .step_by(step)
+        .take(IMPORTS)
+        .map(|c| {
+            (
+                c.connection_id.clone(),
+                c.connection_config.as_object().cloned().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let replaced = ids.len();
+    for k in 0..IMPORTS {
+        let mut config = Map::new();
+        config.insert("installation_id".into(), json!(90_000_000 + k as u64));
+        ids.push((format!("import-{k:03}"), config));
+    }
+    let mut text = String::new();
+    for (n, (id, connection_config)) in ids.into_iter().enumerate() {
+        clock.advance(chrono::Duration::seconds(1));
+        let conn = san
+            .import_connection(
+                PROD,
+                ImportConnection {
+                    connection_id: Some(id),
+                    provider_config_key: key(1),
+                    credentials: Credentials::ApiKey {
+                        api_key: Secret::new(format!("imported-{n}")),
+                    },
+                    connection_config,
+                    metadata: Map::new(),
+                    tags: BTreeMap::new(),
+                    end_user: None,
+                    webhook_url_override: None,
+                },
+            )
+            .await
+            .unwrap();
+        writeln!(
+            text,
+            "{} {} {}",
+            conn.connection_id, conn.id, conn.created_at
+        )
+        .unwrap();
+    }
+    (
+        digest(text.as_bytes()),
+        format!("imports: {IMPORTS} new, {replaced} replaced"),
     )
 }
 
@@ -1043,7 +1247,7 @@ fn tick_reads(profile: &Profile) -> TickReads {
     reads
 }
 
-async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64, u64) {
+async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64, u64, u64) {
     let store = open(probe).await;
     let clock = Arc::new(ManualClock::new(t0()));
     let san = service(store, clock.clone());
@@ -1081,6 +1285,10 @@ async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64, u64) {
     let records_m = measure(probe, || write_records(&san, &clock, &targets)).await;
     let records_after = record_state(&san, &targets).await;
     let record_stmts: u64 = records_m.profile.values().map(|s| s.calls).sum();
+    let hooks = hook_targets(&san).await;
+    let hooks_m = measure(probe, || webhooks(&san, &hooks)).await;
+    let imports_m = measure(probe, || imports(&san, &clock)).await;
+    let hook_cost: u64 = hooks_m.profile.values().map(|s| s.cost).sum();
     let mut out = String::new();
     writeln!(
         out,
@@ -1091,13 +1299,15 @@ async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64, u64) {
     writeln!(
         out,
         "fixture: prod connections by integration {:?}; dev env {}% of prod; \
-         prod sync states {} (paused {}, due {}); prod end_user NULL {}",
+         prod sync states {} (paused {}, due {}); prod end_user NULL {}; \
+         prod API key connections with an installation_id {}",
         fx.connections,
         (DEV_SHARE * 100.0) as u32,
         fx.sync_states,
         fx.paused,
         fx.due,
-        fx.end_user_null
+        fx.end_user_null,
+        fx.installations
     )
     .unwrap();
     writeln!(out, "\n## plans\n{plans}").unwrap();
@@ -1145,7 +1355,19 @@ async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64, u64) {
         targets.len() * 2
     )
     .unwrap();
-    (out, reads, proxy_writes, record_stmts)
+    out.push('\n');
+    out.push_str(&render(
+        "workload webhooks: 3 API key integrations x (20 known + 4 unknown installations)",
+        &hooks_m,
+        unit,
+    ));
+    out.push('\n');
+    out.push_str(&render(
+        "workload imports: 40 new + up to 40 replaced API key connections",
+        &imports_m,
+        unit,
+    ));
+    (out, reads, proxy_writes, record_stmts, hook_cost)
 }
 
 struct Args {
@@ -1213,13 +1435,30 @@ async fn main() {
             other => panic!("unknown store {other}: use sqlite, postgres or all"),
         };
         for &size in &args.sizes {
-            let (report, reads, proxy_writes, record_stmts) = run_one(&probe, size).await;
+            let (report, reads, proxy_writes, record_stmts, hook_cost) =
+                run_one(&probe, size).await;
             if matches!(probe, Probe::Postgres { .. }) {
+                // The webhook routing reads the route table: a few buffers
+                // for each webhook at each size, not all connections of the
+                // integration.
+                let hooks = (HOOK_INTEGRATIONS.len() * (HOOKS_KNOWN + HOOKS_UNKNOWN)) as u64;
+                assert!(
+                    hook_cost <= hooks * 20,
+                    "Postgres read {hook_cost} buffers for {hooks} webhooks"
+                );
                 // Postgres reads and writes a record batch with a fixed
                 // count of statements, not some for each record.
                 assert!(
                     record_stmts <= RECORD_BATCHES * 13,
                     "Postgres sent {record_stmts} statements for {RECORD_BATCHES} record batches"
+                );
+            }
+            if matches!(probe, Probe::Sqlite { .. }) {
+                // The same on SQLite, in VM steps.
+                let hooks = (HOOK_INTEGRATIONS.len() * (HOOKS_KNOWN + HOOKS_UNKNOWN)) as u64;
+                assert!(
+                    hook_cost <= hooks * 400,
+                    "SQLite ran {hook_cost} VM steps for {hooks} webhooks"
                 );
             }
             if args.check {
