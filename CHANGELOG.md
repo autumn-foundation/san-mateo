@@ -199,6 +199,16 @@ version change can break the API.
 
 ### Changed
 
+- **`SqliteStore` lists the connections of an integration without a
+  sort.** The SQLite migration `20261213120000_connection_list_index` adds
+  the index `sm_connections_list` on (environment, provider_config_key,
+  created_at, id). The list of the connections of an integration reads the
+  rows in this order, so SQLite does not sort them in a temporary B-tree.
+  At 8,000 connections, the background tick does 34 % fewer VM steps and
+  `GET /sync/status` 33 % fewer. The result does not change. `DoStore`
+  applies the same migration. An insert of a connection writes about 1.5
+  more pages. `PgStore` does not change: its planner does not use such an
+  index. See `docs/perf/ledger/`.
 - **`PgStore` writes a record batch with a fixed count of statements.**
   `upsert_records` and `delete_records` read and locked each record with
   one statement, then wrote it with another: two round trips for each

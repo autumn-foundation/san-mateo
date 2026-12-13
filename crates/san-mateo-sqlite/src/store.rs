@@ -196,6 +196,40 @@ fn read_integration(r: &Row<'_>) -> rusqlite::Result<IntegrationRow> {
     })
 }
 
+/// The SQL and the arguments of [`Store::list_connections`]. The order
+/// `created_at, id` comes from the index `sm_connections_list` when the
+/// filter has an integration key, so SQLite does not sort.
+fn list_connections_sql(env: &str, filter: &ConnectionFilter) -> (String, Vec<String>) {
+    let mut sql = format!("SELECT {CONNECTION_COLUMNS} FROM sm_connections WHERE environment = ?");
+    let mut args: Vec<String> = vec![env.to_owned()];
+    for (column, value) in [
+        ("provider_config_key", &filter.provider_config_key),
+        ("connection_id", &filter.connection_id),
+        ("end_user_id", &filter.end_user_id),
+    ] {
+        if let Some(v) = value {
+            // `column` is fixed text, so this SQL has no caller input.
+            sql.push_str(" AND ");
+            sql.push_str(column);
+            sql.push_str(" = ?");
+            args.push(v.clone());
+        }
+    }
+    if let Some((key, value)) = &filter.connection_config {
+        // `json_each` reads the top-level keys, so a dot in the key is
+        // not a path. Only text and numbers match.
+        sql.push_str(
+            " AND EXISTS (SELECT 1 FROM json_each(sm_connections.connection_config) AS j \
+             WHERE j.key = ? AND j.type IN ('text', 'integer', 'real') \
+             AND CAST(j.value AS TEXT) = ?)",
+        );
+        args.push(key.clone());
+        args.push(value.clone());
+    }
+    sql.push_str(" ORDER BY created_at, id");
+    (sql, args)
+}
+
 fn read_connection(r: &Row<'_>) -> rusqlite::Result<ConnectionRow> {
     Ok(ConnectionRow {
         id: get_uuid(r, 0)?,
@@ -836,34 +870,7 @@ impl Store for SqliteStore {
         env: &str,
         filter: &ConnectionFilter,
     ) -> Result<Vec<ConnectionRow>> {
-        let mut sql =
-            format!("SELECT {CONNECTION_COLUMNS} FROM sm_connections WHERE environment = ?");
-        let mut args: Vec<String> = vec![env.to_owned()];
-        for (column, value) in [
-            ("provider_config_key", &filter.provider_config_key),
-            ("connection_id", &filter.connection_id),
-            ("end_user_id", &filter.end_user_id),
-        ] {
-            if let Some(v) = value {
-                // `column` is fixed text, so this SQL has no caller input.
-                sql.push_str(" AND ");
-                sql.push_str(column);
-                sql.push_str(" = ?");
-                args.push(v.clone());
-            }
-        }
-        if let Some((key, value)) = &filter.connection_config {
-            // `json_each` reads the top-level keys, so a dot in the key is
-            // not a path. Only text and numbers match.
-            sql.push_str(
-                " AND EXISTS (SELECT 1 FROM json_each(sm_connections.connection_config) AS j \
-                 WHERE j.key = ? AND j.type IN ('text', 'integer', 'real') \
-                 AND CAST(j.value AS TEXT) = ?)",
-            );
-            args.push(key.clone());
-            args.push(value.clone());
-        }
-        sql.push_str(" ORDER BY created_at, id");
+        let (sql, args) = list_connections_sql(env, filter);
         self.read(move |c| {
             c.prepare(&sql)?
                 .query_map(rusqlite::params_from_iter(args), read_connection)?
@@ -2210,6 +2217,41 @@ mod tests {
         }
         for (n, column) in [(1, "id"), (14, "created_at"), (21, "version")] {
             assert_eq!(columns[n - 1], column);
+        }
+    }
+
+    /// The `EXPLAIN QUERY PLAN` lines of the connection list SQL of `filter`.
+    fn list_plan(filter: &ConnectionFilter) -> Vec<String> {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(&full_migrations_sql()).unwrap();
+        let (sql, args) = list_connections_sql("prod", filter);
+        let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_connection_list_of_an_integration_reads_the_index_order() {
+        for filter in [
+            ConnectionFilter {
+                provider_config_key: Some("crm".into()),
+                ..ConnectionFilter::default()
+            },
+            ConnectionFilter {
+                provider_config_key: Some("crm".into()),
+                end_user_id: Some("u1".into()),
+                ..ConnectionFilter::default()
+            },
+        ] {
+            let plan = list_plan(&filter);
+            assert!(
+                plan.iter()
+                    .any(|l| l.contains("USING INDEX sm_connections_list")),
+                "{plan:?}"
+            );
+            assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
         }
     }
 
