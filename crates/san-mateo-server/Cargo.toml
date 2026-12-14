@@ -36,6 +36,12 @@ name = "ledger"
 harness = false
 required-features = ["sqlite"]
 
+[[bench]]
+# PROSPECT APPARATUS. Never merges.
+name = "prospect_reports"
+harness = false
+required-features = ["sqlite"]
+
 [dev-dependencies]
 tower.workspace = true
 serde_json.workspace = true
