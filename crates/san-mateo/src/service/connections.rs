@@ -95,6 +95,20 @@ fn as_map(v: &Value) -> Map<String, Value> {
     }
 }
 
+/// The metadata of a connection in a list, with no shared webhook secret.
+///
+/// The shared secret (`webhookSecret`) is the auth of an inbound webhook of
+/// a provider with no signature config (ADR 0010). It is a credential, so a
+/// list does not give it: a key that can only list connections must not
+/// send webhooks that San Mateo accepts as verified. The key is removed,
+/// not masked: when a client writes the listed metadata back, the secret
+/// goes away and the webhooks fail closed. They do not get a known value.
+fn list_metadata(v: &Value) -> Map<String, Value> {
+    let mut m = as_map(v);
+    m.remove(crate::inbound::SHARED_SECRET_METADATA);
+    m
+}
+
 /// Returns `true` when the credentials can get a new token.
 fn refreshable(c: &Credentials) -> bool {
     match c {
@@ -184,7 +198,8 @@ impl SanMateo {
         ))
     }
 
-    /// Lists connections with no credentials.
+    /// Lists connections with no credentials. The metadata has no shared
+    /// webhook secret (`webhookSecret`, ADR 0010).
     ///
     /// # Errors
     ///
@@ -199,7 +214,7 @@ impl SanMateo {
             .into_iter()
             .map(|r| ConnectionSummary {
                 id: r.id,
-                metadata: as_map(&r.metadata),
+                metadata: list_metadata(&r.metadata),
                 provider_config_key: r.provider_config_key,
                 connection_id: r.connection_id,
                 provider: r.provider,

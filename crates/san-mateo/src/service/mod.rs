@@ -359,7 +359,7 @@ pub struct ConnectionSummary {
     pub connection_id: String,
     /// The provider name.
     pub provider: String,
-    /// Metadata.
+    /// Metadata, with no shared webhook secret (`webhookSecret`).
     pub metadata: Map<String, Value>,
     /// Tags.
     pub tags: Tags,

@@ -32,6 +32,9 @@ product.
 - Without a provider signature, a connection can hold a shared secret
   (`webhookSecret` in its metadata). The caller sends it in a header or in
   the query.
+  The secret is a credential: a connection list (`GET /connections`,
+  `SanMateo::list_connections`) removes it from the metadata. Only a read
+  with `environment:connections:read_credentials` gives it.
 - `policy::webhook_check` makes the accept decision: verified, unverified
   or reject. Verus proves that a wrong or stale signature is always
   rejected, and that `allow_unverified_webhooks` changes only webhooks
