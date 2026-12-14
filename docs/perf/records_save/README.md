@@ -78,3 +78,21 @@ Inclusive costs for each call, from callgrind (part of the call):
 `keyed_hash` makes the key for its purpose again for each record (one
 HMAC: 2 SHA-256 compressions), then makes a new HMAC with that key (2
 compressions for the key pads) before it hashes the data.
+
+## After: one hasher for each batch
+
+`KeyRing::keyed_hasher` makes the HMAC with the key for a purpose one time.
+`save_records` makes it before the loop (`records::data_hasher`) and each
+record clones it (`records::hash_data`). The hash values do not change: the
+golden tests in `crypto.rs` and `records.rs` stay the same.
+
+| Counter (for each call, 1,000 records) | Before | After | Change |
+|---|---|---|---|
+| Instructions | 93,824,681 | 79,073,758 | -15.7 % |
+| Heap blocks | 93,042 | 92,044 | -1.1 % |
+| Heap bytes | 4,730,111 | 4,714,225 | -0.3 % |
+| Data hash key and HMAC, inclusive (`keyed_hash`, then `KeyedHasher::hash`) | 171,658 | 97,351 | -43.3 % |
+
+The heap blocks go down by one for each record: the `purpose:records` text
+is made one time. Callgrind runs the soft SHA-256 backend, so on a CPU with
+SHA-NI the instruction change is smaller.
