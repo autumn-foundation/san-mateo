@@ -6,6 +6,23 @@ version change can break the API.
 
 ## Unreleased
 
+### Security
+
+- **The OAuth callback needs the browser that started the flow.**
+  `GET /oauth/connect/{key}` sets a cookie for the flow, and
+  `GET /oauth/callback` refuses a browser without it
+  (`invalid_oauth_state`). Before, an end user could start a flow in
+  their own connect session and send the provider URL to another person.
+  When that person agreed, the connection got the tokens of that person
+  and the end user of the sender. This applies to `OAUTH2`, `OAUTH1` and
+  `APP`. RFC 9700, section 4.7.1.
+
+  Upgrade: open `GET /oauth/connect/{key}` in the browser of the user
+  (the connect page and the frontend SDK popup do this). A server that
+  reads the 302 itself and gives the provider URL to a browser must also
+  give the cookie. A host that calls `SanMateo::oauth_callback` from its
+  own route can check `SanMateo::oauth_browser_binding`.
+
 ### Added
 
 - **See what a proxy call would send.** `ANY /explain/proxy/{path}`

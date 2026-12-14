@@ -1223,7 +1223,21 @@ async fn oauth_connect(
     let url = san
         .oauth_start(&token, &key, connect_options(&query_pairs(q.as_deref())))
         .await?;
-    Ok((StatusCode::FOUND, [(header::LOCATION, url)]).into_response())
+    // Bind the flow to this browser: the callback requires the cookie.
+    let query: std::collections::BTreeMap<String, String> = url::Url::parse(&url)
+        .map(|u| u.query_pairs().into_owned().collect())
+        .unwrap_or_default();
+    let binding = san
+        .oauth_browser_binding(&query)
+        .ok_or_else(|| ApiError(Error::Internal("the provider URL has no state".to_owned())))?;
+    Ok((
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, url),
+            (header::SET_COOKIE, html::flow_cookie(&san, &binding)),
+        ],
+    )
+        .into_response())
 }
 
 /// Merges `connection_config` from a JSON body into the query options.

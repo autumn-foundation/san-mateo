@@ -83,12 +83,21 @@ async fn harness() -> Harness {
     h
 }
 
-async fn get(h: &Harness, uri: &str) -> (StatusCode, BTreeMap<String, String>, String) {
-    let req = Request::builder()
-        .method("GET")
-        .uri(uri)
-        .body(Body::empty())
-        .unwrap();
+/// Sends a GET with an optional `Cookie` header. Gives the reply and the
+/// `name=value` part of its `Set-Cookie` header.
+async fn get_with(
+    h: &Harness,
+    uri: &str,
+    cookie: Option<&str>,
+) -> (
+    (StatusCode, BTreeMap<String, String>, String),
+    Option<String>,
+) {
+    let mut req = Request::builder().method("GET").uri(uri);
+    if let Some(c) = cookie {
+        req = req.header("cookie", c);
+    }
+    let req = req.body(Body::empty()).unwrap();
     let res = san_mateo::api::router(h.san.clone())
         .oneshot(req)
         .await
@@ -100,13 +109,22 @@ async fn get(h: &Harness, uri: &str) -> (StatusCode, BTreeMap<String, String>, S
         .and_then(|v| v.to_str().ok())
         .map(query_of)
         .unwrap_or_default();
+    let set_cookie = res
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(str::to_owned);
     let body = axum::body::to_bytes(res.into_body(), usize::MAX)
         .await
         .unwrap();
     (
-        status,
-        location,
-        String::from_utf8_lossy(&body).into_owned(),
+        (
+            status,
+            location,
+            String::from_utf8_lossy(&body).into_owned(),
+        ),
+        set_cookie,
     )
 }
 
@@ -145,18 +163,20 @@ async fn connections_of(h: &Harness, key: &str, end_user: &str) -> Vec<String> {
 /// `installation`. Returns the callback status.
 async fn app_connect(h: &Harness, end_user: &str, installation: &str) -> StatusCode {
     let token = session_for(h, end_user).await;
-    let (status, install, body) = get(
+    let ((status, install, body), cookie) = get_with(
         h,
         &format!("/oauth/connect/ghapp?connect_session_token={token}"),
+        None,
     )
     .await;
     assert_eq!(status, StatusCode::FOUND, "{body}");
-    let (status, _, _) = get(
+    let ((status, _, _), _) = get_with(
         h,
         &format!(
             "/oauth/callback?installation_id={installation}&setup_action=install&state={}",
             install["state"]
         ),
+        cookie.as_deref(),
     )
     .await;
     status
@@ -216,11 +236,12 @@ async fn a_forged_installation_id_on_the_callback_gives_no_connection() {
 async fn an_end_user_value_does_not_route_webhooks_of_another_tenant() {
     let h = harness().await;
     let mallory = session_for(&h, "mallory").await;
-    let (status, auth, _) = get(
+    let ((status, auth, _), cookie) = get_with(
         &h,
         &format!(
             "/oauth/connect/hub?connect_session_token={mallory}&params[installation_id]={VICTIM_INSTALLATION}"
         ),
+        None,
     )
     .await;
     if status == StatusCode::FOUND {
@@ -230,9 +251,10 @@ async fn an_end_user_value_does_not_route_webhooks_of_another_tenant() {
             "https://hub.example.com/token",
             token_reply("at-mallory", None, None),
         );
-        let (status, _, body) = get(
+        let ((status, _, body), _) = get_with(
             &h,
             &format!("/oauth/callback?code=c1&state={}", auth["state"]),
+            cookie.as_deref(),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");

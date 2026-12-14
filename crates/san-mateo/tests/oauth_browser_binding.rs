@@ -31,6 +31,13 @@ hub:
     token_url: https://hub.example.com/token
     proxy:
         base_url: https://api.hub.example.com
+o1:
+    auth_mode: OAUTH1
+    request_url: https://o1.example.com/oauth/request_token
+    authorization_url: https://o1.example.com/oauth/authorize
+    token_url: https://o1.example.com/oauth/access_token
+    proxy:
+        base_url: https://api.o1.example.com
 ";
 
 const TOKEN_URL: &str = "https://hub.example.com/token";
@@ -45,6 +52,19 @@ async fn harness() -> Harness {
                 provider: "hub".to_owned(),
                 client_id: Some("id".to_owned()),
                 client_secret: Some(Secret::new("secret")),
+                ..NewIntegration::default()
+            },
+        )
+        .await
+        .unwrap();
+    h.san
+        .create_integration(
+            "dev",
+            NewIntegration {
+                unique_key: "o1".to_owned(),
+                provider: "o1".to_owned(),
+                client_id: Some("ck-1".to_owned()),
+                client_secret: Some(Secret::new("cs-1")),
                 ..NewIntegration::default()
             },
         )
@@ -119,11 +139,15 @@ async fn session_for(h: &Harness, id: &str) -> String {
 }
 
 async fn connections_of(h: &Harness, end_user: &str) -> usize {
+    connections_to(h, "hub", end_user).await
+}
+
+async fn connections_to(h: &Harness, key: &str, end_user: &str) -> usize {
     h.san
         .list_connections(
             "dev",
             &ConnectionFilter {
-                provider_config_key: Some("hub".to_owned()),
+                provider_config_key: Some(key.to_owned()),
                 end_user_id: Some(end_user.to_owned()),
                 ..ConnectionFilter::default()
             },
@@ -245,4 +269,49 @@ async fn the_browser_that_started_the_flow_connects() {
         "{:?}",
         done.cookies
     );
+}
+
+/// The same attack on an `OAuth1` flow: its callback has no `state`, and
+/// the temporary token in the provider URL finds the flow.
+#[tokio::test]
+async fn an_oauth1_callback_from_another_browser_gives_no_connection() {
+    let h = harness().await;
+    h.http.reply(
+        "POST",
+        "https://o1.example.com/oauth/request_token",
+        san_mateo::transport::HttpResponse::new(
+            200,
+            "oauth_token=temp-1&oauth_token_secret=temp-secret&oauth_callback_confirmed=true",
+        ),
+    );
+    h.http.reply(
+        "POST",
+        "https://o1.example.com/oauth/access_token",
+        san_mateo::transport::HttpResponse::new(200, "oauth_token=at-1&oauth_token_secret=ats-1"),
+    );
+    let mallory = session_for(&h, "mallory").await;
+    let start = get(
+        &h,
+        &format!("/oauth/connect/o1?connect_session_token={mallory}"),
+        None,
+    )
+    .await;
+    assert_eq!(start.status, StatusCode::FOUND, "{}", start.body);
+    assert_eq!(start.location["oauth_token"], "temp-1");
+    let callback = "/oauth/callback?oauth_token=temp-1&oauth_verifier=ver-1";
+
+    // The browser of the victim has no flow cookie.
+    let victim = get(&h, callback, None).await;
+    assert_ne!(victim.status, StatusCode::OK, "{}", victim.body);
+    assert_eq!(connections_to(&h, "o1", "mallory").await, 0);
+    assert!(
+        h.http
+            .requests_to("https://o1.example.com/oauth/access_token")
+            .is_empty()
+    );
+
+    // The browser that started the flow still finishes it.
+    let done = get(&h, callback, Some(&cookie_header(&start.cookies))).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(connections_to(&h, "o1", "mallory").await, 1);
 }
