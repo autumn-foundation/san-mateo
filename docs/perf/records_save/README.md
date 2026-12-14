@@ -69,11 +69,11 @@ Inclusive costs for each call, from callgrind (part of the call):
 
 | Function | Instructions | Part |
 |---|---|---|
-| `records::data_hash` | 281,037 | 59.9 % |
-| `KeyRing::keyed_hash` | 171,658 | 36.6 % |
-| `crypto::hmac` (in `keyed_hash`) | 123,308 | 26.3 % |
-| `records::write_canonical` | 108,309 | 23.1 % |
-| `KeyRing::seal_json` | 65,513 | 14.0 % |
+| `records::data_hash` | 56,207,428 | 59.9 % |
+| `KeyRing::keyed_hash` | 34,331,687 | 36.6 % |
+| `crypto::hmac` (in `keyed_hash`) | 24,661,695 | 26.3 % |
+| `records::write_canonical` | 21,661,796 | 23.1 % |
+| `KeyRing::seal_json` | 13,102,680 | 14.0 % |
 
 `keyed_hash` makes the key for its purpose again for each record (one
 HMAC: 2 SHA-256 compressions), then makes a new HMAC with that key (2
@@ -91,7 +91,7 @@ golden tests in `crypto.rs` and `records.rs` stay the same.
 | Instructions | 93,824,681 | 79,073,758 | -15.7 % |
 | Heap blocks | 93,042 | 92,044 | -1.1 % |
 | Heap bytes | 4,730,111 | 4,714,225 | -0.3 % |
-| Data hash key and HMAC, inclusive (`keyed_hash`, then `KeyedHasher::hash`) | 171,658 | 97,351 | -43.3 % |
+| Data hash key and HMAC, inclusive (`keyed_hash`, then `KeyedHasher::hash`) | 34,331,687 | 19,470,189 | -43.3 % |
 
 The heap blocks go down by one for each record: the `purpose:records` text
 is made one time. Callgrind runs the soft SHA-256 backend, so on a CPU with
