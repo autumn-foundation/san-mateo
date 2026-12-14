@@ -471,8 +471,14 @@ async fn the_route_migration_fills_the_table_for_old_connections() {
         .unwrap();
     let sep = if url.contains('?') { '&' } else { '?' };
     let scoped = format!("{url}{sep}options=-csearch_path%3D{schema}");
-    let (last, before) = san_mateo_postgres::MIGRATIONS.split_last().unwrap();
-    assert_eq!(last.0, "20261212120000_connection_routes");
+    // The migrations before the route migration. The route migration and
+    // each later one apply after the rows are in.
+    let at = san_mateo_postgres::MIGRATIONS
+        .iter()
+        .position(|(v, _)| *v == "20261212120000_connection_routes")
+        .unwrap();
+    let (before, after) = san_mateo_postgres::MIGRATIONS.split_at(at);
+    let after: Vec<&str> = after.iter().map(|(v, _)| *v).collect();
     {
         let mut c = AsyncPgConnection::establish(&scoped).await.unwrap();
         c.batch_execute(
@@ -506,10 +512,7 @@ async fn the_route_migration_fills_the_table_for_old_connections() {
         .unwrap();
     }
     let s = PgStore::connect(&scoped, 2).unwrap();
-    assert_eq!(
-        s.migrate().await.unwrap(),
-        vec!["20261212120000_connection_routes"]
-    );
+    assert_eq!(s.migrate().await.unwrap(), after);
     let find = async |key: &str, value: &str| {
         let filter = san_mateo::store::ConnectionFilter {
             provider_config_key: Some("hooks".to_owned()),

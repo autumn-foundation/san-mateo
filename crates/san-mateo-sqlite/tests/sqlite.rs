@@ -428,8 +428,14 @@ async fn the_service_runs_on_sqlite(kind: Kind) {
 async fn the_route_migration_fills_the_table_for_old_connections() {
     let dir = tempfile::tempdir().unwrap();
     let path = db_path(&dir);
-    let (last, before) = MIGRATIONS.split_last().unwrap();
-    assert_eq!(last.0, "20261212120000_connection_routes");
+    // The migrations before the route migration. The route migration and
+    // each later one apply after the rows are in.
+    let at = MIGRATIONS
+        .iter()
+        .position(|(v, _)| *v == "20261212120000_connection_routes")
+        .unwrap();
+    let (before, after) = MIGRATIONS.split_at(at);
+    let after: Vec<&str> = after.iter().map(|(v, _)| *v).collect();
     {
         let raw = rusqlite::Connection::open(&path).unwrap();
         raw.execute_batch(
@@ -470,10 +476,7 @@ async fn the_route_migration_fills_the_table_for_old_connections() {
         }
     }
     let s = SqliteStore::open(&path).unwrap();
-    assert_eq!(
-        s.migrate().await.unwrap(),
-        vec!["20261212120000_connection_routes"]
-    );
+    assert_eq!(s.migrate().await.unwrap(), after);
     let find = async |key: &str, value: &str| {
         let filter = san_mateo::store::ConnectionFilter {
             provider_config_key: Some("hooks".to_owned()),

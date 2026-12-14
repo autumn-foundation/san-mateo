@@ -2274,6 +2274,41 @@ mod tests {
         }
     }
 
+    /// The `EXPLAIN QUERY PLAN` lines of the connection list SQL of `filter`.
+    fn list_plan(filter: &ConnectionFilter) -> Vec<String> {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(&full_migrations_sql()).unwrap();
+        let (sql, args) = connection_list_sql("prod", filter);
+        let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_connection_list_of_an_integration_reads_the_index_order() {
+        for filter in [
+            ConnectionFilter {
+                provider_config_key: Some("crm".into()),
+                ..ConnectionFilter::default()
+            },
+            ConnectionFilter {
+                provider_config_key: Some("crm".into()),
+                end_user_id: Some("u1".into()),
+                ..ConnectionFilter::default()
+            },
+        ] {
+            let plan = list_plan(&filter);
+            assert!(
+                plan.iter()
+                    .any(|l| l.contains("USING INDEX sm_connections_list")),
+                "{plan:?}"
+            );
+            assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
+        }
+    }
+
     #[test]
     fn uuid_text_order_is_byte_order() {
         let mut ids: Vec<Uuid> = (0..64).map(|_| Uuid::new_v4()).collect();

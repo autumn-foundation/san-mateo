@@ -222,6 +222,18 @@ version change can break the API.
   464 and SQLite VM steps from 1,008,996 to 10,384. A connection insert
   writes about 80 % more WAL on Postgres; a token refresh writes no
   route row. See ADR 0033 (`docs/perf/ledger/webhooks-*`).
+- **The connections of an integration come from an index.** The
+  migration `20261213120000_connection_list_index` (both stores) adds the
+  index `sm_connections_list` on (environment, provider_config_key,
+  created_at, id). On SQLite, the list of the connections of an
+  integration reads the rows in this order, so SQLite does not sort them
+  in a temporary B-tree. At 8,000 connections, the background tick does
+  34 % fewer VM steps and `GET /sync/status` 33 % fewer. The result does
+  not change. `DoStore` applies the same migration. An insert of a
+  connection writes about 1.5 more pages. Postgres gets the same index, so
+  that all stores have one schema. Its reads do not change (the planner
+  still sorts in memory at 8,000 connections), and a connection insert
+  writes about 50 % to 100 % more WAL. See `docs/perf/ledger/list-index-*`.
 - **`PgStore` writes a record batch with a fixed count of statements.**
   `upsert_records` and `delete_records` read and locked each record with
   one statement, then wrote it with another: two round trips for each
