@@ -283,6 +283,15 @@ version change can break the API.
 
 ### Security
 
+- **A nested JSON body does not stop the server.** `serde_json` before
+  1.0.157 started its depth count again in each nested
+  `$serde_json::private::RawValue` string (RUSTSEC-2026-0650). San Mateo
+  reads the body of `POST /webhook/{env}/{key}` into a JSON value before
+  the signature check, and the token endpoint reads a client assertion
+  before its signature check. One unsigned request of less than 1 MiB
+  overflowed the stack of the worker thread, and the full process stopped.
+  The workspace now needs `serde_json` 1.0.157 or later. Upgrade: an app
+  with its own `Cargo.lock` runs `cargo update -p serde_json`.
 - **A connection list does not give the shared webhook secret.** For a
   provider with no signature config, the `webhookSecret` of the connection
   metadata is the auth of `POST /webhook/{env}/{key}` (ADR 0010). `GET
