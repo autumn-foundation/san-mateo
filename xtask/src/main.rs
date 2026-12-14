@@ -207,6 +207,41 @@ mod tests {
         Cli::command().debug_assert();
     }
 
+    /// Each row of `docs/xtask.md` that shows the cargo command line of a
+    /// command must show the line that the command runs. A reader copies
+    /// the line to run one CI step by hand.
+    #[test]
+    fn the_xtask_doc_shows_each_command_line() {
+        let doc = fs::read_string(repo_root().join("docs/xtask.md")).unwrap();
+        let plain = |args: &[&str]| format!("cargo {}", args.join(" "));
+        let rows = [
+            ("fmt", plain(FMT)),
+            ("clippy", plain(CLIPPY)),
+            ("test", plain(TEST)),
+            ("doc", steps::DOC.line()),
+            ("coverage", steps::COVERAGE.line()),
+            ("self-check", steps::SELF_CHECK.line()),
+            ("server-test", steps::SERVER_TEST.line()),
+            ("doctest", steps::DOCTEST.line()),
+            ("latest-deps", steps::LATEST_DEPS.line()),
+            ("example-embedded", steps::EXAMPLE_EMBEDDED.line()),
+            ("example-desktop", steps::EXAMPLE_DESKTOP.line()),
+            (
+                "example-harvest-workflow",
+                steps::EXAMPLE_HARVEST_WORKFLOW.line(),
+            ),
+            ("workers-setup", steps::WORKERS_SETUP.line()),
+            ("workers-fmt", steps::WORKERS_FMT.line()),
+            ("msrv", steps::MSRV.line()),
+        ];
+        for (name, line) in rows {
+            assert!(
+                doc.contains(&format!("| `cargo xtask {name}` | `{line}`")),
+                "docs/xtask.md: the row of {name} must show `{line}`"
+            );
+        }
+    }
+
     #[test]
     fn the_pre_commit_gate_matches_ci() {
         let ci = fs::read_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
