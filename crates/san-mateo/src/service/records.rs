@@ -79,10 +79,11 @@ impl SanMateo {
         check_model(model)?;
         let conn = self.connection_row(env, key).await?;
         let mut writes = Vec::new();
+        let hasher = records::data_hasher(&self.inner.keys);
         for (external_id, record) in dedupe(records)? {
             let id = records::record_id(conn.id, model, &external_id);
             writes.push(RecordWrite {
-                data_hash: records::data_hash(&self.inner.keys, &record),
+                data_hash: records::hash_data(&hasher, &record),
                 data: self
                     .inner
                     .keys

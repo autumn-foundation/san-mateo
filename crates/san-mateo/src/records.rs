@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::crypto::KeyRing;
+use crate::crypto::{KeyRing, KeyedHasher};
 use crate::error::{Error, Result};
 
 /// The largest page of records.
@@ -167,7 +167,21 @@ fn write_canonical(value: &Value, out: &mut String) {
 /// Returns the keyed content hash of a record.
 #[must_use]
 pub fn data_hash(keys: &KeyRing, value: &Value) -> String {
-    keys.keyed_hash("records", canonical_json(value).as_bytes())
+    hash_data(&data_hasher(keys), value)
+}
+
+/// Returns the hasher of [`data_hash`]. Make it one time for a batch of
+/// records, then give it to [`hash_data`] for each record.
+#[must_use]
+pub fn data_hasher(keys: &KeyRing) -> KeyedHasher {
+    keys.keyed_hasher("records")
+}
+
+/// Returns the keyed content hash of a record with a hasher from
+/// [`data_hasher`]. It is equal to [`data_hash`].
+#[must_use]
+pub fn hash_data(hasher: &KeyedHasher, value: &Value) -> String {
+    hasher.hash(canonical_json(value).as_bytes())
 }
 
 /// A position in a record list: after this `(updated_at, id)`.
@@ -356,6 +370,19 @@ mod tests {
             data_hash(&k, &json!({"b": [true, null, "x"], "a": 1})),
             "8a0977254a6f07b84a66044774b888d6ed2584ab86e636f57f1b02958006f5e6"
         );
+    }
+
+    #[test]
+    fn data_hasher_matches_data_hash() {
+        let k = KeyRing::new("k", [1; 32]).unwrap();
+        let h = data_hasher(&k);
+        for v in [
+            json!({"b": [true, null, "x"], "a": 1}),
+            json!(null),
+            json!({"id": 7}),
+        ] {
+            assert_eq!(hash_data(&h, &v), data_hash(&k, &v));
+        }
     }
 
     #[test]

@@ -208,6 +208,14 @@ version change can break the API.
 
 ### Changed
 
+- **A record batch makes the data hash key one time.** `save_records`
+  made the key of the record data hash, and its HMAC pads, again for each
+  record. It now makes them one time for each batch. The hash values do
+  not change. New API: `KeyRing::keyed_hasher` and `KeyedHasher`, and
+  `records::data_hasher` and `records::hash_data`. Under callgrind, a
+  batch of 1,000 records goes from 93.8M to 79.1M instructions (-15.7 %).
+  Callgrind runs the soft SHA-256; on a CPU with SHA-NI the change is
+  smaller.
 - **A routed webhook finds its connections through a route table.** An
   inbound webhook that the provider routes by a connection config value
   (for example `installation_id`) read all connections of the
