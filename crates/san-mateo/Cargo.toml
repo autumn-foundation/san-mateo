@@ -104,6 +104,11 @@ workspace = true
 name = "proxy_load"
 harness = false
 
+# A workload for a profiler, not a clock benchmark. `cargo xtask bench records_page`.
+[[bench]]
+name = "records_page"
+harness = false
+
 [[bench]]
 name = "records_save"
 harness = false
