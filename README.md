@@ -471,6 +471,31 @@ config are `REDACTED`:
 A refused call gives `allowed: false` and the `refusal` of the proxy, for
 example `forbidden_host`. See [ADR 0034](docs/adr/0034-proxy-explain.md).
 
+Why does a provider webhook get 401, or go to no connection? Send the same
+raw body, headers and query to `POST /explain/webhook/{key}` (scope
+`environment:connections:list`, MCP tool `webhook_explain`, or
+`SanMateo::explain_webhook`). San Mateo shows what
+`POST /webhook/{env}/{key}` would do, from the same plan, and forwards
+nothing: no event, no sync handler, no write. Each signature check shows
+its facts and its decision, never a secret or a signature. Your
+`Authorization` header does not go into the checks:
+
+```json
+{ "data": {
+  "outcome": "rejected",
+  "refusal": { "code": "invalid_webhook_signature", "message": "..." },
+  "challenge": null,
+  "signature": { "mode": "hmac", "secret_set": true,
+    "signature_present": true, "signature_valid": true, "fresh": false,
+    "check": "reject" },
+  "routed_by": null, "connections": [], "event_type": null,
+  "body_json": true
+} }
+```
+
+Here the signature matches but the send time is too old: look at the
+clock of the sender. See [ADR 0035](docs/adr/0035-webhook-explain.md).
+
 A client of a hosted San Mateo names the remote. The remote keeps the
 client secrets, so the client file has no `client_id`, `client_secret_env`,
 `scopes`, `bind` or `catalog`:
@@ -777,7 +802,8 @@ items are different:
   scripts. A wrong or stale signature is always refused. An unsigned
   webhook goes through only with `allow_unverified_webhooks`, and then has
   `unverified: true`. Syncs take webhooks with `webhook_subscriptions` and
-  `on_webhook`.
+  `on_webhook`. `POST /explain/webhook/{key}` shows the decisions for a
+  webhook and forwards nothing (ADR 0035).
 - **Not included:** the other auth modes above (for example `TBA`,
   `CUSTOM`, `SIGNATURE`, `AWS_SIGV4`), TypeScript deploy, billing and
   KMS-wrapped keys.

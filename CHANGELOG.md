@@ -8,6 +8,16 @@ version change can break the API.
 
 ### Added
 
+- **See why a provider webhook passes or fails.** `POST
+  /explain/webhook/{key}` (scope `environment:connections:list`), the MCP
+  tool `webhook_explain` and `SanMateo::explain_webhook` take the same raw
+  body, headers and query as `POST /webhook/{env}/{key}` and give the
+  outcome (`accepted`, `challenge` or `rejected`) with the refusal code,
+  the facts and decision of each signature check, how the connections
+  were found, the connections and their sync handlers, and the event
+  type. Nothing is forwarded, no handler runs and nothing is written. The
+  webhook route and the explain use one plan, so they always agree. No
+  secret or signature is in the reply. See ADR 0035.
 - **See what a proxy call would send.** `ANY /explain/proxy/{path}`
   (scope `environment:proxy`), the MCP tool `proxy_explain` and
   `SanMateo::explain_proxy` take the same method, path and headers as

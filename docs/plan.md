@@ -247,9 +247,10 @@ San Mateo adds `/environments/:env/api-keys/reach` and
 `/environments/:env/api-keys/:id/reach` (the reach of key scopes, ADR 0025),
 `/integrations/:key/scope-gaps` (the connections that lack a scope of
 the integration, ADR 0031), `/health/connections` (the connections
-that need a reconnect, a refresh or a review, ADR 0033), and
+that need a reconnect, a refresh or a review, ADR 0033),
 `/explain/proxy/:path` (what a proxy call would send, with no send, ADR
-0034).
+0034), and `/explain/webhook/:key` (what San Mateo would do with a provider
+webhook, with no forward, ADR 0035).
 San Mateo also has `/health`, `/openapi.yaml` (the OpenAPI 3.1 document; `tests/openapi.rs` checks it against `api::ROUTES`) and the
 connect page `/connect`. `api::ROUTES` lists all routes. Differences are in
 `README.md`.
