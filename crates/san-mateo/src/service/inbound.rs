@@ -1,5 +1,6 @@
 //! Inbound provider webhooks: check, route, forward and handle.
 
+use serde::Serialize;
 use serde_json::Value;
 
 use super::SanMateo;
@@ -49,14 +50,106 @@ const fn decide(facts: SignatureFacts, allow_unverified: bool) -> WebhookCheck {
     )
 }
 
-/// Returns `Ok(true)` for an unverified webhook, `Ok(false)` for a verified
-/// webhook, and [`Error::WebhookRejected`] for a refused webhook.
-const fn verdict(facts: SignatureFacts, allow_unverified: bool) -> Result<bool> {
-    match decide(facts, allow_unverified) {
-        WebhookCheck::Verified => Ok(false),
-        WebhookCheck::Unverified => Ok(true),
-        WebhookCheck::Reject => Err(Error::WebhookRejected),
+/// How San Mateo found the connections of an inbound webhook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutedBy {
+    /// The `connectionId` query parameter.
+    Query,
+    /// A routing rule of the provider: a body value that a connection
+    /// config has.
+    Payload,
+    /// No query parameter and no routing rule value. One event goes with no
+    /// connection id.
+    None,
+}
+
+/// One connection that an inbound webhook goes to, as the plan has it.
+pub(super) struct PlannedTarget {
+    /// The connection. `None` for one event with no connection id.
+    pub(super) conn: Option<ConnectionRow>,
+    /// The facts of the shared-secret check of this target. `None` when the
+    /// HMAC check of the integration covers the target.
+    pub(super) facts: Option<SignatureFacts>,
+    /// The decision for this target.
+    pub(super) check: WebhookCheck,
+}
+
+/// All the decisions about an inbound webhook, before San Mateo does
+/// anything. [`SanMateo::receive_webhook`] carries out the plan and
+/// [`SanMateo::explain_webhook`] shows it, so the two cannot differ.
+pub(super) struct WebhookPlan {
+    pub(super) row: IntegrationRow,
+    pub(super) payload: Value,
+    /// `true` when the body is JSON.
+    pub(super) body_json: bool,
+    /// The facts and the decision of the HMAC check of the integration.
+    /// `None` when the provider has no signature config.
+    pub(super) integration: Option<(SignatureFacts, WebhookCheck)>,
+    /// The reply to a URL check.
+    pub(super) challenge: Option<String>,
+    /// How San Mateo found the targets. `None` when it stopped before the
+    /// routing.
+    pub(super) routed_by: Option<RoutedBy>,
+    /// The targets, in order. On a refusal, the last target is the one that
+    /// failed.
+    pub(super) targets: Vec<PlannedTarget>,
+    pub(super) event_type: Option<String>,
+    /// The error that the webhook route gives. `None` when San Mateo takes
+    /// the webhook.
+    pub(super) refusal: Option<Error>,
+}
+
+/// Adds the checked targets to the plan. With a provider signature config,
+/// the HMAC check of the integration covers each target. Else each target
+/// gets its shared-secret check, and all are checked before any event goes
+/// out. Returns `false` at the first refused target.
+fn plan_targets(
+    plan: &mut WebhookPlan,
+    targets: Vec<ConnectionRow>,
+    request: &InboundRequest,
+    allow: bool,
+) -> bool {
+    if let Some((_, check)) = plan.integration {
+        plan.targets
+            .extend(targets.into_iter().map(|c| PlannedTarget {
+                conn: Some(c),
+                facts: None,
+                check,
+            }));
+        if plan.targets.is_empty() {
+            plan.targets.push(PlannedTarget {
+                conn: None,
+                facts: None,
+                check,
+            });
+        }
+    } else {
+        let conns: Vec<Option<ConnectionRow>> = if targets.is_empty() {
+            vec![None]
+        } else {
+            targets.into_iter().map(Some).collect()
+        };
+        // Check all connections before any event goes out.
+        for conn in conns {
+            let secret = conn
+                .as_ref()
+                .and_then(|c| c.metadata.get(inbound::SHARED_SECRET_METADATA))
+                .and_then(Value::as_str);
+            let facts = inbound::shared_secret_facts(secret, request);
+            let check = decide(facts, allow);
+            plan.targets.push(PlannedTarget {
+                conn,
+                facts: Some(facts),
+                check,
+            });
+            if check == WebhookCheck::Reject {
+                plan.refusal = Some(Error::WebhookRejected);
+                return false;
+            }
+        }
     }
+    true
 }
 
 impl SanMateo {
@@ -91,78 +184,27 @@ impl SanMateo {
         key: &str,
         request: InboundRequest,
     ) -> Result<InboundReply> {
-        self.environment(env)?;
-        let row = self.integration_row(env, key).await?;
-        let provider = self.catalog().require(&row.provider)?;
-        let config = provider.inbound_webhook.clone().unwrap_or_default();
-        // The body goes into a plain JSON value through the axum JSON
-        // reader. A body that is not JSON is a string.
-        let payload = axum::Json::<Value>::from_bytes(&request.body).map_or_else(
-            |_| Value::String(String::from_utf8_lossy(&request.body).into_owned()),
-            |axum::Json(v)| v,
-        );
-        let now_ms = u64::try_from(self.now().timestamp_millis()).unwrap_or(0);
-
-        let integration_unverified = if let Some(sig) = &config.signature {
-            let secret = self.webhook_secret(&row)?;
-            let facts =
-                inbound::hmac_facts(sig, secret.as_ref().map(Secret::expose), &request, now_ms);
-            verdict(facts, row.allow_unverified_webhooks)?
-        } else {
-            false
-        };
-        if let Some(reply) = config
-            .challenge
-            .as_ref()
-            .and_then(|c| inbound::challenge_reply(c, &payload))
-        {
+        let plan = self.plan_webhook(env, key, &request).await?;
+        if let Some(e) = plan.refusal {
+            return Err(e);
+        }
+        if let Some(reply) = plan.challenge {
             return Ok(InboundReply::Challenge(reply));
         }
-
-        let targets = match self
-            .webhook_targets(env, &row, &config, &request, &payload)
-            .await
-        {
-            // With no signature, the caller is not known yet: an unknown
-            // connection gives the same error as a wrong secret, so the
-            // route does not tell which connection ids exist.
-            Err(Error::UnknownConnection(_)) if config.signature.is_none() => {
-                return Err(Error::WebhookRejected);
-            }
-            other => other?,
-        };
-        let mut checked: Vec<(Option<ConnectionRow>, bool)> = Vec::new();
-        if config.signature.is_some() {
-            checked.extend(
-                targets
-                    .into_iter()
-                    .map(|c| (Some(c), integration_unverified)),
-            );
-            if checked.is_empty() {
-                checked.push((None, integration_unverified));
-            }
-        } else if targets.is_empty() {
-            let facts = inbound::shared_secret_facts(None, &request);
-            checked.push((None, verdict(facts, row.allow_unverified_webhooks)?));
-        } else {
-            // Check all connections before any event goes out.
-            for conn in targets {
-                let secret = conn
-                    .metadata
-                    .get(inbound::SHARED_SECRET_METADATA)
-                    .and_then(Value::as_str);
-                let facts = inbound::shared_secret_facts(secret, &request);
-                let unverified = verdict(facts, row.allow_unverified_webhooks)?;
-                checked.push((Some(conn), unverified));
-            }
-        }
-
-        let event_type = inbound::event_type(config.event_type.as_ref(), &request, &payload);
+        let WebhookPlan {
+            row,
+            payload,
+            targets,
+            event_type,
+            ..
+        } = plan;
         let mut report = InboundReport {
             event_type: event_type.clone(),
             ..InboundReport::default()
         };
-        for (conn, unverified) in checked {
+        for target in targets {
+            let unverified = matches!(target.check, WebhookCheck::Unverified);
+            let conn = target.conn;
             report.unverified |= unverified;
             self.spawn_webhook(
                 env,
@@ -176,19 +218,117 @@ impl SanMateo {
                 }),
             );
             let Some(conn) = conn else { continue };
-            for sync in self.registry().syncs_for(&row.unique_key) {
-                if inbound::subscribed(&sync.webhook_subscriptions(), event_type.as_deref()) {
-                    self.spawn_webhook_handler(env, &conn, sync, payload.clone())
-                        .await?;
-                    report.handlers += 1;
-                }
+            for sync in self.webhook_syncs(&row.unique_key, event_type.as_deref()) {
+                self.spawn_webhook_handler(env, &conn, sync, payload.clone())
+                    .await?;
+                report.handlers += 1;
             }
             report.connections.push(conn.connection_id);
         }
         Ok(InboundReply::Accepted(report))
     }
 
-    /// Finds the connections of an inbound webhook.
+    /// Returns the syncs of an integration that take the event type.
+    pub(super) fn webhook_syncs(
+        &self,
+        integration: &str,
+        event_type: Option<&str>,
+    ) -> Vec<std::sync::Arc<dyn crate::functions::SyncFunction>> {
+        self.registry()
+            .syncs_for(integration)
+            .into_iter()
+            .filter(|sync| inbound::subscribed(&sync.webhook_subscriptions(), event_type))
+            .collect()
+    }
+
+    /// Makes all the decisions about an inbound webhook. It sends nothing
+    /// and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// An unknown environment or integration, store and decryption errors.
+    /// A refused webhook is not an error: the plan has the refusal.
+    pub(super) async fn plan_webhook(
+        &self,
+        env: &str,
+        key: &str,
+        request: &InboundRequest,
+    ) -> Result<WebhookPlan> {
+        self.environment(env)?;
+        let row = self.integration_row(env, key).await?;
+        let provider = self.catalog().require(&row.provider)?;
+        let config = provider.inbound_webhook.clone().unwrap_or_default();
+        // The body goes into a plain JSON value through the axum JSON
+        // reader. A body that is not JSON is a string.
+        let (payload, body_json) = axum::Json::<Value>::from_bytes(&request.body).map_or_else(
+            |_| {
+                (
+                    Value::String(String::from_utf8_lossy(&request.body).into_owned()),
+                    false,
+                )
+            },
+            |axum::Json(v)| (v, true),
+        );
+        let now_ms = u64::try_from(self.now().timestamp_millis()).unwrap_or(0);
+        let allow = row.allow_unverified_webhooks;
+        let mut plan = WebhookPlan {
+            row,
+            payload,
+            body_json,
+            integration: None,
+            challenge: None,
+            routed_by: None,
+            targets: Vec::new(),
+            event_type: None,
+            refusal: None,
+        };
+
+        if let Some(sig) = &config.signature {
+            let secret = self.webhook_secret(&plan.row)?;
+            let facts =
+                inbound::hmac_facts(sig, secret.as_ref().map(Secret::expose), request, now_ms);
+            let check = decide(facts, allow);
+            plan.integration = Some((facts, check));
+            if check == WebhookCheck::Reject {
+                plan.refusal = Some(Error::WebhookRejected);
+                return Ok(plan);
+            }
+        }
+        if let Some(reply) = config
+            .challenge
+            .as_ref()
+            .and_then(|c| inbound::challenge_reply(c, &plan.payload))
+        {
+            plan.challenge = Some(reply);
+            return Ok(plan);
+        }
+
+        let (routed_by, found) = self
+            .webhook_targets(env, &plan.row, &config, request, &plan.payload)
+            .await;
+        plan.routed_by = Some(routed_by);
+        let targets = match found {
+            // With no signature, the caller is not known yet: an unknown
+            // connection gives the same error as a wrong secret, so the
+            // route does not tell which connection ids exist.
+            Err(Error::UnknownConnection(_)) if config.signature.is_none() => {
+                plan.refusal = Some(Error::WebhookRejected);
+                return Ok(plan);
+            }
+            Err(e @ Error::UnknownConnection(_)) => {
+                plan.refusal = Some(e);
+                return Ok(plan);
+            }
+            other => other?,
+        };
+        if !plan_targets(&mut plan, targets, request, allow) {
+            return Ok(plan);
+        }
+        plan.event_type = inbound::event_type(config.event_type.as_ref(), request, &plan.payload);
+        Ok(plan)
+    }
+
+    /// Finds the connections of an inbound webhook, and tells how.
     async fn webhook_targets(
         &self,
         env: &str,
@@ -196,14 +336,17 @@ impl SanMateo {
         config: &InboundWebhook,
         request: &InboundRequest,
         payload: &Value,
-    ) -> Result<Vec<ConnectionRow>> {
+    ) -> (RoutedBy, Result<Vec<ConnectionRow>>) {
         if let Some(id) = CONNECTION_QUERY
             .iter()
             .find_map(|n| request.query(n))
             .filter(|id| !id.is_empty())
         {
             let key = ConnectionKey::new(&row.unique_key, id);
-            return Ok(vec![self.connection_row(env, &key).await?]);
+            return (
+                RoutedBy::Query,
+                self.connection_row(env, &key).await.map(|c| vec![c]),
+            );
         }
         for route in &config.routing {
             let Some(value) = payload
@@ -217,8 +360,11 @@ impl SanMateo {
                 connection_config: Some((route.connection_config.clone(), value)),
                 ..ConnectionFilter::default()
             };
-            return self.inner.store.list_connections(env, &filter).await;
+            return (
+                RoutedBy::Payload,
+                self.inner.store.list_connections(env, &filter).await,
+            );
         }
-        Ok(Vec::new())
+        (RoutedBy::None, Ok(Vec::new()))
     }
 }
