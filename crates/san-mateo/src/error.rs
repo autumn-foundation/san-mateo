@@ -153,6 +153,11 @@ const fn grant_status(verdict: u8) -> u16 {
 
 impl Error {
     /// Returns the stable error code for the API.
+    ///
+    /// Clone class "error code table": `remote_error` in `caller.rs` turns
+    /// these codes back into an `Error`. Change both. The test
+    /// `caller::tests::remote_codes_match_the_code_table` fails when they
+    /// drift.
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
