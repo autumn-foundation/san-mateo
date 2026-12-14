@@ -2310,6 +2310,17 @@ mod tests {
     }
 
     #[test]
+    fn the_connection_list_of_an_environment_reads_the_index_order() {
+        let plan = list_plan(&ConnectionFilter::default());
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("USING INDEX sm_connections_env_list")),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
+    }
+
+    #[test]
     fn uuid_text_order_is_byte_order() {
         let mut ids: Vec<Uuid> = (0..64).map(|_| Uuid::new_v4()).collect();
         ids.push(Uuid::nil());

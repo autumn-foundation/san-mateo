@@ -42,6 +42,7 @@ where
     connection_compare_and_set(make().await).await;
     connection_touch_keeps_the_version(make().await).await;
     connection_list_filters(make().await).await;
+    connection_list_of_an_environment_orders_ties_by_id(make().await).await;
     connection_list_by_config_value(make().await).await;
     connection_list_by_config_value_edges(make().await).await;
     connection_delete_cascades(make().await).await;
@@ -310,6 +311,47 @@ pub async fn connection_list_filters(s: Arc<dyn Store>) {
     assert_eq!(
         ids(s.list_connections(&e, &by_id).await.unwrap()),
         vec!["c2"]
+    );
+}
+
+/// The list of an environment with no filter comes in the order
+/// (`created_at`, `id`). Rows with the same time come in id order, for
+/// each integration, and the list has no row of another environment.
+pub async fn connection_list_of_an_environment_orders_ties_by_id(s: Arc<dyn Store>) {
+    let e = env();
+    let other = env();
+    let mut want = Vec::new();
+    for (n, key) in ["gh", "slack", "gh", "jira", "slack", "gh"]
+        .iter()
+        .enumerate()
+    {
+        let mut r = connection(&e, key, &format!("c{n}"));
+        // Three rows at t(5) and three at t(9).
+        r.created_at = if n % 2 == 0 { t(5) } else { t(9) };
+        if n == 3 {
+            r.end_user = None;
+        }
+        want.push((r.created_at, r.id));
+        s.upsert_connection(r).await.unwrap();
+    }
+    let mut x = connection(&other, "gh", "c0");
+    x.created_at = t(5);
+    s.upsert_connection(x).await.unwrap();
+    want.sort();
+    let got: Vec<_> = s
+        .list_connections(&e, &ConnectionFilter::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.created_at, r.id))
+        .collect();
+    assert_eq!(got, want);
+    // No rows: an empty list.
+    assert!(
+        s.list_connections(&env(), &ConnectionFilter::default())
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 
