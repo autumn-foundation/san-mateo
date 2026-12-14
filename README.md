@@ -756,8 +756,10 @@ items are different:
   key can call. It speaks MCP 2026-07-28 (no handshake: `_meta` and the
   `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers on each
   request, `server/discover`) and the older handshake versions 2025-06-18,
-  2025-03-26 and 2024-11-05. There is no MCP OAuth, no `environments_list`
-  and no docs, logs or deploy tools.
+  2025-03-26 and 2024-11-05. A client can also sign in with OAuth and get
+  a key with an expiry (see
+  [Sign in from an MCP client](#sign-in-from-an-mcp-client)). There is no
+  `environments_list` and there are no docs, logs or deploy tools.
 - **Connect UI.** A small server-side HTML page replaces the React Connect
   UI. Connect session tokens start with `smcs_`.
 - **Proxy headers.** San Mateo accepts `San-Mateo-Proxy-*` and

@@ -9,7 +9,7 @@ runs it with `--locked`.
 |---|---|
 | `cargo xtask fmt` | `cargo fmt --all --check` |
 | `cargo xtask clippy` | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
-| `cargo xtask test` | `cargo test --workspace` |
+| `cargo xtask test` | `cargo test --workspace --features san-mateo-harvest/agent,san-mateo/wasm-functions`. The `agent` feature turns on the grant tool tests, and `wasm-functions` turns on the WASM function tests (ADR 0032). |
 | `cargo xtask bench [WORKLOAD] [--calls N] [--size N]` | Runs a workload (a bench target: `proxy_load`, the default, `records_page` or `records_save`) under valgrind callgrind and DHAT, with no calls and with `N` calls (default 200). Prints the instructions, heap blocks and heap bytes of one call, and keeps the profiles in `target/bench/WORKLOAD`. `--size` sets `SAN_MATEO_BENCH_SIZE`, the input size of one call, for a workload that reads it (`records_save`: the records of one batch, default 1000). Instruction counts change by less than 1 % between runs. Clock time is not a measure on a shared machine. Needs `valgrind`. |
 | `cargo xtask doc` | `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --lib --examples` |
 | `cargo xtask coverage` | `cargo llvm-cov --workspace --exclude xtask --all-targets --features san-mateo-server/sqlite,san-mateo-harvest/agent --fail-under-lines 85 --lcov --output-path lcov.info`. xtask drives tools, so the bound leaves it out. |
