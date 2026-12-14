@@ -183,8 +183,7 @@ async fn two_step_connects_and_gets_a_new_token_when_it_expires() {
     .await
     .unwrap()
     .unwrap();
-    assert!(!row.credentials.contains("tk-1"));
-    assert!(!row.credentials.contains("\"password\""));
+    assert_sealed(&row.credentials);
 
     // The proxy sends the token as a bearer token.
     h.http.reply(
