@@ -407,9 +407,9 @@ paths:
         - { name: user_scope, in: query, schema: { type: string } }
       responses:
         "302": { description: Redirect to the provider. }
-        "400": { $ref: "#/components/responses/Error" }
-        "401": { $ref: "#/components/responses/Error" }
-        "403": { $ref: "#/components/responses/Error" }
+        "400": { $ref: "#/components/responses/BrowserError" }
+        "401": { $ref: "#/components/responses/BrowserError" }
+        "403": { $ref: "#/components/responses/BrowserError" }
   /oauth/callback:
     get:
       tags: [Connect]
@@ -2320,6 +2320,17 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
+    BrowserError:
+      description: >-
+        An error. A request with an `Accept` header that names `text/html`
+        and not `application/json` (a browser page load) gets the HTML error
+        page. The page sends `AUTHORIZATION_FAILED` to the window opener.
+        Other requests get the JSON error.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+        text/html:
+          schema: { type: string }
     Success:
       description: Done.
       content:
