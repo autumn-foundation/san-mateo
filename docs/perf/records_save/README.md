@@ -54,3 +54,27 @@ order of first use and the last record for each id, as before. The proptest
 The cost for each record is now about the same at each size. The index
 adds one heap block (and its growth) for each batch: about 24 bytes for
 each record.
+
+## Baseline: the purpose key of the data hash (main @ 8776d52)
+
+`cargo xtask bench records_save --size 1000` (200 calls):
+
+| Counter | For each call (1,000 records) |
+|---|---|
+| Instructions | 93,824,681 |
+| Heap blocks | 93,042 |
+| Heap bytes | 4,730,111 |
+
+Inclusive costs for each call, from callgrind (part of the call):
+
+| Function | Instructions | Part |
+|---|---|---|
+| `records::data_hash` | 281,037 | 59.9 % |
+| `KeyRing::keyed_hash` | 171,658 | 36.6 % |
+| `crypto::hmac` (in `keyed_hash`) | 123,308 | 26.3 % |
+| `records::write_canonical` | 108,309 | 23.1 % |
+| `KeyRing::seal_json` | 65,513 | 14.0 % |
+
+`keyed_hash` makes the key for its purpose again for each record (one
+HMAC: 2 SHA-256 compressions), then makes a new HMAC with that key (2
+compressions for the key pads) before it hashes the data.
