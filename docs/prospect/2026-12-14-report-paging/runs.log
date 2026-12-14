@@ -1,0 +1,24 @@
+SEED store=sqlite n=10000 seconds=32.8
+RUN store=sqlite n=10000 route=scope-gaps warmup_ms=73.5 p50_ms=72.0 p95_ms=86.1 bytes=590100 runs=[86.1,72.6,75.4,71.8,69.0,72.8,72.1,71.8,72.0,71.9]
+RUN store=sqlite n=10000 route=health warmup_ms=86.0 p50_ms=104.6 p95_ms=128.0 bytes=2920149 runs=[112.5,92.4,89.5,79.0,109.2,107.1,121.6,128.0,104.6,84.2]
+RUN store=sqlite n=10000 route=control:list warmup_ms=122.5 p50_ms=108.1 p95_ms=140.1 bytes=3154464 runs=[110.4,108.1,116.1,131.5,97.5,140.1,124.4,102.7,106.3,85.0]
+SEED store=sqlite n=1000 seconds=3.2
+RUN store=sqlite n=1000 route=scope-gaps warmup_ms=7.6 p50_ms=6.0 p95_ms=8.7 bytes=59099 runs=[7.6,7.9,6.5,7.6,8.7,6.0,6.0,6.0,5.7,5.9]
+RUN store=sqlite n=1000 route=health warmup_ms=6.4 p50_ms=6.3 p95_ms=7.1 bytes=292148 runs=[6.1,6.2,6.1,6.1,6.7,7.1,6.3,6.5,6.3,6.3]
+RUN store=sqlite n=1000 route=control:list warmup_ms=6.5 p50_ms=6.4 p95_ms=8.0 bytes=313464 runs=[6.2,6.9,6.4,7.0,6.4,8.0,6.2,6.5,6.1,5.9]
+SEED store=sqlite n=100000 seconds=323.7
+RUN store=sqlite n=100000 route=scope-gaps warmup_ms=919.6 p50_ms=834.2 p95_ms=1077.9 bytes=5900101 runs=[788.6,1041.2,848.3,1077.9,946.1,799.7,760.1,834.2,813.4,993.6]
+RUN store=sqlite n=100000 route=health warmup_ms=942.6 p50_ms=1182.5 p95_ms=1320.1 bytes=29200150 runs=[1320.1,1220.1,1227.1,1277.5,1182.5,1221.4,1017.5,1093.6,1047.7,1136.9]
+RUN store=sqlite n=100000 route=control:list warmup_ms=1105.0 p50_ms=1114.6 p95_ms=1219.7 bytes=31744464 runs=[1114.6,1051.7,1087.0,1136.4,1137.9,971.1,1039.0,1219.7,1204.2,1135.3]
+SEED store=postgres n=10000 seconds=21.4
+RUN store=postgres n=10000 route=scope-gaps warmup_ms=75.5 p50_ms=83.0 p95_ms=96.2 bytes=590100 runs=[82.4,78.0,96.2,93.3,89.6,86.9,82.4,85.7,78.7,83.0]
+RUN store=postgres n=10000 route=health warmup_ms=95.9 p50_ms=101.0 p95_ms=118.7 bytes=2920149 runs=[98.1,102.3,95.4,96.1,118.7,108.4,101.0,106.7,106.7,100.9]
+RUN store=postgres n=10000 route=control:list warmup_ms=107.3 p50_ms=108.6 p95_ms=122.9 bytes=3154464 runs=[116.8,116.1,111.0,106.5,108.6,122.9,104.3,109.2,106.2,103.8]
+SEED store=postgres n=1000 seconds=1.6
+RUN store=postgres n=1000 route=scope-gaps warmup_ms=7.6 p50_ms=7.4 p95_ms=8.9 bytes=59099 runs=[8.2,7.7,8.9,8.3,7.2,7.1,7.1,7.4,7.4,7.5]
+RUN store=postgres n=1000 route=health warmup_ms=10.5 p50_ms=7.6 p95_ms=8.2 bytes=292148 runs=[7.9,7.6,7.6,7.8,8.1,7.6,7.6,7.6,7.7,8.2]
+RUN store=postgres n=1000 route=control:list warmup_ms=7.9 p50_ms=7.7 p95_ms=9.0 bytes=313464 runs=[7.9,7.5,7.8,7.5,7.3,7.4,7.7,9.0,7.8,8.4]
+SEED store=postgres n=100000 seconds=167.6
+RUN store=postgres n=100000 route=scope-gaps warmup_ms=1082.8 p50_ms=1102.9 p95_ms=1342.6 bytes=5900101 runs=[1342.6,1104.0,1099.9,1102.9,1037.4,1111.6,1097.1,1116.3,1151.6,1085.9]
+RUN store=postgres n=100000 route=health warmup_ms=1278.0 p50_ms=1215.7 p95_ms=1284.9 bytes=29200150 runs=[1215.7,1203.4,1217.2,1177.7,1218.7,1244.6,1212.4,1284.9,1215.5,1221.7]
+RUN store=postgres n=100000 route=control:list warmup_ms=1360.4 p50_ms=1284.7 p95_ms=1343.5 bytes=31744464 runs=[1313.7,1284.7,1263.6,1267.1,1294.3,1239.2,1238.4,1343.5,1321.6,1313.1]
