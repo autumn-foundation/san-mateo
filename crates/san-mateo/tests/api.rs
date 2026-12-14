@@ -1954,3 +1954,96 @@ async fn bad_reach_requests() {
     .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 }
+
+/// The `Accept` header of a browser page load.
+const BROWSER_ACCEPT: &str =
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,*/*;q=0.8";
+
+#[tokio::test]
+async fn a_browser_gets_the_html_error_page_when_an_oauth_start_fails() {
+    // Issue #86, F3: the connect page sends the browser to the OAuth start.
+    // A bad config value gave raw JSON and no event to the opener.
+    let h = ready().await;
+    let token = session_token(&h, json!({"end_user": {"id": "u1"}})).await;
+    let uri = format!("/oauth/connect/zen?connect_session_token={token}&params[subdomain]=ACME!");
+    let r = call(&h, "GET", &uri, &[("accept", BROWSER_ACCEPT)], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.header("content-type").unwrap().starts_with("text/html"));
+    assert!(r.header("content-security-policy").is_some());
+    let html = r.text();
+    assert!(html.contains("The connection did not complete"), "{html}");
+    assert!(html.contains("AUTHORIZATION_FAILED"), "{html}");
+    assert!(html.contains("does not match its pattern"), "{html}");
+    // A session that is not valid: the same page, with its own status.
+    let r = call(
+        &h,
+        "GET",
+        "/oauth/connect/zen?connect_session_token=smcs_bad",
+        &[("accept", BROWSER_ACCEPT)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.header("content-type").unwrap().starts_with("text/html"));
+    assert!(r.text().contains("invalid_connect_session"));
+}
+
+#[tokio::test]
+async fn an_api_client_still_gets_json_when_an_oauth_start_fails() {
+    let h = ready().await;
+    let token = session_token(&h, json!({"end_user": {"id": "u1"}})).await;
+    let uri = format!("/oauth/connect/zen?connect_session_token={token}&params[subdomain]=ACME!");
+    for accept in [
+        None,
+        Some("*/*"),
+        Some("application/json"),
+        Some("application/json, text/html"),
+    ] {
+        let headers: Vec<(&str, &str)> = accept.map(|a| ("accept", a)).into_iter().collect();
+        let r = call(&h, "GET", &uri, &headers, None).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{accept:?}");
+        assert!(
+            r.header("content-type")
+                .unwrap()
+                .starts_with("application/json"),
+            "{accept:?}"
+        );
+        assert_eq!(r.json()["error"]["code"], "invalid_body", "{accept:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_connect_page_announces_each_form_result() {
+    // Issue #86: a screen reader heard no result after "Connect".
+    let h = ready().await;
+    let token = session_token(
+        &h,
+        json!({"end_user": {"id": "u1"}, "allowed_integrations": ["keyed", "basic"]}),
+    )
+    .await;
+    let r = call(
+        &h,
+        "GET",
+        &format!("/connect?session_token={token}"),
+        &[],
+        None,
+    )
+    .await;
+    let html = r.text();
+    for key in ["keyed", "basic"] {
+        let result = format!("<p class=\"result\" id=\"result-{key}\" role=\"status\"></p>");
+        assert!(html.contains(&result), "{key}: {html}");
+    }
+    assert!(
+        html.contains(
+            "name=\"apiKey\" type=\"password\" required aria-describedby=\"result-keyed\""
+        ),
+        "{html}"
+    );
+    assert!(
+        html.contains("name=\"username\" type=\"text\" required aria-describedby=\"result-basic\"")
+    );
+    assert!(html.contains(
+        "name=\"password\" type=\"password\" required aria-describedby=\"result-basic\""
+    ));
+}
