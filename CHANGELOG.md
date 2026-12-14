@@ -239,7 +239,7 @@ version change can break the API.
   (72 webhooks at 8,000 connections), Postgres buffers go from 23,448 to
   464 and SQLite VM steps from 1,008,996 to 10,384. A connection insert
   writes about 80 % more WAL on Postgres; a token refresh writes no
-  route row. See ADR 0033 (`docs/perf/ledger/webhooks-*`).
+  route row. See ADR 0037 (`docs/perf/ledger/webhooks-*`).
 - **The connections of an integration come from an index.** The
   migration `20261213120000_connection_list_index` (both stores) adds the
   index `sm_connections_list` on (environment, provider_config_key,
