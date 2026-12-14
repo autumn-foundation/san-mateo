@@ -41,6 +41,8 @@ jobs:
       - run: cargo xtask clippy
       - name: Docs build with no warnings
         run: cargo xtask doc
+      - name: Dependency ledger, duplicate crates under the ceilings
+        run: cargo xtask deps --check
 
   test:
     needs: clippy

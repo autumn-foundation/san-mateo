@@ -24,7 +24,7 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo/src/purpose.rs` | `CallPurpose`: the goal and the intent of a grant call, their limits and their headers. ADR 0023. |
 | `crates/san-mateo/src/wasm.rs` | Feature `wasm-functions`: `WasmSync` and `WasmAction`, syncs and actions as WASM guests in the `autumn-harvest-wasm` sandbox. ADR 0032. |
 | `crates/san-mateo/src/store/` | `Store` trait, `MemoryStore`, `conformance` suite. |
-| `crates/san-mateo/src/service/` | `SanMateo` facade: connect, auth modes (`modes.rs`), integrations, connections and refresh, proxy, records, functions, inbound webhooks, API keys, MCP sign-in (`mcp_auth.rs`, ADR 0018), ID-JAG grant (`id_jag.rs`, ADR 0021), OCSF audit export (`audit.rs`, ADR 0022), proxy explain (`explain.rs`, ADR 0034). |
+| `crates/san-mateo/src/service/` | `SanMateo` facade: connect, auth modes (`modes.rs`), integrations, connections and refresh, proxy, records, functions, inbound webhooks, API keys, MCP sign-in (`mcp_auth.rs`, ADR 0018), ID-JAG grant (`id_jag.rs`, ADR 0021), OCSF audit export (`audit.rs`, ADR 0022), proxy explain (`explain.rs`, ADR 0034), webhook explain (`webhook_explain.rs`, ADR 0035). |
 | `crates/san-mateo/src/api/` | axum router (`ROUTES` with a scope for each route), connect page, OAuth result page, MCP server (`mcp.rs`, ADR 0013), MCP sign-in routes (`mcp_oauth.rs`, ADR 0018), API key reach (`reach.rs`, ADR 0025). |
 | `crates/san-mateo/openapi.yaml` | OpenAPI 3.1 document. `tests/openapi.rs` checks it against `ROUTES`. |
 | `crates/san-mateo-postgres` | `PgStore` (diesel-async) and SQL migrations. |
@@ -133,8 +133,9 @@ cargo xtask camel msrv
 - An MCP tool calls one REST route as the caller. Do not give a tool its
   own access path.
 - `DoStore` (`san-mateo-workers`) has the SQL of `SqliteStore`. Change
-  both. A Durable Object takes integers only up to 2^53 - 1: no
-  `i64::MIN` or `i64::MAX` sentinel. The host test executor refuses them too.
+  both. The test `sql_parity` compares them (ADR 0036). A Durable
+  Object takes integers only up to 2^53 - 1: no `i64::MIN` or
+  `i64::MAX` sentinel. The host test executor refuses them too.
 - Do not copy Nango code or data. Read only the Nango file format.
 - Do mutation tests on a `git clone` in the scratchpad. Never in the repo.
 - Webhooks are at least once. Do not claim exactly once.

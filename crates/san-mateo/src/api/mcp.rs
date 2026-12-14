@@ -306,6 +306,22 @@ pub const TOOLS: &[Tool] = &[
             )
         },
     },
+    Tool {
+        name: "webhook_explain",
+        description: "Shows what San Mateo would do with an inbound provider webhook: the signature facts, the URL check, the connections, the event type and the handlers. It forwards nothing. Give the raw body and the headers of the provider.",
+        route: Some(("POST", "/explain/webhook/{key}")),
+        schema: || {
+            obj(
+                &json!({
+                    "integration_id": {"type": "string"},
+                    "body": {"type": "string"},
+                    "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "query": {"type": "object", "additionalProperties": {"type": "string"}},
+                }),
+                &["integration_id", "body"],
+            )
+        },
+    },
 ];
 
 /// Returns the scope that a tool needs: the scope of its REST route.
@@ -545,7 +561,31 @@ fn plan_run(name: &str, args: &Map<String, Value>) -> Result<Call, RpcError> {
         }
         "proxy_request" => proxy_call(args, connection_headers(args)?, "/proxy")?,
         "proxy_explain" => proxy_call(args, connection_headers(args)?, "/explain/proxy")?,
+        "webhook_explain" => webhook_call(args)?,
         _ => return Err(bad_params(format!("unknown tool {name}"))),
+    })
+}
+
+/// The call of the `webhook_explain` tool. The body goes as is: a
+/// signature is over the raw bytes.
+fn webhook_call(args: &Map<String, Value>) -> Result<Call, RpcError> {
+    let strings = |name: &str| -> Vec<(String, String)> {
+        match args.get(name) {
+            Some(Value::Object(m)) => m
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())))
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    Ok(Call {
+        query: strings("query"),
+        headers: strings("headers"),
+        body: Some(Value::String(str_arg(args, "body")?.to_owned())),
+        ..Call::new(
+            "POST",
+            format!("/explain/webhook/{}", seg(str_arg(args, "integration_id")?)),
+        )
     })
 }
 

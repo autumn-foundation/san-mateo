@@ -575,6 +575,13 @@ impl Probe {
                         ),
                     ),
                     (
+                        "list_connections by environment",
+                        format!(
+                            "SELECT id FROM sm_connections WHERE environment = '{PROD}' \
+                             ORDER BY created_at, id"
+                        ),
+                    ),
+                    (
                         "list_integration_sync_states",
                         format!(
                             "SELECT s.connection, s.data FROM sm_connections AS c \
@@ -625,6 +632,13 @@ impl Probe {
                         format!(
                             "SELECT * FROM sm_connections WHERE environment = '{PROD}' \
                              AND provider_config_key = 'app-00' ORDER BY created_at, id"
+                        ),
+                    ),
+                    (
+                        "list_connections by environment",
+                        format!(
+                            "SELECT * FROM sm_connections WHERE environment = '{PROD}' \
+                             ORDER BY created_at, id"
                         ),
                     ),
                     (

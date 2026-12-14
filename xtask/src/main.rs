@@ -13,6 +13,7 @@ use smop::prelude::*;
 
 mod bench;
 mod camel;
+mod deps;
 mod http1;
 mod ledger;
 mod nango;
@@ -20,6 +21,7 @@ mod python;
 mod quickstart;
 mod release;
 mod repo;
+mod rerun;
 mod smoke;
 mod steps;
 mod verus;
@@ -47,6 +49,9 @@ enum Command {
     /// Count the instructions and heap allocations of one call of a
     /// workload, with valgrind callgrind and DHAT.
     Bench(bench::Args),
+    /// Count the third-party packages and the duplicate crates of each
+    /// build profile. With `--check`, fail over the ceilings.
+    Deps(deps::Args),
     /// Run fmt, clippy and test, in that order. The pre-commit hook runs
     /// this command.
     PreCommit,
@@ -84,6 +89,9 @@ enum Command {
     /// store conformance suite in a Durable Object, an API check and a
     /// restart (ADR 0029). Needs node and worker-build.
     Workers,
+    /// Build one test target and run it many times on the same build.
+    /// Print the failure rate and the failure signatures.
+    Rerun(rerun::Args),
     /// Build the docs with warnings denied.
     Doc,
     /// Run the tests with coverage and fail under 85 % of the lines.
@@ -154,6 +162,7 @@ fn run(command: Command) -> Result<()> {
         Command::Clippy => cargo(CLIPPY),
         Command::Test => cargo(TEST),
         Command::Bench(args) => bench::run(&root, &args),
+        Command::Deps(args) => deps::run(&root, &args),
         Command::PreCommit => {
             cargo(FMT)?;
             cargo(CLIPPY)?;
@@ -170,6 +179,7 @@ fn run(command: Command) -> Result<()> {
         Command::Python(command) => python::run(&root, command),
         Command::Wasm => wasm::run(),
         Command::Workers => workers::run(&root),
+        Command::Rerun(args) => rerun::run(&root, &args),
         Command::Doc => steps::DOC.run(&root),
         Command::Coverage => steps::COVERAGE.run(&root),
         Command::SelfCheck => steps::SELF_CHECK.run(&root),
@@ -205,6 +215,41 @@ mod tests {
     fn the_cli_is_valid() {
         use smop::cli::clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    /// Each row of `docs/xtask.md` that shows the cargo command line of a
+    /// command must show the line that the command runs. A reader copies
+    /// the line to run one CI step by hand.
+    #[test]
+    fn the_xtask_doc_shows_each_command_line() {
+        let doc = fs::read_string(repo_root().join("docs/xtask.md")).unwrap();
+        let plain = |args: &[&str]| format!("cargo {}", args.join(" "));
+        let rows = [
+            ("fmt", plain(FMT)),
+            ("clippy", plain(CLIPPY)),
+            ("test", plain(TEST)),
+            ("doc", steps::DOC.line()),
+            ("coverage", steps::COVERAGE.line()),
+            ("self-check", steps::SELF_CHECK.line()),
+            ("server-test", steps::SERVER_TEST.line()),
+            ("doctest", steps::DOCTEST.line()),
+            ("latest-deps", steps::LATEST_DEPS.line()),
+            ("example-embedded", steps::EXAMPLE_EMBEDDED.line()),
+            ("example-desktop", steps::EXAMPLE_DESKTOP.line()),
+            (
+                "example-harvest-workflow",
+                steps::EXAMPLE_HARVEST_WORKFLOW.line(),
+            ),
+            ("workers-setup", steps::WORKERS_SETUP.line()),
+            ("workers-fmt", steps::WORKERS_FMT.line()),
+            ("msrv", steps::MSRV.line()),
+        ];
+        for (name, line) in rows {
+            assert!(
+                doc.contains(&format!("| `cargo xtask {name}` | `{line}`")),
+                "docs/xtask.md: the row of {name} must show `{line}`"
+            );
+        }
     }
 
     #[test]

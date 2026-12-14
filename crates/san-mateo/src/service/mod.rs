@@ -42,7 +42,7 @@ pub use grants::{
     GRANT_TOKEN_PREFIX, Grant, GrantCheck, GrantCreated, GrantIntegrationView, GrantSpec,
     GrantView, MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, NarrowSpec, method_needs_write,
 };
-pub use inbound::{CONNECTION_QUERY, InboundReply, InboundReport};
+pub use inbound::{CONNECTION_QUERY, InboundReply, InboundReport, RoutedBy};
 mod id_jag;
 pub use id_jag::{
     ASSERTION_SKEW_MS, CLIENT_ASSERTION_TYPE, DEFAULT_ID_JAG_TOKEN_TTL_MS, EndUserClaim,
@@ -72,6 +72,10 @@ pub use health::{
 mod explain;
 pub use explain::{ExplainRefusal, ExplainedHeader, HeaderSource, ProxyExplain, REDACTED};
 mod proxying;
+mod webhook_explain;
+pub use webhook_explain::{
+    CheckVerdict, SignatureExplain, SignatureMode, TargetExplain, WebhookExplain, WebhookOutcome,
+};
 mod scope_gaps;
 pub use scope_gaps::IntegrationScopeGaps;
 mod records;

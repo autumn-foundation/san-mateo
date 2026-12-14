@@ -307,6 +307,25 @@ async fn a_record_for_a_missing_connection_is_refused_by_the_schema() {
     assert!(err.is_err());
 }
 
+/// Fails when `value` is not a sealed value `sm1.<key>.<nonce>.<ciphertext>`.
+///
+/// The key, the nonce and the ciphertext are base64url, so a sealed value
+/// cannot hold the plaintext JSON of the credentials (it has quotes). Do not
+/// look for a short token such as `at2` in a sealed value: the ciphertext is
+/// random, and a 3-letter token occurs in it in about 1 of 1000 seals.
+fn assert_sealed(value: &str) {
+    let parts: Vec<&str> = value.split('.').collect();
+    assert_eq!(parts.len(), 4, "a sealed value has 4 parts");
+    assert_eq!(parts[0], "sm1", "a sealed value starts with sm1");
+    assert!(
+        parts[1..].iter().all(|part| !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')),
+        "a sealed value is base64url after its prefix"
+    );
+}
+
 /// Returns a service on `s` with one OAuth provider, `crm`.
 fn crm_service(s: &SqliteStore, http: &MemoryTransport, env: &str) -> SanMateo {
     let catalog = Catalog::from_yaml_str(
@@ -389,7 +408,7 @@ async fn the_service_runs_on_sqlite(kind: Kind) {
         .await
         .unwrap()
         .unwrap();
-    assert!(!stored.credentials.contains("at2"));
+    assert_sealed(&stored.credentials);
     let out = san
         .save_records(
             &env,

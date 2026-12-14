@@ -1239,6 +1239,48 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /explain/webhook/{key}:
+    post:
+      tags: [Webhooks]
+      operationId: explainProviderWebhook
+      x-scope: "environment:connections:list"
+      summary: Explains a provider webhook. Nothing is forwarded.
+      description: |
+        What `POST /webhook/{env}/{key}` would do with the same headers,
+        query and raw body: the facts of each signature check (secret set,
+        signature present, signature valid, fresh) and its decision, the
+        URL check, how San Mateo found the connections, the event type and
+        the sync handlers. It uses the same plan as the webhook route. It
+        sends no forward event, starts no handler and writes nothing. No
+        secret or signature is in the reply. The `Authorization` header
+        holds the API key, so it does not go into the checks. A refused
+        webhook gives 200 with `outcome: rejected` and the `refusal`.
+        ADR 0035.
+      parameters:
+        - name: key
+          in: path
+          required: true
+          description: The integration key.
+          schema: { type: string }
+        - name: connectionId
+          in: query
+          description: As for the webhook route.
+          schema: { type: string }
+        - name: nangoWebhookSecret
+          in: query
+          description: As for the webhook route.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          "*/*":
+            schema: {}
+      responses:
+        "200": { $ref: "#/components/responses/WebhookExplain" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /mcp:
     post:
       tags: [MCP]
@@ -2362,7 +2404,56 @@ components:
                   max_attempts: { type: integer, minimum: 1 }
                   retry_on: { type: array, items: { type: integer } }
                   body_bytes: { type: integer, minimum: 0 }
+    WebhookExplain:
+      description: What San Mateo would do with the provider webhook.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: object
+                required: [outcome, refusal, challenge, signature, routed_by, connections, event_type, body_json]
+                properties:
+                  outcome: { type: string, enum: [accepted, challenge, rejected] }
+                  refusal:
+                    type: [object, "null"]
+                    properties:
+                      code: { type: string, examples: [invalid_webhook_signature, unknown_connection] }
+                      message: { type: string }
+                  challenge: { type: [string, "null"] }
+                  signature:
+                    oneOf:
+                      - type: "null"
+                      - $ref: "#/components/schemas/WebhookCheck"
+                  routed_by: { type: [string, "null"], enum: [query, payload, none, null] }
+                  connections:
+                    type: array
+                    items:
+                      type: object
+                      required: [connection_id, check, unverified, handlers, url_override]
+                      properties:
+                        connection_id: { type: [string, "null"] }
+                        check:
+                          oneOf:
+                            - type: "null"
+                            - $ref: "#/components/schemas/WebhookCheck"
+                        unverified: { type: boolean }
+                        handlers: { type: array, items: { type: string } }
+                        url_override: { type: boolean }
+                  event_type: { type: [string, "null"] }
+                  body_json: { type: boolean }
   schemas:
+    WebhookCheck:
+      type: object
+      required: [mode, secret_set, signature_present, signature_valid, fresh, check]
+      properties:
+        mode: { type: string, enum: [hmac, shared_secret] }
+        secret_set: { type: boolean }
+        signature_present: { type: boolean }
+        signature_valid: { type: boolean }
+        fresh: { type: boolean }
+        check: { type: string, enum: [verified, unverified, reject] }
     Error:
       type: object
       required: [error]

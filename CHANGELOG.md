@@ -25,6 +25,16 @@ version change can break the API.
 
 ### Added
 
+- **See why a provider webhook passes or fails.** `POST
+  /explain/webhook/{key}` (scope `environment:connections:list`), the MCP
+  tool `webhook_explain` and `SanMateo::explain_webhook` take the same raw
+  body, headers and query as `POST /webhook/{env}/{key}` and give the
+  outcome (`accepted`, `challenge` or `rejected`) with the refusal code,
+  the facts and decision of each signature check, how the connections
+  were found, the connections and their sync handlers, and the event
+  type. Nothing is forwarded, no handler runs and nothing is written. The
+  webhook route and the explain use one plan, so they always agree. No
+  secret or signature is in the reply. See ADR 0035.
 - **See what a proxy call would send.** `ANY /explain/proxy/{path}`
   (scope `environment:proxy`), the MCP tool `proxy_explain` and
   `SanMateo::explain_proxy` take the same method, path and headers as
@@ -225,6 +235,14 @@ version change can break the API.
 
 ### Changed
 
+- **A record batch makes the data hash key one time.** `save_records`
+  made the key of the record data hash, and its HMAC pads, again for each
+  record. It now makes them one time for each batch. The hash values do
+  not change. New API: `KeyRing::keyed_hasher` and `KeyedHasher`, and
+  `records::data_hasher` and `records::hash_data`. Under callgrind, a
+  batch of 1,000 records goes from 93.8M to 79.1M instructions (-15.7 %).
+  Callgrind runs the soft SHA-256; on a CPU with SHA-NI the change is
+  smaller.
 - **A routed webhook finds its connections through a route table.** An
   inbound webhook that the provider routes by a connection config value
   (for example `installation_id`) read all connections of the
@@ -251,6 +269,17 @@ version change can break the API.
   that all stores have one schema. Its reads do not change (the planner
   still sorts in memory at 8,000 connections), and a connection insert
   writes about 50 % to 100 % more WAL. See `docs/perf/ledger/list-index-*`.
+- **The connections of an environment come from an index.** The
+  migration `20261214120000_connection_env_list_index` (both stores) adds
+  the index `sm_connections_env_list` on (environment, created_at, id).
+  On SQLite, `GET /connections` with no filter reads the rows in this
+  order, so SQLite does not sort them in a temporary B-tree. The list
+  statement does 50 % fewer VM steps at 500, 2,000 and 8,000 connections.
+  The result does not change. `DoStore` applies the same migration. An
+  insert or a delete of a connection writes about one more page. Postgres
+  gets the same index, so that all stores have one schema. Its reads do
+  not change, and a connection insert writes about 5 % more WAL. See
+  `docs/perf/ledger/env-list-*`.
 - **`PgStore` writes a record batch with a fixed count of statements.**
   `upsert_records` and `delete_records` read and locked each record with
   one statement, then wrote it with another: two round trips for each
@@ -292,6 +321,15 @@ version change can break the API.
 
 ### Security
 
+- **A nested JSON body does not stop the server.** `serde_json` before
+  1.0.157 started its depth count again in each nested
+  `$serde_json::private::RawValue` string (RUSTSEC-2026-0650). San Mateo
+  reads the body of `POST /webhook/{env}/{key}` into a JSON value before
+  the signature check, and the token endpoint reads a client assertion
+  before its signature check. One unsigned request of less than 1 MiB
+  overflowed the stack of the worker thread, and the full process stopped.
+  The workspace now needs `serde_json` 1.0.157 or later. Upgrade: an app
+  with its own `Cargo.lock` runs `cargo update -p serde_json`.
 - **A connection list does not give the shared webhook secret.** For a
   provider with no signature config, the `webhookSecret` of the connection
   metadata is the auth of `POST /webhook/{env}/{key}` (ADR 0010). `GET

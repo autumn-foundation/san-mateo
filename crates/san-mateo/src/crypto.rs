@@ -239,6 +239,15 @@ impl KeyRing {
     /// its own key.
     #[must_use]
     pub fn keyed_hash(&self, purpose: &str, data: &[u8]) -> String {
+        self.keyed_hasher(purpose).hash(data)
+    }
+
+    /// Returns the hasher of [`KeyRing::keyed_hash`] for `purpose`.
+    ///
+    /// Make the hasher one time and use it for each value. Then the key for
+    /// `purpose` and its HMAC pads are not made again for each value.
+    #[must_use]
+    pub fn keyed_hasher(&self, purpose: &str) -> KeyedHasher {
         let key: [u8; 32] = self
             .lookup_mac
             .clone()
@@ -246,7 +255,28 @@ impl KeyRing {
             .finalize()
             .into_bytes()
             .into();
-        hex::encode(hmac(&key, data))
+        KeyedHasher(<Hmac<Sha256> as Mac>::new_from_slice(&key).unwrap_or_else(|_| unreachable!()))
+    }
+}
+
+/// The HMAC-SHA256 with the key for one purpose, with no data yet. See
+/// [`KeyRing::keyed_hasher`].
+#[derive(Clone)]
+pub struct KeyedHasher(Hmac<Sha256>);
+
+impl std::fmt::Debug for KeyedHasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The HMAC holds key material. It stays out.
+        f.write_str("KeyedHasher(<redacted>)")
+    }
+}
+
+impl KeyedHasher {
+    /// Returns the hex HMAC-SHA256 of `data`. It is equal to
+    /// [`KeyRing::keyed_hash`] with the same key and purpose.
+    #[must_use]
+    pub fn hash(&self, data: &[u8]) -> String {
+        hex::encode(self.0.clone().chain_update(data).finalize().into_bytes())
     }
 }
 
@@ -473,6 +503,23 @@ mod tests {
             r.keyed_hash("records", b"token"),
             "bc75be904e0e8e1e81972abb5c9bcabda35f49d9d6cdf1248e9e650d054ae232"
         );
+    }
+
+    #[test]
+    fn keyed_hasher_matches_keyed_hash() {
+        let r = ring();
+        let h = r.keyed_hasher("records");
+        for data in [&b""[..], b"token", &[7_u8; 300]] {
+            assert_eq!(h.hash(data), r.keyed_hash("records", data));
+            assert_eq!(h.hash(data), h.clone().hash(data));
+        }
+        assert_eq!(
+            h.hash(b"token"),
+            "bc75be904e0e8e1e81972abb5c9bcabda35f49d9d6cdf1248e9e650d054ae232"
+        );
+        assert_ne!(h.hash(b"token"), r.keyed_hasher("other").hash(b"token"));
+        // The hasher holds key material. Debug does not show it.
+        assert_eq!(format!("{h:?}"), "KeyedHasher(<redacted>)");
     }
 
     #[test]

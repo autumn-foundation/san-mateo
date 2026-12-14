@@ -147,6 +147,7 @@ pub const ROUTES: &[RouteSpec] = &[
     r("POST", "/action/trigger", TOOLS_CALL),
     r("POST", "/connections/{id}/tools/{name}/calls", TOOLS_CALL),
     open("POST", "/webhook/{env}/{key}"),
+    r("POST", "/explain/webhook/{key}", CONNECTIONS_LIST),
     r(
         "POST",
         "/environment/webhook-signing-key/rotate",
@@ -293,6 +294,7 @@ pub fn router(san: SanMateo) -> Router {
         .route("/action/trigger", post(trigger_action))
         .route("/connections/{id}/tools/{name}/calls", post(call_tool))
         .route("/webhook/{env}/{key}", post(receive_webhook))
+        .route("/explain/webhook/{key}", post(explain_webhook))
         .route(
             "/environment/webhook-signing-key/rotate",
             post(rotate_webhook_signing_key),
@@ -645,24 +647,53 @@ async fn receive_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
-    if body.len() > MAX_JSON_BODY {
-        return Err(invalid(format!(
-            "the body is larger than {MAX_JSON_BODY} bytes"
-        )));
-    }
-    let request = InboundRequest {
-        headers: headers
-            .iter()
-            .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
-            .collect(),
-        query: query_pairs(q.as_deref()).into_iter().collect(),
-        body: body.to_vec(),
-    };
+    let request = inbound_request(q.as_deref(), &headers, &body, &[])?;
     Ok(match san.receive_webhook(&env, &key, request).await? {
         InboundReply::Challenge(text) => {
             ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
         }
         InboundReply::Accepted(_) => axum::Json(json!({"success": true})).into_response(),
+    })
+}
+
+/// `POST /explain/webhook/{key}`: what `POST /webhook/{env}/{key}` would
+/// do with the same headers, query and body. Nothing goes out. The
+/// `authorization` header holds the API key of the caller, so it does not
+/// go into the checks. ADR 0035.
+async fn explain_webhook(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(key): Path<String>,
+    RawQuery(q): RawQuery,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let request = inbound_request(q.as_deref(), &headers, &body, &["authorization"])?;
+    let explain = san.explain_webhook(&env, &key, &request).await?;
+    Ok(axum::Json(json!({ "data": explain })))
+}
+
+/// Builds an inbound webhook request from the route request, with no
+/// header in `drop`.
+fn inbound_request(
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &Bytes,
+    drop: &[&str],
+) -> ApiResult<InboundRequest> {
+    if body.len() > MAX_JSON_BODY {
+        return Err(invalid(format!(
+            "the body is larger than {MAX_JSON_BODY} bytes"
+        )));
+    }
+    Ok(InboundRequest {
+        headers: headers
+            .iter()
+            .filter(|(k, _)| !drop.contains(&k.as_str()))
+            .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+            .collect(),
+        query: query_pairs(query).into_iter().collect(),
+        body: body.to_vec(),
     })
 }
 

@@ -1,6 +1,7 @@
 # ADR 0013: Management MCP server
 
-- Status: Accepted
+- Status: Accepted. ADR 0018 adds MCP sign-in with OAuth, so a pasted key
+  is not necessary.
 - Date: 2026-12-06
 
 ## Context
