@@ -445,3 +445,22 @@ pub async fn shop_connection(
         .unwrap()
         .key()
 }
+
+/// Fails when `value` is not a sealed value `sm1.<key>.<nonce>.<ciphertext>`.
+///
+/// The key, the nonce and the ciphertext are base64url, so a sealed value
+/// cannot hold plaintext JSON (it has quotes). Do not look for a short
+/// token such as `tk-1` in a sealed value: the ciphertext is random, and a
+/// short token can occur in it by chance.
+pub fn assert_sealed(value: &str) {
+    let parts: Vec<&str> = value.split('.').collect();
+    assert_eq!(parts.len(), 4, "a sealed value has 4 parts");
+    assert_eq!(parts[0], "sm1", "a sealed value starts with sm1");
+    assert!(
+        parts[1..].iter().all(|part| !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')),
+        "a sealed value is base64url after its prefix"
+    );
+}

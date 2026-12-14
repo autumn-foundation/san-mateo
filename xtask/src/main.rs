@@ -21,6 +21,7 @@ mod python;
 mod quickstart;
 mod release;
 mod repo;
+mod rerun;
 mod smoke;
 mod steps;
 mod verus;
@@ -88,6 +89,9 @@ enum Command {
     /// store conformance suite in a Durable Object, an API check and a
     /// restart (ADR 0029). Needs node and worker-build.
     Workers,
+    /// Build one test target and run it many times on the same build.
+    /// Print the failure rate and the failure signatures.
+    Rerun(rerun::Args),
     /// Build the docs with warnings denied.
     Doc,
     /// Run the tests with coverage and fail under 85 % of the lines.
@@ -175,6 +179,7 @@ fn run(command: Command) -> Result<()> {
         Command::Python(command) => python::run(&root, command),
         Command::Wasm => wasm::run(),
         Command::Workers => workers::run(&root),
+        Command::Rerun(args) => rerun::run(&root, &args),
         Command::Doc => steps::DOC.run(&root),
         Command::Coverage => steps::COVERAGE.run(&root),
         Command::SelfCheck => steps::SELF_CHECK.run(&root),
