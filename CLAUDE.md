@@ -133,8 +133,9 @@ cargo xtask camel msrv
 - An MCP tool calls one REST route as the caller. Do not give a tool its
   own access path.
 - `DoStore` (`san-mateo-workers`) has the SQL of `SqliteStore`. Change
-  both. A Durable Object takes integers only up to 2^53 - 1: no
-  `i64::MIN` or `i64::MAX` sentinel. The host test executor refuses them too.
+  both. The test `sql_parity` compares them (ADR 0036). A Durable
+  Object takes integers only up to 2^53 - 1: no `i64::MIN` or
+  `i64::MAX` sentinel. The host test executor refuses them too.
 - Do not copy Nango code or data. Read only the Nango file format.
 - Do mutation tests on a `git clone` in the scratchpad. Never in the repo.
 - Webhooks are at least once. Do not claim exactly once.
