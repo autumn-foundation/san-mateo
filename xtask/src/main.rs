@@ -13,6 +13,7 @@ use smop::prelude::*;
 
 mod bench;
 mod camel;
+mod deps;
 mod http1;
 mod ledger;
 mod nango;
@@ -47,6 +48,9 @@ enum Command {
     /// Count the instructions and heap allocations of one call of a
     /// workload, with valgrind callgrind and DHAT.
     Bench(bench::Args),
+    /// Count the third-party packages and the duplicate crates of each
+    /// build profile. With `--check`, fail over the ceilings.
+    Deps(deps::Args),
     /// Run fmt, clippy and test, in that order. The pre-commit hook runs
     /// this command.
     PreCommit,
@@ -154,6 +158,7 @@ fn run(command: Command) -> Result<()> {
         Command::Clippy => cargo(CLIPPY),
         Command::Test => cargo(TEST),
         Command::Bench(args) => bench::run(&root, &args),
+        Command::Deps(args) => deps::run(&root, &args),
         Command::PreCommit => {
             cargo(FMT)?;
             cargo(CLIPPY)?;
