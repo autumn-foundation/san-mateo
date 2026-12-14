@@ -234,6 +234,17 @@ version change can break the API.
   that all stores have one schema. Its reads do not change (the planner
   still sorts in memory at 8,000 connections), and a connection insert
   writes about 50 % to 100 % more WAL. See `docs/perf/ledger/list-index-*`.
+- **The connections of an environment come from an index.** The
+  migration `20261214120000_connection_env_list_index` (both stores) adds
+  the index `sm_connections_env_list` on (environment, created_at, id).
+  On SQLite, `GET /connections` with no filter reads the rows in this
+  order, so SQLite does not sort them in a temporary B-tree. The list
+  statement does 50 % fewer VM steps at 500, 2,000 and 8,000 connections.
+  The result does not change. `DoStore` applies the same migration. An
+  insert or a delete of a connection writes about one more page. Postgres
+  gets the same index, so that all stores have one schema. Its reads do
+  not change, and a connection insert writes about 5 % more WAL. See
+  `docs/perf/ledger/env-list-*`.
 - **`PgStore` writes a record batch with a fixed count of statements.**
   `upsert_records` and `delete_records` read and locked each record with
   one statement, then wrote it with another: two round trips for each
