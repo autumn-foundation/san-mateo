@@ -247,6 +247,15 @@ version change can break the API.
   (`Duration::ZERO` checks each time, as before). A pool that you make and
   give to `PgStore::new` does not change. See issue 91 and
   `docs/perf/ledger/pool-check-*`.
+- **The data hash writes its canonical JSON with no heap blocks.**
+  `records::hash_data` wrote each key and each scalar through
+  `serde_json` to a new `String` (3 heap blocks for each key and value),
+  and grew one more `String` for the full text. It now escapes the text
+  itself and writes the canonical JSON directly into the HMAC. The bytes
+  and the hash values do not change: a proptest compares them with the
+  first version. A batch of 1,000 records goes from 73.3M to 62.0M
+  instructions (-15.4 %) and from 75,044 to 44,043 heap blocks (-41.3 %).
+  See `docs/perf/records_save/README.md`.
 - **A record batch makes the data hash key one time.** `save_records`
   made the key of the record data hash, and its HMAC pads, again for each
   record. It now makes them one time for each batch. The hash values do

@@ -122,3 +122,38 @@ key into a `Value::String` and writes that value to a new `String` (2
 blocks). For each text value it writes the value to a new `String` (1
 block). It collects the keys in a `Vec` (1 block), and the output `String`
 grows from empty (6 blocks).
+
+## After: canonical JSON with no heap blocks
+
+`write_canonical` writes to any `fmt::Write`. It writes each key and text
+value with its own escape table (the escapes of `serde_json`), and each
+number with `Display` (the same bytes as `serde_json`). A `BTreeMap` gives
+its keys in order, so it collects and sorts the keys only when they are
+not in order. `hash_data` writes the text directly into the HMAC
+(`KeyedHasher::hash_text`), so no `String` holds it. `canonical_json`
+(the webhook body) still writes to a `String`. The proptest
+`canonical_json_matches_the_serde_model` and the test
+`canonical_json_escapes_like_serde_json` compare the bytes with the first
+version. The golden data hash does not change.
+
+`cargo xtask bench records_save --size 1000 --calls 20`:
+
+| Counter (for each call, 1,000 records) | Before | After | Change |
+|---|---|---|---|
+| Instructions | 73,293,424 | 62,037,490 | -15.4 % |
+| Heap blocks | 75,044 | 44,043 | -41.3 % |
+| Heap bytes | 4,393,832 | 3,501,192 | -20.3 % |
+
+Steps that were measured on the way (same bench, same machine):
+
+| Step | Instructions | Heap blocks |
+|---|---|---|
+| A `match` for each byte, output to a `String` | 64,672,363 | 50,043 |
+| A `match` for each byte, into the HMAC through `&mut dyn fmt::Write` | 65,664,715 | 44,043 |
+| Same, with a 64-byte stack buffer before the HMAC | 66,124,501 | 44,043 |
+| Escape table, output to a `String` | 63,984,569 | 50,044 |
+| Escape table, into the HMAC (generic), with the stack buffer | 64,662,049 | 44,044 |
+| Escape table, into the HMAC (generic), no buffer (shipped) | 62,037,490 | 44,043 |
+
+The stack buffer and the `dyn` calls cost more than the HMAC update of
+each small write.

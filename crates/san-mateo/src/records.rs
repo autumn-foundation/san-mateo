@@ -6,6 +6,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fmt::{self, Write};
 use uuid::Uuid;
 
 use crate::crypto::{KeyRing, KeyedHasher};
@@ -125,44 +126,111 @@ pub fn external_id(record: &Value) -> Result<String> {
 }
 
 /// Returns JSON text with sorted object keys and no white space.
+///
+/// The text escapes and numbers are the same bytes as `serde_json` writes.
+/// Stored data hashes depend on these bytes.
 #[must_use]
 pub fn canonical_json(value: &Value) -> String {
     let mut out = String::new();
-    write_canonical(value, &mut out);
+    // A write to a `String` does not fail.
+    let _ = write_canonical(value, &mut out);
     out
 }
 
-fn write_canonical(value: &Value, out: &mut String) {
+fn write_canonical<W: Write + ?Sized>(value: &Value, out: &mut W) -> fmt::Result {
     match value {
         Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.push('{');
-            for (i, k) in keys.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&Value::String((*k).clone()).to_string());
-                out.push(':');
-                if let Some(v) = map.get(*k) {
-                    write_canonical(v, out);
-                }
+            out.write_char('{')?;
+            // A `serde_json::Map` is a `BTreeMap` and gives its keys in order.
+            // With the `preserve_order` feature it does not, so sort them.
+            if map.keys().is_sorted() {
+                write_members(map.iter(), out)?;
+            } else {
+                let mut members: Vec<(&String, &Value)> = map.iter().collect();
+                members.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                write_members(members.into_iter(), out)?;
             }
-            out.push('}');
+            out.write_char('}')
         }
         Value::Array(items) => {
-            out.push('[');
+            out.write_char('[')?;
             for (i, v) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.write_char(',')?;
                 }
-                write_canonical(v, out);
+                write_canonical(v, out)?;
             }
-            out.push(']');
+            out.write_char(']')
         }
-        other => out.push_str(&other.to_string()),
+        Value::String(s) => write_json_str(s, out),
+        Value::Number(n) => write!(out, "{n}"),
+        Value::Bool(b) => out.write_str(if *b { "true" } else { "false" }),
+        Value::Null => out.write_str("null"),
     }
 }
+
+fn write_members<'a, W: Write + ?Sized>(
+    members: impl Iterator<Item = (&'a String, &'a Value)>,
+    out: &mut W,
+) -> fmt::Result {
+    for (i, (k, v)) in members.enumerate() {
+        if i > 0 {
+            out.write_char(',')?;
+        }
+        write_json_str(k, out)?;
+        out.write_char(':')?;
+        write_canonical(v, out)?;
+    }
+    Ok(())
+}
+
+/// Writes `s` as a JSON string with the escapes of `serde_json`: a short
+/// escape for `"`, `\`, backspace, form feed, new line, carriage return and
+/// tab, `\u00xx` (lower case hex) for the other control characters, and all
+/// other characters as they are.
+fn write_json_str<W: Write + ?Sized>(s: &str, out: &mut W) -> fmt::Result {
+    out.write_char('"')?;
+    let mut start = 0;
+    for (i, b) in s.bytes().enumerate() {
+        let escape = ESCAPE[usize::from(b)];
+        if escape == 0 {
+            continue;
+        }
+        // `b` is ASCII, so `i` is on a character boundary.
+        out.write_str(s.get(start..i).unwrap_or_default())?;
+        if escape == b'u' {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.write_str("\\u00")?;
+            out.write_char(char::from(HEX[usize::from(b >> 4)]))?;
+            out.write_char(char::from(HEX[usize::from(b & 0xf)]))?;
+        } else {
+            out.write_char('\\')?;
+            out.write_char(char::from(escape))?;
+        }
+        start = i + 1;
+    }
+    out.write_str(s.get(start..).unwrap_or_default())?;
+    out.write_char('"')
+}
+
+/// For each byte: 0 when JSON text keeps it as it is, else the letter after
+/// the back slash of its escape (`u` for `\u00xx`).
+static ESCAPE: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut b = 0;
+    while b < 0x20 {
+        table[b] = b'u';
+        b += 1;
+    }
+    table[0x08] = b'b';
+    table[0x09] = b't';
+    table[0x0a] = b'n';
+    table[0x0c] = b'f';
+    table[0x0d] = b'r';
+    table[b'"' as usize] = b'"';
+    table[b'\\' as usize] = b'\\';
+    table
+};
 
 /// Returns the keyed content hash of a record.
 #[must_use]
@@ -181,7 +249,7 @@ pub fn data_hasher(keys: &KeyRing) -> KeyedHasher {
 /// [`data_hasher`]. It is equal to [`data_hash`].
 #[must_use]
 pub fn hash_data(hasher: &KeyedHasher, value: &Value) -> String {
-    hasher.hash(canonical_json(value).as_bytes())
+    hasher.hash_text(|out| write_canonical(value, out))
 }
 
 /// A position in a record list: after this `(updated_at, id)`.
@@ -488,7 +556,13 @@ mod tests {
                 keys.sort();
                 let parts: Vec<String> = keys
                     .iter()
-                    .map(|k| format!("{}:{}", Value::String((*k).clone()), canonical_model(&map[*k])))
+                    .map(|k| {
+                        format!(
+                            "{}:{}",
+                            Value::String((*k).clone()),
+                            canonical_model(&map[*k])
+                        )
+                    })
                     .collect();
                 format!("{{{}}}", parts.join(","))
             }
@@ -523,7 +597,10 @@ mod tests {
 
     #[test]
     fn canonical_json_escapes_like_serde_json() {
-        let all: String = (0u8..0x80).map(char::from).chain(['\u{e9}', '\u{2028}', '\u{1f600}']).collect();
+        let all: String = (0u8..0x80)
+            .map(char::from)
+            .chain(['\u{e9}', '\u{2028}', '\u{1f600}'])
+            .collect();
         let v = json!({ all.clone(): [all, 1.5, -0.0, 1e300, -7, u64::MAX, null, false] });
         assert_eq!(canonical_json(&v), canonical_model(&v));
     }

@@ -278,6 +278,26 @@ impl KeyedHasher {
     pub fn hash(&self, data: &[u8]) -> String {
         hex::encode(self.0.clone().chain_update(data).finalize().into_bytes())
     }
+
+    /// Returns the hex HMAC-SHA256 of the text that `write` writes, with no
+    /// buffer for the text. It is equal to [`Self::hash`] of the same text.
+    #[must_use]
+    pub(crate) fn hash_text(&self, write: impl FnOnce(&mut MacText) -> std::fmt::Result) -> String {
+        let mut text = MacText(self.0.clone());
+        // A write to the HMAC does not fail.
+        let _ = write(&mut text);
+        hex::encode(text.0.finalize().into_bytes())
+    }
+}
+
+/// An HMAC that takes text through `fmt::Write`.
+pub(crate) struct MacText(Hmac<Sha256>);
+
+impl std::fmt::Write for MacText {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.update(s.as_bytes());
+        Ok(())
+    }
 }
 
 /// The HMAC with the lookup key that comes from `base`, with no data yet.
@@ -520,6 +540,21 @@ mod tests {
         assert_ne!(h.hash(b"token"), r.keyed_hasher("other").hash(b"token"));
         // The hasher holds key material. Debug does not show it.
         assert_eq!(format!("{h:?}"), "KeyedHasher(<redacted>)");
+    }
+
+    #[test]
+    fn hash_text_is_the_hash_of_the_written_text() {
+        use std::fmt::Write as _;
+        let h = ring().keyed_hasher("records");
+        let text = "{\"a\":\"\u{e9}\"}".repeat(20);
+        let (head, tail) = text.split_at(8);
+        let streamed = h.hash_text(|w| {
+            w.write_str(head)?;
+            w.write_char('|')?;
+            w.write_str(tail)
+        });
+        assert_eq!(streamed, h.hash(format!("{head}|{tail}").as_bytes()));
+        assert_eq!(h.hash_text(|_| Ok(())), h.hash(b""));
     }
 
     #[test]
