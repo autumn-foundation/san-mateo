@@ -259,11 +259,21 @@ async fn backend(base: &str, secrets: &Secrets) -> Result<Seen, BoxError> {
     }
     let location = start.headers().get("location").ok_or("no Location")?;
     let authorize = Url::parse(location.to_str()?)?;
+    // The flow cookie binds the flow to this browser.
+    let cookie = start
+        .headers()
+        .get("set-cookie")
+        .ok_or("no flow cookie")?
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
 
     // 4. The user agrees. The provider sends the browser to the callback.
     let state = query(&authorize, "state").unwrap_or_default();
     let callback = format!("{base}/san-mateo/oauth/callback?code=code-1&state={state}");
-    let callback = client.get(callback).send().await?;
+    let callback = client.get(callback).header("cookie", cookie).send().await?;
     if !callback.status().is_success() {
         return Err(format!("the OAuth callback gave {}", callback.status()).into());
     }

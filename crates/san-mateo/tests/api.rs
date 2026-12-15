@@ -290,6 +290,16 @@ async fn oauth_over_http() {
     assert_eq!(r.status, StatusCode::FOUND, "{}", r.text());
     let location = r.header("location").unwrap().to_owned();
     let q = query_of(&location);
+    // The flow cookie binds the flow to this browser.
+    let set_cookie = r.header("set-cookie").unwrap().to_owned();
+    assert!(
+        set_cookie.contains("HttpOnly")
+            && set_cookie.contains("SameSite=Lax")
+            && set_cookie.contains("Secure")
+            && set_cookie.contains("Path=/oauth/callback"),
+        "{set_cookie}"
+    );
+    let cookie = set_cookie.split(';').next().unwrap().to_owned();
     // As in Nango: with a connect session, the end user cannot change scopes.
     assert_eq!(q["scope"], "read,write");
     assert!(!q.contains_key("user_scope"));
@@ -303,7 +313,7 @@ async fn oauth_over_http() {
         &h,
         "GET",
         &format!("/oauth/callback?code=c1&state={}", q["state"]),
-        &[],
+        &[("cookie", &cookie)],
         None,
     )
     .await;
