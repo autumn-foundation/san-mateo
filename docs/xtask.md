@@ -42,6 +42,7 @@ runs it with `--locked`.
 | `cargo xtask python test [--python EXE] [--coverage PERCENT \| --wheels DIR]` | Builds the Python bindings into `target/python/dev` with `maturin develop` and runs the Python tests. `--coverage` builds with `cargo llvm-cov` instrumentation and fails under that percent of the binding lines. `--wheels` installs the wheel of this platform from `DIR` instead. See ADR 0019. |
 | `cargo xtask python wheel [--manylinux 2_28] [--target T] [--sdist] [--out DIR]` | Builds the abi3 release wheel into `target/wheels`. `--manylinux` links with zig for that glibc (Linux only). `--sdist` adds the source distribution. |
 | `cargo xtask python publish (--run ID \| --dir DIR) [--repository NAME] [--execute]` | Manual only. See below. |
+| `cargo xtask python quickstart [--python EXE] [--wheels DIR]` | Follows the quick start of `crates/san-mateo-python/README.md` in an empty directory with a new virtual environment and a clean environment. It runs the `sh` blocks before the first heading (the install line) and in the section "Embedded: grants for an agent", writes the `toml` block of that section to the file that the Python code loads, and runs the `python` block as `main.py`. Each step must exit 0. `--wheels` installs the wheel from `DIR` in place of `pip install san-mateo` from PyPI; that is the only change to the text. Prints the steps, the command lines, the failures and the minutes. The masked log is in `target/quickstart/python.log`. Needs port 3003. Unix only. |
 
 ## Release
 
