@@ -479,7 +479,61 @@ mod tests {
         );
     }
 
+    /// The first `canonical_json`: `serde_json` writes each key and each
+    /// scalar. Stored data hashes depend on these bytes.
+    fn canonical_model(value: &Value) -> String {
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let parts: Vec<String> = keys
+                    .iter()
+                    .map(|k| format!("{}:{}", Value::String((*k).clone()), canonical_model(&map[*k])))
+                    .collect();
+                format!("{{{}}}", parts.join(","))
+            }
+            Value::Array(items) => {
+                let parts: Vec<String> = items.iter().map(canonical_model).collect();
+                format!("[{}]", parts.join(","))
+            }
+            other => other.to_string(),
+        }
+    }
+
+    /// JSON values with all the escape classes in text: control
+    /// characters, quotes, back slashes, DEL and characters out of ASCII.
+    fn any_json() -> impl Strategy<Value = Value> {
+        let text = "[\\x00-\\x1f\"\\\\\\x7fa-z\u{e9}\u{2028}\u{1f600}]{0,8}";
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            any::<i64>().prop_map(Value::from),
+            any::<u64>().prop_map(Value::from),
+            any::<f64>().prop_map(Value::from),
+            text.prop_map(Value::String),
+        ];
+        leaf.prop_recursive(3, 32, 6, move |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..6).prop_map(Value::Array),
+                prop::collection::vec((text, inner), 0..6)
+                    .prop_map(|kv| Value::Object(kv.into_iter().collect())),
+            ]
+        })
+    }
+
+    #[test]
+    fn canonical_json_escapes_like_serde_json() {
+        let all: String = (0u8..0x80).map(char::from).chain(['\u{e9}', '\u{2028}', '\u{1f600}']).collect();
+        let v = json!({ all.clone(): [all, 1.5, -0.0, 1e300, -7, u64::MAX, null, false] });
+        assert_eq!(canonical_json(&v), canonical_model(&v));
+    }
+
     proptest! {
+        #[test]
+        fn canonical_json_matches_the_serde_model(v in any_json()) {
+            prop_assert_eq!(canonical_json(&v), canonical_model(&v));
+        }
+
         #[test]
         fn any_cursor_round_trips(us in any::<i64>(), id in any::<u128>()) {
             let c = Cursor { updated_at_us: us, id: Uuid::from_u128(id) };

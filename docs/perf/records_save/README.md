@@ -96,3 +96,29 @@ golden tests in `crypto.rs` and `records.rs` stay the same.
 The heap blocks go down by one for each record: the `purpose:records` text
 is made one time. Callgrind runs the soft SHA-256 backend, so on a CPU with
 SHA-NI the instruction change is smaller.
+
+## Baseline: the canonical JSON of the data hash (main @ 9402745)
+
+`cargo xtask bench records_save --size 1000 --calls 20`:
+
+| Counter | For each call (1,000 records) |
+|---|---|
+| Instructions | 73,293,424 |
+| Heap blocks | 75,044 |
+| Heap bytes | 4,393,832 |
+
+Inclusive costs for each call, from callgrind (part of the call):
+
+| Function | Instructions | Part |
+|---|---|---|
+| `records::hash_data` | 37,101,504 | 50.6 % |
+| `KeyedHasher::hash` | 20,458,135 | 27.9 % |
+| `records::write_canonical` | 16,420,994 | 22.4 % |
+| `KeyRing::seal_json` | 13,625,462 | 18.6 % |
+
+DHAT: `write_canonical` makes 31,000 of the 75,044 heap blocks of a call
+(41 %), 31 for each record of 8 text fields. For each key it clones the
+key into a `Value::String` and writes that value to a new `String` (2
+blocks). For each text value it writes the value to a new `String` (1
+block). It collects the keys in a `Vec` (1 block), and the output `String`
+grows from empty (6 blocks).
