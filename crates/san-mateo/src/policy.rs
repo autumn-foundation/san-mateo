@@ -602,6 +602,24 @@ pub const fn read_time_due(now_ms: u64, has_last: bool, last_ms: u64, interval_m
     }
 }
 
+// --------------------------------------------------------------- pool check
+
+/// The shortest idle time after which the Postgres pool checks a
+/// connection with a query before it gives it out: 30 seconds.
+pub const POOL_CHECK_IDLE_MS: u64 = 30_000;
+
+/// Returns `true` when the pool must check a connection before it gives it
+/// out.
+///
+/// The connection was idle for `limit_ms` or longer. A busy connection
+/// goes out with no check query. The Verus spec proves that a connection
+/// with no check was in use less than `limit_ms` ago, and that a limit of 0
+/// checks each connection.
+#[must_use]
+pub const fn pool_check_due(idle_ms: u64, limit_ms: u64) -> bool {
+    idle_ms >= limit_ms
+}
+
 // ------------------------------------------------------------- OCSF outcome
 
 /// OCSF `status_id` Success.
@@ -1105,6 +1123,7 @@ mod tests {
             "purpose_check",
             "grant_narrow_purpose",
             "read_time_due",
+            "pool_check_due",
             "function_grants",
             "function_may",
             "connection_health",
@@ -1171,6 +1190,17 @@ mod tests {
         assert!(read_time_due(7, true, 7, 0), "no interval: each read");
     }
 
+    #[test]
+    fn pool_check_due_cases() {
+        let l = POOL_CHECK_IDLE_MS;
+        assert_eq!(l, 30_000);
+        assert!(!pool_check_due(0, l), "just used");
+        assert!(!pool_check_due(l - 1, l), "last ms before the limit");
+        assert!(pool_check_due(l, l), "at the limit");
+        assert!(pool_check_due(u64::MAX, l), "very old");
+        assert!(pool_check_due(0, 0), "no limit: each checkout");
+    }
+
     proptest! {
         #[test]
         fn no_days_left_exactly_when_exhausted(attempts in any::<u32>(), max in 0_u32..100) {
@@ -1188,6 +1218,16 @@ mod tests {
             prop_assert!(s <= HEALTH_EXHAUSTED);
             prop_assert_eq!(s == HEALTH_OK, !exhausted && attempts == 0 && !expired && !idle);
             prop_assert_eq!(s == HEALTH_EXHAUSTED, exhausted);
+        }
+
+        #[test]
+        fn a_skipped_check_means_a_recent_use(idle in any::<u64>(), more in any::<u64>(), l in any::<u64>()) {
+            let due = pool_check_due(idle, l);
+            prop_assert_eq!(!due, idle < l);
+            if due {
+                prop_assert!(pool_check_due(idle.saturating_add(more), l));
+            }
+            prop_assert!(pool_check_due(idle, 0));
         }
 
         #[test]

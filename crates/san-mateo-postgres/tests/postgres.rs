@@ -537,3 +537,146 @@ async fn the_route_migration_fills_the_table_for_old_connections() {
         .await
         .unwrap();
 }
+
+/// The backend process id of the one connection of a pool of size 1.
+async fn pool_pid(s: &PgStore) -> i32 {
+    use diesel::sql_types::Integer;
+    use diesel_async::RunQueryDsl as _;
+    #[derive(diesel::QueryableByName)]
+    struct Pid {
+        #[diesel(sql_type = Integer)]
+        pid: i32,
+    }
+    let mut c = s.pool().get().await.unwrap();
+    diesel::sql_query("SELECT pg_backend_pid() AS pid")
+        .get_result::<Pid>(&mut *c)
+        .await
+        .unwrap()
+        .pid
+}
+
+/// Stops the backend `pid` from another connection.
+async fn terminate(url: &str, pid: i32) {
+    use diesel::sql_types::{Bool, Integer};
+    use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl as _};
+    #[derive(diesel::QueryableByName)]
+    struct Done {
+        #[diesel(sql_type = Bool)]
+        done: bool,
+    }
+    let mut admin = AsyncPgConnection::establish(url).await.unwrap();
+    let d = diesel::sql_query("SELECT pg_terminate_backend($1) AS done")
+        .bind::<Integer, _>(pid)
+        .get_result::<Done>(&mut admin)
+        .await
+        .unwrap();
+    assert!(d.done, "the backend did not stop");
+    // Let the server close the socket.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+}
+
+/// A connection that was idle for the check limit or longer gets a check
+/// query before the pool gives it out. When the server closed it, the pool
+/// opens a new connection and the store call succeeds (issue 91).
+#[tokio::test]
+async fn the_pool_replaces_a_dead_idle_connection() {
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+        return;
+    };
+    let s =
+        PgStore::connect_with_idle_check(&url, 1, std::time::Duration::from_millis(100)).unwrap();
+    s.migrate().await.unwrap();
+    let pid = pool_pid(&s).await;
+    terminate(&url, pid).await;
+    // Idle for 200 ms > 100 ms: the check finds the dead socket.
+    s.list_integrations("env-idle-check").await.unwrap();
+    assert_ne!(
+        pool_pid(&s).await,
+        pid,
+        "the pool must open a new connection"
+    );
+}
+
+/// The last statement that the backend `pid` ran, from another connection.
+async fn last_query(url: &str, pid: i32) -> String {
+    use diesel::sql_types::{Integer, Text};
+    use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl as _};
+    #[derive(diesel::QueryableByName)]
+    struct Q {
+        #[diesel(sql_type = Text)]
+        query: String,
+    }
+    let mut admin = AsyncPgConnection::establish(url).await.unwrap();
+    diesel::sql_query("SELECT query FROM pg_stat_activity WHERE pid = $1")
+        .bind::<Integer, _>(pid)
+        .get_result::<Q>(&mut admin)
+        .await
+        .unwrap()
+        .query
+}
+
+/// A busy connection goes out with no check query, and an idle one gets
+/// the check (issue 91). `pg_stat_activity` shows the last statement of
+/// the pool connection after a checkout.
+#[tokio::test]
+async fn only_an_idle_connection_gets_the_check_query() {
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+        return;
+    };
+    for (limit, checked) in [
+        (std::time::Duration::from_secs(3_600), false),
+        (std::time::Duration::ZERO, true),
+    ] {
+        let s = PgStore::connect_with_idle_check(&url, 1, limit).unwrap();
+        let pid = pool_pid(&s).await;
+        assert!(last_query(&url, pid).await.contains("pg_backend_pid"));
+        let c = s.pool().get().await.unwrap();
+        let q = last_query(&url, pid).await;
+        drop(c);
+        assert_eq!(
+            q.contains("pg_backend_pid"),
+            !checked,
+            "limit {limit:?}: {q}"
+        );
+        assert_eq!(q.trim() == "SELECT $1", checked, "limit {limit:?}: {q}");
+    }
+}
+
+/// With no check, a connection that the server closed fails at most one
+/// store call. Then the pool does not give it out again.
+#[tokio::test]
+async fn a_dead_busy_connection_fails_at_most_one_call() {
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+        return;
+    };
+    let s =
+        PgStore::connect_with_idle_check(&url, 1, std::time::Duration::from_secs(3_600)).unwrap();
+    s.migrate().await.unwrap();
+    let pid = pool_pid(&s).await;
+    terminate(&url, pid).await;
+    // This call can fail: no check query finds the dead socket first.
+    let first = s.list_integrations("env-idle-check").await;
+    s.list_integrations("env-idle-check").await.unwrap();
+    assert_ne!(pool_pid(&s).await, pid);
+    eprintln!("first call after the stop: ok = {}", first.is_ok());
+}
+
+/// `PgStore::connect` checks a connection only after
+/// `policy::POOL_CHECK_IDLE_MS` of idle time, and a new pool works.
+#[tokio::test]
+async fn connect_uses_the_policy_idle_limit() {
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+        return;
+    };
+    assert_eq!(
+        san_mateo_postgres::POOL_CHECK_IDLE,
+        std::time::Duration::from_millis(san_mateo::policy::POOL_CHECK_IDLE_MS)
+    );
+    let s = PgStore::connect(&url, 2).unwrap();
+    s.migrate().await.unwrap();
+    s.list_integrations("env-idle-check").await.unwrap();
+}

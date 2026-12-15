@@ -1765,6 +1765,57 @@ proof fn lemma_one_write_each_interval(t1: int, t2: int, interval: int)
 {
 }
 
+// ---------------------------------------------------------- pool check
+
+/// The shortest idle time after which the Postgres pool checks a
+/// connection with a query before it gives it out: 30 seconds.
+pub const POOL_CHECK_IDLE_MS: u64 = 30_000;
+
+/// Spec: the pool checks a connection when it was idle `limit` or longer.
+pub open spec fn spec_pool_check_due(idle: int, limit: int) -> bool {
+    idle >= limit
+}
+
+/// Returns `true` when the pool must check a connection before it gives
+/// it out.
+pub fn pool_check_due(idle_ms: u64, limit_ms: u64) -> (r: bool)
+    ensures
+        r == spec_pool_check_due(idle_ms as int, limit_ms as int),
+        !r ==> idle_ms < limit_ms,
+        limit_ms == 0 ==> r,
+{
+    idle_ms >= limit_ms
+}
+
+/// A connection that the pool gives out with no check was in use less than
+/// `limit` ago.
+proof fn lemma_skipped_check_means_recent_use(idle: int, limit: int)
+    requires
+        !spec_pool_check_due(idle, limit),
+    ensures
+        idle < limit,
+{
+}
+
+/// With no limit, the pool checks each connection, as `Verified` does.
+proof fn lemma_zero_limit_checks_each_checkout(idle: int)
+    requires
+        idle >= 0,
+    ensures
+        spec_pool_check_due(idle, 0),
+{
+}
+
+/// Once a connection is due for a check, it stays due while it waits.
+proof fn lemma_check_due_is_monotone(a: int, b: int, limit: int)
+    requires
+        a <= b,
+        spec_pool_check_due(a, limit),
+    ensures
+        spec_pool_check_due(b, limit),
+{
+}
+
 // ---------------------------------------------------------- call purpose
 
 /// The grant asks for a goal and an intent, and the call has none.

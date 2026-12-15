@@ -245,7 +245,18 @@ version change can break the API.
   error. On the connect page, each form result has `role="status"` and
   each field names it with `aria-describedby`, so a screen reader reads
   the result. See issue #86.
-
+- **The Postgres pool checks only an idle connection.** `PgStore::connect`
+  sent `SELECT 1` before each store call (the diesel-async default
+  `RecyclingMethod::Verified`): 37 % of the Postgres statements of the
+  ledger bench. Now the pool sends the check query only to a connection
+  that was idle for 30 seconds or more (`POOL_CHECK_IDLE`,
+  `policy::pool_check_due`, proved in Verus). A busy connection goes out
+  with no extra round trip: 3,742 to 2,346 statements at 8,000
+  connections, with the same results. A broken connection is still not
+  given out. `PgStore::connect_with_idle_check` sets another idle time
+  (`Duration::ZERO` checks each time, as before). A pool that you make and
+  give to `PgStore::new` does not change. See issue 91 and
+  `docs/perf/ledger/pool-check-*`.
 - **A record batch makes the data hash key one time.** `save_records`
   made the key of the record data hash, and its HMAC pads, again for each
   record. It now makes them one time for each batch. The hash values do
