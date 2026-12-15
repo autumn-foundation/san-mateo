@@ -254,6 +254,15 @@ version change can break the API.
   error. On the connect page, each form result has `role="status"` and
   each field names it with `aria-describedby`, so a screen reader reads
   the result. See issue #86.
+- **A Postgres sync state write is one statement.** `PgStore` wrote a
+  sync state in a transaction of four statements: `BEGIN`, a
+  `SELECT ... FOR KEY SHARE` on the connection row, the upsert and
+  `COMMIT`. Now it sends the upsert only. The foreign key still refuses
+  a state for an unknown connection, with the same
+  `Error::UnknownConnection`. A change of a stored state no longer locks
+  the connection row: about 20 % less WAL for each write. In the ledger
+  profile of one tick at 8,000 connections, statements go from 1,213 to
+  623, with the same results. See `docs/perf/ledger/sync-write-*`.
 - **The Postgres pool checks only an idle connection.** `PgStore::connect`
   sent `SELECT 1` before each store call (the diesel-async default
   `RecyclingMethod::Verified`): 37 % of the Postgres statements of the
