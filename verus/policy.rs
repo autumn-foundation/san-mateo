@@ -2054,4 +2054,136 @@ proof fn lemma_a_failed_refresh_is_never_healthy(attempts: int, expired: bool, i
 {
 }
 
+// ---------------------------------------------------------------- grant fit
+
+/// Grant fit: no past call used the integration. Remove it.
+pub const FIT_DROP: u8 = 0;
+/// Grant fit: past calls used the integration, but no allowed call wrote.
+/// Keep it read only.
+pub const FIT_READ: u8 = 1;
+/// Grant fit: an allowed call wrote. Keep write access.
+pub const FIT_WRITE: u8 = 2;
+
+/// Spec: the narrowest access for one integration of a grant.
+pub open spec fn spec_grant_fit(may_write: bool, calls: int, writes: int) -> u8 {
+    if calls == 0 && writes == 0 {
+        FIT_DROP
+    } else if may_write && writes > 0 {
+        FIT_WRITE
+    } else {
+        FIT_READ
+    }
+}
+
+/// Returns the narrowest access for one integration of a grant from its
+/// past calls (ADR 0038).
+pub fn grant_fit(may_write: bool, calls: u64, writes: u64) -> (r: u8)
+    ensures
+        r == spec_grant_fit(may_write, calls as int, writes as int),
+        r <= FIT_WRITE,
+        r == FIT_WRITE ==> may_write,
+        (r == FIT_DROP) == (calls == 0 && writes == 0),
+        may_write && writes > 0 ==> r == FIT_WRITE,
+{
+    if calls == 0 && writes == 0 {
+        FIT_DROP
+    } else if may_write && writes > 0 {
+        FIT_WRITE
+    } else {
+        FIT_READ
+    }
+}
+
+/// The fit keeps each past call: when the grant allowed a call, and the
+/// counts include it, a grant with the fitted access allows the same call.
+proof fn lemma_fit_keeps_each_allowed_call(
+    revoked: bool,
+    now: int,
+    expires_at: int,
+    uses: int,
+    max_uses: int,
+    same_end_user: bool,
+    may_write: bool,
+    needs_write: bool,
+    calls: int,
+    writes: int,
+)
+    requires
+        spec_grant_allows(
+            revoked,
+            now,
+            expires_at,
+            uses,
+            max_uses,
+            same_end_user,
+            true,
+            may_write,
+            needs_write,
+        ),
+        calls >= 1,
+        writes >= 0,
+        needs_write ==> writes >= 1,
+    ensures
+        ({
+            let f = spec_grant_fit(may_write, calls, writes);
+            spec_grant_allows(
+                revoked,
+                now,
+                expires_at,
+                uses,
+                max_uses,
+                same_end_user,
+                f != FIT_DROP,
+                f == FIT_WRITE,
+                needs_write,
+            )
+        }),
+{
+}
+
+/// The fit never widens: a grant with the fitted access refuses each call
+/// that the grant refuses, whatever the counts are.
+proof fn lemma_fit_never_widens(
+    revoked: bool,
+    now: int,
+    expires_at: int,
+    uses: int,
+    max_uses: int,
+    same_end_user: bool,
+    has_integration: bool,
+    may_write: bool,
+    needs_write: bool,
+    calls: int,
+    writes: int,
+)
+    requires
+        !spec_grant_allows(
+            revoked,
+            now,
+            expires_at,
+            uses,
+            max_uses,
+            same_end_user,
+            has_integration,
+            may_write,
+            needs_write,
+        ),
+    ensures
+        ({
+            let f = spec_grant_fit(may_write, calls, writes);
+            !spec_grant_allows(
+                revoked,
+                now,
+                expires_at,
+                uses,
+                max_uses,
+                same_end_user,
+                has_integration && f != FIT_DROP,
+                f == FIT_WRITE,
+                needs_write,
+            )
+        }),
+{
+}
+
 } // verus!

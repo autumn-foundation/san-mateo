@@ -178,6 +178,50 @@ pub(super) async fn grant_calls(
     Ok(axum::Json(super::list_reply("data", data)))
 }
 
+/// `GET /grants/{id}/fit`: the narrowest grant that allows each past call
+/// of the grant and of its children (ADR 0038).
+pub(super) async fn grant_fit(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(id): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    let f = san.grant_fit(&env, grant_id(&id)?).await?;
+    let integrations: Vec<Value> = f
+        .integrations
+        .iter()
+        .map(|i| {
+            json!({
+                "key": i.key,
+                "write": i.write,
+                "calls": i.calls,
+                "writes": i.writes,
+                "fit": fit_name(i.fit),
+            })
+        })
+        .collect();
+    Ok(axum::Json(json!({ "data": {
+        "grant_id": f.grant_id,
+        "change": f.change().name(),
+        "grants": f.grants,
+        "calls_read": f.calls_read,
+        "complete": f.complete,
+        "since": f.since.map(rfc3339),
+        "integrations": integrations,
+        "narrow": { "integrations": f.narrow() },
+        "refused": f.refused,
+        "not_granted": f.not_granted,
+    }})))
+}
+
+/// The name of a `FIT_*` value.
+const fn fit_name(fit: u8) -> &'static str {
+    match fit {
+        crate::policy::FIT_DROP => "drop",
+        crate::policy::FIT_READ => "read",
+        _ => "write",
+    }
+}
+
 /// The default page size of `GET /audit/ocsf`.
 const DEFAULT_AUDIT_PAGE: u32 = 100;
 

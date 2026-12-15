@@ -736,6 +736,33 @@ pub const fn failure_days_left(attempts: u32, max_days: u32) -> u32 {
     }
 }
 
+// ---------------------------------------------------------------- grant fit
+
+/// Grant fit: no past call used the integration. Remove it.
+pub const FIT_DROP: u8 = 0;
+/// Grant fit: past calls used the integration, but no allowed call wrote.
+/// Keep it read only.
+pub const FIT_READ: u8 = 1;
+/// Grant fit: an allowed call wrote. Keep write access.
+pub const FIT_WRITE: u8 = 2;
+
+/// Returns the narrowest access for one integration of a grant from its
+/// past calls (ADR 0038). `may_write` is the access of the grant, `calls`
+/// the allowed calls and `writes` the allowed calls that need write.
+///
+/// The Verus spec proves that the fit never adds write access, and that a
+/// grant with the fitted access allows each call that the grant allowed.
+#[must_use]
+pub const fn grant_fit(may_write: bool, calls: u64, writes: u64) -> u8 {
+    if calls == 0 && writes == 0 {
+        FIT_DROP
+    } else if may_write && writes > 0 {
+        FIT_WRITE
+    } else {
+        FIT_READ
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -973,6 +1000,39 @@ mod tests {
     }
 
     #[test]
+    fn grant_fit_rules() {
+        assert_eq!(grant_fit(true, 0, 0), FIT_DROP);
+        assert_eq!(grant_fit(false, 0, 0), FIT_DROP);
+        assert_eq!(grant_fit(true, 3, 0), FIT_READ);
+        assert_eq!(grant_fit(false, 3, 0), FIT_READ);
+        assert_eq!(grant_fit(true, 3, 1), FIT_WRITE);
+        // A read grant never gets write, also with a bad count.
+        assert_eq!(grant_fit(false, 3, 1), FIT_READ);
+        assert_eq!(grant_fit(false, 0, 1), FIT_READ);
+    }
+
+    proptest! {
+        #[test]
+        fn grant_fit_keeps_each_allowed_call(
+            may_write in any::<bool>(),
+            needs_write in any::<bool>(),
+            calls in 1_u64..1_000,
+            writes in 0_u64..1_000,
+        ) {
+            // An allowed call: the grant lists the integration, and a write
+            // needs write access.
+            prop_assume!(!needs_write || may_write);
+            prop_assume!(!needs_write || writes > 0);
+            let f = grant_fit(may_write, calls, writes);
+            let before = grant_check(false, 0, 1, 0, 1, true, true, may_write, needs_write);
+            let after = grant_check(false, 0, 1, 0, 1, true, f != FIT_DROP, f == FIT_WRITE, needs_write);
+            prop_assert_eq!(before, GRANT_ALLOW);
+            prop_assert_eq!(after, GRANT_ALLOW);
+            prop_assert!(f != FIT_WRITE || may_write, "the fit never adds write");
+        }
+    }
+
+    #[test]
     fn purpose_rules() {
         assert_eq!(purpose_check(false, false, false), GRANT_ALLOW);
         assert_eq!(purpose_check(true, true, true), GRANT_ALLOW);
@@ -1128,6 +1188,7 @@ mod tests {
             "function_may",
             "connection_health",
             "failure_days_left",
+            "grant_fit",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }

@@ -844,6 +844,11 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   grant of it. A revoked grant stops each grant under it.
 - **Call log.** `GET /grants/{id}/calls` lists each call, allowed or
   refused, with its verdict. It holds no body, header or query string.
+- **Fit.** `GET /grants/{id}/fit` reads the call log of the grant and of
+  its children, and gives the narrowest grant that allows each past call:
+  each integration is `drop` (no call), `read` (no write) or `write`.
+  `narrow` is a body for `POST /grants/narrow`. The fit never adds write
+  access. See [ADR 0038](docs/adr/0038-grant-fit.md).
 - **Preflight.** `POST /grant/check` with the grant token and
   `{"integration": "github", "method": "POST"}` tells if the call would go
   through now: `allowed`, `refusal` (the error code of the proxy),
