@@ -383,6 +383,10 @@ fn is_key(s: &str) -> bool {
 
 /// Makes the [`Error`] of a refusal from a remote San Mateo. The kinds that
 /// an agent acts on come back as the same variant as from a local caller.
+///
+/// Clone class "error code table": this is the inverse of [`Error::code`].
+/// Change both. The test `remote_codes_match_the_code_table` fails when they
+/// drift.
 fn remote_error(status: u16, code: &str, body: &[u8]) -> Error {
     #[derive(Deserialize)]
     struct Body {
@@ -420,25 +424,159 @@ fn remote_error(status: u16, code: &str, body: &[u8]) -> Error {
 mod tests {
     use super::*;
 
-    #[test]
-    fn remote_codes_keep_their_code() {
-        for code in [
-            "grant_revoked",
-            "grant_expired",
-            "grant_read_only",
-            "grant_exhausted",
-            "unknown_provider_config",
-            "unknown_grant",
-            "unauthorized",
-            "forbidden_host",
-            "connection_refresh_exhausted",
-            "connection_refresh_backoff",
-            "upstream_body_too_large",
-            "invalid_body",
-        ] {
-            let body = format!(r#"{{"error":{{"code":"{code}","message":"m"}}}}"#);
-            assert_eq!(remote_error(400, code, body.as_bytes()).code(), code);
+    /// Every kind of [`Error`], with each code that it gives. A new kind does
+    /// not compile in `kind_has_a_case` until it has a case here too.
+    fn every_error() -> Vec<Error> {
+        let m = || "m".to_owned();
+        let provider = |code| Error::Provider {
+            code,
+            status: Some(500),
+            message: m(),
+        };
+        vec![
+            Error::Unauthorized(m()),
+            Error::InvalidConnectSession,
+            Error::InvalidOAuthState,
+            Error::UnknownProvider(m()),
+            Error::UnknownIntegration(m()),
+            Error::UnknownConnection(m()),
+            Error::AmbiguousConnection(m()),
+            Error::UnknownApiKey(m()),
+            Error::UnknownGrant(m()),
+            Error::UnknownSignIn(m()),
+            Error::GrantRefused(policy::GRANT_REVOKED),
+            Error::GrantRefused(policy::GRANT_EXPIRED),
+            Error::GrantRefused(policy::GRANT_OTHER_END_USER),
+            Error::GrantRefused(policy::GRANT_NO_INTEGRATION),
+            Error::GrantRefused(policy::GRANT_READ_ONLY),
+            Error::GrantRefused(policy::GRANT_EXHAUSTED),
+            Error::GrantRefused(policy::GRANT_NO_PURPOSE),
+            Error::Forbidden(m()),
+            Error::WebhookRejected,
+            Error::Invalid(m()),
+            Error::MissingField(m()),
+            Error::UnsupportedAuthMode(m()),
+            Error::IntegrationNotAllowed(m()),
+            Error::Template(m()),
+            Error::ForbiddenHost(m()),
+            Error::Conflict(m()),
+            provider("authorization_denied"),
+            provider("connection_test_failed"),
+            provider("refresh_failed"),
+            provider("request_token_failed"),
+            provider("token_exchange_failed"),
+            Error::RefreshExhausted,
+            Error::RefreshCooldown,
+            Error::Upstream(m()),
+            Error::UpstreamTooLarge,
+            Error::UnknownFunction(m()),
+            Error::Function(m()),
+            Error::Crypto,
+            Error::Store(m()),
+            Error::Internal(m()),
+        ]
+    }
+
+    /// Has no wildcard arm, so a new kind of [`Error`] stops the build of
+    /// the tests until `every_error` and `REMOTE_CODES` have it.
+    const fn kind_has_a_case(e: &Error) -> bool {
+        match e {
+            Error::Unauthorized(_)
+            | Error::InvalidConnectSession
+            | Error::InvalidOAuthState
+            | Error::UnknownProvider(_)
+            | Error::UnknownIntegration(_)
+            | Error::UnknownConnection(_)
+            | Error::AmbiguousConnection(_)
+            | Error::UnknownApiKey(_)
+            | Error::UnknownGrant(_)
+            | Error::UnknownSignIn(_)
+            | Error::GrantRefused(_)
+            | Error::Forbidden(_)
+            | Error::WebhookRejected
+            | Error::Invalid(_)
+            | Error::MissingField(_)
+            | Error::UnsupportedAuthMode(_)
+            | Error::IntegrationNotAllowed(_)
+            | Error::Template(_)
+            | Error::ForbiddenHost(_)
+            | Error::Conflict(_)
+            | Error::Provider { .. }
+            | Error::RefreshExhausted
+            | Error::RefreshCooldown
+            | Error::Upstream(_)
+            | Error::UpstreamTooLarge
+            | Error::UnknownFunction(_)
+            | Error::Function(_)
+            | Error::Crypto
+            | Error::Store(_)
+            | Error::Internal(_) => true,
         }
+    }
+
+    /// The codes that a remote caller keeps: the code of a local [`Error`]
+    /// and the code of the [`Error`] that `remote_error` makes from it. A
+    /// code that is not here becomes `upstream_error`. Clone class "error
+    /// code table": a change to `Error::code` or to `remote_error` changes
+    /// this table too. Known gaps: `refresh_failed` and the other provider
+    /// codes (issue #73), `invalid_template`.
+    const REMOTE_CODES: &[(&str, &str)] = &[
+        ("unauthorized", "unauthorized"),
+        ("unknown_provider_config", "unknown_provider_config"),
+        ("unknown_grant", "unknown_grant"),
+        ("grant_revoked", "grant_revoked"),
+        ("grant_expired", "grant_expired"),
+        ("grant_read_only", "grant_read_only"),
+        ("grant_exhausted", "grant_exhausted"),
+        ("grant_no_purpose", "grant_no_purpose"),
+        ("invalid_body", "invalid_body"),
+        ("missing_field", "invalid_body"),
+        ("forbidden_host", "forbidden_host"),
+        (
+            "connection_refresh_exhausted",
+            "connection_refresh_exhausted",
+        ),
+        ("connection_refresh_backoff", "connection_refresh_backoff"),
+        ("upstream_error", "upstream_error"),
+        ("upstream_body_too_large", "upstream_body_too_large"),
+    ];
+
+    fn remote_of(e: &Error) -> Error {
+        let body = format!(r#"{{"error":{{"code":"{}","message":"m"}}}}"#, e.code());
+        remote_error(e.status(), e.code(), body.as_bytes())
+    }
+
+    #[test]
+    fn remote_codes_match_the_code_table() {
+        for e in every_error() {
+            assert!(kind_has_a_case(&e));
+            let r = remote_of(&e);
+            match REMOTE_CODES.iter().find(|(local, _)| *local == e.code()) {
+                Some((_, remote)) => {
+                    assert_eq!(r.code(), *remote, "{e:?}");
+                    assert_eq!(r.status(), e.status(), "{e:?}");
+                    assert_eq!(r.is_retryable(), e.is_retryable(), "{e:?}");
+                }
+                None => {
+                    assert!(
+                        matches!(r, Error::Upstream(ref m) if m.contains(e.code())),
+                        "{e:?} gave {r:?}; add a row to REMOTE_CODES"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_remote_code_row_has_a_local_error() {
+        let local: Vec<&str> = every_error().iter().map(Error::code).collect();
+        for (code, _) in REMOTE_CODES {
+            assert!(local.contains(code), "{code} is not a code of Error");
+        }
+    }
+
+    #[test]
+    fn a_remote_body_that_is_not_json_keeps_the_status_and_code() {
         let e = remote_error(500, "server_error", b"not json");
         assert!(matches!(e, Error::Upstream(ref m) if m.contains("500 server_error")));
     }
