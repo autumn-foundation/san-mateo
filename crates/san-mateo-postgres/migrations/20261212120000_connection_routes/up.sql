@@ -1,4 +1,4 @@
--- Version 11: the route table of inbound webhook routing (ADR 0033).
+-- Version 11: the route table of inbound webhook routing (ADR 0037).
 -- A provider finds the connections of a webhook by one top-level value of
 -- their connection config (ADR 0010). The table has one row for each
 -- top-level string or number value of each connection config, with the

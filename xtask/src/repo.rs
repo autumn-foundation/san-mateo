@@ -231,6 +231,27 @@ mod tests {
         }
     }
 
+    /// Two ADR files with one number make each "ADR NNNN" reference
+    /// ambiguous. Parallel branches can each take the next free number.
+    #[test]
+    fn each_adr_has_its_own_number() {
+        let mut seen = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(repo_root().join("docs/adr")).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            let Some(number) = name
+                .get(..4)
+                .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            else {
+                continue;
+            };
+            if let Some(other) = seen.insert(number.to_owned(), name.clone()) {
+                panic!(
+                    "docs/adr: {other} and {name} have the same number; take the next free number"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_xtask_doc_lists_each_command() {
         use smop::cli::clap::CommandFactory;
