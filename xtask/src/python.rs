@@ -38,6 +38,20 @@ pub enum Command {
     /// Upload the wheels and the sdist to PyPI. A manual local command: it
     /// refuses to run in CI.
     Publish(PublishArgs),
+    /// Follow the quick start of the package README in an empty directory
+    /// and a new virtual environment, and check each step. Needs port 3003.
+    Quickstart(QuickstartArgs),
+}
+
+/// Arguments of `cargo xtask python quickstart`.
+#[derive(Debug, clap::Args)]
+pub struct QuickstartArgs {
+    /// The Python interpreter of the virtual environment.
+    #[arg(long, default_value = default_python())]
+    python: String,
+    /// Install the wheel from this directory, not `san-mateo` from PyPI.
+    #[arg(long)]
+    wheels: Option<PathBuf>,
 }
 
 /// Arguments of `cargo xtask python test`.
@@ -111,6 +125,9 @@ pub fn run(root: &Path, command: Command) -> Result<()> {
         Command::Test(args) => test(root, &args),
         Command::Wheel(args) => wheel(root, &args),
         Command::Publish(args) => publish(root, &args),
+        Command::Quickstart(args) => {
+            crate::python_quickstart::run(root, &args.python, args.wheels.as_deref())
+        }
     }
 }
 

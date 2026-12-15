@@ -266,6 +266,9 @@ jobs:
         run: cargo xtask python wheel ${{ matrix.wheel }}
       - name: Python tests on the installed wheel
         run: cargo xtask python test --wheels target/wheels
+      - name: Python quick start of the package README, on the wheel
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo xtask python quickstart --wheels target/wheels
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.os }}

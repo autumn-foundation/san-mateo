@@ -12,12 +12,42 @@ abi3 wheel for each platform serves CPython 3.10 and later.
 
 ```sh
 pip install san-mateo
+# Before the first release on PyPI, or for the code on main (needs Rust):
+# pip install "san-mateo @ git+https://github.com/autumn-foundation/san-mateo#subdirectory=crates/san-mateo-python"
 ```
 
 ## Embedded: grants for an agent
 
 The app opens a San Mateo, makes a grant for one end user, and gives the
 agent a caller. The agent never sees a provider token.
+
+Set the two secrets. Keep them in a secret store; the store cannot open
+its data without the same `SAN_MATEO_KEY`.
+
+```sh
+export SAN_MATEO_SECRET_KEY="$(python -c 'import secrets; print("sk_dev_" + secrets.token_hex(16))')"
+export SAN_MATEO_KEY="$(python -c 'import san_mateo; print(san_mateo.generate_key())')"
+```
+
+Name the integrations in `agent.toml`:
+
+```toml
+[san_mateo]
+
+[[san_mateo.integration]]
+key = "github"
+provider = "github"
+
+[[san_mateo.integration]]
+key = "linear"
+provider = "linear"
+```
+
+Then run `main.py`. This first run uses a fake network and an imported
+token, so it needs no GitHub account. For real calls, remove the
+`fake` lines and `transport=fake`, and let the end user connect on the
+connect page. Until the end user connects, the grant refuses each call
+with `unknown_provider_config`.
 
 ```python
 import asyncio
@@ -28,16 +58,25 @@ import san_mateo
 
 async def main() -> None:
     settings = san_mateo.Settings.load("agent.toml")
+    # A fake network for the first run.
+    fake = san_mateo.FakeTransport()
+    fake.reply("GET", "https://api.github.com/user/repos", json=[{"name": "app"}])
     san = await san_mateo.SanMateo.from_settings(
         settings,
-        server_url="https://agent.example.com",
+        server_url="http://127.0.0.1:3003",
         secret_key=os.environ["SAN_MATEO_SECRET_KEY"],
-        key=os.environ["SAN_MATEO_KEY"],  # san_mateo.generate_key(), kept in a secret store
+        key=os.environ["SAN_MATEO_KEY"],
         sqlite="san-mateo.db",
+        transport=fake,
     )
     # The REST API, the connect pages and the OAuth callback.
     server = await san.serve(port=3003)
 
+    # The end user connects GitHub on the connect page. A token that you
+    # have already comes in with import_connection.
+    await san.import_connection(
+        "github", {"type": "OAUTH2", "access_token": "gho_example"}, end_user_id="user-42"
+    )
     made = await san.create_grant(
         "user-42",
         {"github": "read", "linear": "write"},

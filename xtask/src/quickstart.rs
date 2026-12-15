@@ -55,7 +55,7 @@ const SECRET_PREFIXES: &[&str] = &["sk_dev_", "smk_", "smcs_"];
 
 /// The variables that the session gets from the machine. All other
 /// variables are removed.
-const KEPT_VARS: &[&str] = &[
+pub const KEPT_VARS: &[&str] = &[
     "PATH",
     "HOME",
     "TMPDIR",
@@ -89,18 +89,28 @@ pub fn section<'a>(readme: &'a str, heading: &str) -> Result<&'a str> {
 
 /// Returns the text of each fenced `sh` block in `text`.
 pub fn sh_blocks(text: &str) -> Vec<String> {
+    fenced(text, "sh")
+}
+
+/// Returns the text of each fenced block in `text` with the language
+/// `lang`. Each line loses the indent of its fence, so a block in a list
+/// item keeps the indent of its own text (Python needs it).
+pub fn fenced(text: &str, lang: &str) -> Vec<String> {
+    let start = format!("```{lang}");
     let mut blocks = Vec::new();
-    let mut open: Option<String> = None;
+    let mut open: Option<(usize, String)> = None;
     for line in text.lines() {
         let fence = line.trim_start();
+        let indent = line.len() - fence.len();
         match &mut open {
-            None if fence == "```sh" => open = Some(String::new()),
-            Some(block) if fence == "```" => {
+            None if fence == start => open = Some((indent, String::new())),
+            Some((_, block)) if fence == "```" => {
                 blocks.push(std::mem::take(block));
                 open = None;
             }
-            Some(block) => {
-                block.push_str(line.trim_start());
+            Some((width, block)) => {
+                let cut = line.len() - line.trim_start_matches(' ').len();
+                block.push_str(&line[cut.min(*width)..]);
                 block.push('\n');
             }
             None => {}
@@ -199,13 +209,13 @@ pub fn check_replies(output: &str, exit: &str) -> Option<String> {
 }
 
 /// The marker line that ends the output of one block.
-fn marker(n: usize) -> String {
+pub fn marker(n: usize) -> String {
     format!("__sm_quickstart_block_{n}__")
 }
 
 /// Returns the text after the start marker of block `n`, up to its end
 /// marker, and the exit code on the end marker line.
-fn block_output(log: &str, n: usize) -> Option<(String, String)> {
+pub fn block_output(log: &str, n: usize) -> Option<(String, String)> {
     let start = format!("{}_start\n", marker(n));
     let end = format!("{}_end ", marker(n));
     let from = log.find(&start)? + start.len();

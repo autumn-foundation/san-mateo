@@ -18,6 +18,7 @@ mod http1;
 mod ledger;
 mod nango;
 mod python;
+mod python_quickstart;
 mod quickstart;
 mod release;
 mod repo;
