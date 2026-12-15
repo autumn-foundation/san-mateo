@@ -78,6 +78,8 @@ pub use webhook_explain::{
 };
 mod scope_gaps;
 pub use scope_gaps::IntegrationScopeGaps;
+mod grant_fit;
+pub use grant_fit::{FitChange, GrantFit, IntegrationFit, MAX_NOT_GRANTED};
 mod records;
 
 /// The prefix of a connect session token.

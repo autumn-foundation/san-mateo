@@ -25,6 +25,15 @@ version change can break the API.
 
 ### Added
 
+- **Fit a grant to what the agent did.** `GET /grants/{id}/fit` (scope
+  `environment:grants:read`) and `SanMateo::grant_fit` read the call log
+  of a grant and of each grant narrowed from it. For each integration,
+  the fit is `drop` (no allowed call), `read` (no allowed write) or
+  `write`. `narrow` is a body for `POST /grants/narrow`. The reply also
+  counts the refused calls by verdict and lists the integrations that
+  the agent asked for and the grant does not list. `verus/policy.rs`
+  proves that the fit never adds write access and that the fitted grant
+  allows each counted call. See ADR 0038.
 - **See why a provider webhook passes or fails.** `POST
   /explain/webhook/{key}` (scope `environment:connections:list`), the MCP
   tool `webhook_explain` and `SanMateo::explain_webhook` take the same raw

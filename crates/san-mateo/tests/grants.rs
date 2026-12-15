@@ -394,3 +394,208 @@ async fn grant_scopes_open_only_their_routes() {
     let r = call(&h, "GET", &format!("/grants/{id}/calls"), &[key], None).await;
     assert_eq!(r.status, StatusCode::OK);
 }
+
+async fn fit(h: &Harness, id: &str) -> Value {
+    let r = call(h, "GET", &format!("/grants/{id}/fit"), &[AUTH], None).await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    r.json()["data"].clone()
+}
+
+#[tokio::test]
+async fn fit_drops_what_the_agent_never_used_and_keeps_each_past_call() {
+    let h = ready().await;
+    connect_crm(&h, "at-1", None, None).await;
+    h.http
+        .reply("GET", NOTES, HttpResponse::json(200, &json!([])));
+    let (id, token) = new_grant(
+        &h,
+        json!({
+            "display_name": "agent-1",
+            "end_user_id": "user-1",
+            "integrations": [{"key": "crm", "write": true}, {"key": "zen", "write": false}],
+            "expires_in_ms": DAY_MS,
+        }),
+    )
+    .await;
+    assert_eq!(proxy(&h, "GET", &token, &[]).await.status, StatusCode::OK);
+    assert_eq!(proxy(&h, "GET", &token, &[]).await.status, StatusCode::OK);
+    let auth = bearer(&token);
+    let r = call(
+        &h,
+        "GET",
+        "/grant/proxy/hubspot/v3/notes",
+        &[(auth.0, auth.1.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    let f = fit(&h, &id).await;
+    assert_eq!(f["grant_id"], id);
+    assert_eq!(f["change"], "narrow");
+    assert_eq!(f["grants"], 1);
+    assert_eq!(f["calls_read"], 3);
+    assert_eq!(f["complete"], true);
+    assert!(f["since"].is_string());
+    assert_eq!(
+        f["integrations"],
+        json!([
+            {"key": "crm", "write": true, "calls": 2, "writes": 0, "fit": "read"},
+            {"key": "zen", "write": false, "calls": 0, "writes": 0, "fit": "drop"},
+        ])
+    );
+    assert_eq!(
+        f["narrow"],
+        json!({"integrations": [{"key": "crm", "write": false}]})
+    );
+    // With no connection, the verdict is `other_end_user`.
+    assert_eq!(f["refused"], json!({"other_end_user": 1}));
+    assert_eq!(f["not_granted"], json!(["hubspot"]));
+
+    // The suggestion is a body for `POST /grants/narrow`. The child keeps
+    // each past call and refuses a write.
+    let r = call(
+        &h,
+        "POST",
+        "/grants/narrow",
+        &[(auth.0, auth.1.as_str())],
+        Some(f["narrow"].clone()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let child = r.json()["data"]["token"].as_str().unwrap().to_owned();
+    assert_eq!(proxy(&h, "GET", &child, &[]).await.status, StatusCode::OK);
+    assert_eq!(
+        proxy(&h, "POST", &child, &[]).await.code(),
+        "grant_read_only"
+    );
+    // The fit of the parent now counts the call of the child, and the
+    // refusal of the child.
+    let f = fit(&h, &id).await;
+    assert_eq!(f["grants"], 2);
+    assert_eq!(f["integrations"][0]["calls"], 3);
+    assert_eq!(f["refused"], json!({"other_end_user": 1, "read_only": 1}));
+}
+
+#[tokio::test]
+async fn fit_keeps_write_after_a_write_by_a_child() {
+    let h = ready().await;
+    connect_crm(&h, "at-1", None, None).await;
+    h.http
+        .reply("POST", NOTES, HttpResponse::json(201, &json!({})));
+    let (id, token) = new_grant(&h, crm_grant("user-1", true)).await;
+    let auth = bearer(&token);
+    let r = call(
+        &h,
+        "POST",
+        "/grants/narrow",
+        &[(auth.0, auth.1.as_str())],
+        None,
+    )
+    .await;
+    let child = r.json()["data"]["token"].as_str().unwrap().to_owned();
+    assert_eq!(
+        proxy(&h, "POST", &child, &[]).await.status,
+        StatusCode::CREATED
+    );
+
+    let f = fit(&h, &id).await;
+    assert_eq!(f["change"], "none");
+    assert_eq!(
+        f["integrations"],
+        json!([{"key": "crm", "write": true, "calls": 1, "writes": 1, "fit": "write"}])
+    );
+    assert_eq!(
+        f["narrow"],
+        json!({"integrations": [{"key": "crm", "write": true}]})
+    );
+    assert_eq!(f["refused"], json!({}));
+    assert_eq!(f["not_granted"], json!([]));
+}
+
+#[tokio::test]
+async fn fit_of_an_unused_grant_and_bad_requests() {
+    let h = ready().await;
+    let (id, _) = new_grant(&h, crm_grant("user-1", false)).await;
+    let f = fit(&h, &id).await;
+    assert_eq!(f["change"], "unused");
+    assert_eq!(f["calls_read"], 0);
+    assert_eq!(f["since"], Value::Null);
+    assert_eq!(f["narrow"], json!({"integrations": []}));
+    assert_eq!(f["integrations"][0]["fit"], "drop");
+
+    let r = call(
+        &h,
+        "GET",
+        &format!("/grants/{}/fit", uuid::Uuid::nil()),
+        &[AUTH],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = call(&h, "GET", "/grants/not-a-uuid/fit", &[AUTH], None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    let r = call(
+        &h,
+        "POST",
+        "/environments/dev/api-keys",
+        &[AUTH],
+        Some(json!({"display_name": "lister", "scopes": ["environment:grants:list"]})),
+    )
+    .await;
+    let secret = r.json()["data"]["secret"].as_str().unwrap().to_owned();
+    let key = bearer(&secret);
+    let r = call(
+        &h,
+        "GET",
+        &format!("/grants/{id}/fit"),
+        &[(key.0, key.1.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn fit_of_a_full_call_log_is_not_complete() {
+    use san_mateo::store::{GrantCallRow, Store as _};
+    let h = ready().await;
+    let (id, _) = new_grant(&h, crm_grant("user-1", false)).await;
+    let grant = uuid::Uuid::parse_str(&id).unwrap();
+    let start = now(&h);
+    let row = |n: u32| GrantCallRow {
+        id: uuid::Uuid::from_u128(u128::from(n) + 1),
+        environment: "dev".to_owned(),
+        grant_id: grant,
+        integration: "crm".to_owned(),
+        connection_id: None,
+        method: "GET".to_owned(),
+        path: "/v3/notes".to_owned(),
+        status: Some(200),
+        verdict: 0,
+        at: start + chrono::Duration::milliseconds(i64::from(n)),
+        goal: None,
+        intent: None,
+    };
+    for n in 0..san_mateo::service::MAX_GRANT_CALLS - 1 {
+        h.store.insert_grant_call(row(n)).await.unwrap();
+    }
+    let f = fit(&h, &id).await;
+    assert_eq!(f["complete"], true, "one less than the limit");
+    assert_eq!(f["calls_read"], 999);
+    h.store
+        .insert_grant_call(row(san_mateo::service::MAX_GRANT_CALLS))
+        .await
+        .unwrap();
+    let f = fit(&h, &id).await;
+    assert_eq!(f["complete"], false, "at the limit, older calls can exist");
+    assert_eq!(f["calls_read"], 1000);
+    assert_eq!(f["integrations"][0]["calls"], 1000);
+    assert_eq!(f["change"], "none");
+}

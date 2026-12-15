@@ -1826,6 +1826,75 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /grants/{id}/fit:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Grants]
+      operationId: getGrantFit
+      x-scope: "environment:grants:read"
+      summary: Finds the narrowest grant that allows each past call of the grant.
+      description: |
+        Reads the call log of the grant and of each grant that was narrowed
+        from it, at most 1000 newest entries of each. For each integration
+        of the grant, `fit` is `drop` when no call went through, `read`
+        when no allowed call needed write access, and `write` otherwise.
+        The fit never adds write access. `narrow` is a body for
+        `POST /grants/narrow`: the child grant allows each counted call.
+        `change` is `none`, `narrow` or `unused`. `not_granted` lists the
+        integrations of refused calls that the grant does not list. It is
+        caller text. The reply holds no token, no path and no body. The
+        result is advice: it sees only past calls. See ADR 0038.
+      responses:
+        "200":
+          description: The fit.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [grant_id, change, grants, calls_read, complete, since, integrations, narrow, refused, not_granted]
+                    properties:
+                      grant_id: { type: string, format: uuid }
+                      change: { type: string, enum: [none, narrow, unused] }
+                      grants: { type: integer, description: The grant and each grant that was narrowed from it. }
+                      calls_read: { type: integer }
+                      complete: { type: boolean, description: "false when a call log has more entries than the fit reads." }
+                      since: { type: [string, "null"], format: date-time }
+                      integrations:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            key: { type: string }
+                            write: { type: boolean }
+                            calls: { type: integer }
+                            writes: { type: integer }
+                            fit: { type: string, enum: [drop, read, write] }
+                      narrow:
+                        type: object
+                        properties:
+                          integrations:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                key: { type: string }
+                                write: { type: boolean }
+                      refused:
+                        type: object
+                        description: The refused calls, by verdict name.
+                        additionalProperties: { type: integer }
+                      not_granted: { type: array, maxItems: 20, items: { type: string } }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /audit/ocsf:
     get:
       tags: [Audit]
