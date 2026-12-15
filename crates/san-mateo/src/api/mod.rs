@@ -1247,30 +1247,75 @@ fn connect_options(pairs: &[(String, String)]) -> ConnectOptions {
     o
 }
 
+/// `GET /oauth/connect/{key}`: starts the OAuth flow with a redirect to the
+/// provider.
+///
+/// A person in a browser comes here from the connect page or from a popup of
+/// the app. For a browser, an error is the HTML error page, which also tells
+/// the opener. An API client gets the JSON error.
 async fn oauth_connect(
     State(san): State<SanMateo>,
-    SessionToken(token): SessionToken,
+    token: std::result::Result<SessionToken, ApiError>,
     Path(key): Path<String>,
     RawQuery(q): RawQuery,
-) -> ApiResult<Response> {
+    headers: HeaderMap,
+) -> Response {
+    let started = match token {
+        Ok(SessionToken(token)) => oauth_redirect(&san, &token, &key, q.as_deref()).await,
+        Err(ApiError(e)) => Err(e),
+    };
+    match started {
+        Ok(redirect) => redirect,
+        Err(e) if prefers_html(&headers) => {
+            if e.status() >= 500 {
+                tracing::error!(code = e.code(), "request failed");
+            }
+            html::error_page(&san, &e)
+        }
+        Err(e) => ApiError(e).into_response(),
+    }
+}
+
+/// Starts the OAuth flow and gives the 302 to the provider. The cookie binds
+/// the flow to this browser: the callback requires it.
+async fn oauth_redirect(
+    san: &SanMateo,
+    token: &str,
+    key: &str,
+    q: Option<&str>,
+) -> crate::error::Result<Response> {
     let url = san
-        .oauth_start(&token, &key, connect_options(&query_pairs(q.as_deref())))
+        .oauth_start(token, key, connect_options(&query_pairs(q)))
         .await?;
-    // Bind the flow to this browser: the callback requires the cookie.
     let query: std::collections::BTreeMap<String, String> = url::Url::parse(&url)
         .map(|u| u.query_pairs().into_owned().collect())
         .unwrap_or_default();
     let binding = san
         .oauth_browser_binding(&query)
-        .ok_or_else(|| ApiError(Error::Internal("the provider URL has no state".to_owned())))?;
+        .ok_or_else(|| Error::Internal("the provider URL has no state".to_owned()))?;
     Ok((
         StatusCode::FOUND,
         [
             (header::LOCATION, url),
-            (header::SET_COOKIE, html::flow_cookie(&san, &binding)),
+            (header::SET_COOKIE, html::flow_cookie(san, &binding)),
         ],
     )
         .into_response())
+}
+
+/// Returns `true` when the `Accept` header asks for HTML and not for JSON,
+/// as a browser page load does. A missing header, `*/*` and a header that
+/// names JSON give `false`.
+fn prefers_html(headers: &HeaderMap) -> bool {
+    header_str(headers, "accept").is_some_and(|accept| {
+        let types = || {
+            accept
+                .split(',')
+                .map(|t| t.split(';').next().unwrap_or("").trim())
+        };
+        types().any(|t| t.eq_ignore_ascii_case("text/html"))
+            && !types().any(|t| t.eq_ignore_ascii_case("application/json"))
+    })
 }
 
 /// Merges `connection_config` from a JSON body into the query options.

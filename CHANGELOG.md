@@ -244,6 +244,16 @@ version change can break the API.
 
 ### Changed
 
+- **The connect flow tells the user and the app about an error.** A
+  browser page load of `GET /oauth/connect/{key}` that fails (for example
+  a connection config value that does not match its pattern, or a connect
+  session that is not valid) now gets the HTML error page, with the same
+  status. The page sends `AUTHORIZATION_FAILED` to the window opener.
+  Before, the user saw raw JSON and the app got no event. A request with
+  no `Accept` header, `*/*` or `application/json` still gets the JSON
+  error. On the connect page, each form result has `role="status"` and
+  each field names it with `aria-describedby`, so a screen reader reads
+  the result. See issue #86.
 - **The Postgres pool checks only an idle connection.** `PgStore::connect`
   sent `SELECT 1` before each store call (the diesel-async default
   `RecyclingMethod::Verified`): 37 % of the Postgres statements of the

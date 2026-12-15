@@ -71,7 +71,8 @@ fn page(san: &SanMateo, status: StatusCode, title: &str, body: &str, script: &st
         .into_response()
 }
 
-fn error_page(san: &SanMateo, e: &Error) -> Response {
+/// The HTML error page. It tells the opener with `AUTHORIZATION_FAILED`.
+pub(crate) fn error_page(san: &SanMateo, e: &Error) -> Response {
     let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_REQUEST);
     let body = format!(
         "<h1>The connection did not complete</h1><p class=\"error\">{}</p><p><code>{}</code></p>",
@@ -183,12 +184,18 @@ async fn callback_page(san: &SanMateo, query: &BTreeMap<String, String>) -> Resp
     }
 }
 
-fn field_inputs(provider: &Provider, names: &[(&str, &str)]) -> String {
+/// Writes the inputs of a form. `described_by` is the id of the element
+/// that shows the form result, so a screen reader reads the result with
+/// each field.
+fn field_inputs(provider: &Provider, names: &[(&str, &str)], described_by: Option<&str>) -> String {
+    let described = described_by
+        .map(|id| format!(" aria-describedby=\"{}\"", escape(id)))
+        .unwrap_or_default();
     let mut out = String::new();
     for (name, label) in names {
         let _ = write!(
             out,
-            "<label>{}<input name=\"{}\" type=\"{}\" required></label>",
+            "<label>{}<input name=\"{}\" type=\"{}\" required{described}></label>",
             escape(label),
             escape(name),
             if name.contains("password") || name.contains("secret") || name.contains("apiKey") {
@@ -205,7 +212,7 @@ fn field_inputs(provider: &Provider, names: &[(&str, &str)]) -> String {
         let label = schema.title.clone().unwrap_or_else(|| name.clone());
         let _ = write!(
             out,
-            "<label>{}<input name=\"params[{}]\" type=\"text\"{}{}></label>",
+            "<label>{}<input name=\"params[{}]\" type=\"text\"{}{}{described}></label>",
             escape(&label),
             escape(name),
             schema
@@ -266,7 +273,7 @@ fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provid
             return format!(
                 "<section>{title}<form class=\"sm-oauth\" method=\"get\" action=\"{server}/oauth/connect/{key}\" data-action=\"{server}/oauth/connect/{key}?{token_q}\"><input type=\"hidden\" name=\"connect_session_token\" value=\"{}\">{}<button type=\"submit\">Connect</button></form></section>",
                 escape(token),
-                field_inputs(provider, &[]),
+                field_inputs(provider, &[], None),
                 key = escape(key),
             );
         }
@@ -286,9 +293,13 @@ fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provid
         AuthMode::Other(_) => return String::new(),
     };
     // `method="post"`: with no script, a submit never puts a secret in a URL.
+    // `role="status"`: a screen reader reads the result when the script
+    // writes it.
+    let result_id = format!("result-{key}");
     format!(
-        "<section>{title}<form class=\"sm-json\" method=\"post\" action=\"{action}\" data-action=\"{action}\">{}<button type=\"submit\">Connect</button><p class=\"result\"></p></form></section>",
-        field_inputs(provider, &fields),
+        "<section>{title}<form class=\"sm-json\" method=\"post\" action=\"{action}\" data-action=\"{action}\">{}<button type=\"submit\">Connect</button><p class=\"result\" id=\"{}\" role=\"status\"></p></form></section>",
+        field_inputs(provider, &fields, Some(&result_id)),
+        escape(&result_id),
         action = format_args!("{server}/{path}/{}?{token_q}", escape(key)),
     )
 }
