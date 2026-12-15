@@ -25,9 +25,13 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use deadpool::managed::{Hook, HookError};
 use diesel::prelude::*;
 use diesel::sql_types::{Bool, Text, Timestamptz};
-use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+use diesel_async::pooled_connection::{
+    AsyncDieselConnectionManager, ManagerConfig, PoolError, PoolableConnection as _,
+    RecyclingMethod,
+};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use san_mateo::records::{
     Change, Cursor, LastAction, RecordQuery, RecordState, classify_delete, classify_upsert,
@@ -46,7 +50,14 @@ use uuid::Uuid;
 mod rows;
 mod schema;
 
+use std::time::Duration;
+
 use rows::RecordDb;
+use san_mateo::policy;
+
+/// The idle time after which [`PgStore::connect`] checks a pool connection
+/// with a query before it gives it out (`policy::POOL_CHECK_IDLE_MS`).
+pub const POOL_CHECK_IDLE: Duration = Duration::from_millis(policy::POOL_CHECK_IDLE_MS);
 
 /// The diesel-async pool type. It is the same as `autumn_harvest::DbPool`.
 pub type Pool = diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>;
@@ -161,19 +172,68 @@ impl PgStore {
 
     /// Makes a pool with no TLS and a store on it.
     ///
+    /// The pool sends a check query to a connection before it gives it out
+    /// only when the connection was idle for [`POOL_CHECK_IDLE`] or longer
+    /// (`policy::pool_check_due`). A busy connection goes out with no extra
+    /// round trip (issue 91).
+    ///
     /// # Errors
     ///
     /// [`san_mateo::Error::Store`] when the URL is not a Postgres URL or the
     /// pool does not build.
     pub fn connect(database_url: &str, max_size: usize) -> Result<Self> {
+        Self::connect_with_idle_check(database_url, max_size, POOL_CHECK_IDLE)
+    }
+
+    /// Makes a pool with no TLS and a store on it, with the idle time
+    /// after which the pool checks a connection with a query before it
+    /// gives it out. `Duration::ZERO` checks each connection, each time.
+    ///
+    /// Without a check, a connection that the server closed fails one store
+    /// call. Diesel then marks it broken and the pool does not give it out
+    /// again.
+    ///
+    /// # Errors
+    ///
+    /// [`san_mateo::Error::Store`] when the URL is not a Postgres URL or the
+    /// pool does not build.
+    pub fn connect_with_idle_check(
+        database_url: &str,
+        max_size: usize,
+        idle_check: Duration,
+    ) -> Result<Self> {
         let parsed =
             url::Url::parse(database_url).map_err(|_| db("the database URL is not valid"))?;
         if !matches!(parsed.scheme(), "postgres" | "postgresql") {
             return Err(db("the database URL must use postgres://"));
         }
-        let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(database_url);
+        // `Fast` checks only for a broken connection or an open
+        // transaction. The hook adds the check query for an idle connection.
+        let mut config = ManagerConfig::<AsyncPgConnection>::default();
+        config.recycling_method = RecyclingMethod::Fast;
+        let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new_with_config(
+            database_url,
+            config,
+        );
+        let limit_ms = u64::try_from(idle_check.as_millis()).unwrap_or(u64::MAX);
         let pool = Pool::builder(manager)
             .max_size(max_size.max(1))
+            .pre_recycle(Hook::async_fn(
+                move |conn: &mut AsyncPgConnection, metrics| {
+                    let idle_ms =
+                        u64::try_from(metrics.last_used().as_millis()).unwrap_or(u64::MAX);
+                    Box::pin(async move {
+                        if policy::pool_check_due(idle_ms, limit_ms) {
+                            // An error drops the connection, and the pool
+                            // gives out another one or opens a new one.
+                            conn.ping(&RecyclingMethod::Verified)
+                                .await
+                                .map_err(|e| HookError::Backend(PoolError::QueryError(e)))?;
+                        }
+                        Ok(())
+                    })
+                },
+            ))
             .build()
             .map_err(db)?;
         Ok(Self { pool })
