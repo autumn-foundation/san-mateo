@@ -25,8 +25,8 @@ use axum::http::{Request, StatusCode};
 use common::{Harness, SECRET, harness_with_catalog, webhooks_sent};
 use san_mateo::credentials::OAuth2Credentials;
 use san_mateo::{
-    ConnectionKey, Credentials, ImportConnection, IntegrationPatch, NewIntegration,
-    RecordsRequest, Registry, Result, Secret, SyncContext, SyncFunction, SyncSpec,
+    ConnectionKey, Credentials, ImportConnection, IntegrationPatch, NewIntegration, RecordsRequest,
+    Registry, Result, Secret, SyncContext, SyncFunction, SyncSpec,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt as _;

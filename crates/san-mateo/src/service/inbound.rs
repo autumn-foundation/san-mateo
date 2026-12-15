@@ -75,6 +75,17 @@ pub(super) struct PlannedTarget {
     pub(super) check: WebhookCheck,
 }
 
+impl PlannedTarget {
+    /// Returns `true` when the webhook handlers of the syncs start for this
+    /// target: a connection and a verified webhook. A handler gets only
+    /// the body, with no unverified flag, and its records go to the product
+    /// as provider data. So an unverified webhook starts no handler. Its
+    /// forward event has `unverified: true`, and the product decides.
+    pub(super) fn starts_handlers(&self) -> bool {
+        self.conn.is_some() && self.check == WebhookCheck::Verified
+    }
+}
+
 /// All the decisions about an inbound webhook, before San Mateo does
 /// anything. [`SanMateo::receive_webhook`] carries out the plan and
 /// [`SanMateo::explain_webhook`] shows it, so the two cannot differ.
@@ -165,13 +176,15 @@ impl SanMateo {
     ///    the routing rules of the provider.
     /// 4. With no provider signature config, check the shared secret of each
     ///    connection (`webhookSecret` in its metadata).
-    /// 5. Send one `forward` event for each connection, and start the
-    ///    webhook handlers of the syncs that subscribe to the event type.
+    /// 5. Send one `forward` event for each connection. For a verified
+    ///    webhook, start the webhook handlers of the syncs that subscribe to
+    ///    the event type. An unverified webhook starts no handler.
     ///
     /// [`policy::webhook_check`] makes each accept decision. A wrong or
     /// stale signature is always refused. A webhook with no signature or no
     /// secret goes through only when the integration allows unverified
-    /// webhooks, and the event then has `unverified: true`.
+    /// webhooks, and the event then has `unverified: true`. It starts no
+    /// webhook handler.
     ///
     /// # Errors
     ///
@@ -204,6 +217,7 @@ impl SanMateo {
         };
         for target in targets {
             let unverified = matches!(target.check, WebhookCheck::Unverified);
+            let handlers = target.starts_handlers();
             let conn = target.conn;
             report.unverified |= unverified;
             self.spawn_webhook(
@@ -218,10 +232,12 @@ impl SanMateo {
                 }),
             );
             let Some(conn) = conn else { continue };
-            for sync in self.webhook_syncs(&row.unique_key, event_type.as_deref()) {
-                self.spawn_webhook_handler(env, &conn, sync, payload.clone())
-                    .await?;
-                report.handlers += 1;
+            if handlers {
+                for sync in self.webhook_syncs(&row.unique_key, event_type.as_deref()) {
+                    self.spawn_webhook_handler(env, &conn, sync, payload.clone())
+                        .await?;
+                    report.handlers += 1;
+                }
             }
             report.connections.push(conn.connection_id);
         }

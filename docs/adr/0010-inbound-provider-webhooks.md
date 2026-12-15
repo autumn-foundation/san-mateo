@@ -43,7 +43,9 @@ product.
   that San Mateo did not check has `unverified: true` and the
   `X-Nango-Webhook-Unverified` header.
 - Syncs subscribe with `webhook_subscriptions` and get the body in
-  `on_webhook`.
+  `on_webhook`. Only a verified webhook starts a handler. A handler gets
+  no unverified flag, and its records go to the product as provider data,
+  so an unverified webhook goes only as the flagged `forward` event.
 - San Mateo seals the integration webhook secret with the AAD of its row
   (ADR 0003).
 

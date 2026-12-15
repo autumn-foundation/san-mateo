@@ -22,6 +22,19 @@ version change can break the API.
   reads the 302 itself and gives the provider URL to a browser must also
   give the cookie. A host that calls `SanMateo::oauth_callback` from its
   own route can check `SanMateo::oauth_browser_binding`.
+- **An unverified webhook starts no sync handler.** With
+  `allow_unverified_webhooks`, a webhook with no signature, or with no
+  secret to check it, still sends the `forward` event with
+  `unverified: true`. It no longer starts the `on_webhook` handlers of the
+  syncs. Before, a caller with no key could name a connection
+  (`connectionId` or a routing value) and run its handlers with any body.
+  The handler got no unverified flag, and its records went to the product
+  as provider data. The reply and the explain show `handlers: 0` and no
+  handler names for such a webhook.
+
+  Upgrade: to run a handler, sign the webhooks. Set the integration
+  webhook secret for a provider with a signature config, or a
+  `webhookSecret` in the connection metadata for a provider without one.
 
 ### Added
 
