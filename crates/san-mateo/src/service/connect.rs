@@ -112,6 +112,21 @@ pub(crate) fn valid_connection_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_CONNECTION_ID_LEN && !id.chars().any(char::is_control)
 }
 
+/// The state of a flow from a provider URL or a callback query. An
+/// `OAuth1` flow has no state: its temporary token finds the flow.
+fn flow_state(query: &BTreeMap<String, String>) -> Option<String> {
+    query
+        .get("state")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .or_else(|| {
+            query
+                .get("oauth_token")
+                .filter(|s| !s.is_empty())
+                .map(|t| super::modes::oauth1_state(t))
+        })
+}
+
 fn to_session(row: ConnectSessionRow) -> ConnectSession {
     ConnectSession {
         id: row.id,
@@ -608,6 +623,25 @@ impl SanMateo {
         );
     }
 
+    /// Gives the browser binding of a flow: a keyed hash of its state.
+    ///
+    /// `query` is the query of the provider URL that
+    /// [`Self::oauth_start`] gives, or the query of the callback. Both give
+    /// the same value for one flow. The router keeps it in a cookie of the
+    /// browser that starts the flow, and the callback requires that cookie
+    /// (RFC 9700, section 4.7.1). So a provider URL that an end user sends
+    /// to another person cannot connect the account of that person to the
+    /// end user. `None` when the query has no state.
+    #[must_use]
+    pub fn oauth_browser_binding(&self, query: &BTreeMap<String, String>) -> Option<String> {
+        flow_state(query).map(|state| {
+            let state_hash = self.inner.keys.lookup_hash(&state);
+            self.inner
+                .keys
+                .lookup_hash(&format!("oauth-browser:{state_hash}"))
+        })
+    }
+
     /// Ends an `OAuth2` flow with the callback query.
     ///
     /// # Errors
@@ -615,19 +649,7 @@ impl SanMateo {
     /// [`Error::InvalidOAuthState`], [`Error::Provider`] when the provider
     /// gives an error or the code exchange fails.
     pub async fn oauth_callback(&self, query: &BTreeMap<String, String>) -> Result<Connection> {
-        // An `OAuth1` callback has no state: its temporary token finds the
-        // flow.
-        let state = query
-            .get("state")
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .or_else(|| {
-                query
-                    .get("oauth_token")
-                    .filter(|s| !s.is_empty())
-                    .map(|t| super::modes::oauth1_state(t))
-            })
-            .ok_or(Error::InvalidOAuthState)?;
+        let state = flow_state(query).ok_or(Error::InvalidOAuthState)?;
         let state_hash = self.inner.keys.lookup_hash(&state);
         let row = self
             .inner

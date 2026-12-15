@@ -546,9 +546,13 @@ async fn the_error_page_hides_internal_details() {
         .await
         .unwrap();
     let state = query_of(&url)["state"].clone();
+    // The flow cookie that `GET /oauth/connect/{key}` sets in the browser.
+    let binding = h.san.oauth_browser_binding(&query_of(&url)).unwrap();
+    let cookie = format!("sm_oauth_{}={binding}", &binding[..16]);
     let res = san_mateo::api::router(h.san.clone())
         .oneshot(
             Request::get(format!("/oauth/callback?code=c&state={state}"))
+                .header("cookie", cookie)
                 .body(Body::empty())
                 .unwrap(),
         )

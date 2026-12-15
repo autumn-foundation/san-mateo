@@ -1259,14 +1259,11 @@ async fn oauth_connect(
     headers: HeaderMap,
 ) -> Response {
     let started = match token {
-        Ok(SessionToken(token)) => {
-            san.oauth_start(&token, &key, connect_options(&query_pairs(q.as_deref())))
-                .await
-        }
+        Ok(SessionToken(token)) => oauth_redirect(&san, &token, &key, q.as_deref()).await,
         Err(ApiError(e)) => Err(e),
     };
     match started {
-        Ok(url) => (StatusCode::FOUND, [(header::LOCATION, url)]).into_response(),
+        Ok(redirect) => redirect,
         Err(e) if prefers_html(&headers) => {
             if e.status() >= 500 {
                 tracing::error!(code = e.code(), "request failed");
@@ -1275,6 +1272,33 @@ async fn oauth_connect(
         }
         Err(e) => ApiError(e).into_response(),
     }
+}
+
+/// Starts the OAuth flow and gives the 302 to the provider. The cookie binds
+/// the flow to this browser: the callback requires it.
+async fn oauth_redirect(
+    san: &SanMateo,
+    token: &str,
+    key: &str,
+    q: Option<&str>,
+) -> crate::error::Result<Response> {
+    let url = san
+        .oauth_start(token, key, connect_options(&query_pairs(q)))
+        .await?;
+    let query: std::collections::BTreeMap<String, String> = url::Url::parse(&url)
+        .map(|u| u.query_pairs().into_owned().collect())
+        .unwrap_or_default();
+    let binding = san
+        .oauth_browser_binding(&query)
+        .ok_or_else(|| Error::Internal("the provider URL has no state".to_owned()))?;
+    Ok((
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, url),
+            (header::SET_COOKIE, html::flow_cookie(san, &binding)),
+        ],
+    )
+        .into_response())
 }
 
 /// Returns `true` when the `Accept` header asks for HTML and not for JSON,

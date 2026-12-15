@@ -7,11 +7,12 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use axum::extract::{RawQuery, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use super::{query_get, query_pairs};
+use crate::crypto::constant_time_eq;
 use crate::error::Error;
 use crate::provider::{AuthMode, Provider};
 use crate::service::SanMateo;
@@ -86,10 +87,82 @@ pub(crate) fn error_page(san: &SanMateo, e: &Error) -> Response {
     page(san, status, "Connection failed", &body, &script)
 }
 
+/// The name of the cookie that binds one flow to its browser. Each flow has
+/// its own name, so two flows in one browser do not replace each other.
+fn flow_cookie_name(binding: &str) -> String {
+    format!("sm_oauth_{}", binding.get(..16).unwrap_or(binding))
+}
+
+/// The `Set-Cookie` attributes of a flow cookie: only the callback path
+/// gets it, scripts cannot read it, and a cross-site top-level GET (the
+/// provider redirect) sends it.
+fn flow_cookie_attributes(san: &SanMateo) -> String {
+    let server = &san.config().server_url;
+    let base = url::Url::parse(server)
+        .map(|u| u.path().trim_end_matches('/').to_owned())
+        .unwrap_or_default();
+    let secure = if server.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    format!("Path={base}/oauth/callback; HttpOnly; SameSite=Lax{secure}")
+}
+
+/// The `Set-Cookie` value that binds a flow to the browser that starts it
+/// (`GET /oauth/connect/{key}`). RFC 9700, section 4.7.1.
+pub(crate) fn flow_cookie(san: &SanMateo, binding: &str) -> String {
+    format!(
+        "{}={binding}; Max-Age={}; {}",
+        flow_cookie_name(binding),
+        san.config().oauth_session_ttl.as_secs(),
+        flow_cookie_attributes(san)
+    )
+}
+
+/// True when the `Cookie` header holds the flow cookie for `binding`.
+fn has_flow_cookie(headers: &HeaderMap, binding: &str) -> bool {
+    let name = flow_cookie_name(binding);
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .any(|(n, v)| n == name && constant_time_eq(v.as_bytes(), binding.as_bytes()))
+}
+
 /// `GET /oauth/callback`: ends the OAuth flow and shows the result.
-pub(crate) async fn oauth_callback(State(san): State<SanMateo>, RawQuery(q): RawQuery) -> Response {
+///
+/// The browser must hold the flow cookie that `GET /oauth/connect/{key}`
+/// set. A callback from another browser does not use the state, so the
+/// browser that started the flow can still finish it.
+pub(crate) async fn oauth_callback(
+    State(san): State<SanMateo>,
+    RawQuery(q): RawQuery,
+    headers: HeaderMap,
+) -> Response {
     let query: BTreeMap<String, String> = query_pairs(q.as_deref()).into_iter().collect();
-    match san.oauth_callback(&query).await {
+    let Some(binding) = san.oauth_browser_binding(&query) else {
+        return error_page(&san, &Error::InvalidOAuthState);
+    };
+    if !has_flow_cookie(&headers, &binding) {
+        return error_page(&san, &Error::InvalidOAuthState);
+    }
+    let clear = format!(
+        "{}=; Max-Age=0; {}",
+        flow_cookie_name(&binding),
+        flow_cookie_attributes(&san)
+    );
+    let mut res = callback_page(&san, &query).await;
+    if let Ok(v) = header::HeaderValue::from_str(&clear) {
+        res.headers_mut().append(header::SET_COOKIE, v);
+    }
+    res
+}
+
+async fn callback_page(san: &SanMateo, query: &BTreeMap<String, String>) -> Response {
+    match san.oauth_callback(query).await {
         Ok(c) => {
             let msg = json!({
                 "type": "san-mateo:auth",
@@ -105,9 +178,9 @@ pub(crate) async fn oauth_callback(State(san): State<SanMateo>, RawQuery(q): Raw
                 "<h1>Connected</h1><p class=\"ok\">The connection to {} is ready. You can close this window.</p>",
                 escape(&c.provider)
             );
-            page(&san, StatusCode::OK, "Connected", &body, &script)
+            page(san, StatusCode::OK, "Connected", &body, &script)
         }
-        Err(e) => error_page(&san, &e),
+        Err(e) => error_page(san, &e),
     }
 }
 

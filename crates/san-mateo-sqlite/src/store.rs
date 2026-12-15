@@ -506,7 +506,7 @@ fn connection_list_sql(env: &str, filter: &ConnectionFilter) -> (String, Vec<Str
     let mut args: Vec<String> = Vec::new();
     let mut sql = if let Some((key, value)) = &filter.connection_config {
         // Webhook routing: the route table gives the few connections
-        // with the value (ADR 0033). `CROSS JOIN` makes SQLite read the
+        // with the value (ADR 0037). `CROSS JOIN` makes SQLite read the
         // route table first, through `sm_connection_routes_lookup`.
         args.push(key.clone());
         args.push(value.clone());

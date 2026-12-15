@@ -406,7 +406,13 @@ paths:
           schema: { type: object, additionalProperties: { type: string } }
         - { name: user_scope, in: query, schema: { type: string } }
       responses:
-        "302": { description: Redirect to the provider. }
+        "302":
+          description: >-
+            Redirect to the provider. The `Set-Cookie` header binds the flow
+            to this browser (`HttpOnly`, `SameSite=Lax`, path
+            `/oauth/callback`). The callback requires the cookie.
+          headers:
+            Set-Cookie: { schema: { type: string } }
         "400": { $ref: "#/components/responses/BrowserError" }
         "401": { $ref: "#/components/responses/BrowserError" }
         "403": { $ref: "#/components/responses/BrowserError" }
@@ -415,6 +421,10 @@ paths:
       tags: [Connect]
       operationId: oauthCallback
       summary: Receives the OAuth redirect from the provider and shows a result page.
+      description: >-
+        The browser must send the flow cookie that `GET /oauth/connect/{key}`
+        set. A callback from another browser gets `invalid_oauth_state` and
+        does not use the state (RFC 9700, section 4.7.1).
       security: []
       parameters:
         - { name: code, in: query, schema: { type: string } }

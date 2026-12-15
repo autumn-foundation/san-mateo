@@ -1,6 +1,7 @@
-# ADR 0033: The route table of inbound webhook routing
+# ADR 0037: The route table of inbound webhook routing
 
-- Status: Accepted
+- Status: Accepted. Filed first as ADR 0033, a number that ADR 0033
+  (connection health) also has. Renumbered on 2026-12-14.
 - Date: 2026-12-12
 
 ## Context

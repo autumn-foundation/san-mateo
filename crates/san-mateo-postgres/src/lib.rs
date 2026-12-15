@@ -1926,7 +1926,7 @@ async fn load_connections(
     if let Some((key, value)) = &filter.connection_config {
         use diesel::sql_types::{Bool, Text};
         // Webhook routing: the route table gives the few connections with
-        // the value (ADR 0033), through `sm_connection_routes_lookup` on the
+        // the value (ADR 0037), through `sm_connection_routes_lookup` on the
         // first 200 characters. The full text must also be the same.
         q = q.filter(
             diesel::dsl::sql::<Bool>(
