@@ -157,3 +157,29 @@ Steps that were measured on the way (same bench, same machine):
 
 The stack buffer and the `dyn` calls cost more than the HMAC update of
 each small write.
+
+## Baseline: the AAD and the text of each sealed record (main @ 27205db)
+
+`cargo xtask bench records_save --size 1000 --calls 20`:
+
+| Counter (for each call, 1,000 records) | Value |
+|---|---|
+| Instructions | 62,054,851 |
+| Heap blocks | 44,043 |
+| Heap bytes | 3,501,410 |
+
+Heap blocks for each call, by site (DHAT). The bench makes the input
+records (about 20,000 blocks). Of the other 24,000 blocks:
+
+| Site | Blocks | Cause |
+|---|---|---|
+| `crypto::aad` | 8,000 | Starts from an empty `Vec` and grows 4 times, 2 times for each record (`record_aad` and `record_id`) |
+| `KeyRing::seal` (`format!`) | 4,000 | The output `String` grows from empty |
+| `KeyRing::seal` (base64) | 2,000 | A new `String` for the nonce and one for the ciphertext |
+| `Uuid::to_string` | 3,000 | 2 in `record_aad`, 1 in `record_id` |
+
+Inclusive instructions for each call (callgrind): `crypto::aad` 3,237,880
+(5.2 %), of which the `Vec` growth is 2,866,281 (4.6 %).
+`alloc::fmt::format` 3,862,713 (6.2 %). `KeyRing::seal` 9,505,150
+(15.3 %), of which base64 2,988,692 (4.8 %). The allocator (`malloc`,
+`free`, `realloc`) is about 30 % of the call.
