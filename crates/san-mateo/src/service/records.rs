@@ -21,7 +21,14 @@ fn rfc3339(t: DateTime<Utc>) -> String {
 }
 
 fn record_aad(connection: Uuid, model: &str, id: Uuid) -> Vec<u8> {
-    crate::crypto::aad(&["record", &connection.to_string(), model, &id.to_string()])
+    // The text of each id goes in a stack buffer: no `String` for each record.
+    let (mut c, mut i) = (Uuid::encode_buffer(), Uuid::encode_buffer());
+    crate::crypto::aad(&[
+        "record",
+        connection.hyphenated().encode_lower(&mut c),
+        model,
+        id.hyphenated().encode_lower(&mut i),
+    ])
 }
 
 fn check_model(model: &str) -> Result<()> {
@@ -261,6 +268,17 @@ impl SanMateo {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn record_aad_matches_the_text_of_the_ids(c in any::<u128>(), id in any::<u128>(), model in "[a-z_]{1,20}") {
+            let (c, id) = (Uuid::from_u128(c), Uuid::from_u128(id));
+            prop_assert_eq!(
+                record_aad(c, &model, id),
+                crate::crypto::aad(&["record", &c.to_string(), &model, &id.to_string()])
+            );
+        }
+    }
 
     /// The reference: a linear search for each record.
     fn dedupe_model(records: Vec<Value>) -> Result<Vec<(String, Value)>> {

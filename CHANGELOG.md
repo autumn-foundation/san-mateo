@@ -266,6 +266,16 @@ version change can break the API.
   (`Duration::ZERO` checks each time, as before). A pool that you make and
   give to `PgStore::new` does not change. See issue 91 and
   `docs/perf/ledger/pool-check-*`.
+- **A sealed record and its AAD come from buffers of the full length.**
+  `crypto::aad` grew its `Vec` from empty, `KeyRing::seal` made the
+  sealed text with `format!` and a new `String` for each base64 part, and
+  the record AAD, the record id and the sync checkpoint AAD wrote each
+  UUID to a new `String`. Each now writes into one buffer of the full
+  length (the UUID text into a stack buffer). The bytes do not change:
+  golden tests and proptests compare them with the first version. A batch
+  of 1,000 records goes from 62.1M to 56.4M instructions (-9.1 %) and
+  from 44,043 to 30,044 heap blocks (-31.8 %).
+  See `docs/perf/records_save/README.md`.
 - **The data hash writes its canonical JSON with no heap blocks.**
   `records::hash_data` wrote each key and each scalar through
   `serde_json` to a new `String` (3 heap blocks for each key and value),
