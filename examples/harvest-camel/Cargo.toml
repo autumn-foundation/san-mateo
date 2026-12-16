@@ -52,6 +52,6 @@ module_name_repetitions = "allow"
 unused_async_trait_impl = "allow"
 assert_is_empty = "allow"
 
-# harvest-camel 0.7 is not on crates.io yet. Drop this table after it is.
 [patch.crates-io]
+# harvest-camel 0.7 is not on crates.io yet. Drop this table after it is.
 harvest-camel = { git = "https://github.com/autumn-foundation/harvest-camel", branch = "claude/project-thread-70ndo9" }
