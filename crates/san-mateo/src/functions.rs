@@ -49,7 +49,9 @@ pub trait SyncFunction: Send + Sync + 'static {
         Vec::new()
     }
     /// Runs for an inbound provider webhook of the connection, after the
-    /// signature check. The payload is the provider body. Default: nothing.
+    /// signature check. Only a verified webhook starts it: an unverified
+    /// webhook goes only as the flagged `forward` event. The payload is the
+    /// provider body. Default: nothing.
     async fn on_webhook(&self, ctx: &SyncContext, payload: Value) -> Result<()> {
         let _ = (ctx, payload);
         Ok(())

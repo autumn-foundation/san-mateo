@@ -102,7 +102,8 @@ pub struct TargetExplain {
     pub check: Option<SignatureExplain>,
     /// `true` when the forward event has `unverified: true`.
     pub unverified: bool,
-    /// The syncs whose webhook handler starts for this connection.
+    /// The syncs whose webhook handler starts for this connection. Empty
+    /// for an unverified webhook: it starts no handler.
     pub handlers: Vec<String>,
     /// `true` when the forward event goes to the webhook URL of the
     /// connection, not of the environment.
@@ -167,13 +168,13 @@ impl SanMateo {
             .targets
             .iter()
             .map(|t| {
-                let handlers = match (&t.conn, accepted) {
-                    (Some(_), true) => self
-                        .webhook_syncs(&plan.row.unique_key, plan.event_type.as_deref())
+                let handlers = if accepted && t.starts_handlers() {
+                    self.webhook_syncs(&plan.row.unique_key, plan.event_type.as_deref())
                         .iter()
                         .map(|s| s.spec().name)
-                        .collect(),
-                    _ => Vec::new(),
+                        .collect()
+                } else {
+                    Vec::new()
                 };
                 TargetExplain {
                     connection_id: t.conn.as_ref().map(|c| c.connection_id.clone()),

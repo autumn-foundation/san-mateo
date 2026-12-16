@@ -802,7 +802,7 @@ items are different:
   scripts. A wrong or stale signature is always refused. An unsigned
   webhook goes through only with `allow_unverified_webhooks`, and then has
   `unverified: true`. Syncs take webhooks with `webhook_subscriptions` and
-  `on_webhook`. `POST /explain/webhook/{key}` shows the decisions for a
+  `on_webhook`. Only a verified webhook starts a sync handler. `POST /explain/webhook/{key}` shows the decisions for a
   webhook and forwards nothing (ADR 0035).
 - **Not included:** the other auth modes above (for example `TBA`,
   `CUSTOM`, `SIGNATURE`, `AWS_SIGV4`), TypeScript deploy, billing and
