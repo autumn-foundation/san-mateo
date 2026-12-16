@@ -14,10 +14,13 @@
 //!    does not change.
 //! 3. Read the publishable crates and their versions at the commit. The
 //!    tag of each crate is `<name>-v<version>`.
-//! 4. Make each missing tag, and push the tags by name.
-//! 5. Draft the GitHub release on the tag of `san-mateo`, unless one exists.
-//! 6. Publish each crate that crates.io does not have yet, dependencies
-//!    first.
+//! 4. Leave out each crate version that crates.io already has. An earlier
+//!    release tagged and published it, so its tag can point to an older
+//!    commit. A release of only some crates works this way.
+//! 5. Make each missing tag of the other crates, and push the tags by name.
+//! 6. Draft the GitHub release on the tag of `san-mateo`, or of the first
+//!    crate when `san-mateo` is left out, unless one exists.
+//! 7. Publish the crates, dependencies first.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -225,9 +228,38 @@ fn on_crates_io(package: &Package) -> Result<bool> {
     }
 }
 
+/// Splits the crates in publish order into the crates to release and the
+/// crates that crates.io already has. `published` asks crates.io.
+pub fn split_released(
+    order: Vec<Package>,
+    mut published: impl FnMut(&Package) -> Result<bool>,
+) -> Result<(Vec<Package>, Vec<Package>)> {
+    let mut todo = Vec::new();
+    let mut done = Vec::new();
+    for package in order {
+        if published(&package)? {
+            done.push(package);
+        } else {
+            todo.push(package);
+        }
+    }
+    Ok((todo, done))
+}
+
+/// The crate whose tag names the GitHub release: `san-mateo` when it is in
+/// the release, else the first crate.
+pub fn release_crate(todo: &[Package]) -> Option<&Package> {
+    todo.iter()
+        .find(|p| p.name == CORE)
+        .or_else(|| todo.first())
+}
+
 /// Prints the plan of a release.
-fn print_plan(sha: &str, order: &[Package], release: Option<&(String, String)>) {
+fn print_plan(sha: &str, order: &[Package], done: &[Package], release: Option<&(String, String)>) {
     println!("release of {sha}");
+    for package in done {
+        println!("on crates.io, left out: {}", package.tag());
+    }
     println!("tags, then publish in this order:");
     for package in order {
         println!("  {}", package.tag());
@@ -267,19 +299,25 @@ pub fn run(root: &Path, args: &Args) -> Result<()> {
         .dir(tree.path())
         .quiet()
         .output()?;
-    let order = publish_order(&packages(&metadata)?)?;
-    let core = order
-        .iter()
-        .find(|p| p.name == CORE)
-        .with_context(|| format!("the workspace has no {CORE} crate"))?;
+    let all = publish_order(&packages(&metadata)?)?;
+    ensure!(
+        all.iter().any(|p| p.name == CORE),
+        "the workspace has no {CORE} crate"
+    );
+    let (order, done) = split_released(all, on_crates_io)?;
+    let Some(lead) = release_crate(&order) else {
+        print_plan(&sha, &order, &done, None);
+        println!("crates.io has each crate version: nothing to release");
+        return Ok(());
+    };
     let release = (!args.no_github_release).then(|| {
         let title = args
             .title
             .clone()
-            .unwrap_or_else(|| format!("San Mateo {}", core.version));
-        (core.tag(), title)
+            .unwrap_or_else(|| format!("San Mateo {}", lead.version));
+        (lead.tag(), title)
     });
-    print_plan(&sha, &order, release.as_ref());
+    print_plan(&sha, &order, &done, release.as_ref());
     if !args.execute {
         println!("dry run: add --execute to release");
         return Ok(());
@@ -322,10 +360,6 @@ pub fn run(root: &Path, args: &Args) -> Result<()> {
     }
 
     for package in &order {
-        if on_crates_io(package)? {
-            println!("{} {} is on crates.io", package.name, package.version);
-            continue;
-        }
         sh::cargo()
             .args(["publish", "--locked", "-p", &package.name])
             .dir(tree.path())
@@ -381,6 +415,39 @@ mod tests {
     }
 
     #[test]
+    fn a_published_crate_is_left_out_of_the_release() {
+        let order = vec![
+            package("san-mateo", &[]),
+            package("pg", &["san-mateo"]),
+            package("plugin", &["pg"]),
+        ];
+        let (todo, done) = split_released(order, |p| Ok(p.name == "pg")).unwrap();
+        let names = |v: &[Package]| v.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&todo), ["san-mateo", "plugin"]);
+        assert_eq!(names(&done), ["pg"]);
+        assert_eq!(release_crate(&todo).unwrap().name, "san-mateo");
+    }
+
+    #[test]
+    fn a_release_without_the_core_is_named_by_its_first_crate() {
+        let order = vec![
+            package("san-mateo", &[]),
+            package("harvest", &["san-mateo"]),
+            package("plugin", &["san-mateo"]),
+        ];
+        let (todo, _) = split_released(order, |p| Ok(p.name == "san-mateo")).unwrap();
+        assert_eq!(release_crate(&todo).unwrap().name, "harvest");
+        let (todo, _) = split_released(todo, |_| Ok(true)).unwrap();
+        assert!(release_crate(&todo).is_none());
+    }
+
+    #[test]
+    fn a_crates_io_error_stops_the_split() {
+        let order = vec![package("san-mateo", &[])];
+        assert!(split_released(order, |_| bail!("offline")).is_err());
+    }
+
+    #[test]
     fn the_tag_has_the_name_and_the_version() {
         assert_eq!(package("san-mateo", &[]).tag(), "san-mateo-v1.0.0");
     }
@@ -421,5 +488,6 @@ mod tests {
         let tags: BTreeMap<String, String> =
             order.iter().map(|p| (p.name.clone(), p.tag())).collect();
         assert_eq!(tags.len(), 8);
+        assert!(tags.contains_key("san-mateo-workers"));
     }
 }

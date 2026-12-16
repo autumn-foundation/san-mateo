@@ -6,6 +6,81 @@ version change can break the API.
 
 ## Unreleased
 
+## 2026-12-16 release (San Mateo 0.3)
+
+| Crate | Version |
+|---|---|
+| `san-mateo` | 0.3.0 |
+| `san-mateo-postgres` | 0.4.0 |
+| `san-mateo-sqlite` | 0.4.0 |
+| `san-mateo-server` | 0.3.0 |
+| `san-mateo-camel` | 0.3.0 |
+| `san-mateo-workers` | 0.3.0 (first release) |
+| `san-mateo-harvest` | 0.7.0 |
+| `autumn-plugin-san-mateo` | 0.7.0 |
+
+All crates need the same release of `san-mateo`, so all of them get a new
+minor version. This release has two security fixes for the OAuth callback
+and for unverified webhooks, and more fixes below. Upgrade soon.
+
+### Breaking changes
+
+- **autumn-web and autumn-harvest 0.12.** `autumn-plugin-san-mateo` 0.7.0
+  needs autumn-web 0.12, and `san-mateo-harvest` 0.7.0 needs autumn-harvest
+  0.12. Their 0.6.0 releases make the same move on `san-mateo` 0.2. Apps on
+  autumn-web 0.11 or autumn-harvest 0.11 stay on 0.5.0.
+- `WebhookSender::new` takes a `Runtime` as its second argument. It makes
+  the wait between retries.
+- `KeyExchange`, `ReqwestTransport`, `SanMateoBuilder::tls_key_exchange`
+  and `SanMateo::tls_key_exchange` need the `reqwest` feature, which is
+  on by default. A crate that depends on `san-mateo` with
+  `default-features = false` must pick a signature backend, `aws-lc` or
+  `rustcrypto`.
+- `TrustedIssuer` and `TrustedIssuerSettings` have the new field
+  `require_purpose`, and `McpApproval::Grant` has it too. Code that builds
+  them with a struct literal must set it. `TrustedIssuer::new` sets
+  `false`.
+- `ProxyRequest` has the new field `purpose`. `GrantRow`, `GrantSpec`,
+  `NarrowSpec` and `Grant` have the new field `require_purpose`, and
+  `GrantCallRow` has `goal` and `intent`. Code that builds them with a
+  struct literal must set them. The database stores add the migration
+  `20261208162600_grant_call_purpose`.
+- The `proxy` tool of `/grant/mcp` and the harvest `GrantTool` list `goal`
+  and `intent` as required in their input schemas. A call without them
+  still works on a grant that does not require them.
+- The `Store` trait has the new method `list_environment_grant_calls`.
+  The Postgres and SQLite stores add the migration
+  `20261208014003_grant_call_audit_index`.
+- `EnvironmentConfig` has the new field `trusted_issuers`, and
+  `McpTokenRequest` has the new fields `assertion`, `client_assertion` and
+  `client_assertion_type`. Code that builds them with a struct literal
+  must set them. The `Store` trait has the new method `use_assertion`, and
+  `purge_expired` also deletes expired assertion uses. The Postgres and
+  SQLite stores add the migration `20261207201012_assertion_uses`.
+- An MCP request with an unknown `MCP-Protocol-Version` now gets a
+  JSON-RPC error (`-32022`) with the supported versions, not the REST
+  error body. The status is still 400.
+- `san_mateo_server::ServerConfig` has the new fields `settings` and
+  `integration_secrets`, and `EnvironmentConfig` has the new field
+  `grant_connect_url`. Code that builds them with a struct literal must
+  set them. `EnvironmentConfig::new` sets it to `None`. The same applies
+  to the new field `oauth_login_url`.
+- The `Store` trait has the new methods `insert_mcp_auth_request`,
+  `get_mcp_auth_request`, `decide_mcp_auth_request` and
+  `take_mcp_auth_code`. `ApiKeyRow` has the new field `expires_at`.
+  `purge_expired` also deletes expired MCP sign-ins. The Postgres and
+  SQLite stores add the migration `20261207014123_mcp_auth`.
+- The `Store` trait has the new methods `insert_mcp_refresh_family`,
+  `rotate_mcp_refresh_token`, `set_mcp_refresh_access` and
+  `revoke_mcp_refresh_family`. `McpAuthRequestRow` has the new field
+  `client_refresh`. The database stores add the migration
+  `20261207141434_mcp_refresh`.
+- `McpApproval` variants have the new field `refresh_for_ms`, `McpToken`
+  has `access_id` and `refresh_token`, `McpTokenRequest` has
+  `refresh_token`, and `McpSignIn` has `refresh`.
+- `ApiKey` has the new field `expires_at`, and `Error` has the new variant
+  `UnknownSignIn` (404, `unknown_mcp_sign_in`).
+
 ### Security
 
 - **The OAuth callback needs the browser that started the flow.**
@@ -35,6 +110,56 @@ version change can break the API.
   Upgrade: to run a handler, sign the webhooks. Set the integration
   webhook secret for a provider with a signature config, or a
   `webhookSecret` in the connection metadata for a provider without one.
+
+- **A nested JSON body does not stop the server.** `serde_json` before
+  1.0.157 started its depth count again in each nested
+  `$serde_json::private::RawValue` string (RUSTSEC-2026-0650). San Mateo
+  reads the body of `POST /webhook/{env}/{key}` into a JSON value before
+  the signature check, and the token endpoint reads a client assertion
+  before its signature check. One unsigned request of less than 1 MiB
+  overflowed the stack of the worker thread, and the full process stopped.
+  The workspace now needs `serde_json` 1.0.157 or later. Upgrade: an app
+  with its own `Cargo.lock` runs `cargo update -p serde_json`.
+- **A connection list does not give the shared webhook secret.** For a
+  provider with no signature config, the `webhookSecret` of the connection
+  metadata is the auth of `POST /webhook/{env}/{key}` (ADR 0010). `GET
+  /connections`, `GET /connection`, the MCP tool `connections_list` and
+  `SanMateo::list_connections` gave it, so a key with only
+  `environment:connections:list` could send webhooks that San Mateo
+  accepted as verified. Now a list removes this key from the metadata.
+  `GET /connections/{id}` (scope `environment:connections:read_credentials`)
+  still gives it. Upgrade: a client that writes the listed metadata back
+  with `POST /connections/metadata` (replace) now removes the secret, and
+  the webhooks of that connection fail closed. Use `PATCH` (merge) or send
+  the secret again.
+- **A create key cannot replace a connection.** `POST /connections`
+  replaced a connection that exists: its credentials, connection config,
+  end user and webhook URL. A key with only
+  `environment:connections:create` could do this. Now the import refuses a
+  connection that exists with 403 unless the key also has
+  `environment:connections:update` (or full access). A new connection
+  needs only the create scope, as before. `SanMateo::import_connection` in
+  Rust and Python still replaces: it has no key. Upgrade: give
+  `environment:connections:update` to a key that imports again to replace
+  credentials.
+- **A key with an expiry cannot make access that lives longer.** An MCP
+  sign-in access token is an API key with an expiry. It could make an API
+  key with no expiry (`POST /environments/{env}/api-keys`), a grant of up
+  to 366 days (`POST /grants`), or approve a new MCP sign-in of up to 366
+  days (`POST /oauth2/requests/{id}/approve`). Thus a one-hour token gave
+  itself access for a year. Now the new key gets the expiry of the caller
+  key, and the life of a grant, an approved access token and an approved
+  refresh life stop at that expiry. A key with no expiry, and the secret
+  key of the configuration, work as before. The Rust API has
+  `SanMateo::create_api_key_as` and `SanMateo::create_grant_as`, and
+  `Principal` has a new field `expires_at`.
+- **A refresh does not reset the call limit of a grant sign-in.** A
+  `/grant/mcp` sign-in with `max_uses` and a refresh token got a new root
+  grant with the full `max_uses` at each refresh. Thus a client that
+  refreshed got more calls than the app approved, until the end of the
+  sign-in. Now the grant of a refresh has only the calls that the old
+  grant had left. The old grant is revoked before the count, so no call
+  can come between.
 
 ### Added
 
@@ -268,10 +393,6 @@ version change can break the API.
 
 ### Changed
 
-- **Breaking:** `autumn-plugin-san-mateo` 0.6.0 moves to autumn-web 0.12.
-  Apps on autumn-web 0.11 stay on 0.5.0.
-- **Breaking:** `san-mateo-harvest` 0.6.0 moves to autumn-harvest 0.12.
-  Apps on autumn-harvest 0.11 stay on 0.5.0.
 - The `wasm-functions` feature of `san-mateo` uses `autumn-harvest-wasm`
   0.12 from crates.io. The workspace no longer patches the Harvest crates
   to git commits.
@@ -409,111 +530,19 @@ version change can break the API.
   instructions for a batch of 1,000 records and 46.6 % fewer for 5,000
   (`docs/perf/records_save/README.md`).
 
-### Security
+### Upgrade
 
-- **A nested JSON body does not stop the server.** `serde_json` before
-  1.0.157 started its depth count again in each nested
-  `$serde_json::private::RawValue` string (RUSTSEC-2026-0650). San Mateo
-  reads the body of `POST /webhook/{env}/{key}` into a JSON value before
-  the signature check, and the token endpoint reads a client assertion
-  before its signature check. One unsigned request of less than 1 MiB
-  overflowed the stack of the worker thread, and the full process stopped.
-  The workspace now needs `serde_json` 1.0.157 or later. Upgrade: an app
-  with its own `Cargo.lock` runs `cargo update -p serde_json`.
-- **A connection list does not give the shared webhook secret.** For a
-  provider with no signature config, the `webhookSecret` of the connection
-  metadata is the auth of `POST /webhook/{env}/{key}` (ADR 0010). `GET
-  /connections`, `GET /connection`, the MCP tool `connections_list` and
-  `SanMateo::list_connections` gave it, so a key with only
-  `environment:connections:list` could send webhooks that San Mateo
-  accepted as verified. Now a list removes this key from the metadata.
-  `GET /connections/{id}` (scope `environment:connections:read_credentials`)
-  still gives it. Upgrade: a client that writes the listed metadata back
-  with `POST /connections/metadata` (replace) now removes the secret, and
-  the webhooks of that connection fail closed. Use `PATCH` (merge) or send
-  the secret again.
-- **A create key cannot replace a connection.** `POST /connections`
-  replaced a connection that exists: its credentials, connection config,
-  end user and webhook URL. A key with only
-  `environment:connections:create` could do this. Now the import refuses a
-  connection that exists with 403 unless the key also has
-  `environment:connections:update` (or full access). A new connection
-  needs only the create scope, as before. `SanMateo::import_connection` in
-  Rust and Python still replaces: it has no key. Upgrade: give
-  `environment:connections:update` to a key that imports again to replace
-  credentials.
-- **A key with an expiry cannot make access that lives longer.** An MCP
-  sign-in access token is an API key with an expiry. It could make an API
-  key with no expiry (`POST /environments/{env}/api-keys`), a grant of up
-  to 366 days (`POST /grants`), or approve a new MCP sign-in of up to 366
-  days (`POST /oauth2/requests/{id}/approve`). Thus a one-hour token gave
-  itself access for a year. Now the new key gets the expiry of the caller
-  key, and the life of a grant, an approved access token and an approved
-  refresh life stop at that expiry. A key with no expiry, and the secret
-  key of the configuration, work as before. The Rust API has
-  `SanMateo::create_api_key_as` and `SanMateo::create_grant_as`, and
-  `Principal` has a new field `expires_at`.
-- **A refresh does not reset the call limit of a grant sign-in.** A
-  `/grant/mcp` sign-in with `max_uses` and a refresh token got a new root
-  grant with the full `max_uses` at each refresh. Thus a client that
-  refreshed got more calls than the app approved, until the end of the
-  sign-in. Now the grant of a refresh has only the calls that the old
-  grant had left. The old grant is revoked before the count, so no call
-  can come between.
-
-### Breaking changes
-
-- `WebhookSender::new` takes a `Runtime` as its second argument. It makes
-  the wait between retries.
-- `KeyExchange`, `ReqwestTransport`, `SanMateoBuilder::tls_key_exchange`
-  and `SanMateo::tls_key_exchange` need the `reqwest` feature, which is
-  on by default. A crate that depends on `san-mateo` with
-  `default-features = false` must pick a signature backend, `aws-lc` or
-  `rustcrypto`.
-- `TrustedIssuer` and `TrustedIssuerSettings` have the new field
-  `require_purpose`, and `McpApproval::Grant` has it too. Code that builds
-  them with a struct literal must set it. `TrustedIssuer::new` sets
-  `false`.
-- `ProxyRequest` has the new field `purpose`. `GrantRow`, `GrantSpec`,
-  `NarrowSpec` and `Grant` have the new field `require_purpose`, and
-  `GrantCallRow` has `goal` and `intent`. Code that builds them with a
-  struct literal must set them. The database stores add the migration
-  `20261208162600_grant_call_purpose`.
-- The `proxy` tool of `/grant/mcp` and the harvest `GrantTool` list `goal`
-  and `intent` as required in their input schemas. A call without them
-  still works on a grant that does not require them.
-- The `Store` trait has the new method `list_environment_grant_calls`.
-  The Postgres and SQLite stores add the migration
-  `20261208014003_grant_call_audit_index`.
-- `EnvironmentConfig` has the new field `trusted_issuers`, and
-  `McpTokenRequest` has the new fields `assertion`, `client_assertion` and
-  `client_assertion_type`. Code that builds them with a struct literal
-  must set them. The `Store` trait has the new method `use_assertion`, and
-  `purge_expired` also deletes expired assertion uses. The Postgres and
-  SQLite stores add the migration `20261207201012_assertion_uses`.
-- An MCP request with an unknown `MCP-Protocol-Version` now gets a
-  JSON-RPC error (`-32022`) with the supported versions, not the REST
-  error body. The status is still 400.
-- `san_mateo_server::ServerConfig` has the new fields `settings` and
-  `integration_secrets`, and `EnvironmentConfig` has the new field
-  `grant_connect_url`. Code that builds them with a struct literal must
-  set them. `EnvironmentConfig::new` sets it to `None`. The same applies
-  to the new field `oauth_login_url`.
-- The `Store` trait has the new methods `insert_mcp_auth_request`,
-  `get_mcp_auth_request`, `decide_mcp_auth_request` and
-  `take_mcp_auth_code`. `ApiKeyRow` has the new field `expires_at`.
-  `purge_expired` also deletes expired MCP sign-ins. The Postgres and
-  SQLite stores add the migration `20261207014123_mcp_auth`.
-- The `Store` trait has the new methods `insert_mcp_refresh_family`,
-  `rotate_mcp_refresh_token`, `set_mcp_refresh_access` and
-  `revoke_mcp_refresh_family`. `McpAuthRequestRow` has the new field
-  `client_refresh`. The database stores add the migration
-  `20261207141434_mcp_refresh`.
-- `McpApproval` variants have the new field `refresh_for_ms`, `McpToken`
-  has `access_id` and `refresh_token`, `McpTokenRequest` has
-  `refresh_token`, and `McpSignIn` has `refresh`.
-- `ApiKey` has the new field `expires_at`, and `Error` has the new variant
-  `UnknownSignIn` (404, `unknown_mcp_sign_in`).
+1. Change all San Mateo crates to the versions in the table at the same time.
+2. If your app makes its own `PgStore` or `SqliteStore`, call `migrate()`.
+   It runs the eight new migrations, from `20261207014123_mcp_auth` to
+   `20261214120000_connection_env_list_index`.
+3. If you have your own `Store`, add the new methods and run
+   `store::conformance` on it.
+4. Read the upgrade notes of each entry under "Security": the OAuth
+   callback needs the browser cookie, and unverified webhooks start no
+   sync handler.
+5. Move to autumn-web 0.12 and autumn-harvest 0.12 if you use
+   `autumn-plugin-san-mateo` or `san-mateo-harvest`.
 
 ## 2026-12 release
 
