@@ -1895,6 +1895,78 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /grants/{id}/tree:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Grants]
+      operationId: getGrantTree
+      x-scope: "environment:grants:read"
+      summary: Shows the delegation tree of a grant and the calls that its children share.
+      description: |
+        Gives the grant and each grant that was narrowed from it, depth
+        first, the children of a grant in the order of their creation.
+        `standing` is the state of the grant alone: `live`, `revoked`,
+        `expired` or `exhausted`. `effective_standing` and
+        `effective_calls_left` look at the full chain, ancestors above the
+        grant included, as the grant proxy does. The grant proxy refuses
+        each call of a grant that is not `live` here. The proxy charges
+        each call to each grant of the chain, so the children share the
+        calls of their parent. `promised` is the sum of the calls left of
+        the live children with a limit. `oversubscribed` is true when that
+        sum is more than the grant has left: some children will get
+        `grant_exhausted` before their own limit. The reply holds no
+        token. See ADR 0039.
+      responses:
+        "200":
+          description: The tree.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [root_id, grants, live, oversubscribed, nodes]
+                    properties:
+                      root_id: { type: string, format: uuid }
+                      grants: { type: integer }
+                      live: { type: integer, description: The grants that are live in their full chain. }
+                      oversubscribed: { type: integer, description: The oversubscribed grants. }
+                      nodes:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id: { type: string, format: uuid }
+                            parent_id: { type: [string, "null"], format: uuid }
+                            depth: { type: integer }
+                            display_name: { type: string }
+                            integrations:
+                              type: array
+                              items:
+                                type: object
+                                properties:
+                                  key: { type: string }
+                                  write: { type: boolean }
+                            expires_at: { type: string, format: date-time }
+                            last_used_at: { type: [string, "null"], format: date-time }
+                            uses: { type: integer }
+                            max_uses: { type: [integer, "null"] }
+                            calls_left: { type: [integer, "null"], description: The calls that the grant alone has left. Null with no limit. }
+                            standing: { type: string, enum: [live, revoked, expired, exhausted] }
+                            effective_standing: { type: string, enum: [live, revoked, expired, exhausted] }
+                            effective_calls_left: { type: [integer, "null"], description: The fewest calls left of a grant in the full chain. Null with no limit. }
+                            children: { type: integer }
+                            promised: { type: integer }
+                            oversubscribed: { type: boolean }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /audit/ocsf:
     get:
       tags: [Audit]

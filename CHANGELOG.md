@@ -25,6 +25,17 @@ version change can break the API.
 
 ### Added
 
+- **See who an agent delegated to, and the calls that they share.**
+  `GET /grants/{id}/tree` (scope `environment:grants:read`) and
+  `SanMateo::grant_tree` give the grant and each grant narrowed from it,
+  depth first. Each node has its own standing and its standing in the
+  full chain (`live`, `revoked`, `expired`, `exhausted`), and the calls
+  left of both. The grant proxy charges each call to each grant of the
+  chain, so the children share the calls of their parent. `promised` and
+  `oversubscribed` show when the live children were promised more calls
+  than the parent has left. `verus/policy.rs` proves that a grant that
+  is not live refuses each call, and that a chain is live only when each
+  of its grants is live. See ADR 0039.
 - **Fit a grant to what the agent did.** `GET /grants/{id}/fit` (scope
   `environment:grants:read`) and `SanMateo::grant_fit` read the call log
   of a grant and of each grant narrowed from it. For each integration,
