@@ -23,9 +23,9 @@ path = "src/main.rs"
 [dependencies]
 san-mateo = { path = "../../crates/san-mateo" }
 san-mateo-camel = { path = "../../crates/san-mateo-camel" }
-# harvest-camel 0.6 uses camel 0.72 and autumn-harvest 0.11.
-harvest-camel = "0.6.0"
-autumn-harvest = "0.11.0"
+# harvest-camel 0.7 uses camel 0.72 and autumn-harvest 0.12.
+harvest-camel = "0.7.0"
+autumn-harvest = "0.12.0"
 camel-api = "0.72"
 camel-builder = "0.72"
 camel-component-direct = "0.72"
@@ -51,3 +51,7 @@ module_name_repetitions = "allow"
 # The same allows as the autumn workspace. A trait impl can need no `.await`.
 unused_async_trait_impl = "allow"
 assert_is_empty = "allow"
+
+# harvest-camel 0.7 is not on crates.io yet. Drop this table after it is.
+[patch.crates-io]
+harvest-camel = { git = "https://github.com/autumn-foundation/harvest-camel", branch = "claude/project-thread-70ndo9" }

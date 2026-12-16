@@ -147,8 +147,8 @@ flowchart LR
 | `san-mateo-postgres` | `PgStore` with diesel-async. SQL migrations. | `san-mateo`, diesel 2.4, diesel-async 0.10, deadpool 0.13. |
 | `san-mateo-sqlite` | `SqliteStore` with rusqlite (bundled). SQL migrations. `with_connector` (ADR 0008). | `san-mateo`, rusqlite 0.42. |
 | `san-mateo-server` | The `san-mateo` binary. Config from env vars. | `san-mateo`, `san-mateo-postgres`, `san-mateo-sqlite` (feature `sqlite`). |
-| `autumn-plugin-san-mateo` | `SanMateoPlugin` for autumn-web 0.11. | `san-mateo`, `autumn-web`. |
-| `san-mateo-harvest` | Activities and workflows for autumn-harvest 0.11. | `san-mateo`, `autumn-harvest`. |
+| `autumn-plugin-san-mateo` | `SanMateoPlugin` for autumn-web 0.12. | `san-mateo`, `autumn-web`. |
+| `san-mateo-harvest` | Activities and workflows for autumn-harvest 0.12. | `san-mateo`, `autumn-harvest`. |
 | `san-mateo-camel` | `san-mateo:` component for rust-camel 0.72. | `san-mateo`, camel crates. |
 
 ### 6.2 Core modules (`san-mateo`)
