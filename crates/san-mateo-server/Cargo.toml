@@ -18,8 +18,8 @@ doc = false
 
 [dependencies]
 san-mateo.workspace = true
-san-mateo-postgres = { version = "0.3.0", path = "../san-mateo-postgres" }
-san-mateo-sqlite = { version = "0.3.0", path = "../san-mateo-sqlite", optional = true }
+san-mateo-postgres = { version = "0.4.0", path = "../san-mateo-postgres" }
+san-mateo-sqlite = { version = "0.4.0", path = "../san-mateo-sqlite", optional = true }
 axum.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -45,7 +45,7 @@ http.workspace = true
 uuid.workspace = true
 # `trace` gives the SQLite statement counters of the bench. diesel, at
 # the version of the Postgres store, reads `pg_stat_statements`.
-san-mateo-sqlite = { version = "0.3.0", path = "../san-mateo-sqlite", features = ["trace"] }
+san-mateo-sqlite = { version = "0.4.0", path = "../san-mateo-sqlite", features = ["trace"] }
 diesel = { version = "2.4", default-features = false, features = ["postgres_backend"] }
 diesel-async = { version = "0.10", features = ["postgres"] }
 tokio = { workspace = true, features = ["test-util", "io-util"] }

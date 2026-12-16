@@ -56,19 +56,28 @@ Without `--execute`, it prints the plan and changes nothing:
 cargo xtask release --rev 209a286 --notes release-notes.md
 ```
 
+First it asks crates.io for each publishable crate. A crate version that
+crates.io has is left out of the release: an earlier release tagged and
+published it, so its tag can point to an older commit. Thus a release of
+only some crates (a plugin crate with its own version line) works too. When
+crates.io has each version, the command stops with "nothing to release".
+
 With `--execute`, it:
 
 1. Checks that the commit is on `origin/main` (`--remote`, `--branch`).
 2. Makes a temporary git worktree at the commit. Your checkout stays as it is.
-3. Tags each publishable crate as `<name>-v<version>` at the commit, and
+3. Tags each crate of the release as `<name>-v<version>` at the commit, and
    pushes those tags by name.
 4. Drafts the GitHub release on the `san-mateo` tag with `gh`, with the
-   notes file. The title is `San Mateo <version>` unless `--title` is set.
-5. Publishes each crate with `cargo publish --locked`, dependencies first.
+   notes file. When `san-mateo` is left out, it uses the tag of the first
+   crate. The title is `San Mateo <version>` unless `--title` is set.
+5. Publishes each crate of the release with `cargo publish --locked`,
+   dependencies first.
 
 Each step skips work that is done: a tag at the same commit, a release that
 exists, a version that crates.io has. So after a failure, run the same
-command again. A tag at another commit stops the run.
+command again. A tag of a crate in the release at another commit stops the
+run.
 
 ## Python release
 
