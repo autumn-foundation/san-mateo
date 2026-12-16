@@ -63,10 +63,12 @@ pub const PROFILES: &[Profile] = &[
         max_duplicates: 13,
     },
     // Every crate with every feature: the build of `cargo xtask clippy`.
+    // autumn-web 0.12 uses croner 4 and autumn-harvest 0.12 uses croner 5.
+    // Both come from upstream releases, so the workspace has two copies.
     Profile {
         name: "workspace",
         args: &["--workspace", "--all-features"],
-        max_duplicates: 42,
+        max_duplicates: 43,
     },
 ];
 
