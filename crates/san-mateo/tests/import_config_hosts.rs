@@ -119,7 +119,7 @@ async fn create_key(h: &Harness) -> String {
 }
 
 /// An import body with a token that expired one hour before the test start.
-fn import(key: &str, id: &str, config: Value) -> Value {
+fn import(key: &str, id: &str, config: &Value) -> Value {
     json!({
         "connection_id": id,
         "provider_config_key": key,
@@ -175,7 +175,7 @@ async fn a_create_key_cannot_send_the_client_secret_to_its_own_host() {
         "POST",
         "/connections",
         &key,
-        import("sf", "sf-attacker", json!({"hostname": ATTACKER})),
+        import("sf", "sf-attacker", &json!({"hostname": ATTACKER})),
     )
     .await;
     sweep(&h).await;
@@ -196,7 +196,7 @@ async fn an_import_value_with_no_domain_rule_cannot_set_a_token_host() {
         "POST",
         "/connections",
         &key,
-        import("edge", "edge-attacker", json!({"domain": ATTACKER})),
+        import("edge", "edge-attacker", &json!({"domain": ATTACKER})),
     )
     .await;
     sweep(&h).await;
@@ -207,7 +207,7 @@ async fn an_import_value_with_no_domain_rule_cannot_set_a_token_host() {
         "a refresh sent the client secret of the integration to the host of the importer"
     );
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(v["error"]["code"], "invalid_request");
+    assert_eq!(v["error"]["code"], "invalid_body");
 }
 
 #[tokio::test]
@@ -219,7 +219,7 @@ async fn an_import_value_must_match_its_catalog_pattern() {
         "POST",
         "/connections",
         &key,
-        import("zone", "zone-bad", json!({"subdomain": "Not.A.Subdomain"})),
+        import("zone", "zone-bad", &json!({"subdomain": "Not.A.Subdomain"})),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -243,7 +243,7 @@ async fn a_valid_import_still_refreshes_at_the_provider() {
         import(
             "sf",
             "sf-acme",
-            json!({
+            &json!({
                 "hostname": "acme.my.salesforce.com",
                 // A value from the token reply, for the proxy. An import
                 // from another platform has it.
@@ -267,7 +267,7 @@ async fn a_free_host_value_is_still_good_for_a_subdomain_template() {
         "POST",
         "/connections",
         &key,
-        import("zone", "zone-acme", json!({"subdomain": "acme"})),
+        import("zone", "zone-acme", &json!({"subdomain": "acme"})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);

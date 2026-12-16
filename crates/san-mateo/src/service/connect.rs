@@ -72,6 +72,20 @@ fn url_templates(provider: &Provider) -> Vec<&str> {
     out
 }
 
+/// Returns the URL templates that get a secret of the integration: the
+/// token URLs and the refresh URL. A token request sends the client
+/// secret, or a JWT signed with the app key, to them.
+fn secret_url_templates(provider: &Provider) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    match &provider.token_url {
+        Some(crate::provider::TokenUrl::One(u)) => out.push(u),
+        Some(crate::provider::TokenUrl::ByMode(m)) => out.extend(m.values().map(String::as_str)),
+        None => {}
+    }
+    out.extend(provider.refresh_url.as_deref());
+    out
+}
+
 /// Checks one connection config value against its catalog schema.
 fn check_field(name: &str, schema: &crate::provider::FieldSchema, value: &str) -> Result<()> {
     if let Some(pattern) = &schema.pattern {
@@ -395,8 +409,51 @@ impl SanMateo {
         cfg: &Map<String, Value>,
         keys: &[String],
     ) -> Result<()> {
+        self.check_hosts(provider, cfg, keys, &url_templates(provider))
+    }
+
+    /// Checks the connection config of an import. Each value must fit its
+    /// catalog schema, as in the connect flow. A value that sets the host
+    /// of a token or refresh URL needs the same rule as an end-user value:
+    /// the refresh sends the client secret of the integration to that host,
+    /// and the scope `environment:connections:create` does not give the
+    /// client secret (ADR 0011). Values for other URLs, such as the proxy
+    /// base URL, carry only the credentials of the import.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a value that does not fit its schema or that
+    /// sets a token URL host that is not permitted.
+    pub(super) fn check_import_config(
+        &self,
+        provider: &Provider,
+        cfg: &Map<String, Value>,
+    ) -> Result<()> {
+        for (name, schema) in &provider.connection_config {
+            let value = match cfg.get(name) {
+                None | Some(Value::Null) => continue,
+                Some(Value::String(s)) if s.is_empty() => continue,
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Number(n)) => n.to_string(),
+                Some(Value::Bool(b)) => b.to_string(),
+                Some(_) => return Err(invalid(format!("connection config {name} must be text"))),
+            };
+            check_field(name, schema, &value)?;
+        }
+        let keys: Vec<String> = cfg.keys().cloned().collect();
+        self.check_hosts(provider, cfg, &keys, &secret_url_templates(provider))
+    }
+
+    /// Checks the values `keys` of `cfg` that can set the host of one of
+    /// `templates`. See [`Self::check_user_hosts`].
+    fn check_hosts(
+        &self,
+        provider: &Provider,
+        cfg: &Map<String, Value>,
+        keys: &[String],
+        templates: &[&str],
+    ) -> Result<()> {
         let vars = json!({ "connectionConfig": cfg });
-        let templates = url_templates(provider);
         for key in keys {
             let safe = provider.connection_config.get(key).is_some_and(|s| {
                 !s.allowed.is_empty() || s.pattern.as_deref().is_some_and(pattern_fixes_domain)
@@ -405,7 +462,7 @@ impl SanMateo {
                 continue;
             }
             let path = format!("connectionConfig.{key}");
-            for t in &templates {
+            for t in templates {
                 if !template::value_sets_host(t, &vars, &path) {
                     continue;
                 }
@@ -418,7 +475,7 @@ impl SanMateo {
                     });
                 if !allowed {
                     return Err(invalid(format!(
-                        "connection config {key} sets the host of a provider URL: set it in the session defaults or add the host to the allowed hosts"
+                        "connection config {key} sets the host of a provider URL: use a value that the catalog permits, set it in the session defaults, or add the host to the allowed hosts"
                     )));
                 }
             }
@@ -1244,6 +1301,7 @@ impl SanMateo {
         if let Some(url) = &input.webhook_url_override {
             self.check_webhook_url(url)?;
         }
+        self.check_import_config(&provider, &input.connection_config)?;
         let connection_id = match &input.connection_id {
             Some(id) if valid_connection_id(id) => id.clone(),
             Some(_) => {
