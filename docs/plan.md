@@ -250,8 +250,10 @@ the integration, ADR 0031), `/health/connections` (the connections
 that need a reconnect, a refresh or a review, ADR 0033),
 `/explain/proxy/:path` (what a proxy call would send, with no send, ADR
 0034), `/explain/webhook/:key` (what San Mateo would do with a provider
-webhook, with no forward, ADR 0035), and `/grants/:id/fit` (the
-narrowest grant that allows each past call, ADR 0038).
+webhook, with no forward, ADR 0035), `/grants/:id/fit` (the
+narrowest grant that allows each past call, ADR 0038), and
+`/grants/:id/tree` (the delegation tree of a grant, with the standing
+and the shared calls of each grant in its chain, ADR 0039).
 San Mateo also has `/health`, `/openapi.yaml` (the OpenAPI 3.1 document; `tests/openapi.rs` checks it against `api::ROUTES`) and the
 connect page `/connect`. `api::ROUTES` lists all routes. Differences are in
 `README.md`.

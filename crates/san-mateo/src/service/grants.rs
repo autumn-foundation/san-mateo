@@ -167,7 +167,7 @@ pub struct GrantCreated {
     pub token: Secret,
 }
 
-fn to_grant(row: GrantRow) -> Grant {
+pub(super) fn to_grant(row: GrantRow) -> Grant {
     Grant {
         id: row.id,
         parent_id: row.parent_id,

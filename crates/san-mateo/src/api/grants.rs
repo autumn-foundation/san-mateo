@@ -213,6 +213,57 @@ pub(super) async fn grant_fit(
     }})))
 }
 
+/// `GET /grants/{id}/tree`: the delegation tree of a grant, with the
+/// standing and the calls left of each grant in its full chain (ADR 0039).
+pub(super) async fn grant_tree(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(id): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    let t = san.grant_tree(&env, grant_id(&id)?).await?;
+    let nodes: Vec<Value> = t
+        .nodes
+        .iter()
+        .map(|n| {
+            let g = &n.grant;
+            json!({
+                "id": g.id,
+                "parent_id": g.parent_id,
+                "depth": n.depth,
+                "display_name": g.display_name,
+                "integrations": g.integrations,
+                "expires_at": rfc3339(g.expires_at),
+                "last_used_at": g.last_used_at.map(rfc3339),
+                "uses": g.uses,
+                "max_uses": g.max_uses,
+                "calls_left": n.calls_left,
+                "standing": standing_name(n.standing),
+                "effective_standing": standing_name(n.effective_standing),
+                "effective_calls_left": n.effective_calls_left,
+                "children": n.children,
+                "promised": n.promised,
+                "oversubscribed": n.oversubscribed(),
+            })
+        })
+        .collect();
+    Ok(axum::Json(json!({ "data": {
+        "root_id": t.root_id,
+        "grants": t.nodes.len(),
+        "live": t.live(),
+        "oversubscribed": t.oversubscribed(),
+        "nodes": nodes,
+    }})))
+}
+
+/// The name of a standing: `live`, or the verdict name of the refusal.
+const fn standing_name(standing: u8) -> &'static str {
+    if standing == crate::policy::GRANT_ALLOW {
+        "live"
+    } else {
+        verdict_name(standing)
+    }
+}
+
 /// The name of a `FIT_*` value.
 const fn fit_name(fit: u8) -> &'static str {
     match fit {

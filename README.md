@@ -849,6 +849,13 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   each integration is `drop` (no call), `read` (no write) or `write`.
   `narrow` is a body for `POST /grants/narrow`. The fit never adds write
   access. See [ADR 0038](docs/adr/0038-grant-fit.md).
+- **Tree.** `GET /grants/{id}/tree` shows the grant and each grant that
+  was narrowed from it, depth first. Each node has its own `standing`
+  and its `effective_standing` in the full chain (`live`, `revoked`,
+  `expired` or `exhausted`), and the calls left of both. The children
+  share the calls of their parent: `oversubscribed` is true when the
+  live children were promised more calls than the parent has left. See
+  [ADR 0039](docs/adr/0039-grant-tree.md).
 - **Preflight.** `POST /grant/check` with the grant token and
   `{"integration": "github", "method": "POST"}` tells if the call would go
   through now: `allowed`, `refusal` (the error code of the proxy),

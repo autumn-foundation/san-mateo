@@ -763,6 +763,45 @@ pub const fn grant_fit(may_write: bool, calls: u64, writes: u64) -> u8 {
     }
 }
 
+// ----------------------------------------------------------- grant standing
+
+/// Returns the standing of one grant at `now_ms`: `GRANT_REVOKED`,
+/// `GRANT_EXPIRED`, `GRANT_EXHAUSTED` or `GRANT_ALLOW` (ADR 0039). These
+/// are the gates of [`grant_check`] that do not look at the call.
+///
+/// The Verus spec proves that a grant that does not stand refuses each
+/// call, and that a grant that stands allows each call that its own list
+/// allows.
+#[must_use]
+pub const fn grant_standing(
+    revoked: bool,
+    now_ms: u64,
+    expires_at_ms: u64,
+    uses: u64,
+    max_uses: u64,
+) -> u8 {
+    if revoked {
+        GRANT_REVOKED
+    } else if now_ms >= expires_at_ms {
+        GRANT_EXPIRED
+    } else if uses >= max_uses {
+        GRANT_EXHAUSTED
+    } else {
+        GRANT_ALLOW
+    }
+}
+
+/// Returns the standing of a grant in its chain: the standing of the
+/// parent chain when it refuses, else the standing of the grant. Root
+/// first, as the grant proxy checks the chain (ADR 0039).
+///
+/// The Verus spec proves that a chain stands only when each of its
+/// grants stands.
+#[must_use]
+pub const fn grant_chain_standing(parent: u8, own: u8) -> u8 {
+    if parent == GRANT_ALLOW { own } else { parent }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1033,6 +1072,66 @@ mod tests {
     }
 
     #[test]
+    fn grant_standing_rules() {
+        assert_eq!(grant_standing(false, 0, 1, 0, 1), GRANT_ALLOW);
+        assert_eq!(grant_standing(true, 0, 1, 0, 1), GRANT_REVOKED);
+        assert_eq!(grant_standing(true, 5, 1, 9, 1), GRANT_REVOKED);
+        assert_eq!(grant_standing(false, 1, 1, 0, 1), GRANT_EXPIRED);
+        assert_eq!(grant_standing(false, 2, 1, 9, 1), GRANT_EXPIRED);
+        assert_eq!(grant_standing(false, 0, 1, 1, 1), GRANT_EXHAUSTED);
+        assert_eq!(grant_standing(false, 0, 1, 0, 0), GRANT_EXHAUSTED);
+        assert_eq!(grant_standing(false, 0, u64::MAX, 7, u64::MAX), GRANT_ALLOW);
+        assert_eq!(grant_chain_standing(GRANT_ALLOW, GRANT_ALLOW), GRANT_ALLOW);
+        assert_eq!(
+            grant_chain_standing(GRANT_ALLOW, GRANT_EXPIRED),
+            GRANT_EXPIRED
+        );
+        assert_eq!(
+            grant_chain_standing(GRANT_EXHAUSTED, GRANT_ALLOW),
+            GRANT_EXHAUSTED
+        );
+        assert_eq!(
+            grant_chain_standing(GRANT_REVOKED, GRANT_EXPIRED),
+            GRANT_REVOKED
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn grant_standing_is_the_verdict_of_each_listed_call(
+            revoked in any::<bool>(),
+            now in 0_u64..10,
+            expires_at in 0_u64..10,
+            uses in 0_u64..10,
+            max_uses in 0_u64..10,
+            may_write in any::<bool>(),
+            needs_write in any::<bool>(),
+        ) {
+            prop_assume!(may_write || !needs_write);
+            let s = grant_standing(revoked, now, expires_at, uses, max_uses);
+            let c = grant_check(revoked, now, expires_at, uses, max_uses, true, true, may_write, needs_write);
+            prop_assert_eq!(s, c);
+        }
+
+        #[test]
+        fn a_grant_that_does_not_stand_refuses_each_call(
+            revoked in any::<bool>(),
+            now in 0_u64..10,
+            expires_at in 0_u64..10,
+            uses in 0_u64..10,
+            max_uses in 0_u64..10,
+            same in any::<bool>(),
+            listed in any::<bool>(),
+            may_write in any::<bool>(),
+            needs_write in any::<bool>(),
+        ) {
+            prop_assume!(grant_standing(revoked, now, expires_at, uses, max_uses) != GRANT_ALLOW);
+            let c = grant_check(revoked, now, expires_at, uses, max_uses, same, listed, may_write, needs_write);
+            prop_assert_ne!(c, GRANT_ALLOW);
+        }
+    }
+
+    #[test]
     fn purpose_rules() {
         assert_eq!(purpose_check(false, false, false), GRANT_ALLOW);
         assert_eq!(purpose_check(true, true, true), GRANT_ALLOW);
@@ -1189,6 +1288,8 @@ mod tests {
             "connection_health",
             "failure_days_left",
             "grant_fit",
+            "grant_standing",
+            "grant_chain_standing",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }

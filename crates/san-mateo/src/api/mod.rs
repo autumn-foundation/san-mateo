@@ -166,6 +166,7 @@ pub const ROUTES: &[RouteSpec] = &[
     r("DELETE", "/grants/{id}", "environment:grants:delete"),
     r("GET", "/grants/{id}/calls", "environment:grants:read"),
     r("GET", "/grants/{id}/fit", "environment:grants:read"),
+    r("GET", "/grants/{id}/tree", "environment:grants:read"),
     r("GET", "/audit/ocsf", "environment:audit:read"),
     open("POST", "/grants/narrow"),
     open("ANY", "/grant/proxy/{key}/{*path}"),
@@ -327,6 +328,7 @@ pub fn router(san: SanMateo) -> Router {
         )
         .route("/grants/{id}/calls", get(grants::grant_calls))
         .route("/grants/{id}/fit", get(grants::grant_fit))
+        .route("/grants/{id}/tree", get(grants::grant_tree))
         .route("/audit/ocsf", get(grants::audit_ocsf))
         .route("/grant/proxy/{key}/{*path}", any(grants::grant_proxy))
         .route("/grant", get(grants::view_grant))

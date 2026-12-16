@@ -2186,4 +2186,172 @@ proof fn lemma_fit_never_widens(
 {
 }
 
+// ---------------------------------------------------------- grant standing
+
+/// Spec: the standing of one grant for all calls: the first gate of
+/// `grant_check` that does not look at the call.
+pub open spec fn spec_grant_standing(
+    revoked: bool,
+    now: int,
+    expires_at: int,
+    uses: int,
+    max_uses: int,
+) -> u8 {
+    if revoked {
+        GRANT_REVOKED
+    } else if now >= expires_at {
+        GRANT_EXPIRED
+    } else if uses >= max_uses {
+        GRANT_EXHAUSTED
+    } else {
+        GRANT_ALLOW
+    }
+}
+
+/// Returns the standing of one grant at `now_ms` (ADR 0039).
+pub fn grant_standing(revoked: bool, now_ms: u64, expires_at_ms: u64, uses: u64, max_uses: u64) -> (r: u8)
+    ensures
+        r == spec_grant_standing(revoked, now_ms as int, expires_at_ms as int, uses as int, max_uses as int),
+        r == GRANT_ALLOW || r == GRANT_REVOKED || r == GRANT_EXPIRED || r == GRANT_EXHAUSTED,
+        (r == GRANT_ALLOW) == spec_grant_allows(
+            revoked,
+            now_ms as int,
+            expires_at_ms as int,
+            uses as int,
+            max_uses as int,
+            true,
+            true,
+            false,
+            false,
+        ),
+{
+    if revoked {
+        GRANT_REVOKED
+    } else if now_ms >= expires_at_ms {
+        GRANT_EXPIRED
+    } else if uses >= max_uses {
+        GRANT_EXHAUSTED
+    } else {
+        GRANT_ALLOW
+    }
+}
+
+/// A grant that does not stand refuses each call, whatever the call is.
+proof fn lemma_standing_refusal_refuses_each_call(
+    revoked: bool,
+    now: int,
+    expires_at: int,
+    uses: int,
+    max_uses: int,
+    same_end_user: bool,
+    has_integration: bool,
+    may_write: bool,
+    needs_write: bool,
+)
+    requires
+        spec_grant_standing(revoked, now, expires_at, uses, max_uses) != GRANT_ALLOW,
+    ensures
+        !spec_grant_allows(
+            revoked,
+            now,
+            expires_at,
+            uses,
+            max_uses,
+            same_end_user,
+            has_integration,
+            may_write,
+            needs_write,
+        ),
+{
+}
+
+/// A grant that stands allows each call that its own list allows: a read
+/// of a listed integration, or a write with write access, by its end user.
+proof fn lemma_standing_allows_each_listed_call(
+    revoked: bool,
+    now: int,
+    expires_at: int,
+    uses: int,
+    max_uses: int,
+    may_write: bool,
+    needs_write: bool,
+)
+    requires
+        spec_grant_standing(revoked, now, expires_at, uses, max_uses) == GRANT_ALLOW,
+        may_write || !needs_write,
+    ensures
+        spec_grant_allows(revoked, now, expires_at, uses, max_uses, true, true, may_write, needs_write),
+{
+}
+
+/// Spec: the standing of a chain of grant standings, root first: the
+/// first that refuses, as the grant proxy checks the chain.
+pub open spec fn spec_chain_standing(s: Seq<u8>) -> u8
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        GRANT_ALLOW
+    } else {
+        let parent = spec_chain_standing(s.drop_last());
+        if parent == GRANT_ALLOW {
+            s.last()
+        } else {
+            parent
+        }
+    }
+}
+
+/// Returns the standing of a grant in its chain from the standing of its
+/// parent chain and its own standing (ADR 0039).
+pub fn grant_chain_standing(parent: u8, own: u8) -> (r: u8)
+    ensures
+        r == (if parent == GRANT_ALLOW { own } else { parent }),
+        (r == GRANT_ALLOW) == (parent == GRANT_ALLOW && own == GRANT_ALLOW),
+{
+    if parent == GRANT_ALLOW {
+        own
+    } else {
+        parent
+    }
+}
+
+/// One step of the fold: the chain of a child is the chain of its parent
+/// with the standing of the child at the end.
+proof fn lemma_chain_standing_step(s: Seq<u8>, own: u8)
+    ensures
+        spec_chain_standing(s.push(own)) == (if spec_chain_standing(s) == GRANT_ALLOW {
+            own
+        } else {
+            spec_chain_standing(s)
+        }),
+{
+    assert(s.push(own).drop_last() =~= s);
+}
+
+/// A chain stands only when each of its grants stands. Thus the tree
+/// never shows a grant as live under a parent that refuses each call.
+proof fn lemma_chain_live_iff_each_live(s: Seq<u8>)
+    ensures
+        (spec_chain_standing(s) == GRANT_ALLOW) == (forall|i: int|
+            0 <= i < s.len() ==> #[trigger] s[i] == GRANT_ALLOW),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        let d = s.drop_last();
+        lemma_chain_live_iff_each_live(d);
+        if spec_chain_standing(s) == GRANT_ALLOW {
+            assert forall|i: int| 0 <= i < s.len() implies #[trigger] s[i] == GRANT_ALLOW by {
+                if i < s.len() - 1 {
+                    assert(s[i] == d[i]);
+                }
+            }
+        } else if spec_chain_standing(d) != GRANT_ALLOW {
+            let j = choose|j: int| 0 <= j < d.len() && #[trigger] d[j] != GRANT_ALLOW;
+            assert(s[j] == d[j]);
+        } else {
+            assert(s[s.len() - 1] != GRANT_ALLOW);
+        }
+    }
+}
+
 } // verus!

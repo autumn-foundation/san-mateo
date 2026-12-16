@@ -599,3 +599,237 @@ async fn fit_of_a_full_call_log_is_not_complete() {
     assert_eq!(f["integrations"][0]["calls"], 1000);
     assert_eq!(f["change"], "none");
 }
+
+async fn tree(h: &Harness, id: &str) -> Value {
+    let r = call(h, "GET", &format!("/grants/{id}/tree"), &[AUTH], None).await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    r.json()["data"].clone()
+}
+
+/// Narrows the grant of `token` and returns `(id, token)` of the child.
+async fn narrow(h: &Harness, token: &str, body: Value) -> (String, String) {
+    let auth = bearer(token);
+    let r = call(
+        h,
+        "POST",
+        "/grants/narrow",
+        &[(auth.0, auth.1.as_str())],
+        Some(body),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let d = &r.json()["data"];
+    (
+        d["id"].as_str().unwrap().to_owned(),
+        d["token"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// The node of `id` in a tree reply.
+fn node<'a>(t: &'a Value, id: &str) -> &'a Value {
+    t["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|nd| nd["id"] == id)
+        .unwrap_or_else(|| panic!("no node {id} in {t}"))
+}
+
+#[tokio::test]
+async fn tree_shows_each_delegation_and_the_budget_that_the_children_share() {
+    let h = ready().await;
+    connect_crm(&h, "at-1", None, None).await;
+    h.http
+        .reply("GET", NOTES, HttpResponse::json(200, &json!([])));
+    let mut body = crm_grant("user-1", false);
+    body["max_uses"] = json!(5);
+    let (root, root_token) = new_grant(&h, body).await;
+    let (ann, ann_token) =
+        narrow(&h, &root_token, json!({"display_name": "a", "max_uses": 4})).await;
+    let (bob, bob_token) =
+        narrow(&h, &root_token, json!({"display_name": "b", "max_uses": 4})).await;
+    let (gus, _) = narrow(&h, &ann_token, json!({"display_name": "g", "max_uses": 2})).await;
+    for _ in 0..2 {
+        assert_eq!(
+            proxy(&h, "GET", &ann_token, &[]).await.status,
+            StatusCode::OK
+        );
+    }
+
+    let t = tree(&h, &root).await;
+    assert_eq!(t["root_id"], root);
+    assert_eq!(t["grants"], 4);
+    assert_eq!(t["live"], 4);
+    assert_eq!(t["oversubscribed"], 1);
+    // Depth first, each level by creation time.
+    let order: Vec<&str> = t["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|nd| nd["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        [root.as_str(), ann.as_str(), gus.as_str(), bob.as_str()]
+    );
+    let depths: Vec<u64> = t["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|nd| nd["depth"].as_u64().unwrap())
+        .collect();
+    assert_eq!(depths, [0, 1, 2, 1]);
+
+    let r = node(&t, &root);
+    assert_eq!(r["parent_id"], Value::Null);
+    assert_eq!(r["display_name"], "agent-1");
+    assert_eq!(r["integrations"], json!([{"key": "crm", "write": false}]));
+    assert_eq!(r["uses"], 2);
+    assert_eq!(r["max_uses"], 5);
+    assert_eq!(r["calls_left"], 3);
+    assert_eq!(r["standing"], "live");
+    assert_eq!(r["effective_standing"], "live");
+    assert_eq!(r["effective_calls_left"], 3);
+    assert_eq!(r["children"], 2);
+    // `ann` has 2 left and `bob` has 4 left: 6 promised, 3 there.
+    assert_eq!(r["promised"], 6);
+    assert_eq!(r["oversubscribed"], true);
+    assert!(r["expires_at"].is_string());
+    assert!(r["last_used_at"].is_string());
+
+    let nd = node(&t, &ann);
+    assert_eq!(nd["parent_id"], root);
+    assert_eq!(nd["calls_left"], 2);
+    assert_eq!(nd["effective_calls_left"], 2);
+    assert_eq!(nd["promised"], 2);
+    assert_eq!(nd["oversubscribed"], false);
+    // `bob` says 4, but its parent has only 3 left.
+    let nd = node(&t, &bob);
+    assert_eq!(nd["calls_left"], 4);
+    assert_eq!(nd["effective_calls_left"], 3);
+    assert_eq!(nd["children"], 0);
+    assert_eq!(nd["promised"], 0);
+    assert_eq!(nd["last_used_at"], Value::Null);
+    let nd = node(&t, &gus);
+    assert_eq!(nd["depth"], 2);
+    assert_eq!(nd["effective_calls_left"], 2);
+
+    // The tree holds no token.
+    let text = t.to_string();
+    for tok in [&root_token, &ann_token, &bob_token] {
+        assert!(!text.contains(tok.as_str()));
+    }
+
+    // `bob` uses the last 3 calls of the root. Each grant of the tree now
+    // refuses each call, also `ann` and `gus`, which have calls left.
+    for _ in 0..3 {
+        assert_eq!(
+            proxy(&h, "GET", &bob_token, &[]).await.status,
+            StatusCode::OK
+        );
+    }
+    let t = tree(&h, &root).await;
+    assert_eq!(t["live"], 0);
+    assert_eq!(t["oversubscribed"], 0);
+    assert_eq!(node(&t, &root)["standing"], "exhausted");
+    assert_eq!(node(&t, &root)["promised"], 0);
+    let nd = node(&t, &ann);
+    assert_eq!(nd["standing"], "live");
+    assert_eq!(nd["calls_left"], 2);
+    assert_eq!(nd["effective_standing"], "exhausted");
+    assert_eq!(nd["effective_calls_left"], 0);
+    assert_eq!(
+        proxy(&h, "GET", &ann_token, &[]).await.code(),
+        "grant_exhausted"
+    );
+
+    // The tree of ann child shows only its subtree, but its ancestors still
+    // count.
+    let t = tree(&h, &ann).await;
+    assert_eq!(t["root_id"], ann);
+    assert_eq!(t["grants"], 2);
+    assert_eq!(node(&t, &ann)["depth"], 0);
+    assert_eq!(node(&t, &ann)["effective_standing"], "exhausted");
+    assert_eq!(node(&t, &gus)["effective_standing"], "exhausted");
+}
+
+#[tokio::test]
+async fn tree_shows_a_revoked_branch_and_then_the_expiry() {
+    let h = ready().await;
+    let (root, root_token) = new_grant(&h, crm_grant("user-1", false)).await;
+    let (ann, ann_token) = narrow(&h, &root_token, json!({"display_name": "a"})).await;
+    let (gus, _) = narrow(&h, &ann_token, json!({"display_name": "g"})).await;
+    let (bob, _) = narrow(&h, &root_token, json!({"display_name": "b"})).await;
+
+    let t = tree(&h, &root).await;
+    assert_eq!(t["live"], 4);
+    let r = node(&t, &root);
+    assert_eq!(r["max_uses"], Value::Null);
+    assert_eq!(r["calls_left"], Value::Null);
+    assert_eq!(r["effective_calls_left"], Value::Null);
+    assert_eq!(r["promised"], 0);
+    assert_eq!(r["oversubscribed"], false);
+
+    let r = call(&h, "DELETE", &format!("/grants/{ann}"), &[AUTH], None).await;
+    assert!(r.status.is_success(), "{}", r.status);
+    let t = tree(&h, &root).await;
+    assert_eq!(t["live"], 2);
+    assert_eq!(node(&t, &ann)["standing"], "revoked");
+    assert_eq!(node(&t, &gus)["effective_standing"], "revoked");
+    assert_eq!(node(&t, &bob)["effective_standing"], "live");
+
+    h.clock.advance(chrono::Duration::milliseconds(
+        i64::try_from(DAY_MS).unwrap(),
+    ));
+    let t = tree(&h, &root).await;
+    assert_eq!(t["live"], 0);
+    assert_eq!(node(&t, &root)["standing"], "expired");
+    // Revoked comes first, as in the grant proxy.
+    assert_eq!(node(&t, &ann)["standing"], "revoked");
+    assert_eq!(node(&t, &bob)["effective_standing"], "expired");
+}
+
+#[tokio::test]
+async fn tree_of_an_unknown_grant_and_the_scope() {
+    let h = ready().await;
+    let (id, _) = new_grant(&h, crm_grant("user-1", false)).await;
+    let r = call(
+        &h,
+        "GET",
+        &format!("/grants/{}/tree", uuid::Uuid::nil()),
+        &[AUTH],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.code(), "unknown_grant");
+    let r = call(&h, "GET", "/grants/not-ann-uuid/tree", &[AUTH], None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    let r = call(
+        &h,
+        "POST",
+        "/environments/dev/api-keys",
+        &[AUTH],
+        Some(json!({"display_name": "lister", "scopes": ["environment:grants:list"]})),
+    )
+    .await;
+    let secret = r.json()["data"]["secret"].as_str().unwrap().to_owned();
+    let key = bearer(&secret);
+    let r = call(
+        &h,
+        "GET",
+        &format!("/grants/{id}/tree"),
+        &[(key.0, key.1.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = call(&h, "GET", &format!("/grants/{id}/tree"), &[], None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
