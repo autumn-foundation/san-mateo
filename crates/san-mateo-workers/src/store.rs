@@ -438,22 +438,26 @@ fn write_time(
     Ok(next_write_time(now, newest))
 }
 
-/// Reads the state of a record.
+/// Reads the state of a record. The value is `(state, pruned)`: `pruned`
+/// is `true` when `prune_records` emptied the data of the record.
 fn record_state(
     c: &Connection,
     connection: &str,
     model: &str,
     id: &str,
-) -> sql::Result<Option<RecordState>> {
+) -> sql::Result<Option<(RecordState, bool)>> {
     c.query_row(
-        "SELECT data_hash, deleted_at FROM sm_records \
+        "SELECT data_hash, deleted_at, data = '' FROM sm_records \
          WHERE connection = ?1 AND model = ?2 AND id = ?3",
         params![connection, model, id],
         |r| {
-            Ok(RecordState {
-                data_hash: r.get(0)?,
-                deleted: r.get::<_, Option<i64>>(1)?.is_some(),
-            })
+            Ok((
+                RecordState {
+                    data_hash: r.get(0)?,
+                    deleted: r.get::<_, Option<i64>>(1)?.is_some(),
+                },
+                r.get(2)?,
+            ))
         },
     )
     .optional()
@@ -469,7 +473,7 @@ fn upsert_record(
 ) -> sql::Result<Change> {
     let id = w.id.to_string();
     let state = record_state(c, connection, model, &id)?;
-    let change = classify_upsert(state.as_ref(), &w.data_hash);
+    let change = classify_upsert(state.as_ref().map(|(s, _)| s), &w.data_hash);
     match (change, state) {
         (Change::Added, None) => {
             c.execute(
@@ -503,8 +507,9 @@ fn upsert_record(
                 params![connection, model, id, w.data, w.data_hash, at],
             )?;
         }
-        // Pruned data comes back. The time does not change.
-        (Change::Unchanged, _) => {
+        // Pruned data comes back. The time does not change. A record that
+        // is not pruned needs no write.
+        (Change::Unchanged, Some((_, true))) => {
             c.execute(
                 "UPDATE sm_records SET data = ?4, pruned_at = NULL \
                  WHERE connection = ?1 AND model = ?2 AND id = ?3 AND data = ''",
@@ -1304,7 +1309,11 @@ impl Store for DoStore {
             let mut done = Vec::with_capacity(ids.len());
             for (id, external) in ids {
                 let id = id.to_string();
-                let change = classify_delete(record_state(&tx, &conn, &model, &id)?.as_ref());
+                let change = classify_delete(
+                    record_state(&tx, &conn, &model, &id)?
+                        .as_ref()
+                        .map(|(s, _)| s),
+                );
                 if change == Change::Deleted {
                     tx.execute(
                         "UPDATE sm_records SET deleted_at = ?4, updated_at = ?4 \

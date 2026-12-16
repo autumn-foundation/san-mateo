@@ -278,6 +278,16 @@ version change can break the API.
   error. On the connect page, each form result has `role="status"` and
   each field names it with `aria-describedby`, so a screen reader reads
   the result. See issue #86.
+- **A SQLite record save writes only a pruned record with the same
+  data.** `SqliteStore` and `DoStore` sent `UPDATE ... AND data = ''`
+  for each record of a save batch with the same data, to put back the
+  data of a pruned record. For a record that is not pruned, the update
+  changed no row. Now the read of the record also tells if it is pruned
+  (as in `PgStore`), and the store sends the update only for a pruned
+  record. In the ledger profile (20 save batches of 100 records and 20
+  delete batches of 20), the statements go from 4,880 to 3,795 (-22 %)
+  and the VM steps from 119,405 to 107,628 (-9.9 %), with the same
+  results. See `docs/perf/ledger/record-restore-*`.
 - **A Postgres sync state write is one statement.** `PgStore` wrote a
   sync state in a transaction of four statements: `BEGIN`, a
   `SELECT ... FOR KEY SHARE` on the connection row, the upsert and
