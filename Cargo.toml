@@ -81,14 +81,3 @@ module_name_repetitions = "allow"
 unused_async_trait_impl = "allow"
 assert_is_empty = "allow"
 
-[patch.crates-io]
-# The connect wait of autumn-harvest-agent is on trunk-dev only
-# (autumn-harvest #2955 and #2966). Drop this table at the next
-# autumn-harvest release, and pin that version instead. ADR 0020.
-autumn-harvest = { git = "https://github.com/autumn-foundation/autumn-harvest", rev = "7ef2fb6ea89e0502072b018323a55367076af89e" }
-autumn-harvest-agent = { git = "https://github.com/autumn-foundation/autumn-harvest", rev = "7ef2fb6ea89e0502072b018323a55367076af89e" }
-# The WASM sandbox crate of feature `wasm-functions` is not on crates.io
-# yet (autumn-harvest #3087, merged to trunk-dev by PR #3089). Drop it with
-# the two lines above.
-# ADR 0032.
-autumn-harvest-wasm = { git = "https://github.com/autumn-foundation/autumn-harvest", rev = "121fbd449b1ede9ca09ca51d38cbb074ccb8ecec" }

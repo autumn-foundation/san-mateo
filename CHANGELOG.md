@@ -268,6 +268,13 @@ version change can break the API.
 
 ### Changed
 
+- **Breaking:** `autumn-plugin-san-mateo` 0.6.0 moves to autumn-web 0.12.
+  Apps on autumn-web 0.11 stay on 0.5.0.
+- **Breaking:** `san-mateo-harvest` 0.6.0 moves to autumn-harvest 0.12.
+  Apps on autumn-harvest 0.11 stay on 0.5.0.
+- The `wasm-functions` feature of `san-mateo` uses `autumn-harvest-wasm`
+  0.12 from crates.io. The workspace no longer patches the Harvest crates
+  to git commits.
 - **The connect flow tells the user and the app about an error.** A
   browser page load of `GET /oauth/connect/{key}` that fails (for example
   a connection config value that does not match its pattern, or a connect
