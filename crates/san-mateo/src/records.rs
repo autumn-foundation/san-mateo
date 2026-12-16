@@ -105,7 +105,12 @@ pub fn next_write_time(now: DateTime<Utc>, newest: Option<DateTime<Utc>>) -> Dat
 /// model and the external id.
 #[must_use]
 pub fn record_id(connection: Uuid, model: &str, external_id: &str) -> Uuid {
-    let name = crate::crypto::aad(&[&connection.to_string(), model, external_id]);
+    let mut c = Uuid::encode_buffer();
+    let name = crate::crypto::aad(&[
+        connection.hyphenated().encode_lower(&mut c),
+        model,
+        external_id,
+    ]);
     Uuid::new_v5(&RECORD_NAMESPACE, &name)
 }
 
@@ -603,6 +608,15 @@ mod tests {
             .collect();
         let v = json!({ all.clone(): [all, 1.5, -0.0, 1e300, -7, u64::MAX, null, false] });
         assert_eq!(canonical_json(&v), canonical_model(&v));
+    }
+
+    proptest! {
+        #[test]
+        fn record_id_matches_the_text_of_the_connection(c in any::<u128>(), model in "[a-z_]{1,20}", ext in ".{0,40}") {
+            let c = Uuid::from_u128(c);
+            let name = crate::crypto::aad(&[&c.to_string(), &model, &ext]);
+            prop_assert_eq!(record_id(c, &model, &ext), Uuid::new_v5(&RECORD_NAMESPACE, &name));
+        }
     }
 
     proptest! {

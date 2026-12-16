@@ -73,7 +73,12 @@ fn effective_frequency_ms(state: &SyncStateRow, sync: &dyn SyncFunction) -> u64 
 }
 
 fn checkpoint_aad(connection: Uuid, sync_name: &str) -> Vec<u8> {
-    crate::crypto::aad(&["sync_checkpoint", &connection.to_string(), sync_name])
+    let mut c = Uuid::encode_buffer();
+    crate::crypto::aad(&[
+        "sync_checkpoint",
+        connection.hyphenated().encode_lower(&mut c),
+        sync_name,
+    ])
 }
 
 fn panic_text() -> Error {
@@ -938,6 +943,23 @@ impl Background {
                 .is_err()
         {
             self.abort.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn checkpoint_aad_matches_the_text_of_the_connection(c in any::<u128>(), name in ".{0,40}") {
+            let c = Uuid::from_u128(c);
+            prop_assert_eq!(
+                checkpoint_aad(c, &name),
+                crate::crypto::aad(&["sync_checkpoint", &c.to_string(), &name])
+            );
         }
     }
 }

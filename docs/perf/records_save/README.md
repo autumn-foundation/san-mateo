@@ -157,3 +157,59 @@ Steps that were measured on the way (same bench, same machine):
 
 The stack buffer and the `dyn` calls cost more than the HMAC update of
 each small write.
+
+## Baseline: the AAD and the text of each sealed record (main @ 27205db)
+
+`cargo xtask bench records_save --size 1000 --calls 20`:
+
+| Counter (for each call, 1,000 records) | Value |
+|---|---|
+| Instructions | 62,054,851 |
+| Heap blocks | 44,043 |
+| Heap bytes | 3,501,410 |
+
+Heap blocks for each call, by site (DHAT). The bench makes the input
+records (about 20,000 blocks). Of the other 24,000 blocks:
+
+| Site | Blocks | Cause |
+|---|---|---|
+| `crypto::aad` | 8,000 | Starts from an empty `Vec` and grows 4 times, 2 times for each record (`record_aad` and `record_id`) |
+| `KeyRing::seal` (`format!`) | 4,000 | The output `String` grows from empty |
+| `KeyRing::seal` (base64) | 2,000 | A new `String` for the nonce and one for the ciphertext |
+| `Uuid::to_string` | 3,000 | 2 in `record_aad`, 1 in `record_id` |
+
+Inclusive instructions for each call (callgrind): `crypto::aad` 3,237,880
+(5.2 %), of which the `Vec` growth is 2,866,281 (4.6 %).
+`alloc::fmt::format` 3,862,713 (6.2 %). `KeyRing::seal` 9,505,150
+(15.3 %), of which base64 2,988,692 (4.8 %). The allocator (`malloc`,
+`free`, `realloc`) is about 30 % of the call.
+
+## After: buffers of the full length for the AAD and the sealed text
+
+`crypto::aad` makes its `Vec` with the sum of the part lengths.
+`KeyRing::seal` writes the prefix, the key id and the two base64 parts
+into one `String` of the full length (`base64::encoded_len`,
+`Engine::encode_string`). `record_aad`, `record_id` and `checkpoint_aad`
+write each UUID into a stack buffer (`Uuid::encode_buffer`). The bytes do
+not change. The tests `aad_bytes_are_golden`,
+`aad_matches_the_growing_model`, `sealed_text_has_the_documented_layout`,
+`record_aad_matches_the_text_of_the_ids`,
+`record_id_matches_the_text_of_the_connection`,
+`checkpoint_aad_matches_the_text_of_the_connection` and the golden record
+id lock them.
+
+`cargo xtask bench records_save --size 1000 --calls 20`:
+
+| Counter (for each call, 1,000 records) | Before | After | Change |
+|---|---|---|---|
+| Instructions | 62,054,851 | 56,393,061 | -9.1 % |
+| Heap blocks | 44,043 | 30,044 | -31.8 % |
+| Heap bytes | 3,501,410 | 2,649,042 | -24.3 % |
+
+The sites in the baseline table made 17,000 heap blocks for each call.
+Now they make 3,000 (DHAT): one `Vec` for each AAD (2 for each record) and
+one `String` for each sealed text. Each seal still
+makes one `getrandom` system call for its nonce (`OsRng`): `strace -c`
+counts 21,007 calls in a run of 21 batches. A user-space CSPRNG would
+remove them, but it changes the nonce source of the key ring: that is a
+decision for a person, not a change of this kind.

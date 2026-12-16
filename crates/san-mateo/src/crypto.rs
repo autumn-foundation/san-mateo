@@ -159,12 +159,22 @@ impl KeyRing {
                 },
             )
             .map_err(|_| Error::Crypto)?;
-        Ok(format!(
-            "{SEALED_PREFIX}.{}.{}.{}",
-            self.active,
-            URL_SAFE_NO_PAD.encode(nonce),
-            URL_SAFE_NO_PAD.encode(ct)
-        ))
+        // Write the text into one buffer of the full length: a `format!`
+        // of the parts grows its buffer and makes a `String` for each part.
+        let len = SEALED_PREFIX.len()
+            + self.active.len()
+            + 3
+            + base64::encoded_len(nonce.len(), false).unwrap_or(0)
+            + base64::encoded_len(ct.len(), false).unwrap_or(0);
+        let mut out = String::with_capacity(len);
+        out.push_str(SEALED_PREFIX);
+        out.push('.');
+        out.push_str(&self.active);
+        out.push('.');
+        URL_SAFE_NO_PAD.encode_string(nonce, &mut out);
+        out.push('.');
+        URL_SAFE_NO_PAD.encode_string(&ct, &mut out);
+        Ok(out)
     }
 
     /// Decrypts a sealed value.
@@ -347,7 +357,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// parts never give the same AAD.
 #[must_use]
 pub fn aad(parts: &[&str]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(parts.iter().map(|p| 4 + p.len()).sum());
     for p in parts {
         let len = u32::try_from(p.len()).unwrap_or(u32::MAX);
         out.extend_from_slice(&len.to_be_bytes());
@@ -584,6 +594,16 @@ mod tests {
     }
 
     #[test]
+    fn aad_bytes_are_golden() {
+        // Sealed rows use these bytes. If they change, no row opens.
+        assert_eq!(
+            aad(&["record", "ab", ""]),
+            b"\0\0\0\x06record\0\0\0\x02ab\0\0\0\0".to_vec()
+        );
+        assert!(aad(&[]).is_empty());
+    }
+
+    #[test]
     fn constant_time_compare() {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
@@ -596,6 +616,37 @@ mod tests {
             let r = ring();
             let s = r.seal(&data, &aad_bytes).unwrap();
             prop_assert_eq!(r.open(&s, &aad_bytes).unwrap(), data);
+        }
+
+        #[test]
+        fn sealed_text_has_the_documented_layout(data in proptest::collection::vec(any::<u8>(), 0..512), id in "[A-Za-z0-9_-]{1,32}") {
+            let r = KeyRing::new(&id, [9; 32]).unwrap();
+            let s = r.seal(&data, b"row").unwrap();
+            let parts: Vec<&str> = s.split('.').collect();
+            prop_assert_eq!(parts.len(), 4);
+            prop_assert_eq!(parts[0], SEALED_PREFIX);
+            prop_assert_eq!(parts[1], id.as_str());
+            let nonce = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+            let ct = URL_SAFE_NO_PAD.decode(parts[3]).unwrap();
+            prop_assert_eq!(nonce.len(), 12);
+            prop_assert_eq!(ct.len(), data.len() + 16);
+            let model = format!(
+                "{SEALED_PREFIX}.{id}.{}.{}",
+                URL_SAFE_NO_PAD.encode(&nonce),
+                URL_SAFE_NO_PAD.encode(&ct)
+            );
+            prop_assert_eq!(s, model);
+        }
+
+        #[test]
+        fn aad_matches_the_growing_model(parts in proptest::collection::vec(".{0,40}", 0..6)) {
+            let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+            let mut model = Vec::new();
+            for p in &parts {
+                model.extend_from_slice(&u32::try_from(p.len()).unwrap().to_be_bytes());
+                model.extend_from_slice(p.as_bytes());
+            }
+            prop_assert_eq!(aad(&refs), model);
         }
     }
 }
