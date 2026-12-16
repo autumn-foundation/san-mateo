@@ -289,6 +289,12 @@ impl PgStore {
 impl PgStore {
     /// Adds a sync state, or sets the stored data to `update` (SQL over
     /// `sm_sync_states.data` and `EXCLUDED.data`). `update` is fixed text.
+    ///
+    /// The write is one statement, with no transaction and no row lock on
+    /// the connection. The foreign key of `sm_sync_states` refuses a state
+    /// for an unknown connection, and also locks the connection row during
+    /// an insert, so a delete of the connection cannot run at the same
+    /// time. An update does not change the key, so it reads no connection.
     async fn write_sync_state(&self, row: &SyncStateRow, update: &str) -> Result<()> {
         let data = rows::sync_data(row)?;
         let sql = format!(
@@ -296,25 +302,19 @@ impl PgStore {
              ON CONFLICT (connection, sync_name) DO UPDATE SET data = {update}"
         );
         let mut c = self.conn().await?;
-        let written = c
-            .transaction(async |c| {
-                if !lock_connection(c, row.connection).await? {
-                    return Ok(false);
-                }
-                diesel::sql_query(&sql)
-                    .bind::<diesel::sql_types::Uuid, _>(row.connection)
-                    .bind::<Text, _>(&row.sync_name)
-                    .bind::<diesel::sql_types::Jsonb, _>(&data)
-                    .execute(c)
-                    .await?;
-                Ok::<_, diesel::result::Error>(true)
-            })
+        match diesel::sql_query(&sql)
+            .bind::<diesel::sql_types::Uuid, _>(row.connection)
+            .bind::<Text, _>(&row.sync_name)
+            .bind::<diesel::sql_types::Jsonb, _>(&data)
+            .execute(&mut c)
             .await
-            .map_err(db)?;
-        if written {
-            Ok(())
-        } else {
-            Err(unknown_connection(row.connection))
+        {
+            Ok(_) => Ok(()),
+            Err(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::ForeignKeyViolation,
+                _,
+            )) => Err(unknown_connection(row.connection)),
+            Err(e) => Err(db(e)),
         }
     }
 }

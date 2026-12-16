@@ -680,3 +680,82 @@ async fn connect_uses_the_policy_idle_limit() {
     s.migrate().await.unwrap();
     s.list_integrations("env-idle-check").await.unwrap();
 }
+
+/// The `xmax` of a connection row. A row lock (`FOR KEY SHARE`) sets it to
+/// the id of the transaction that locks the row.
+async fn connection_xmax(url: &str, id: Uuid) -> String {
+    use diesel::sql_types::Text;
+    use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl as _};
+    #[derive(diesel::QueryableByName)]
+    struct X {
+        #[diesel(sql_type = Text)]
+        xmax: String,
+    }
+    let mut admin = AsyncPgConnection::establish(url).await.unwrap();
+    diesel::sql_query("SELECT xmax::text AS xmax FROM sm_connections WHERE id = $1")
+        .bind::<diesel::sql_types::Uuid, _>(id)
+        .get_result::<X>(&mut admin)
+        .await
+        .unwrap()
+        .xmax
+}
+
+/// A sync state write is one statement. A write that changes a stored
+/// sync state does not lock the row of its connection: the foreign key
+/// keeps the rule, with no row lock and no WAL record for the lock. An
+/// unknown connection still gives `UnknownConnection`.
+#[tokio::test]
+async fn a_sync_state_write_is_one_statement_and_does_not_lock_the_connection() {
+    use san_mateo::store::{SyncCounts, SyncStateRow, SyncStatus};
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+        return;
+    };
+    let s =
+        PgStore::connect_with_idle_check(&url, 1, std::time::Duration::from_secs(3_600)).unwrap();
+    s.migrate().await.unwrap();
+    let conn = new_connection(&s).await;
+    let state = |status| SyncStateRow {
+        connection: conn,
+        sync_name: "contacts".to_owned(),
+        status,
+        frequency_ms: 60_000,
+        paused: false,
+        last_started_at: None,
+        last_finished_at: None,
+        last_success_at: None,
+        last_error: None,
+        last_counts: SyncCounts::default(),
+        frequency_override_ms: None,
+        checkpoint: None,
+    };
+    s.put_sync_state(state(SyncStatus::Running)).await.unwrap();
+    let pid = pool_pid(&s).await;
+    let before = connection_xmax(&url, conn).await;
+    s.put_sync_state(state(SyncStatus::Success)).await.unwrap();
+    let q = last_query(&url, pid).await;
+    assert!(
+        q.trim_start().starts_with("INSERT INTO sm_sync_states"),
+        "{q}"
+    );
+    assert_eq!(
+        connection_xmax(&url, conn).await,
+        before,
+        "the connection row got a lock"
+    );
+    assert_eq!(
+        s.get_sync_state(conn, "contacts")
+            .await
+            .unwrap()
+            .map(|r| r.status),
+        Some(SyncStatus::Success)
+    );
+    let missing = SyncStateRow {
+        connection: Uuid::new_v4(),
+        ..state(SyncStatus::Running)
+    };
+    assert!(matches!(
+        s.put_sync_state(missing).await,
+        Err(san_mateo::Error::UnknownConnection(_))
+    ));
+}
