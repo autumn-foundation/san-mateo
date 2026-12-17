@@ -90,18 +90,19 @@ fn ms(t: DateTime<Utc>) -> u64 {
     u64::try_from(t.timestamp_millis()).unwrap_or(0)
 }
 
-/// The own standing and the own calls left of a grant.
+/// The own standing and the own calls left of a grant. The calls left
+/// are `u64::MAX` for a grant with no limit, also after it was used.
 fn own(row: &GrantRow, now: u64) -> (u8, u64) {
-    let max = row.max_uses.unwrap_or(u64::MAX);
     (
         grant_standing(
             row.revoked_at.is_some(),
             now,
             ms(row.expires_at),
             row.uses,
-            max,
+            row.max_uses.unwrap_or(u64::MAX),
         ),
-        max.saturating_sub(row.uses),
+        row.max_uses
+            .map_or(u64::MAX, |max| max.saturating_sub(row.uses)),
     )
 }
 
