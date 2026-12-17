@@ -794,6 +794,34 @@ async fn tree_shows_a_revoked_branch_and_then_the_expiry() {
     assert_eq!(node(&t, &bob)["effective_standing"], "expired");
 }
 
+/// A grant with no limit has no limit after a call too. Its calls left
+/// stay `null`, and its children cannot oversubscribe it.
+#[tokio::test]
+async fn tree_of_used_grants_with_no_limit_shows_no_limit() {
+    let h = ready().await;
+    connect_crm(&h, "at-1", None, None).await;
+    h.http
+        .reply("GET", NOTES, HttpResponse::json(200, &json!([])));
+    let (root, root_token) = new_grant(&h, crm_grant("user-1", false)).await;
+    let (ann, ann_token) = narrow(&h, &root_token, json!({"display_name": "a"})).await;
+    for token in [&root_token, &ann_token] {
+        assert_eq!(proxy(&h, "GET", token, &[]).await.status, StatusCode::OK);
+    }
+
+    let t = tree(&h, &root).await;
+    assert_eq!(t["live"], 2);
+    assert_eq!(t["oversubscribed"], 0);
+    for (id, uses) in [(&root, 2), (&ann, 1)] {
+        let nd = node(&t, id);
+        assert_eq!(nd["uses"], uses);
+        assert_eq!(nd["max_uses"], Value::Null);
+        assert_eq!(nd["calls_left"], Value::Null, "{nd}");
+        assert_eq!(nd["effective_calls_left"], Value::Null, "{nd}");
+        assert_eq!(nd["promised"], 0, "{nd}");
+        assert_eq!(nd["oversubscribed"], false, "{nd}");
+    }
+}
+
 #[tokio::test]
 async fn tree_of_an_unknown_grant_and_the_scope() {
     let h = ready().await;

@@ -85,6 +85,7 @@ pub use grant_tree::{GrantTree, GrantTreeNode};
 mod grant_release;
 pub use grant_release::GrantRelease;
 mod records;
+pub(crate) use records::RecordsText;
 
 /// The prefix of a connect session token.
 pub const CONNECT_TOKEN_PREFIX: &str = "smcs_";
