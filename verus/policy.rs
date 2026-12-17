@@ -2354,4 +2354,64 @@ proof fn lemma_chain_live_iff_each_live(s: Seq<u8>)
     }
 }
 
+
+// ------------------------------------------------------------ grant release
+
+/// Spec: the holder of `holder` reaches the grant with the chain `chain`
+/// (root first) when the chain holds the holder (ADR 0040).
+pub open spec fn spec_release_reaches(chain: Seq<u128>, holder: u128) -> bool {
+    chain.contains(holder)
+}
+
+/// Returns `true` when the holder of the grant `holder` can release the
+/// grant whose chain is `target_chain` (ADR 0040).
+pub fn grant_release_reaches(target_chain: &[u128], holder: u128) -> (r: bool)
+    ensures
+        r == spec_release_reaches(target_chain@, holder),
+{
+    let mut i: usize = 0;
+    while i < target_chain.len()
+        invariant
+            0 <= i <= target_chain.len(),
+            forall|j: int| 0 <= j < i ==> target_chain@[j] != holder,
+        decreases target_chain.len() - i,
+    {
+        if target_chain[i] == holder {
+            assert(target_chain@[i as int] == holder);
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A holder reaches its own grant and each grant narrowed from it: the
+/// chain of such a grant is the chain of the holder and then more grants.
+proof fn lemma_release_reaches_self_and_below(holder_chain: Seq<u128>, below: Seq<u128>)
+    requires
+        holder_chain.len() > 0,
+    ensures
+        spec_release_reaches(holder_chain + below, holder_chain.last()),
+{
+    let t = holder_chain + below;
+    assert(t[holder_chain.len() - 1] == holder_chain.last());
+}
+
+/// A holder never reaches a grant above it: the chain of an ancestor is a
+/// strict prefix of the chain of the holder, and a chain holds each id
+/// one time only.
+proof fn lemma_release_never_reaches_up(holder_chain: Seq<u128>, n: int)
+    requires
+        holder_chain.no_duplicates(),
+        0 <= n < holder_chain.len(),
+    ensures
+        !spec_release_reaches(holder_chain.subrange(0, n), holder_chain.last()),
+{
+    let t = holder_chain.subrange(0, n);
+    if t.contains(holder_chain.last()) {
+        let j = choose|j: int| 0 <= j < t.len() && t[j] == holder_chain.last();
+        assert(holder_chain[j] == holder_chain[holder_chain.len() - 1]);
+    }
+}
+
 } // verus!

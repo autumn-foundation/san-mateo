@@ -1681,6 +1681,50 @@ paths:
                       calls_left: { type: [integer, "null"], minimum: 0 }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
+  /grant/release:
+    post:
+      tags: [Grants]
+      operationId: releaseGrant
+      security: [{ grantToken: [] }]
+      summary: The holder of a grant ends its own grant, or a grant narrowed from it.
+      description: |
+        The caller sends its grant token. With no body, or with no
+        `grant_id`, the release ends the grant of the token. With
+        `grant_id`, it ends that grant, which must be the grant of the
+        token or a grant narrowed from it at any depth. The grants below
+        the released grant end with it. A grant above or beside the caller
+        gives 404 `unknown_grant`, the same as an id that is no grant. A
+        second release is not an error: it ends nothing and keeps the
+        first `revoked_at`. `ended` is the number of grants that the grant
+        proxy allowed before the release and refuses now (ADR 0040).
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                grant_id: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The released grant, with no token.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id: { type: string, format: uuid }
+                      parent_id: { type: [string, "null"], format: uuid }
+                      display_name: { type: string }
+                      revoked_at: { type: string, format: date-time }
+                      ended: { type: integer, minimum: 0 }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /grant/mcp:
     post:
       tags: [MCP]
@@ -1691,7 +1735,8 @@ paths:
         One JSON-RPC 2.0 message for each request: `initialize`,
         `server/discover`, `ping`, `tools/list` and `tools/call`. The tools
         are grant_get (`GET /grant`), proxy (`/grant/proxy`), grant_check
-        (`POST /grant/check`) and grant_narrow (`POST /grants/narrow`). Each
+        (`POST /grant/check`), grant_narrow (`POST /grants/narrow`) and
+        grant_release (`POST /grant/release`). Each
         tool calls its route with the grant token of the caller. When the
         end user has no connection, a client
         that declares URL elicitation in its `_meta` client capabilities

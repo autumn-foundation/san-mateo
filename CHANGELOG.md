@@ -6,6 +6,16 @@ version change can break the API.
 
 ## Unreleased
 
+### Added
+
+- **Grant release.** `POST /grant/release`: the holder of a grant token
+  ends its own grant, or with `grant_id` a grant narrowed from it, and
+  each grant below. It never reaches a grant above or beside the holder
+  (404 `unknown_grant`). The reply has `ended`, the number of grants that
+  stopped. The grant MCP server has a `grant_release` tool.
+  `SanMateo::release_grant` and `GrantRelease` in Rust.
+  `policy::grant_release_reaches`, proved in Verus. ADR 0040.
+
 ## 2026-12-17 release
 
 | Crate | Version |

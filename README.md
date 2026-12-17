@@ -856,6 +856,12 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   share the calls of their parent: `oversubscribed` is true when the
   live children were promised more calls than the parent has left. See
   [ADR 0039](docs/adr/0039-grant-tree.md).
+- **Release.** `POST /grant/release` with the grant token ends the grant
+  when the work is done. With `{"grant_id": "..."}` it ends a grant that
+  the holder narrowed, at any depth, for example a sub-agent that went
+  wrong. The grants below end too. A grant above or beside the holder
+  gives 404. `ended` is the number of grants that stopped. See
+  [ADR 0040](docs/adr/0040-grant-release.md).
 - **Preflight.** `POST /grant/check` with the grant token and
   `{"integration": "github", "method": "POST"}` tells if the call would go
   through now: `allowed`, `refusal` (the error code of the proxy),
@@ -900,7 +906,8 @@ See [ADR 0023](docs/adr/0023-goal-and-intent.md).
 An agent can use its grant through MCP: `POST /grant/mcp` with
 `Authorization: Bearer <grant token>`. The tools are `grant_get`
 (`GET /grant`), `proxy` (`/grant/proxy`), `grant_check`
-(`POST /grant/check`) and `grant_narrow` (`POST /grants/narrow`). Each tool calls its route with the same token, so
+(`POST /grant/check`), `grant_narrow` (`POST /grants/narrow`) and
+`grant_release` (`POST /grant/release`). Each tool calls its route with the same token, so
 a tool can do only what the grant allows.
 
 When the end user has no connection for an integration of the grant, the
