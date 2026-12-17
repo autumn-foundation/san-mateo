@@ -171,3 +171,24 @@ async fn a_success_after_a_retry_is_charged_once_for_each_send() {
     assert_eq!(h.http.requests_to(NOTES).len(), 2);
     assert_eq!(uses(&h, &id).await, 2);
 }
+
+#[tokio::test]
+async fn the_in_process_grant_caller_keeps_the_budget_too() {
+    use san_mateo::caller::{GrantCaller, ProviderCaller as _};
+    use san_mateo::proxy::ProxyRequest;
+    use san_mateo::secret::Secret;
+
+    let h = ready().await;
+    connect_crm(&h, "at-1", None, None).await;
+    h.http.reply("POST", NOTES, HttpResponse::new(500, ""));
+    let (id, token) = new_grant(&h, true, 2).await;
+    let caller = GrantCaller::new(h.san.clone(), Secret::new(token));
+
+    let mut request = ProxyRequest::new("POST", "/v3/notes").retries(9);
+    request.retry_on = vec![500];
+    let reply = caller.call("crm", request).await.unwrap();
+
+    assert_eq!(reply.status, 500);
+    assert_eq!(h.http.requests_to(NOTES).len(), 2);
+    assert_eq!(uses(&h, &id).await, 2);
+}

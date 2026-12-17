@@ -564,7 +564,8 @@ impl SanMateo {
     ///
     /// The path never picks the host: any base URL override is dropped.
     /// Each grant of the chain must allow the call, and each is charged one
-    /// call. Each call, allowed or refused, gets an entry in the call log,
+    /// call for each send: a retry is charged too, and the budget stops
+    /// the retries. Each call, allowed or refused, gets an entry in the call log,
     /// with no body, header or query string. The entry has the goal and the
     /// intent of `request.purpose`, which never go upstream. A grant with
     /// `require_purpose` refuses a call without them (ADR 0023).
@@ -634,7 +635,7 @@ impl SanMateo {
         }
         request.base_url_override = None;
         let key = ConnectionKey::new(integration, &connection.connection_id);
-        let result = self.proxy(&env, &key, request).await;
+        let result = self.proxy_charged(&env, &key, request, &ids).await;
         log.status = result.as_ref().ok().map(|r| r.status);
         self.log_grant_call(log).await;
         result
