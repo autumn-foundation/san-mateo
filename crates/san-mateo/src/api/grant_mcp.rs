@@ -3,8 +3,9 @@
 //!
 //! An agent connects with its grant token as `Authorization: Bearer`. Each
 //! tool sends one request to a grant route of the REST router with the same
-//! token: `GET /grant`, `/grant/proxy/{key}/{path}`, `POST /grant/check`
-//! and `POST /grants/narrow`. Thus a tool can do only what the grant allows.
+//! token: `GET /grant`, `/grant/proxy/{key}/{path}`, `POST /grant/check`,
+//! `POST /grants/narrow` and `POST /grant/release`. Thus a tool can do only
+//! what the grant allows.
 //!
 //! When the end user has no connection for an integration of the grant,
 //! the `proxy` tool asks the user to connect one. A client that declares
@@ -92,6 +93,16 @@ fn tools() -> Value {
                     "expires_in_ms": {"type": "integer", "minimum": 1},
                     "max_uses": {"type": "integer", "minimum": 0},
                     "require_purpose": {"type": "boolean", "description": "Refuse each call of the child with no goal or no intent."},
+                },
+            },
+        },
+        {
+            "name": "grant_release",
+            "description": "Ends this grant when your work is done, or with grant_id a grant that you narrowed for a sub-agent. The grants below it end too. It cannot end a grant above or beside yours. Use it so that a token you no longer need cannot be used.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "grant_id": {"type": "string", "description": "The id of the grant to end: this grant or one below it. Default: this grant."},
                 },
             },
         },
@@ -328,6 +339,12 @@ async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value,
             headers: Vec::new(),
             body: Some(Value::Object(args)),
         },
+        "grant_release" => Call {
+            method: "POST".to_owned(),
+            uri: "/grant/release".to_owned(),
+            headers: Vec::new(),
+            body: Some(Value::Object(args)),
+        },
         other => return Err(bad_params(format!("unknown tool {other}"))),
     };
     let reply = run(san, token, call).await?;
@@ -398,7 +415,13 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(
             listed,
-            ["grant_get", "proxy", "grant_check", "grant_narrow"]
+            [
+                "grant_get",
+                "proxy",
+                "grant_check",
+                "grant_narrow",
+                "grant_release"
+            ]
         );
     }
 

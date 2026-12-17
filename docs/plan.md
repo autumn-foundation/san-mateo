@@ -253,7 +253,9 @@ that need a reconnect, a refresh or a review, ADR 0033),
 webhook, with no forward, ADR 0035), `/grants/:id/fit` (the
 narrowest grant that allows each past call, ADR 0038), and
 `/grants/:id/tree` (the delegation tree of a grant, with the standing
-and the shared calls of each grant in its chain, ADR 0039).
+and the shared calls of each grant in its chain, ADR 0039), and
+`/grant/release` (the holder of a grant token ends its grant or a grant
+below it, ADR 0040).
 San Mateo also has `/health`, `/openapi.yaml` (the OpenAPI 3.1 document; `tests/openapi.rs` checks it against `api::ROUTES`) and the
 connect page `/connect`. `api::ROUTES` lists all routes. Differences are in
 `README.md`.

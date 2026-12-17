@@ -215,7 +215,16 @@ async fn the_grant_mcp_server_lists_its_tools_and_needs_a_grant_token() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["grant_get", "proxy", "grant_check", "grant_narrow"]);
+    assert_eq!(
+        names,
+        [
+            "grant_get",
+            "proxy",
+            "grant_check",
+            "grant_narrow",
+            "grant_release"
+        ]
+    );
 
     let (status, _) = send(
         &h,
@@ -409,4 +418,53 @@ async fn the_check_tool_asks_before_the_agent_acts() {
     .await;
     assert_eq!(r["result"]["isError"], true, "an unknown argument: {r}");
     assert_eq!(h.http.requests().len(), sent_before, "nothing went out");
+}
+
+#[tokio::test]
+async fn the_release_tool_ends_a_sub_agent_grant_and_then_its_own() {
+    let h = ready().await;
+    let token = grant_in(&h, "dev", &[("crm", false)]).await;
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "grant_narrow", "arguments": {"display_name": "sub"}}),
+    )
+    .await;
+    let child: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let child_id = child["data"]["id"].as_str().unwrap().to_owned();
+    let child_token = child["data"]["token"].as_str().unwrap().to_owned();
+
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "grant_release", "arguments": {"grant_id": child_id}}),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let reply: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reply["data"]["id"], child_id.as_str());
+    assert_eq!(reply["data"]["ended"], 1);
+
+    // The sub-agent cannot end the grant above it.
+    let parent_id = child["data"]["parent_id"].as_str().unwrap().to_owned();
+    let r = rpc(
+        &h,
+        &child_token,
+        "tools/call",
+        json!({"name": "grant_release", "arguments": {"grant_id": parent_id}}),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], true, "{r}");
+
+    // With no arguments, the tool ends the grant of the caller.
+    let r = rpc(&h, &token, "tools/call", json!({"name": "grant_release"})).await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let reply: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reply["data"]["ended"], 1);
+    assert!(reply["data"]["revoked_at"].is_string());
 }
