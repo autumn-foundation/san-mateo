@@ -83,6 +83,7 @@ pub use grant_fit::{FitChange, GrantFit, IntegrationFit, MAX_NOT_GRANTED};
 mod grant_tree;
 pub use grant_tree::{GrantTree, GrantTreeNode};
 mod records;
+pub(crate) use records::RecordsText;
 
 /// The prefix of a connect session token.
 pub const CONNECT_TOKEN_PREFIX: &str = "smcs_";
