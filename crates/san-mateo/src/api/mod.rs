@@ -1837,7 +1837,7 @@ async fn list_records(
     State(san): State<SanMateo>,
     headers: HeaderMap,
     RawQuery(q): RawQuery,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<Response> {
     let key = connection_from_headers(&headers)?;
     let pairs = query_pairs(q.as_deref());
     let model = query_get(&pairs, "model")
@@ -1864,12 +1864,29 @@ async fn list_records(
         filter: query_get(&pairs, "filter").map(str::to_owned),
         ids,
     };
-    let page = san.list_records(&env, &key, request).await?;
-    Ok(axum::Json(page_reply(
-        "records",
-        page.records,
-        page.next_cursor,
-    )))
+    let page = san.list_records_text(&env, &key, request).await?;
+    records_reply(&page)
+}
+
+/// Writes the reply of `GET /records`: the bytes of
+/// `page_reply("records", ..)` for the same page. The records text goes
+/// into the reply as it is.
+fn records_reply(page: &crate::service::RecordsText) -> ApiResult<Response> {
+    let mut body = Vec::with_capacity(page.records.len() + 64);
+    body.extend_from_slice(b"{\"next_cursor\":");
+    serde_json::to_writer(&mut body, &page.next_cursor)
+        .map_err(|e| ApiError(Error::Internal(format!("serialize: {e}"))))?;
+    body.extend_from_slice(b",\"records\":");
+    body.extend_from_slice(&page.records);
+    body.push(b'}');
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        body,
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]

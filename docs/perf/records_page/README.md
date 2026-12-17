@@ -67,3 +67,69 @@ The route parses each decrypted record into a `Value`, then writes it
 again as JSON. A `RawValue` reply could copy the decrypted bytes and add
 `_nango_metadata` without the parse, the drop and most of the write. That
 changes the public type `RecordPage::records`, so it needs a decision.
+
+## Baseline: the route parses each record and writes it again (main @ 1fbc9d8)
+
+`cargo xtask bench records_page --calls 20`:
+
+| Counter | Value for each call |
+|---|---|
+| Instructions | 8,018,968 |
+| Heap blocks | 6,481 |
+| Heap bytes | 914,935 |
+
+The cost of one call (callgrind, inclusive):
+
+| Function | Instructions for each call | Part of the call |
+|---|---|---|
+| `SanMateo::record_json` (100 records) | 4,856,131 | 60.6 % |
+| of it: the parse of the decrypted JSON into a `Value` | 2,611,098 | 32.6 % |
+| of it: `KeyRing::open` (base64 and AES-GCM) | 1,220,879 | 15.2 % |
+| `axum::Json::into_response` (write the reply) | 2,564,638 | 32.0 % |
+| of it: drop of the records | 848,305 | 10.6 % |
+
+`save_records` keeps the JSON bytes of each record value
+(`serde_json::to_vec`). The route parses these bytes into a `Value`,
+adds `_nango_metadata` and writes the `Value` again. The write gives the
+same bytes as the parse input, plus the metadata. The parse, the write
+of the record and the drop are about 60 % of the call. DHAT gives about
+45 heap blocks for each record in the parse.
+
+## After: write the stored JSON of each record into the reply
+
+`GET /records` uses `SanMateo::list_records_text` (crate only). For each
+record, it opens the stored text and finds the place of
+`_nango_metadata` among the top-level keys. It does not parse the values:
+it skips each one as a `RawValue`. Then it writes the text with the
+metadata in that place into one buffer for the page. The reply has the
+bytes of the `Value` path when the stored text is the compact text of
+`serde_json::to_vec` of an object, as `save_records` writes it. The scan
+checks this at the top level: a compact object, keys with no escape, keys
+in order. Other text, and a pruned record, take the `Value` path. The
+tests `the_spliced_text_is_the_text_of_the_value_path` (proptest),
+`the_metadata_goes_in_the_order_of_the_keys`,
+`a_text_that_is_not_a_compact_object_takes_the_value_path` and
+`the_records_reply_is_the_json_of_the_record_page` (the reply against
+`SanMateo::list_records`) lock the bytes. `SanMateo::list_records` does
+not change.
+
+One difference: the `Value` path parsed each number again. Without the
+`float_roundtrip` feature of `serde_json`, that parse can give a
+different `f64`. Now the reply has the digits that were saved
+(`a_number_comes_back_with_the_digits_it_was_saved_with`).
+
+`cargo xtask bench records_page --calls 20`, same machine and session:
+
+| Counter | Before | After | Change |
+|---|---|---|---|
+| Instructions | 8,018,968 | 3,612,750 | -54.9 % |
+| Heap blocks | 6,481 | 1,365 | -78.9 % |
+| Heap bytes | 914,935 | 510,583 | -44.2 % |
+
+What is left (callgrind, inclusive):
+
+| Function | Instructions for each call | Part of the call |
+|---|---|---|
+| `metadata_place` (the key scan) | 1,235,658 | 34.2 % |
+| `KeyRing::open` (base64 and AES-GCM) | 1,231,823 | 34.1 % |
+| `Metadata::of` (times and cursor) | 398,614 | 11.0 % |

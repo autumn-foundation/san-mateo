@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 60cd190e86680628af7dd734c268074394a14696d8c2b230305f5ba9c56f5d30 # shrinks to value = Object {"_nango_metadat": Object {"_nango_metadata": Number(4.02378584955572e-28)}}, deleted = false

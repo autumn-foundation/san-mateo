@@ -4,6 +4,9 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use serde::Serialize;
+use serde::de::{self, Deserializer as _, MapAccess, Visitor};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -13,7 +16,7 @@ use super::{PruneOutcome, RecordPage, RecordsRequest, SanMateo, invalid};
 const PRUNE_DEFAULT_LIMIT: u32 = 1_000;
 use crate::error::Result;
 use crate::model::ConnectionKey;
-use crate::records::{self, BatchOutcome, Cursor, RecordQuery};
+use crate::records::{self, BatchOutcome, Cursor, LastAction, RecordQuery};
 use crate::store::{RecordRow, RecordWrite};
 
 fn rfc3339(t: DateTime<Utc>) -> String {
@@ -36,6 +39,154 @@ fn check_model(model: &str) -> Result<()> {
         return Err(invalid("the model name must be 1 to 255 chars"));
     }
     Ok(())
+}
+
+/// The key of the record metadata in each record of a page.
+const METADATA_KEY: &str = "_nango_metadata";
+
+/// The `_nango_metadata` of a record. The fields are in the order of their
+/// names, as in a `serde_json::Map`. Then the JSON text of this struct and
+/// the JSON text of its `Value` are the same.
+#[derive(Serialize)]
+struct Metadata {
+    cursor: String,
+    deleted_at: Option<String>,
+    first_seen_at: String,
+    last_action: LastAction,
+    last_modified_at: String,
+    pruned_at: Option<String>,
+}
+
+impl Metadata {
+    fn of(row: &RecordRow) -> Self {
+        Self {
+            cursor: Cursor {
+                updated_at_us: row.updated_at.timestamp_micros(),
+                id: row.id,
+            }
+            .encode(),
+            deleted_at: row.deleted_at.map(rfc3339),
+            first_seen_at: rfc3339(row.created_at),
+            last_action: row.last_action(),
+            last_modified_at: rfc3339(row.updated_at),
+            pruned_at: row.pruned_at.map(rfc3339),
+        }
+    }
+}
+
+/// A page of records as JSON text, for the REST route.
+pub(crate) struct RecordsText {
+    /// The JSON array of the records, each with `_nango_metadata`.
+    pub(crate) records: Vec<u8>,
+    /// The cursor of the next page, if one exists.
+    pub(crate) next_cursor: Option<String>,
+}
+
+/// Finds where `_nango_metadata` goes in the JSON text of an object.
+///
+/// Returns the byte range to replace: an empty range to add the key, or the
+/// range of the key that is there. Returns `None` when the text is not a
+/// compact object (white space at the top level), when a top-level key has
+/// an escape, or when the top-level keys are not in order. Then the caller
+/// uses the `Value` path.
+fn metadata_place(text: &str) -> Option<(usize, usize)> {
+    struct Place<'t>(&'t str);
+
+    impl Place<'_> {
+        /// The byte offset of `part`, a slice of the text.
+        fn offset(&self, part: &str) -> Option<usize> {
+            part.as_ptr().addr().checked_sub(self.0.as_ptr().addr())
+        }
+    }
+
+    impl<'de> Visitor<'de> for Place<'de> {
+        type Value = (usize, usize);
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a compact JSON object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let loose = || de::Error::custom("the object is not compact");
+            // `last_end` is the byte after the last value: a `,` or the
+            // `}`. Before the first key, it is the `{` at byte 0.
+            let mut last_end = 0;
+            // `end` is `last_end` for the last key before `_nango_metadata`.
+            let mut end = 1;
+            let mut found = None;
+            let mut last: Option<&'de str> = None;
+            // A `&str` key has no escape: serde_json refuses to borrow one.
+            while let Some(key) = map.next_key::<&'de str>()? {
+                if last.is_some_and(|l| l >= key) {
+                    return Err(de::Error::custom("the keys are not in order"));
+                }
+                last = Some(key);
+                let value: &'de RawValue = map.next_value()?;
+                let key_start = self.offset(key).ok_or_else(loose)?;
+                let value_start = self.offset(value.get()).ok_or_else(loose)?;
+                // The compact form: `,"key":value` (or `{"key":value`).
+                if key_start != last_end + 2 || value_start != key_start + key.len() + 2 {
+                    return Err(loose());
+                }
+                let value_end = value_start + value.get().len();
+                match key.cmp(METADATA_KEY) {
+                    std::cmp::Ordering::Less => end = value_end,
+                    std::cmp::Ordering::Equal => found = Some((end, value_end)),
+                    std::cmp::Ordering::Greater => {}
+                }
+                last_end = value_end;
+            }
+            let closed = if last.is_none() {
+                self.0 == "{}"
+            } else {
+                self.0.len() == last_end + 1
+            };
+            if !closed {
+                return Err(loose());
+            }
+            Ok(found.unwrap_or((end, end)))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(text);
+    let place = (&mut de).deserialize_map(Place(text)).ok()?;
+    de.end().ok()?;
+    Some(place)
+}
+
+/// Writes the JSON text of a stored record with `meta` as its
+/// `_nango_metadata` into `out`. The bytes are the bytes of the `Value`
+/// path of [`SanMateo::record_json`] when `text` is the compact text of
+/// `serde_json::to_vec` of a `Value`, as `save_records` writes it. Returns
+/// `false`, and writes nothing, when `text` is not such an object.
+fn write_with_metadata(text: &str, meta: &Metadata, out: &mut Vec<u8>) -> bool {
+    let Some((head, rest)) = metadata_place(text)
+        .and_then(|(start, stop)| Some((text.get(..start)?, text.get(stop..)?)))
+    else {
+        return false;
+    };
+    let mark = out.len();
+    out.extend_from_slice(head.as_bytes());
+    // After a key, the metadata needs a comma.
+    if head.len() > 1 {
+        out.push(b',');
+    }
+    out.push(b'"');
+    out.extend_from_slice(METADATA_KEY.as_bytes());
+    out.extend_from_slice(b"\":");
+    if serde_json::to_writer(&mut *out, meta).is_err() {
+        out.truncate(mark);
+        return false;
+    }
+    // As the first key, the metadata needs a comma before the next key.
+    if head.len() == 1 && rest.starts_with('"') {
+        out.push(b',');
+    }
+    out.extend_from_slice(rest.as_bytes());
+    true
 }
 
 /// Returns the records with one entry for each external id. A later record
@@ -150,21 +301,11 @@ impl SanMateo {
                 .keys
                 .open_json(&row.data, &record_aad(connection, model, row.id))?
         };
-        let cursor = Cursor {
-            updated_at_us: row.updated_at.timestamp_micros(),
-            id: row.id,
-        };
-        let meta = json!({
-            "first_seen_at": rfc3339(row.created_at),
-            "last_modified_at": rfc3339(row.updated_at),
-            "last_action": row.last_action(),
-            "deleted_at": row.deleted_at.map(rfc3339),
-            "pruned_at": row.pruned_at.map(rfc3339),
-            "cursor": cursor.encode(),
-        });
+        let meta = serde_json::to_value(Metadata::of(row))
+            .map_err(|e| crate::Error::Internal(format!("serialize: {e}")))?;
         match &mut data {
             Value::Object(m) => {
-                m.insert("_nango_metadata".to_owned(), meta);
+                m.insert(METADATA_KEY.to_owned(), meta);
             }
             other => {
                 *other = json!({ "id": row.external_id, "value": other.clone(), "_nango_metadata": meta });
@@ -213,6 +354,81 @@ impl SanMateo {
         key: &ConnectionKey,
         request: RecordsRequest,
     ) -> Result<RecordPage> {
+        let (connection, model, rows, next_cursor) = self.record_rows(env, key, request).await?;
+        let records = rows
+            .iter()
+            .map(|r| self.record_json(connection, &model, r))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(RecordPage {
+            records,
+            next_cursor,
+        })
+    }
+
+    /// Reads a page of records as [`SanMateo::list_records`] does, and
+    /// writes the records as one JSON array text. The text is the JSON of
+    /// [`RecordPage::records`], but the stored JSON of each record goes into
+    /// it with no parse. The REST route uses it.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`SanMateo::list_records`].
+    pub(crate) async fn list_records_text(
+        &self,
+        env: &str,
+        key: &ConnectionKey,
+        request: RecordsRequest,
+    ) -> Result<RecordsText> {
+        let (connection, model, rows, next_cursor) = self.record_rows(env, key, request).await?;
+        let mut records = Vec::with_capacity(rows.iter().map(|r| r.data.len()).sum::<usize>() + 2);
+        records.push(b'[');
+        for (i, row) in rows.iter().enumerate() {
+            if i > 0 {
+                records.push(b',');
+            }
+            self.write_record(connection, &model, row, &mut records)?;
+        }
+        records.push(b']');
+        Ok(RecordsText {
+            records,
+            next_cursor,
+        })
+    }
+
+    /// Writes the JSON text of one record of a page into `out`.
+    fn write_record(
+        &self,
+        connection: Uuid,
+        model: &str,
+        row: &RecordRow,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if row.pruned_at.is_none() && !row.data.is_empty() {
+            let plain = self
+                .inner
+                .keys
+                .open(&row.data, &record_aad(connection, model, row.id))?;
+            if let Ok(text) = std::str::from_utf8(&plain)
+                && write_with_metadata(text, &Metadata::of(row), out)
+            {
+                return Ok(());
+            }
+        }
+        // A pruned record, or a value that is not a compact object: the
+        // `Value` path gives the same bytes.
+        let value = self.record_json(connection, model, row)?;
+        serde_json::to_writer(&mut *out, &value)
+            .map_err(|e| crate::Error::Internal(format!("serialize: {e}")))
+    }
+
+    /// Checks a records request and reads its rows: the connection id, the
+    /// model, the rows of the page and the cursor of the next page.
+    async fn record_rows(
+        &self,
+        env: &str,
+        key: &ConnectionKey,
+        request: RecordsRequest,
+    ) -> Result<(Uuid, String, Vec<RecordRow>, Option<String>)> {
         check_model(&request.model)?;
         let limit = records::check_limit(request.limit)?;
         if request.ids.len() > records::MAX_IDS {
@@ -253,14 +469,7 @@ impl SanMateo {
             }
             .encode()
         });
-        let records = rows
-            .iter()
-            .map(|r| self.record_json(conn.id, &request.model, r))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(RecordPage {
-            records,
-            next_cursor,
-        })
+        Ok((conn.id, request.model, rows, next_cursor))
     }
 }
 
@@ -277,6 +486,149 @@ mod tests {
                 record_aad(c, &model, id),
                 crate::crypto::aad(&["record", &c.to_string(), &model, &id.to_string()])
             );
+        }
+    }
+
+    fn sample_meta(deleted: bool) -> Metadata {
+        Metadata {
+            cursor: "Y3Vyc29y".to_owned(),
+            deleted_at: deleted.then(|| "2026-12-01T10:00:00Z".to_owned()),
+            first_seen_at: "2025-03-14T09:26:53Z".to_owned(),
+            last_action: if deleted {
+                LastAction::Deleted
+            } else {
+                LastAction::Updated
+            },
+            last_modified_at: "2026-12-01T10:00:00.5Z".to_owned(),
+            pruned_at: None,
+        }
+    }
+
+    /// The reference: the `Value` path of `record_json`.
+    fn with_metadata_model(value: &Value, meta: &Metadata) -> String {
+        let mut value = value.clone();
+        if let Value::Object(m) = &mut value {
+            m.insert(
+                "_nango_metadata".to_owned(),
+                serde_json::to_value(meta).unwrap(),
+            );
+        }
+        value.to_string()
+    }
+
+    fn spliced(text: &str, meta: &Metadata) -> Option<String> {
+        let mut out = Vec::new();
+        write_with_metadata(text, meta, &mut out).then(|| String::from_utf8(out).unwrap())
+    }
+
+    fn json_leaf() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::from),
+            any::<i64>().prop_map(Value::from),
+            any::<u64>().prop_map(Value::from),
+            any::<f64>().prop_map(Value::from),
+            any::<String>().prop_map(Value::from),
+        ]
+    }
+
+    /// Keys near `_nango_metadata` in the order of bytes, and keys with
+    /// escapes and non-ASCII text.
+    fn json_key() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just("_nango_metadata".to_owned()),
+            Just("_nango_metadat".to_owned()),
+            Just("_nango_metadataz".to_owned()),
+            Just(String::new()),
+            "[A-Za-z_]{1,6}",
+            any::<String>(),
+            "[a-z\"\\\n\u{1}é]{1,4}",
+        ]
+    }
+
+    fn json_value() -> impl Strategy<Value = Value> {
+        json_leaf().prop_recursive(3, 24, 6, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
+                prop::collection::btree_map(json_key(), inner, 0..6)
+                    .prop_map(|m| Value::Object(m.into_iter().collect())),
+            ]
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn the_spliced_text_is_the_text_of_the_value_path(
+            value in json_value(),
+            deleted in any::<bool>(),
+        ) {
+            let meta = sample_meta(deleted);
+            let text = serde_json::to_string(&value).unwrap();
+            if let Some(got) = spliced(&text, &meta) {
+                prop_assert_eq!(got, with_metadata_model(&value, &meta));
+            } else {
+                // Only a value that is not an object, or an object with an
+                // escape in a top-level key, takes the `Value` path.
+                let plain_keys = value.as_object().is_some_and(|m| {
+                    m.keys().all(|k| serde_json::to_string(k).unwrap().len() == k.len() + 2)
+                });
+                prop_assert!(!plain_keys, "the fast path refused {}", text);
+            }
+        }
+    }
+
+    #[test]
+    fn the_metadata_goes_in_the_order_of_the_keys() {
+        let meta = sample_meta(false);
+        for value in [
+            json!({}),
+            json!({"Zeta": 1}),
+            json!({"a": 1}),
+            json!({"Zeta": 1, "a": [1, {"b": null}]}),
+            json!({"_nango_metadata": "old"}),
+            json!({"A": 1, "_nango_metadata": {"x": 1}, "z": 2}),
+        ] {
+            let text = value.to_string();
+            assert_eq!(
+                spliced(&text, &meta),
+                Some(with_metadata_model(&value, &meta))
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_comes_back_with_the_digits_it_was_saved_with() {
+        // Without the `float_roundtrip` feature, a parse of this text gives
+        // a different `f64`: 4.0237858495557197e-28.
+        let value = json!({"v": 4.023_785_849_555_72e-28_f64});
+        let text = value.to_string();
+        assert_eq!(text, r#"{"v":4.02378584955572e-28}"#);
+        let got = spliced(&text, &sample_meta(false)).unwrap();
+        assert!(got.starts_with(r#"{"_nango_metadata":"#), "{got}");
+        assert!(got.ends_with(r#","v":4.02378584955572e-28}"#), "{got}");
+    }
+
+    #[test]
+    fn a_text_that_is_not_a_compact_object_takes_the_value_path() {
+        let meta = sample_meta(false);
+        for text in [
+            r#"{"a": 1}"#,
+            r#" {"a":1}"#,
+            r#"{"a":1} "#,
+            r#"{ "a":1}"#,
+            r#"{"a":1 ,"b":2}"#,
+            r#"{"b":1,"a":2}"#,
+            r#"{"a":1,"a":2}"#,
+            r#"{"\u0061":1}"#,
+            r#"{"a":1}x"#,
+            "{ }",
+            "[1]",
+            "\"a\"",
+            "7",
+            "{",
+            "",
+        ] {
+            assert_eq!(spliced(text, &meta), None, "{text}");
         }
     }
 

@@ -6,6 +6,23 @@ version change can break the API.
 
 ## Unreleased
 
+### Changed
+
+- **`GET /records` writes the stored JSON of each record with no parse.**
+  The route puts `_nango_metadata` into the JSON text that `save_records`
+  stored, in the place that the `Value` path gave it. The reply has the
+  same bytes. `cargo xtask bench records_page`: instructions -55 %, heap
+  blocks -79 % for each call (`docs/perf/records_page/README.md`).
+  `SanMateo::list_records` does not change.
+
+### Fixed
+
+- **`GET /records` gives each number with the digits it was saved with.**
+  The route parsed the stored JSON again. Without the `float_roundtrip`
+  feature of `serde_json`, the parse can give a different `f64` for some
+  numbers: a save of `4.02378584955572e-28` came back as
+  `4.0237858495557197e-28`. `SanMateo::list_records` still parses.
+
 ## 2026-12-17 release
 
 | Crate | Version |
