@@ -13,6 +13,22 @@ version change can break the API.
   `effective_calls_left` near 2^64, not `null`. Its children counted in
   the `promised` calls of their parent, so a tree with no limit at all
   said `oversubscribed`. `POST /grant/check` gave `null`.
+### Changed
+
+- **`GET /records` writes the stored JSON of each record with no parse.**
+  The route puts `_nango_metadata` into the JSON text that `save_records`
+  stored, in the place that the `Value` path gave it. The reply has the
+  same bytes. `cargo xtask bench records_page`: instructions -55 %, heap
+  blocks -79 % for each call (`docs/perf/records_page/README.md`).
+  `SanMateo::list_records` does not change.
+
+### Fixed
+
+- **`GET /records` gives each number with the digits it was saved with.**
+  The route parsed the stored JSON again. Without the `float_roundtrip`
+  feature of `serde_json`, the parse can give a different `f64` for some
+  numbers: a save of `4.02378584955572e-28` came back as
+  `4.0237858495557197e-28`. `SanMateo::list_records` still parses.
 
 ## 2026-12-17 release
 
@@ -439,6 +455,16 @@ and for unverified webhooks, and more fixes below. Upgrade soon.
   error. On the connect page, each form result has `role="status"` and
   each field names it with `aria-describedby`, so a screen reader reads
   the result. See issue #86.
+- **A SQLite record save writes only a pruned record with the same
+  data.** `SqliteStore` and `DoStore` sent `UPDATE ... AND data = ''`
+  for each record of a save batch with the same data, to put back the
+  data of a pruned record. For a record that is not pruned, the update
+  changed no row. Now the read of the record also tells if it is pruned
+  (as in `PgStore`), and the store sends the update only for a pruned
+  record. In the ledger profile (20 save batches of 100 records and 20
+  delete batches of 20), the statements go from 4,880 to 3,795 (-22 %)
+  and the VM steps from 119,405 to 107,628 (-9.9 %), with the same
+  results. See `docs/perf/ledger/record-restore-*`.
 - **A Postgres sync state write is one statement.** `PgStore` wrote a
   sync state in a transaction of four statements: `BEGIN`, a
   `SELECT ... FOR KEY SHARE` on the connection row, the upsert and

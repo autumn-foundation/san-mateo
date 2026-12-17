@@ -1224,6 +1224,21 @@ struct TickReads {
 }
 
 /// Counts the `UPDATE` statements on `sm_connections` in a profile.
+/// Counts the calls of the statement that puts back the data of a pruned
+/// record, in the SQL text of both stores.
+fn record_restores(profile: &Profile) -> u64 {
+    profile
+        .iter()
+        .filter(|(sql, _)| {
+            let sql = sql.replace('"', "").to_lowercase();
+            sql.starts_with("update sm_records")
+                && sql.contains("pruned_at = null")
+                && sql.ends_with("data = ''")
+        })
+        .map(|(_, s)| s.calls)
+        .sum()
+}
+
 fn connection_writes(profile: &Profile) -> u64 {
     profile
         .iter()
@@ -1261,7 +1276,7 @@ fn tick_reads(profile: &Profile) -> TickReads {
     reads
 }
 
-async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64, u64, u64) {
+async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64, u64, u64, u64) {
     let store = open(probe).await;
     let clock = Arc::new(ManualClock::new(t0()));
     let san = service(store, clock.clone());
@@ -1299,6 +1314,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64, u64, u
     let records_m = measure(probe, || write_records(&san, &clock, &targets)).await;
     let records_after = record_state(&san, &targets).await;
     let record_stmts: u64 = records_m.profile.values().map(|s| s.calls).sum();
+    let restores = record_restores(&records_m.profile);
     let hooks = hook_targets(&san).await;
     let hooks_m = measure(probe, || webhooks(&san, &hooks)).await;
     let imports_m = measure(probe, || imports(&san, &clock)).await;
@@ -1381,7 +1397,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64, u64, u
         &imports_m,
         unit,
     ));
-    (out, reads, proxy_writes, record_stmts, hook_cost)
+    (out, reads, proxy_writes, record_stmts, restores, hook_cost)
 }
 
 struct Args {
@@ -1449,7 +1465,7 @@ async fn main() {
             other => panic!("unknown store {other}: use sqlite, postgres or all"),
         };
         for &size in &args.sizes {
-            let (report, reads, proxy_writes, record_stmts, hook_cost) =
+            let (report, reads, proxy_writes, record_stmts, restores, hook_cost) =
                 run_one(&probe, size).await;
             if matches!(probe, Probe::Postgres { .. }) {
                 // The webhook routing reads the route table: a few buffers
@@ -1473,6 +1489,14 @@ async fn main() {
                 assert!(
                     hook_cost <= hooks * 400,
                     "SQLite ran {hook_cost} VM steps for {hooks} webhooks"
+                );
+                // SQLite puts back the data of a record only when the data
+                // is pruned: 10 records of each save batch, not each record
+                // with the same data.
+                let pruned = RECORD_BATCHES / 2 * 10;
+                assert!(
+                    restores <= pruned,
+                    "SQLite sent {restores} restore statements for {pruned} pruned records"
                 );
             }
             if args.check {
