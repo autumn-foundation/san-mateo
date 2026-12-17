@@ -6,6 +6,14 @@ version change can break the API.
 
 ## Unreleased
 
+### Fixed
+
+- **The grant tree shows no limit for a used grant with no limit.**
+  `GET /grants/{id}/tree` gave such a grant a `calls_left` and an
+  `effective_calls_left` near 2^64, not `null`. Its children counted in
+  the `promised` calls of their parent, so a tree with no limit at all
+  said `oversubscribed`. `POST /grant/check` gave `null`.
+
 ## 2026-12-17 release
 
 | Crate | Version |
