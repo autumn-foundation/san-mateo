@@ -141,6 +141,20 @@ and for unverified webhooks, and more fixes below. Upgrade soon.
 
 ### Security
 
+- **An import cannot send the client secret to a host of the caller.**
+  `POST /connections` and `SanMateo::import_connection` now check the
+  connection config as the connect flow does. Each value must fit its
+  catalog schema (`pattern`, `allowed`). A value that sets the host of a
+  token or refresh URL needs a catalog rule that fixes the domain, or a
+  host in the allowed hosts of the proxy. Before, a key with only
+  `environment:connections:create` could import a connection with, for
+  example, the Salesforce `hostname` set to its own host. The next
+  refresh then sent the client secret of the integration to that host.
+
+  Upgrade: an import with a value that fails its schema, or that sets a
+  token URL host with no domain rule, now gets 400 (`invalid_body`). Add
+  such hosts to `allowed_hosts`. Values for other URLs, such as the
+  Salesforce `instance_url` of the proxy, do not change.
 - **The OAuth callback needs the browser that started the flow.**
   `GET /oauth/connect/{key}` sets a cookie for the flow, and
   `GET /oauth/callback` refuses a browser without it
