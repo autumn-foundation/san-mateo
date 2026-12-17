@@ -306,7 +306,9 @@ fn locked_version(lock: &str, name: &str) -> Option<String> {
 fn the_sqlite_store_links_the_sqlite_of_autumn_harvest() {
     // `libsqlite3-sys` has `links = "sqlite3"`. An app that embeds the
     // SQLite store and `autumn-harvest-sqlite` can link only one version.
-    // The harvest-camel lock holds the version of autumn-harvest.
+    // The harvest-camel lock holds the version of autumn-harvest. One
+    // `libsqlite3-sys` is not enough: `san-mateo-harvest/tests/sqlite_with_harvest.rs`
+    // checks that both crates use one `rusqlite`.
     let root = locked_version(&read("Cargo.lock"), "libsqlite3-sys");
     let harvest = locked_version(&read("examples/harvest-camel/Cargo.lock"), "libsqlite3-sys");
     assert!(root.is_some());
@@ -333,9 +335,28 @@ fn the_harvest_camel_workspace_stays_apart() {
     assert_eq!(dependents(&lock, "libsqlite3-sys"), ["rusqlite"]);
     // san-mateo-workers runs its host tests on rusqlite, as a
     // dev-dependency only. The Worker build has no rusqlite.
+    // autumn-harvest-sqlite is a dev-dependency of san-mateo-harvest: its
+    // test checks that both SQLite crates use one rusqlite.
     assert_eq!(
         dependents(&lock, "rusqlite"),
-        ["san-mateo-sqlite", "san-mateo-workers"]
+        [
+            "autumn-harvest-sqlite",
+            "san-mateo-sqlite",
+            "san-mateo-workers"
+        ]
+    );
+    assert_eq!(
+        lock.matches("name = \"rusqlite\"").count(),
+        1,
+        "the root Cargo.lock has more than one rusqlite"
+    );
+    let harvest = read("crates/san-mateo-harvest/Cargo.toml");
+    let dev = harvest
+        .find("[dev-dependencies]")
+        .expect("san-mateo-harvest has dev-dependencies");
+    assert!(
+        !harvest[..dev].contains("autumn-harvest-sqlite"),
+        "autumn-harvest-sqlite must be only a dev-dependency of san-mateo-harvest"
     );
     let workers = read("crates/san-mateo-workers/Cargo.toml");
     let dev = workers
