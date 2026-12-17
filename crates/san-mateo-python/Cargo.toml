@@ -22,7 +22,7 @@ doctest = false
 
 [dependencies]
 san-mateo.workspace = true
-san-mateo-sqlite = { version = "0.4.0", path = "../san-mateo-sqlite" }
+san-mateo-sqlite = { version = "0.5.0", path = "../san-mateo-sqlite" }
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true

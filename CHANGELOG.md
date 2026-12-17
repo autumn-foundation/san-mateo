@@ -6,6 +6,31 @@ version change can break the API.
 
 ## Unreleased
 
+## 2026-12-17 release
+
+| Crate | Version |
+|---|---|
+| `san-mateo-sqlite` | 0.5.0 |
+| `san-mateo-server` | 0.3.1 |
+| `san-mateo-workers` | 0.3.1 |
+
+The other crates keep their 0.3 release versions.
+
+### Breaking changes
+
+- **`san-mateo-sqlite` uses `rusqlite` 0.43**, the version of
+  `autumn-harvest-sqlite` 0.12. The crate re-exports `rusqlite`, and
+  `SqliteStore::with_connector` takes its `Connection`. With 0.4.0, an app
+  on Harvest 0.12 held two `rusqlite` versions: a connection or an error of
+  one did not fit the other. `san-mateo-server` 0.3.1 and
+  `san-mateo-workers` 0.3.1 move to `san-mateo-sqlite` 0.5. Their APIs do
+  not change.
+
+### Upgrade
+
+1. Move `san-mateo-sqlite` to 0.5 and your own `rusqlite` to 0.43.
+2. Move `san-mateo-server` and `san-mateo-workers` to 0.3.1 if you use them.
+
 ## 2026-12-16 release (San Mateo 0.3)
 
 | Crate | Version |

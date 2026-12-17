@@ -31,6 +31,11 @@ tracing.workspace = true
 chrono.workspace = true
 autumn-harvest = { version = "0.12.0", features = ["testing"] }
 autumn-harvest-agent = { version = "0.12.0", features = ["postgres"] }
+# `tests/sqlite_with_harvest.rs`: one app holds both SQLite crates, so they
+# must use one `rusqlite`.
+autumn-harvest-sqlite = "0.12.0"
+san-mateo-sqlite = { version = "0.5.0", path = "../san-mateo-sqlite" }
+tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 
 # With `test = true`, `cargo test` runs the tests in the example. The

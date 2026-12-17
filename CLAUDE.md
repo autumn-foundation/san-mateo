@@ -117,8 +117,11 @@ cargo xtask camel msrv
 - A new `Store` method needs a case in `store/conformance.rs`. It runs on
   `MemoryStore`, `PgStore` and `SqliteStore`. Change the SQL of both
   database stores, and give each a migration.
-- Keep `rusqlite` on the `libsqlite3-sys` of `autumn-harvest-sqlite`. The
-  crate has `links = "sqlite3"`, so an app can link only one version.
+- Keep `rusqlite` on the version of `autumn-harvest-sqlite`, not only on its
+  `libsqlite3-sys`. `san-mateo-sqlite` re-exports `rusqlite`, and
+  `SqliteStore::with_connector` takes its `Connection`, so an app that shares
+  one connection type needs one `rusqlite`. A move is a breaking change.
+  `crates/san-mateo-harvest/tests/sqlite_with_harvest.rs` checks it.
 - Postgres tests: one pool for each test, unique ids, far-future times for
   rows that the purge must not touch.
 - No `unwrap` or `expect` in `src/` outside tests.
