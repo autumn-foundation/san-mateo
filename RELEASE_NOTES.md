@@ -1,0 +1,537 @@
+# 2026-12-16 release (San Mateo 0.3)
+
+| Crate | Version |
+|---|---|
+| `san-mateo` | 0.3.0 |
+| `san-mateo-postgres` | 0.4.0 |
+| `san-mateo-sqlite` | 0.4.0 |
+| `san-mateo-server` | 0.3.0 |
+| `san-mateo-camel` | 0.3.0 |
+| `san-mateo-workers` | 0.3.0 (first release) |
+| `san-mateo-harvest` | 0.7.0 |
+| `autumn-plugin-san-mateo` | 0.7.0 |
+
+All crates need the same release of `san-mateo`, so all of them get a new
+minor version. This release has two security fixes for the OAuth callback
+and for unverified webhooks, and more fixes below. Upgrade soon.
+
+### Breaking changes
+
+- **autumn-web and autumn-harvest 0.12.** `autumn-plugin-san-mateo` 0.7.0
+  needs autumn-web 0.12, and `san-mateo-harvest` 0.7.0 needs autumn-harvest
+  0.12. Their 0.6.0 releases make the same move on `san-mateo` 0.2. Apps on
+  autumn-web 0.11 or autumn-harvest 0.11 stay on 0.5.0.
+- `WebhookSender::new` takes a `Runtime` as its second argument. It makes
+  the wait between retries.
+- `KeyExchange`, `ReqwestTransport`, `SanMateoBuilder::tls_key_exchange`
+  and `SanMateo::tls_key_exchange` need the `reqwest` feature, which is
+  on by default. A crate that depends on `san-mateo` with
+  `default-features = false` must pick a signature backend, `aws-lc` or
+  `rustcrypto`.
+- `TrustedIssuer` and `TrustedIssuerSettings` have the new field
+  `require_purpose`, and `McpApproval::Grant` has it too. Code that builds
+  them with a struct literal must set it. `TrustedIssuer::new` sets
+  `false`.
+- `ProxyRequest` has the new field `purpose`. `GrantRow`, `GrantSpec`,
+  `NarrowSpec` and `Grant` have the new field `require_purpose`, and
+  `GrantCallRow` has `goal` and `intent`. Code that builds them with a
+  struct literal must set them. The database stores add the migration
+  `20261208162600_grant_call_purpose`.
+- The `proxy` tool of `/grant/mcp` and the harvest `GrantTool` list `goal`
+  and `intent` as required in their input schemas. A call without them
+  still works on a grant that does not require them.
+- The `Store` trait has the new method `list_environment_grant_calls`.
+  The Postgres and SQLite stores add the migration
+  `20261208014003_grant_call_audit_index`.
+- `EnvironmentConfig` has the new field `trusted_issuers`, and
+  `McpTokenRequest` has the new fields `assertion`, `client_assertion` and
+  `client_assertion_type`. Code that builds them with a struct literal
+  must set them. The `Store` trait has the new method `use_assertion`, and
+  `purge_expired` also deletes expired assertion uses. The Postgres and
+  SQLite stores add the migration `20261207201012_assertion_uses`.
+- An MCP request with an unknown `MCP-Protocol-Version` now gets a
+  JSON-RPC error (`-32022`) with the supported versions, not the REST
+  error body. The status is still 400.
+- `san_mateo_server::ServerConfig` has the new fields `settings` and
+  `integration_secrets`, and `EnvironmentConfig` has the new field
+  `grant_connect_url`. Code that builds them with a struct literal must
+  set them. `EnvironmentConfig::new` sets it to `None`. The same applies
+  to the new field `oauth_login_url`.
+- The `Store` trait has the new methods `insert_mcp_auth_request`,
+  `get_mcp_auth_request`, `decide_mcp_auth_request` and
+  `take_mcp_auth_code`. `ApiKeyRow` has the new field `expires_at`.
+  `purge_expired` also deletes expired MCP sign-ins. The Postgres and
+  SQLite stores add the migration `20261207014123_mcp_auth`.
+- The `Store` trait has the new methods `insert_mcp_refresh_family`,
+  `rotate_mcp_refresh_token`, `set_mcp_refresh_access` and
+  `revoke_mcp_refresh_family`. `McpAuthRequestRow` has the new field
+  `client_refresh`. The database stores add the migration
+  `20261207141434_mcp_refresh`.
+- `McpApproval` variants have the new field `refresh_for_ms`, `McpToken`
+  has `access_id` and `refresh_token`, `McpTokenRequest` has
+  `refresh_token`, and `McpSignIn` has `refresh`.
+- `ApiKey` has the new field `expires_at`, and `Error` has the new variant
+  `UnknownSignIn` (404, `unknown_mcp_sign_in`).
+
+### Security
+
+- **The OAuth callback needs the browser that started the flow.**
+  `GET /oauth/connect/{key}` sets a cookie for the flow, and
+  `GET /oauth/callback` refuses a browser without it
+  (`invalid_oauth_state`). Before, an end user could start a flow in
+  their own connect session and send the provider URL to another person.
+  When that person agreed, the connection got the tokens of that person
+  and the end user of the sender. This applies to `OAUTH2`, `OAUTH1` and
+  `APP`. RFC 9700, section 4.7.1.
+
+  Upgrade: open `GET /oauth/connect/{key}` in the browser of the user
+  (the connect page and the frontend SDK popup do this). A server that
+  reads the 302 itself and gives the provider URL to a browser must also
+  give the cookie. A host that calls `SanMateo::oauth_callback` from its
+  own route can check `SanMateo::oauth_browser_binding`.
+- **An unverified webhook starts no sync handler.** With
+  `allow_unverified_webhooks`, a webhook with no signature, or with no
+  secret to check it, still sends the `forward` event with
+  `unverified: true`. It no longer starts the `on_webhook` handlers of the
+  syncs. Before, a caller with no key could name a connection
+  (`connectionId` or a routing value) and run its handlers with any body.
+  The handler got no unverified flag, and its records went to the product
+  as provider data. The reply and the explain show `handlers: 0` and no
+  handler names for such a webhook.
+
+  Upgrade: to run a handler, sign the webhooks. Set the integration
+  webhook secret for a provider with a signature config, or a
+  `webhookSecret` in the connection metadata for a provider without one.
+
+- **A nested JSON body does not stop the server.** `serde_json` before
+  1.0.157 started its depth count again in each nested
+  `$serde_json::private::RawValue` string (RUSTSEC-2026-0650). San Mateo
+  reads the body of `POST /webhook/{env}/{key}` into a JSON value before
+  the signature check, and the token endpoint reads a client assertion
+  before its signature check. One unsigned request of less than 1 MiB
+  overflowed the stack of the worker thread, and the full process stopped.
+  The workspace now needs `serde_json` 1.0.157 or later. Upgrade: an app
+  with its own `Cargo.lock` runs `cargo update -p serde_json`.
+- **A connection list does not give the shared webhook secret.** For a
+  provider with no signature config, the `webhookSecret` of the connection
+  metadata is the auth of `POST /webhook/{env}/{key}` (ADR 0010). `GET
+  /connections`, `GET /connection`, the MCP tool `connections_list` and
+  `SanMateo::list_connections` gave it, so a key with only
+  `environment:connections:list` could send webhooks that San Mateo
+  accepted as verified. Now a list removes this key from the metadata.
+  `GET /connections/{id}` (scope `environment:connections:read_credentials`)
+  still gives it. Upgrade: a client that writes the listed metadata back
+  with `POST /connections/metadata` (replace) now removes the secret, and
+  the webhooks of that connection fail closed. Use `PATCH` (merge) or send
+  the secret again.
+- **A create key cannot replace a connection.** `POST /connections`
+  replaced a connection that exists: its credentials, connection config,
+  end user and webhook URL. A key with only
+  `environment:connections:create` could do this. Now the import refuses a
+  connection that exists with 403 unless the key also has
+  `environment:connections:update` (or full access). A new connection
+  needs only the create scope, as before. `SanMateo::import_connection` in
+  Rust and Python still replaces: it has no key. Upgrade: give
+  `environment:connections:update` to a key that imports again to replace
+  credentials.
+- **A key with an expiry cannot make access that lives longer.** An MCP
+  sign-in access token is an API key with an expiry. It could make an API
+  key with no expiry (`POST /environments/{env}/api-keys`), a grant of up
+  to 366 days (`POST /grants`), or approve a new MCP sign-in of up to 366
+  days (`POST /oauth2/requests/{id}/approve`). Thus a one-hour token gave
+  itself access for a year. Now the new key gets the expiry of the caller
+  key, and the life of a grant, an approved access token and an approved
+  refresh life stop at that expiry. A key with no expiry, and the secret
+  key of the configuration, work as before. The Rust API has
+  `SanMateo::create_api_key_as` and `SanMateo::create_grant_as`, and
+  `Principal` has a new field `expires_at`.
+- **A refresh does not reset the call limit of a grant sign-in.** A
+  `/grant/mcp` sign-in with `max_uses` and a refresh token got a new root
+  grant with the full `max_uses` at each refresh. Thus a client that
+  refreshed got more calls than the app approved, until the end of the
+  sign-in. Now the grant of a refresh has only the calls that the old
+  grant had left. The old grant is revoked before the count, so no call
+  can come between.
+
+### Added
+
+- **See who an agent delegated to, and the calls that they share.**
+  `GET /grants/{id}/tree` (scope `environment:grants:read`) and
+  `SanMateo::grant_tree` give the grant and each grant narrowed from it,
+  depth first. Each node has its own standing and its standing in the
+  full chain (`live`, `revoked`, `expired`, `exhausted`), and the calls
+  left of both. The grant proxy charges each call to each grant of the
+  chain, so the children share the calls of their parent. `promised` and
+  `oversubscribed` show when the live children were promised more calls
+  than the parent has left. `verus/policy.rs` proves that a grant that
+  is not live refuses each call, and that a chain is live only when each
+  of its grants is live. See ADR 0039.
+- **Fit a grant to what the agent did.** `GET /grants/{id}/fit` (scope
+  `environment:grants:read`) and `SanMateo::grant_fit` read the call log
+  of a grant and of each grant narrowed from it. For each integration,
+  the fit is `drop` (no allowed call), `read` (no allowed write) or
+  `write`. `narrow` is a body for `POST /grants/narrow`. The reply also
+  counts the refused calls by verdict and lists the integrations that
+  the agent asked for and the grant does not list. `verus/policy.rs`
+  proves that the fit never adds write access and that the fitted grant
+  allows each counted call. See ADR 0038.
+- **See why a provider webhook passes or fails.** `POST
+  /explain/webhook/{key}` (scope `environment:connections:list`), the MCP
+  tool `webhook_explain` and `SanMateo::explain_webhook` take the same raw
+  body, headers and query as `POST /webhook/{env}/{key}` and give the
+  outcome (`accepted`, `challenge` or `rejected`) with the refusal code,
+  the facts and decision of each signature check, how the connections
+  were found, the connections and their sync handlers, and the event
+  type. Nothing is forwarded, no handler runs and nothing is written. The
+  webhook route and the explain use one plan, so they always agree. No
+  secret or signature is in the reply. See ADR 0035.
+- **See what a proxy call would send.** `ANY /explain/proxy/{path}`
+  (scope `environment:proxy`), the MCP tool `proxy_explain` and
+  `SanMateo::explain_proxy` take the same method, path and headers as
+  `/proxy/{path}` and give the upstream URL, each header with its source
+  (`provider`, `auth` or `caller`), the host check verdict, the refresh
+  plan and the retry plan. Nothing goes to the provider, the token is not
+  refreshed and the read time is not written. Each credential value, the
+  integration client and the connection config are `REDACTED`. See ADR
+  0034.
+- **The health of your connections.** `GET /health/connections` (scope
+  `environment:connections:list`), the MCP tool `connections_health` and
+  `SanMateo::connection_health` name the connections that need a step,
+  worst first: `exhausted` (reconnect), `failing` (with the days of
+  failed refresh left before it is exhausted), `expired` and `idle` (no
+  read for `idle_days`, default 30). It reads only the refresh columns:
+  no credentials, no provider call, no write. The state rule is
+  `policy::connection_health`, proved in Verus. See ADR 0033.
+- **Syncs and actions in WASM.** The new feature `wasm-functions` adds
+  `san_mateo::wasm`: `WasmHost`, `WasmSync` and `WasmAction` run a WASM
+  module in the `autumn-harvest-wasm` sandbox. The module reaches San Mateo
+  only through seven host calls (`proxy`, `batch_save`, `batch_delete`, the
+  checkpoint calls and `metadata`), never sees a token, and gets only the
+  capabilities that it declares. An action never writes records or a
+  checkpoint (`policy::function_grants`, proved in Verus). Each run has
+  fuel, memory, wall-clock and host-call limits. The feature needs Rust
+  1.97. See ADR 0032.
+- **The scope gaps of an integration.** `GET
+  /integrations/{key}/scope-gaps` (scope
+  `environment:connections:list`) and
+  `SanMateo::integration_scope_gaps` name the `OAUTH2` connections whose
+  granted scopes lack a scope of the integration, with the missing
+  scopes. After a scope change, call `POST /connect/sessions/reconnect`
+  for each of them. The reply holds no credential value. See ADR 0031.
+- **See the plan before you apply.** `SanMateo::plan_integrations` shows
+  what `apply_integrations` would do with a `[san_mateo]` table, and
+  writes nothing: the action for each integration (create, update,
+  unchanged, a provider conflict, an unknown provider), the client id
+  and scope changes, and the secret (keep, same, write, missing). It
+  reads the granted scopes of each `OAUTH2` connection and names the
+  connections that need a reconnect for a scope of the table. It also
+  lists the stored integrations that the table does not hold. The server
+  runs it as `san-mateo plan` (exit code 0, or 3 when apply would fail).
+  See ADR 0030.
+- **Cloudflare Workers.** The new crate `san-mateo-workers` runs San
+  Mateo in a Worker. `DoStore` keeps the store in the SQLite of a Durable
+  Object, with the SQL and the migrations of `SqliteStore`, and runs each
+  write in `transactionSync`. `FetchTransport` makes outbound calls with
+  `fetch` and never follows a redirect. `WorkerRuntime` spawns with
+  `spawn_local`. The `workers` example serves the REST API from one
+  Durable Object and runs the background work from its alarm.
+  `cargo xtask workers` runs the store conformance suite in a real
+  Durable Object under `wrangler dev`. See ADR 0029.
+- **`SanMateo::background_tick`.** One pass of the background loops (the
+  refresh sweep, the sync scheduler and the session purge), for a host
+  with no long task, such as the alarm of a Durable Object.
+- **`san-mateo-sqlite` without the store.** The new default feature
+  `store` holds `SqliteStore` and `rusqlite`. With
+  `default-features = false` the crate gives only the migrations
+  (`MIGRATIONS`, `full_migrations_sql`). `DoStore` uses that build.
+- **A portable core.** `san-mateo` builds for `wasm32-unknown-unknown`,
+  the target of a Cloudflare Worker, with
+  `default-features = false, features = ["rustcrypto"]`. The default
+  feature `native` keeps the build of today: `tokio` (`TokioRuntime`),
+  `reqwest` (`ReqwestTransport`) and `aws-lc` (signatures). A new
+  `Runtime` seam spawns tasks and makes timers; set it with
+  `SanMateoBuilder::runtime`. The `rustcrypto` backend signs and checks
+  RS256 and ES256 in pure Rust (`rsa` 0.10, `p256`), with the same bytes
+  as aws-lc. `cargo xtask wasm` gates both. See ADR 0028.
+- **Grant preflight.** `POST /grant/check` tells the holder of a grant
+  token if a call would go through now, before it makes the call. The
+  reply has `allowed`, `refusal` (the error code that `/grant/proxy` would
+  give), `connected` and `calls_left` (the fewest calls of the chain). The
+  check sends nothing upstream, charges no call and writes no call log
+  entry. The grant MCP server has a `grant_check` tool. In Rust:
+  `SanMateo::grant_preflight`. See ADR 0027.
+- **Desktop and edge recipe.** The `desktop` example of `san-mateo-sqlite`
+  runs San Mateo in a desktop app and on an edge node. The OAuth redirect
+  comes back to a loopback listener that serves only the callback
+  (RFC 8252). The key stays out of the database file. A restart and a
+  copy of the file on an edge node keep each connection. The example
+  checks that the file holds no token as plain text. The README shows
+  where each step goes in a Tauri app. See ADR 0026.
+- **Sign-in grants can require a purpose.** The `grant` approval of an MCP
+  sign-in and a `[[san_mateo.trusted_issuer]]` take `require_purpose`.
+  The grant then refuses a call with no goal or no intent
+  (`grant_no_purpose`). A refresh keeps the rule. The default is `false`.
+  See ADR 0023.
+- **Camel event sources.** The `san-mateo:` camel endpoint has the option
+  `operation=webhook`. It sends an event from any camel consumer (Kafka,
+  JMS, a file drop) into the inbound webhook path, with the same signature
+  check, routing, URL check, `forward` events and sync handlers as
+  `POST /webhook/{env}/{key}`. `SanMateoWebhook-<Name>` headers become the
+  request headers. See ADR 0024.
+- **See the reach of an API key before you hand it out.**
+  `POST /environments/{env}/api-keys/reach` takes a list of scopes and
+  shows the routes, the management MCP tools and the strong powers
+  (`connection_credentials`, `integration_credentials`, `provider_calls`,
+  `api_keys`) that they open. No key is made.
+  `GET /environments/{env}/api-keys/{id}/reach` shows the same for a stored
+  key. Both need full access in the same environment. The reach comes from
+  the scope table of the access checks, so it cannot drift from them.
+  `api::reach::key_reach` gives the same data in Rust. See ADR 0025.
+- **Goal and intent of grant calls.** An agent sends the goal of the user
+  and its intent with a grant call: the `San-Mateo-Goal` and
+  `San-Mateo-Intent` headers (percent-encoded UTF-8),
+  `ProxyRequest::purpose`, the `goal` and `intent` arguments of the
+  `/grant/mcp` `proxy` tool and of the harvest `GrantTool`, and `goal=`
+  and `intent=` in Python. The call log and the OCSF export keep them. The
+  provider never gets them. A grant with `require_purpose` refuses a call
+  without them (`grant_no_purpose`, 400), and so does each of its
+  children (Verus). See ADR 0023.
+- **OCSF audit export.** `GET /audit/ocsf`, with the new scope
+  `environment:audit:read`, returns the grant call log of an environment
+  as OCSF 1.3.0 API Activity events (class 6003), oldest first. Page with
+  `limit` (1 to 1000) and `next_cursor`. `policy::ocsf_outcome` sets the
+  status and the severity: a refused call is never a success (Verus). See
+  ADR 0022.
+- **Enterprise sign-in with an ID-JAG.** An environment can trust
+  identity providers (`EnvironmentConfig::trusted_issuers`,
+  `[[san_mateo.trusted_issuer]]` in TOML). Its token endpoint then accepts
+  the JWT bearer grant with an Identity Assertion JWT Authorization Grant
+  (draft-ietf-oauth-identity-assertion-authz-grant-06), as the MCP
+  Enterprise-Managed Authorization extension sends it. The client
+  authenticates with `private_key_jwt` and the keys of its metadata
+  document. The issuer settings bound the access, and the `scope` claim
+  can only narrow it. Each assertion works one time. Verus proves the
+  assertion check (`policy::assertion_check`). See ADR 0021.
+- **An agent tool that waits for a connection.** The `agent` feature of
+  `san-mateo-harvest` adds `agent::GrantTool`, a harvest-agent tool that
+  calls providers through the grant of the end user of the run. When the
+  user has no connection, it returns `authorization_required` with the
+  grant connect link, so the agent loop waits durably. `answer_connected`
+  resumes each wait of a user after a connection. See ADR 0020.
+- **`ProviderCaller::connect_link`** and **`caller::needs_connection`**: the
+  connect page of an integration that the end user of a grant has not
+  connected, from `GrantCaller` and `RemoteClient` alike. A custom
+  `ProviderCaller` must add the method.
+
+- **Python bindings.** `crates/san-mateo-python`, published to PyPI as
+  `san-mateo`: an abi3 wheel for CPython 3.10 and later, built with PyO3
+  and maturin. `SanMateo` (embedded, SQLite or memory store), grants and
+  narrowing, `GrantCaller` and `RemoteClient`, `Settings` for the
+  `[san_mateo]` table, and `FakeTransport` for tests. Each wait is an
+  asyncio awaitable. `cargo xtask python test`, `wheel` and `publish`
+  (manual only). See ADR 0019.
+- **Grants for agents.** Grants that narrow, expire and can be revoked:
+  `/grants`, `/grants/narrow`, `/grants/{id}/calls` and
+  `/grant/proxy/{integration}/{path}`, with the `environment:grants:*`
+  scopes. Verus proofs for the grant check. See ADR 0014. (#29)
+- **Integrations in TOML.** `san_mateo::settings` reads the `[san_mateo]`
+  table that apps, clients and the server share.
+  `SanMateo::apply_integrations` creates or updates its integrations.
+  `san-mateo-server` reads the file of `SAN_MATEO_CONFIG`. See ADR 0017.
+- **One caller for embedded and hosted.** `caller::ProviderCaller`, with
+  `GrantCaller` (same process) and `RemoteClient` (a hosted San Mateo).
+- **The grant MCP server.** `POST /grant/mcp` with a grant token: the tools
+  `grant_get`, `proxy` and `grant_narrow`. When the end user has no
+  connection, a client with URL elicitation (MCP 2026-07-28) gets an
+  `InputRequiredResult` that opens the connect page of the app. See
+  ADR 0016.
+- **`GET /grant`.** The holder of a grant token reads its grant, which
+  integrations are connected, and the connect links.
+- **`EnvironmentConfig::grant_connect_url`** and the server variable
+  `SAN_MATEO_<ENV>_GRANT_CONNECT_URL`.
+- **MCP 2026-07-28.** `/mcp` and `/grant/mcp` speak the stateless
+  version: `server/discover`, `_meta` on each request, the
+  `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` header checks,
+  `resultType`, and cache hints. The handshake versions still work. A URL
+  elicitation has no `elicitationId`, as that version says.
+- **`San-Mateo-Error` header.** Each API error response has it, with the
+  error code. A provider reply through the proxy never has it.
+- **MCP sign-in.** San Mateo is the OAuth server of `/mcp` and
+  `/grant/mcp`: protected resource metadata (RFC 9728), server metadata
+  (RFC 8414), Client ID Metadata Documents, PKCE S256, `resource`
+  (RFC 8707) and `iss` (RFC 9207). The app approves each request on its
+  own login page (`EnvironmentConfig::oauth_login_url`,
+  `SAN_MATEO_<ENV>_OAUTH_LOGIN_URL`) through `/oauth2/requests/{id}`, with
+  the new scopes `environment:mcp_sign_ins:read` and `:write`. A token for
+  `/mcp` is an API key with an expiry. A token for `/grant/mcp` is a grant
+  token. See ADR 0018.
+- **MCP sign-in refresh tokens.** An approval can name `refresh_for_ms`.
+  A client that lists `refresh_token` in its `grant_types`, or asks for
+  `offline_access`, then gets a refresh token. A refresh rotates it and
+  removes the old access token. A reused refresh token revokes the
+  sign-in. `POST /oauth2/{env}/revoke` (RFC 7009) revokes a sign-in. See
+  ADR 0018.
+- **API key expiry.** `ApiKey::expires_at` and `expires_at` in the API
+  key JSON. An expired key does not authorize.
+- **`Store::list_integration_sync_states`**: the states of one sync for
+  all connections of an integration, in one read. The sync scheduler and
+  `GET /sync/status` use it in place of one read for each connection and
+  sync. A background tick with 8000 connections does 2127 SQLite
+  statements, not 22899, and `GET /sync/status` does 10, not 15472. The
+  trait has a default that does the old loop, so a custom `Store` still
+  compiles. Profile with `cargo xtask ledger` (`docs/perf/ledger/`).
+- **`trace` feature of `san-mateo-sqlite`**: turns on `rusqlite/trace`
+  for statement profiles.
+
+### Changed
+
+- The `wasm-functions` feature of `san-mateo` uses `autumn-harvest-wasm`
+  0.12 from crates.io. The workspace no longer patches the Harvest crates
+  to git commits.
+- **The connect flow tells the user and the app about an error.** A
+  browser page load of `GET /oauth/connect/{key}` that fails (for example
+  a connection config value that does not match its pattern, or a connect
+  session that is not valid) now gets the HTML error page, with the same
+  status. The page sends `AUTHORIZATION_FAILED` to the window opener.
+  Before, the user saw raw JSON and the app got no event. A request with
+  no `Accept` header, `*/*` or `application/json` still gets the JSON
+  error. On the connect page, each form result has `role="status"` and
+  each field names it with `aria-describedby`, so a screen reader reads
+  the result. See issue #86.
+- **A Postgres sync state write is one statement.** `PgStore` wrote a
+  sync state in a transaction of four statements: `BEGIN`, a
+  `SELECT ... FOR KEY SHARE` on the connection row, the upsert and
+  `COMMIT`. Now it sends the upsert only. The foreign key still refuses
+  a state for an unknown connection, with the same
+  `Error::UnknownConnection`. A change of a stored state no longer locks
+  the connection row: about 20 % less WAL for each write. In the ledger
+  profile of one tick at 8,000 connections, statements go from 1,213 to
+  623, with the same results. See `docs/perf/ledger/sync-write-*`.
+- **The Postgres pool checks only an idle connection.** `PgStore::connect`
+  sent `SELECT 1` before each store call (the diesel-async default
+  `RecyclingMethod::Verified`): 37 % of the Postgres statements of the
+  ledger bench. Now the pool sends the check query only to a connection
+  that was idle for 30 seconds or more (`POOL_CHECK_IDLE`,
+  `policy::pool_check_due`, proved in Verus). A busy connection goes out
+  with no extra round trip: 3,742 to 2,346 statements at 8,000
+  connections, with the same results. A broken connection is still not
+  given out. `PgStore::connect_with_idle_check` sets another idle time
+  (`Duration::ZERO` checks each time, as before). A pool that you make and
+  give to `PgStore::new` does not change. See issue 91 and
+  `docs/perf/ledger/pool-check-*`.
+- **A sealed record and its AAD come from buffers of the full length.**
+  `crypto::aad` grew its `Vec` from empty, `KeyRing::seal` made the
+  sealed text with `format!` and a new `String` for each base64 part, and
+  the record AAD, the record id and the sync checkpoint AAD wrote each
+  UUID to a new `String`. Each now writes into one buffer of the full
+  length (the UUID text into a stack buffer). The bytes do not change:
+  golden tests and proptests compare them with the first version. A batch
+  of 1,000 records goes from 62.1M to 56.4M instructions (-9.1 %) and
+  from 44,043 to 30,044 heap blocks (-31.8 %).
+  See `docs/perf/records_save/README.md`.
+- **The data hash writes its canonical JSON with no heap blocks.**
+  `records::hash_data` wrote each key and each scalar through
+  `serde_json` to a new `String` (3 heap blocks for each key and value),
+  and grew one more `String` for the full text. It now escapes the text
+  itself and writes the canonical JSON directly into the HMAC. The bytes
+  and the hash values do not change: a proptest compares them with the
+  first version. A batch of 1,000 records goes from 73.3M to 62.0M
+  instructions (-15.4 %) and from 75,044 to 44,043 heap blocks (-41.3 %).
+  See `docs/perf/records_save/README.md`.
+- **A record batch makes the data hash key one time.** `save_records`
+  made the key of the record data hash, and its HMAC pads, again for each
+  record. It now makes them one time for each batch. The hash values do
+  not change. New API: `KeyRing::keyed_hasher` and `KeyedHasher`, and
+  `records::data_hasher` and `records::hash_data`. Under callgrind, a
+  batch of 1,000 records goes from 93.8M to 79.1M instructions (-15.7 %).
+  Callgrind runs the soft SHA-256; on a CPU with SHA-NI the change is
+  smaller.
+- **A routed webhook finds its connections through a route table.** An
+  inbound webhook that the provider routes by a connection config value
+  (for example `installation_id`) read all connections of the
+  integration and checked the value of each. The new table
+  `sm_connection_routes` holds each top-level string and number value of
+  each connection config, and triggers keep it in the transaction of
+  each write. `PgStore`, `SqliteStore` and `DoStore` look up the route
+  table first. The exact check does not change, so the results do not
+  change. The migration `20261212120000_connection_routes` (both stores)
+  fills the table for the connections that exist. In the ledger profile
+  (72 webhooks at 8,000 connections), Postgres buffers go from 23,448 to
+  464 and SQLite VM steps from 1,008,996 to 10,384. A connection insert
+  writes about 80 % more WAL on Postgres; a token refresh writes no
+  route row. See ADR 0037 (`docs/perf/ledger/webhooks-*`).
+- **The connections of an integration come from an index.** The
+  migration `20261213120000_connection_list_index` (both stores) adds the
+  index `sm_connections_list` on (environment, provider_config_key,
+  created_at, id). On SQLite, the list of the connections of an
+  integration reads the rows in this order, so SQLite does not sort them
+  in a temporary B-tree. At 8,000 connections, the background tick does
+  34 % fewer VM steps and `GET /sync/status` 33 % fewer. The result does
+  not change. `DoStore` applies the same migration. An insert of a
+  connection writes about 1.5 more pages. Postgres gets the same index, so
+  that all stores have one schema. Its reads do not change (the planner
+  still sorts in memory at 8,000 connections), and a connection insert
+  writes about 50 % to 100 % more WAL. See `docs/perf/ledger/list-index-*`.
+- **The connections of an environment come from an index.** The
+  migration `20261214120000_connection_env_list_index` (both stores) adds
+  the index `sm_connections_env_list` on (environment, created_at, id).
+  On SQLite, `GET /connections` with no filter reads the rows in this
+  order, so SQLite does not sort them in a temporary B-tree. The list
+  statement does 50 % fewer VM steps at 500, 2,000 and 8,000 connections.
+  The result does not change. `DoStore` applies the same migration. An
+  insert or a delete of a connection writes about one more page. Postgres
+  gets the same index, so that all stores have one schema. Its reads do
+  not change, and a connection insert writes about 5 % more WAL. See
+  `docs/perf/ledger/env-list-*`.
+- **`PgStore` writes a record batch with a fixed count of statements.**
+  `upsert_records` and `delete_records` read and locked each record with
+  one statement, then wrote it with another: two round trips for each
+  record. Now one statement reads and locks all the records of the batch
+  (in id order, as before), and one statement writes each class of change
+  (added, added again after a delete, updated, pruned data back; deleted).
+  A batch that holds an id two times still goes one record at a time. The
+  results do not change. In the ledger profile (20 save batches of 100
+  records and 20 delete batches of 20), the statements go from 4922 to
+  462 and the buffers from 27,800 to 23,000 (-17 %)
+  (`docs/perf/ledger/records-*`). `SqliteStore` and `DoStore` do not
+  change: they send no statement over a network.
+- **A connection read writes its read time at most one time a minute.**
+  Each `GET /connection/{id}`, each proxy call and each
+  `SanMateo::get_connection` wrote `last_fetched_at`: one database write
+  for each proxy call. Now a read writes it only when the stored time is
+  60 seconds old or more (`policy::READ_TIME_INTERVAL_MS`), or when the
+  row has none. A read still gives its own time in `last_fetched_at`. The
+  stored time can be up to 60 seconds older than the last read. In the
+  ledger profile (100 proxy calls, 5 pages for each of 20 connections),
+  the writes go from 100 to 20: Postgres buffers -42 %, WAL bytes -37 %,
+  SQLite VM steps -35 % (`docs/perf/ledger/proxy-*`).
+- **The proxy opens the integration client secret only when it uses it.**
+  An `OAUTH2` proxy call reads the integration row and opens its client
+  secret only when a provider proxy template reads `${clientId}` or
+  `${clientSecret}`. `OAUTH1` calls always open it. Thus a client secret
+  that does not open no longer stops an `OAUTH2` call that does not use
+  it. The proxy workload does 10.1 % fewer instructions for each call
+  (`docs/perf/proxy_load/README.md`).
+- **A record batch save or delete is linear in the batch size.** The merge
+  of records with the same id in `save_records` and `delete_records` (and
+  thus the `batch_save` and `batch_delete` of a sync) did a linear search
+  for each record: `n (n - 1) / 2` id compares for a batch of `n`. Now a
+  hash index finds the first use of each id. The results do not change: the
+  order of first use stays and the last record for each id wins. The new
+  workload `cargo xtask bench records_save --size N` does 14.8 % fewer
+  instructions for a batch of 1,000 records and 46.6 % fewer for 5,000
+  (`docs/perf/records_save/README.md`).
+
+### Upgrade
+
+1. Change all San Mateo crates to the versions in the table at the same time.
+2. If your app makes its own `PgStore` or `SqliteStore`, call `migrate()`.
+   It runs the eight new migrations, from `20261207014123_mcp_auth` to
+   `20261214120000_connection_env_list_index`.
+3. If you have your own `Store`, add the new methods and run
+   `store::conformance` on it.
+4. Read the upgrade notes of each entry under "Security": the OAuth
+   callback needs the browser cookie, and unverified webhooks start no
+   sync handler.
+5. Move to autumn-web 0.12 and autumn-harvest 0.12 if you use
+   `autumn-plugin-san-mateo` or `san-mateo-harvest`.
