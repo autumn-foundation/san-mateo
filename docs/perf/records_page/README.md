@@ -67,3 +67,30 @@ The route parses each decrypted record into a `Value`, then writes it
 again as JSON. A `RawValue` reply could copy the decrypted bytes and add
 `_nango_metadata` without the parse, the drop and most of the write. That
 changes the public type `RecordPage::records`, so it needs a decision.
+
+## Baseline: the route parses each record and writes it again (main @ 1fbc9d8)
+
+`cargo xtask bench records_page --calls 20`:
+
+| Counter | Value for each call |
+|---|---|
+| Instructions | 8,018,968 |
+| Heap blocks | 6,481 |
+| Heap bytes | 914,935 |
+
+The cost of one call (callgrind, inclusive):
+
+| Function | Instructions for each call | Part of the call |
+|---|---|---|
+| `SanMateo::record_json` (100 records) | 4,856,131 | 60.6 % |
+| of it: the parse of the decrypted JSON into a `Value` | 2,611,098 | 32.6 % |
+| of it: `KeyRing::open` (base64 and AES-GCM) | 1,220,879 | 15.2 % |
+| `axum::Json::into_response` (write the reply) | 2,564,638 | 32.0 % |
+| of it: drop of the records | 848,305 | 10.6 % |
+
+`save_records` keeps the JSON bytes of each record value
+(`serde_json::to_vec`). The route parses these bytes into a `Value`,
+adds `_nango_metadata` and writes the `Value` again. The write gives the
+same bytes as the parse input, plus the metadata. The parse, the write
+of the record and the drop are about 60 % of the call. DHAT gives about
+45 heap blocks for each record in the parse.
