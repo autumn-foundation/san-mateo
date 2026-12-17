@@ -538,7 +538,7 @@ impl SanMateo {
     }
 
     /// The chain of `grant`, root first, `grant` last.
-    async fn grant_chain(&self, grant: &GrantRow) -> Result<Vec<GrantRow>> {
+    pub(super) async fn grant_chain(&self, grant: &GrantRow) -> Result<Vec<GrantRow>> {
         let mut chain = vec![grant.clone()];
         let mut next = grant.parent_id;
         while let Some(id) = next {

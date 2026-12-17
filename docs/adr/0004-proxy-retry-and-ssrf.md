@@ -47,6 +47,11 @@ did the call. A `POST` can then occur two times. Nango also accepts any
   `sanmateoprobe`. Values from the session defaults come from the developer.
   They need no check. Callback values (`redirect_uri_metadata`) get the same
   check before the token URL renders.
+- An import (`POST /connections`) checks each connection config value
+  against its catalog schema. A value that changes the host of a token or
+  refresh URL gets the end-user check above. A refresh sends the client
+  secret to that host, and `environment:connections:create` does not give
+  the client secret.
 - Webhook override URLs must use HTTPS and a public host.
 - The transport never follows redirects.
 

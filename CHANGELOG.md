@@ -21,6 +21,39 @@ version change can break the API.
 - An agent that asks for retries uses more of its grant budget: one call
   for each send. Give such a grant a larger `max_uses`.
 
+### Added
+
+- **Grant release.** `POST /grant/release`: the holder of a grant token
+  ends its own grant, or with `grant_id` a grant narrowed from it, and
+  each grant below. It never reaches a grant above or beside the holder
+  (404 `unknown_grant`). The reply has `ended`, the number of grants that
+  stopped. The grant MCP server has a `grant_release` tool.
+  `SanMateo::release_grant` and `GrantRelease` in Rust.
+  `policy::grant_release_reaches`, proved in Verus. ADR 0040.
+### Fixed
+
+- **The grant tree shows no limit for a used grant with no limit.**
+  `GET /grants/{id}/tree` gave such a grant a `calls_left` and an
+  `effective_calls_left` near 2^64, not `null`. Its children counted in
+  the `promised` calls of their parent, so a tree with no limit at all
+  said `oversubscribed`. `POST /grant/check` gave `null`.
+### Changed
+
+- **`GET /records` writes the stored JSON of each record with no parse.**
+  The route puts `_nango_metadata` into the JSON text that `save_records`
+  stored, in the place that the `Value` path gave it. The reply has the
+  same bytes. `cargo xtask bench records_page`: instructions -55 %, heap
+  blocks -79 % for each call (`docs/perf/records_page/README.md`).
+  `SanMateo::list_records` does not change.
+
+### Fixed
+
+- **`GET /records` gives each number with the digits it was saved with.**
+  The route parsed the stored JSON again. Without the `float_roundtrip`
+  feature of `serde_json`, the parse can give a different `f64` for some
+  numbers: a save of `4.02378584955572e-28` came back as
+  `4.0237858495557197e-28`. `SanMateo::list_records` still parses.
+
 ## 2026-12-17 release
 
 | Crate | Version |
@@ -123,6 +156,20 @@ and for unverified webhooks, and more fixes below. Upgrade soon.
 
 ### Security
 
+- **An import cannot send the client secret to a host of the caller.**
+  `POST /connections` and `SanMateo::import_connection` now check the
+  connection config as the connect flow does. Each value must fit its
+  catalog schema (`pattern`, `allowed`). A value that sets the host of a
+  token or refresh URL needs a catalog rule that fixes the domain, or a
+  host in the allowed hosts of the proxy. Before, a key with only
+  `environment:connections:create` could import a connection with, for
+  example, the Salesforce `hostname` set to its own host. The next
+  refresh then sent the client secret of the integration to that host.
+
+  Upgrade: an import with a value that fails its schema, or that sets a
+  token URL host with no domain rule, now gets 400 (`invalid_body`). Add
+  such hosts to `allowed_hosts`. Values for other URLs, such as the
+  Salesforce `instance_url` of the proxy, do not change.
 - **The OAuth callback needs the browser that started the flow.**
   `GET /oauth/connect/{key}` sets a cookie for the flow, and
   `GET /oauth/callback` refuses a browser without it

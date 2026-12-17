@@ -802,6 +802,29 @@ pub const fn grant_chain_standing(parent: u8, own: u8) -> u8 {
     if parent == GRANT_ALLOW { own } else { parent }
 }
 
+// ------------------------------------------------------------ grant release
+
+/// Returns `true` when the holder of the grant `holder` can release the
+/// grant whose chain is `target_chain` (ADR 0040).
+///
+/// `target_chain` holds the ids of the chain, root first, the grant last.
+/// The holder can release its own grant and each grant that was narrowed
+/// from it, at any depth: the grants whose chain holds the holder.
+///
+/// The Verus spec proves that a holder reaches its own grant and each
+/// grant below it, and never a grant above it.
+#[must_use]
+pub const fn grant_release_reaches(target_chain: &[u128], holder: u128) -> bool {
+    let mut i: usize = 0;
+    while i < target_chain.len() {
+        if target_chain[i] == holder {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1096,6 +1119,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn grant_release_reaches_the_holder_and_below_only() {
+        // root 1 -> 2 -> 3; 4 is a sibling of 2.
+        assert!(grant_release_reaches(&[1, 2], 2), "the holder itself");
+        assert!(grant_release_reaches(&[1, 2, 3], 2), "a child");
+        assert!(grant_release_reaches(&[1, 2, 3], 1), "a grandchild");
+        assert!(!grant_release_reaches(&[1], 2), "the parent");
+        assert!(!grant_release_reaches(&[1, 4], 2), "a sibling");
+        assert!(!grant_release_reaches(&[5], 2), "another root");
+        assert!(!grant_release_reaches(&[], 2), "no chain");
+        assert!(grant_release_reaches(&[u128::MAX], u128::MAX));
+    }
+
+    proptest! {
+        #[test]
+        fn release_reaches_each_extension_and_no_strict_prefix(
+            chain in proptest::collection::vec(any::<u128>(), 1..9),
+            below in proptest::collection::vec(any::<u128>(), 0..4),
+        ) {
+            let mut unique = chain.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            prop_assume!(unique.len() == chain.len());
+            let holder = chain[chain.len() - 1];
+            let mut target = chain.clone();
+            target.extend(&below);
+            prop_assert!(grant_release_reaches(&target, holder));
+            for cut in 0..chain.len() {
+                prop_assert!(!grant_release_reaches(&chain[..cut], holder));
+            }
+        }
+    }
+
     proptest! {
         #[test]
         fn grant_standing_is_the_verdict_of_each_listed_call(
@@ -1290,6 +1346,7 @@ mod tests {
             "grant_fit",
             "grant_standing",
             "grant_chain_standing",
+            "grant_release_reaches",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }

@@ -827,6 +827,76 @@ async fn records_over_http() {
     );
 }
 
+#[tokio::test]
+async fn the_records_reply_is_the_json_of_the_record_page() {
+    let h = ready().await;
+    let conn = connect_crm(&h, "at-1", None, None).await;
+    let records = vec![
+        json!({"id": "a", "Zeta": 1, "name": "Ada", "tags": ["x", {"k": null}]}),
+        json!({"id": "b", "_nango_metadata": "stale", "n": -1.5e-7}),
+        json!({"id": "c", "quote\"key": "é\u{1}", "addr": {"z": 1, "a": 2}}),
+        json!({"id": "d"}),
+        json!({"id": "e", "big": u64::MAX, "neg": i64::MIN}),
+    ];
+    h.san
+        .save_records("dev", &conn.key(), "Contact", records)
+        .await
+        .unwrap();
+    h.san
+        .delete_records("dev", &conn.key(), "Contact", vec![json!({"id": "d"})])
+        .await
+        .unwrap();
+    let first = h
+        .san
+        .list_records(
+            "dev",
+            &conn.key(),
+            san_mateo::RecordsRequest {
+                model: "Contact".to_owned(),
+                ..san_mateo::RecordsRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let until = first.records[0]["_nango_metadata"]["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.san
+        .prune_records("dev", &conn.key(), "Contact", &until, None)
+        .await
+        .unwrap();
+    let headers = [
+        AUTH,
+        ("connection-id", conn.connection_id.as_str()),
+        ("provider-config-key", "crm"),
+    ];
+    for limit in [None, Some(2)] {
+        let page = h
+            .san
+            .list_records(
+                "dev",
+                &conn.key(),
+                san_mateo::RecordsRequest {
+                    model: "Contact".to_owned(),
+                    limit,
+                    ..san_mateo::RecordsRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let want = json!({"records": page.records, "next_cursor": page.next_cursor}).to_string();
+        let uri = limit.map_or_else(
+            || "/records?model=Contact".to_owned(),
+            |l| format!("/records?model=Contact&limit={l}"),
+        );
+        let r = call(&h, "GET", &uri, &headers, None).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(r.header("content-type"), Some("application/json"));
+        assert_eq!(r.text(), want);
+    }
+}
+
 struct Tiny(Arc<AtomicUsize>);
 
 #[async_trait]

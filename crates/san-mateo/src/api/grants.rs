@@ -368,6 +368,37 @@ pub(super) async fn check_grant(
     }})))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ReleaseBody {
+    #[serde(default)]
+    grant_id: Option<String>,
+}
+
+/// `POST /grant/release`: the holder of a grant token ends its own grant,
+/// or with `grant_id` a grant narrowed from it, and each grant below
+/// (ADR 0040). `ended` is the number of grants that were live and are not.
+pub(super) async fn release_grant(
+    State(san): State<SanMateo>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let token = grant_token(&headers)?;
+    // A release cannot be undone. Take only an object or no body, so that
+    // a JSON array (which serde reads as a struct) does not release.
+    let b = match body_json::<Option<Value>>(&body)? {
+        None => ReleaseBody::default(),
+        Some(v @ Value::Object(_)) => serde_json::from_value::<ReleaseBody>(v)
+            .map_err(|e| invalid(format!("the body is not valid: {e}")))?,
+        Some(_) => return Err(invalid("the body must be a JSON object")),
+    };
+    let target = b.grant_id.as_deref().map(grant_id).transpose()?;
+    let released = san.release_grant(token, target).await?;
+    let mut data = grant_json(&released.grant);
+    data["ended"] = json!(released.ended);
+    Ok(axum::Json(json!({ "data": data })))
+}
+
 /// `POST /grants/narrow`: the agent narrows its own grant. It needs no
 /// secret key, only the grant token.
 pub(super) async fn narrow_grant(
