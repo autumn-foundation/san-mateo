@@ -902,6 +902,56 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn list_connection_keys(
+        &self,
+        env: &str,
+        integration: &str,
+    ) -> Result<Vec<(Uuid, String)>> {
+        let (env, integration) = (env.to_owned(), integration.to_owned());
+        self.read(move |c| {
+            // `sm_connections_list` gives the rows in the order of the
+            // list. The statement reads only the two key columns.
+            c.prepare(
+                "SELECT id, connection_id FROM sm_connections \
+                 WHERE environment = ?1 AND provider_config_key = ?2 \
+                 ORDER BY created_at, id",
+            )?
+            .query_map(params![env, integration], |r| {
+                Ok((get_uuid(r, 0)?, r.get(1)?))
+            })?
+            .collect()
+        })
+        .await
+    }
+
+    async fn get_connections(&self, env: &str, ids: &[Uuid]) -> Result<Vec<ConnectionRow>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let env = env.to_owned();
+        // A repeated id gives one row: the join below gives a row for each
+        // entry of the array.
+        let mut ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let ids = rows::json(&ids)?;
+        self.read(move |c| {
+            // `CROSS JOIN` makes SQLite read the JSON array first, then
+            // each id with the primary key. With `id IN (...)` it reads all
+            // connections of the environment. The subquery gives only
+            // `want`, so `id` is the column of `sm_connections`.
+            c.prepare(&format!(
+                "SELECT {CONNECTION_COLUMNS} FROM \
+                 (SELECT value AS want FROM json_each(?2)) AS j \
+                 CROSS JOIN sm_connections ON sm_connections.id = j.want \
+                 WHERE environment = ?1"
+            ))?
+            .query_map(params![env, ids], read_connection)?
+            .collect()
+        })
+        .await
+    }
+
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>> {
         let new = ConnectionDb::from_row(row)?;
         self.write(move |c| {

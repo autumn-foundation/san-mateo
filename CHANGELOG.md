@@ -15,6 +15,14 @@ version change can break the API.
   stopped. The grant MCP server has a `grant_release` tool.
   `SanMateo::release_grant` and `GrantRelease` in Rust.
   `policy::grant_release_reaches`, proved in Verus. ADR 0040.
+- **`Store::list_connection_keys` and `Store::get_connections`.** The sync
+  scheduler and `GET /sync/status` read only the id and the connection id
+  of each connection of an integration, not the full rows. The scheduler
+  then reads the full rows of the due connections in one read. SQLite at
+  8000 connections: the background tick does 171,674 VM steps, not
+  267,579 (-35.8 %), and `GET /sync/status` 99,640, not 148,622 (-33.0 %).
+  Postgres does not change. Both methods have a default, so a custom
+  `Store` still compiles (`docs/perf/ledger/README.md`).
 ### Fixed
 
 - **The grant tree shows no limit for a used grant with no limit.**
