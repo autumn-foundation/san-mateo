@@ -52,6 +52,11 @@ did the call. A `POST` can then occur two times. Nango also accepts any
   refresh URL gets the end-user check above. A refresh sends the client
   secret to that host, and `environment:connections:create` does not give
   the client secret.
+- `OAUTH1` signs each request with the consumer secret: the request
+  token request, the access token request and each proxy call. A
+  `PLAINTEXT` signature is the consumer secret. Thus the end-user check
+  includes the request token URL, and for an `OAUTH1` import it includes
+  each URL of the provider, the proxy base URL too.
 - Webhook override URLs must use HTTPS and a public host.
 - The transport never follows redirects.
 

@@ -61,6 +61,7 @@ fn url_templates(provider: &Provider) -> Vec<&str> {
         None => {}
     }
     out.extend(provider.refresh_url.as_deref());
+    out.extend(provider.request_url.as_deref());
     out.extend(provider.base_url());
     if let Some(v) = provider
         .proxy
@@ -75,7 +76,14 @@ fn url_templates(provider: &Provider) -> Vec<&str> {
 /// Returns the URL templates that get a secret of the integration: the
 /// token URLs and the refresh URL. A token request sends the client
 /// secret, or a JWT signed with the app key, to them.
+///
+/// For `OAUTH1`, each URL of the provider gets a request signed with the
+/// consumer secret, and a `PLAINTEXT` signature is the consumer secret.
+/// Thus all URL templates get a secret of the integration.
 fn secret_url_templates(provider: &Provider) -> Vec<&str> {
+    if provider.auth_mode == AuthMode::OAuth1 {
+        return url_templates(provider);
+    }
     let mut out: Vec<&str> = Vec::new();
     match &provider.token_url {
         Some(crate::provider::TokenUrl::One(u)) => out.push(u),
@@ -418,7 +426,9 @@ impl SanMateo {
     /// the refresh sends the client secret of the integration to that host,
     /// and the scope `environment:connections:create` does not give the
     /// client secret (ADR 0011). Values for other URLs, such as the proxy
-    /// base URL, carry only the credentials of the import.
+    /// base URL, carry only the credentials of the import. `OAUTH1` is
+    /// different: each signed request carries the consumer secret, so each
+    /// of its URLs gets this rule.
     ///
     /// # Errors
     ///
