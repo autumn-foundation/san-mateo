@@ -62,6 +62,10 @@ proofs:
   end user, a short life, a budget, and a revocation that stops each child.
 - The grant proxy charges a call before it goes out. A call that fails
   upstream still uses one call of the budget.
+- Each retry is a send, so the proxy charges it too, before it goes out.
+  Without this, the `Retries` and `Retry-On` headers of the grant holder
+  made one call of the budget into up to 10 writes. The send after a token
+  refresh is not charged: the provider refused the first send with a 401.
 - A child grant does not store the integrations of its chain again. The
   proxy reads the chain at each call. `MAX_GRANT_DEPTH` (8) bounds that
   read.

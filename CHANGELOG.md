@@ -8,6 +8,13 @@ version change can break the API.
 
 ### Security
 
+- **A grant retry uses the call budget.** The grant proxy charged one call
+  and then sent the retries that the grant holder asked for with `Retries`
+  and `Retry-On`. Thus an agent with a write grant of 1 call could send a
+  `POST` up to 10 times. After a 5xx the provider possibly did each write.
+  Now the proxy charges each grant of the chain before each retry, and
+  sends no retry when a grant has no call left. The send after a token
+  refresh is not charged.
 - **An `OAUTH1` consumer secret goes only to a permitted host.** San
   Mateo signs each `OAUTH1` request with the consumer secret, and a
   `PLAINTEXT` signature is the consumer secret. An end user could set the
@@ -18,7 +25,12 @@ version change can break the API.
   `proxy.allowed_hosts`. This needs a catalog entry whose host is a free
   config value with no pattern. The built-in catalog and the Nango catalog
   have no such `OAUTH1` entry.
-  Upgrade: a custom `OAUTH1` provider whose request token URL or proxy
+
+### Upgrade
+
+- An agent that asks for retries uses more of its grant budget: one call
+  for each send. Give such a grant a larger `max_uses`.
+- A custom `OAUTH1` provider whose request token URL or proxy
   base URL takes its host from a config value with no pattern now refuses
   an end-user or import value for it (400 `invalid_body`). Give the value
   a pattern or an `allowed` list, add the host to `proxy.allowed_hosts`,
@@ -33,6 +45,14 @@ version change can break the API.
   stopped. The grant MCP server has a `grant_release` tool.
   `SanMateo::release_grant` and `GrantRelease` in Rust.
   `policy::grant_release_reaches`, proved in Verus. ADR 0040.
+- **`Store::list_connection_keys` and `Store::get_connections`.** The sync
+  scheduler and `GET /sync/status` read only the id and the connection id
+  of each connection of an integration, not the full rows. The scheduler
+  then reads the full rows of the due connections in one read. SQLite at
+  8000 connections: the background tick does 171,674 VM steps, not
+  267,579 (-35.8 %), and `GET /sync/status` 99,640, not 148,622 (-33.0 %).
+  Postgres does not change. Both methods have a default, so a custom
+  `Store` still compiles (`docs/perf/ledger/README.md`).
 ### Fixed
 
 - **The grant tree shows no limit for a used grant with no limit.**
@@ -48,6 +68,11 @@ version change can break the API.
   same bytes. `cargo xtask bench records_page`: instructions -55 %, heap
   blocks -79 % for each call (`docs/perf/records_page/README.md`).
   `SanMateo::list_records` does not change.
+- **`GET /records` writes the `_nango_metadata` of each record with no
+  heap blocks.** The cursor and the RFC 3339 times go into the reply
+  directly, not into a `String` for each field first. The bytes do not
+  change. `cargo xtask bench records_page`: instructions -12.1 %, heap
+  blocks -44.0 % for each call (`docs/perf/records_page/README.md`).
 
 ### Fixed
 

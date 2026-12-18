@@ -534,6 +534,50 @@ pub trait Store: Send + Sync + 'static {
         env: &str,
         filter: &ConnectionFilter,
     ) -> Result<Vec<ConnectionRow>>;
+    /// Lists the id and the connection id of each connection of the
+    /// integration `integration` in `env`, sorted by creation time and id
+    /// (the order of [`Store::list_connections`]).
+    ///
+    /// The sync scheduler and the sync status use it: they need only the
+    /// keys of most connections, not the credentials and the other columns.
+    /// The default reads the full rows. A store overrides it with a
+    /// statement that reads only the two columns.
+    async fn list_connection_keys(
+        &self,
+        env: &str,
+        integration: &str,
+    ) -> Result<Vec<(Uuid, String)>> {
+        let filter = ConnectionFilter {
+            provider_config_key: Some(integration.to_owned()),
+            ..ConnectionFilter::default()
+        };
+        Ok(self
+            .list_connections(env, &filter)
+            .await?
+            .into_iter()
+            .map(|r| (r.id, r.connection_id))
+            .collect())
+    }
+    /// Reads the connections of `env` with the ids `ids`. An id with no
+    /// connection in `env` has no entry. The order is not fixed.
+    ///
+    /// The sync scheduler uses it to read the full rows of the due
+    /// connections in one store operation, after
+    /// [`Store::list_connection_keys`]. The default reads the full list of
+    /// the environment. A store overrides it with one statement that reads
+    /// each id with the primary key.
+    async fn get_connections(&self, env: &str, ids: &[Uuid]) -> Result<Vec<ConnectionRow>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: std::collections::HashSet<&Uuid> = ids.iter().collect();
+        Ok(self
+            .list_connections(env, &ConnectionFilter::default())
+            .await?
+            .into_iter()
+            .filter(|r| ids.contains(&r.id))
+            .collect())
+    }
     /// Writes a connection when its `version` is the stored version. Returns
     /// the stored row (with `version + 1`), or `None` when the version is
     /// stale or the row is gone.

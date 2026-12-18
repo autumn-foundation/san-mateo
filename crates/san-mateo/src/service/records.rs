@@ -74,6 +74,97 @@ impl Metadata {
     }
 }
 
+/// Writes `n` into `out` as `width` decimal digits, with leading zeros.
+/// The digits of `n` past `width` are lost: `n` must have fewer digits.
+fn push_digits(out: &mut Vec<u8>, mut n: u32, width: usize) {
+    let start = out.len();
+    out.resize(start + width, b'0');
+    for slot in out.iter_mut().skip(start).rev() {
+        *slot = b"0123456789"[(n % 10) as usize];
+        n /= 10;
+    }
+}
+
+/// Writes the text of [`rfc3339`] of `t` into `out`, as JSON text: in
+/// quotes. The steps are the steps of `chrono` for
+/// `SecondsFormat::AutoSi` and `Z`, with no `fmt` machinery for a year
+/// from 0 to 9999.
+fn write_rfc3339(t: DateTime<Utc>, out: &mut Vec<u8>) -> std::io::Result<()> {
+    use chrono::{Datelike as _, Timelike as _};
+    out.push(b'"');
+    match u32::try_from(t.year()) {
+        Ok(year) if year <= 9999 => push_digits(out, year, 4),
+        // ISO 8601 gives the sign of a year out of this range.
+        _ => std::io::Write::write_fmt(out, format_args!("{:+05}", t.year()))?,
+    }
+    let (mut sec, mut nano) = (t.second(), t.nanosecond());
+    // A leap second.
+    if nano >= 1_000_000_000 {
+        sec += 1;
+        nano -= 1_000_000_000;
+    }
+    for (mark, part) in [
+        (b'-', t.month()),
+        (b'-', t.day()),
+        (b'T', t.hour()),
+        (b':', t.minute()),
+        (b':', sec),
+    ] {
+        out.push(mark);
+        push_digits(out, part, 2);
+    }
+    let (fraction, width) = if nano == 0 {
+        (0, 0)
+    } else if nano % 1_000_000 == 0 {
+        (nano / 1_000_000, 3)
+    } else if nano % 1_000 == 0 {
+        (nano / 1_000, 6)
+    } else {
+        (nano, 9)
+    };
+    if width > 0 {
+        out.push(b'.');
+        push_digits(out, fraction, width);
+    }
+    out.extend_from_slice(b"Z\"");
+    Ok(())
+}
+
+/// Writes `null`, or the JSON text of [`rfc3339`] of `t`, into `out`.
+fn write_rfc3339_or_null(t: Option<DateTime<Utc>>, out: &mut Vec<u8>) -> std::io::Result<()> {
+    if let Some(t) = t {
+        write_rfc3339(t, out)
+    } else {
+        out.extend_from_slice(b"null");
+        Ok(())
+    }
+}
+
+/// Writes the JSON text of the `_nango_metadata` of `row` into `out`. The
+/// bytes are the bytes of `serde_json::to_vec(&Metadata::of(row))`, but
+/// with no `String` for each field. No field has a character that JSON
+/// escapes: the cursor is base64url and the times are RFC 3339.
+fn write_metadata(row: &RecordRow, out: &mut Vec<u8>) -> std::io::Result<()> {
+    out.extend_from_slice(b"{\"cursor\":\"");
+    Cursor {
+        updated_at_us: row.updated_at.timestamp_micros(),
+        id: row.id,
+    }
+    .write_to(out);
+    out.extend_from_slice(b"\",\"deleted_at\":");
+    write_rfc3339_or_null(row.deleted_at, out)?;
+    out.extend_from_slice(b",\"first_seen_at\":");
+    write_rfc3339(row.created_at, out)?;
+    out.extend_from_slice(b",\"last_action\":");
+    serde_json::to_writer(&mut *out, &row.last_action())?;
+    out.extend_from_slice(b",\"last_modified_at\":");
+    write_rfc3339(row.updated_at, out)?;
+    out.extend_from_slice(b",\"pruned_at\":");
+    write_rfc3339_or_null(row.pruned_at, out)?;
+    out.push(b'}');
+    Ok(())
+}
+
 /// A page of records as JSON text, for the REST route.
 pub(crate) struct RecordsText {
     /// The JSON array of the records, each with `_nango_metadata`.
@@ -157,12 +248,17 @@ fn metadata_place(text: &str) -> Option<(usize, usize)> {
     Some(place)
 }
 
-/// Writes the JSON text of a stored record with `meta` as its
-/// `_nango_metadata` into `out`. The bytes are the bytes of the `Value`
-/// path of [`SanMateo::record_json`] when `text` is the compact text of
-/// `serde_json::to_vec` of a `Value`, as `save_records` writes it. Returns
-/// `false`, and writes nothing, when `text` is not such an object.
-fn write_with_metadata(text: &str, meta: &Metadata, out: &mut Vec<u8>) -> bool {
+/// Writes the JSON text of a stored record with the metadata that
+/// `write_meta` writes as its `_nango_metadata` into `out`. The bytes are
+/// the bytes of the `Value` path of [`SanMateo::record_json`] when `text`
+/// is the compact text of `serde_json::to_vec` of a `Value`, as
+/// `save_records` writes it. Returns `false`, and writes nothing, when
+/// `text` is not such an object.
+fn write_with_metadata(
+    text: &str,
+    write_meta: impl FnOnce(&mut Vec<u8>) -> std::io::Result<()>,
+    out: &mut Vec<u8>,
+) -> bool {
     let Some((head, rest)) = metadata_place(text)
         .and_then(|(start, stop)| Some((text.get(..start)?, text.get(stop..)?)))
     else {
@@ -177,7 +273,7 @@ fn write_with_metadata(text: &str, meta: &Metadata, out: &mut Vec<u8>) -> bool {
     out.push(b'"');
     out.extend_from_slice(METADATA_KEY.as_bytes());
     out.extend_from_slice(b"\":");
-    if serde_json::to_writer(&mut *out, meta).is_err() {
+    if write_meta(out).is_err() {
         out.truncate(mark);
         return false;
     }
@@ -409,7 +505,7 @@ impl SanMateo {
                 .keys
                 .open(&row.data, &record_aad(connection, model, row.id))?;
             if let Ok(text) = std::str::from_utf8(&plain)
-                && write_with_metadata(text, &Metadata::of(row), out)
+                && write_with_metadata(text, |o| write_metadata(row, o), out)
             {
                 return Ok(());
             }
@@ -518,7 +614,12 @@ mod tests {
 
     fn spliced(text: &str, meta: &Metadata) -> Option<String> {
         let mut out = Vec::new();
-        write_with_metadata(text, meta, &mut out).then(|| String::from_utf8(out).unwrap())
+        write_with_metadata(
+            text,
+            |o| serde_json::to_writer(o, meta).map_err(std::io::Error::other),
+            &mut out,
+        )
+        .then(|| String::from_utf8(out).unwrap())
     }
 
     fn json_leaf() -> impl Strategy<Value = Value> {
@@ -629,6 +730,132 @@ mod tests {
             "",
         ] {
             assert_eq!(spliced(text, &meta), None, "{text}");
+        }
+    }
+
+    /// A time in all the range of `DateTime<Utc>`, with nanoseconds that
+    /// are often a whole count of milliseconds or microseconds, and with
+    /// leap seconds.
+    fn any_time() -> impl Strategy<Value = DateTime<Utc>> {
+        let (min, max) = (
+            DateTime::<Utc>::MIN_UTC.timestamp(),
+            DateTime::<Utc>::MAX_UTC.timestamp(),
+        );
+        let secs = prop_oneof![
+            min..=max,
+            -62_167_219_200_i64..253_402_300_800,
+            Just(-62_167_219_201),
+            Just(-62_167_219_200),
+            Just(253_402_300_799),
+            Just(253_402_300_800),
+        ];
+        let nanos = prop_oneof![
+            Just(0_u32),
+            (0_u32..1_000).prop_map(|ms| ms * 1_000_000),
+            (0_u32..1_000_000).prop_map(|us| us * 1_000),
+            0_u32..1_000_000_000,
+        ];
+        (secs, nanos, any::<bool>()).prop_filter_map("in range", |(s, n, leap)| {
+            // `chrono` takes a leap second only at second 59.
+            let (s, n) = if leap {
+                (s - s.rem_euclid(60) + 59, n + 1_000_000_000)
+            } else {
+                (s, n)
+            };
+            DateTime::from_timestamp(s, n)
+        })
+    }
+
+    fn any_row() -> impl Strategy<Value = RecordRow> {
+        (
+            any::<u128>(),
+            any_time(),
+            prop_oneof![Just(None), any_time().prop_map(Some)],
+            prop_oneof![Just(None), any_time().prop_map(Some)],
+            prop_oneof![Just(None), any_time().prop_map(Some)],
+        )
+            .prop_map(
+                |(id, created_at, updated_at, deleted_at, pruned_at)| RecordRow {
+                    id: Uuid::from_u128(id),
+                    external_id: "r1".to_owned(),
+                    data: String::new(),
+                    data_hash: String::new(),
+                    created_at,
+                    // `None`: an added record, with the same two times.
+                    updated_at: updated_at.unwrap_or(created_at),
+                    deleted_at,
+                    pruned_at,
+                },
+            )
+    }
+
+    fn written_metadata(row: &RecordRow) -> String {
+        let mut out = b"x".to_vec();
+        write_metadata(row, &mut out).unwrap();
+        String::from_utf8(out.split_off(1)).unwrap()
+    }
+
+    proptest! {
+        #[test]
+        fn the_written_time_is_the_text_of_rfc3339(t in any_time()) {
+            let mut out = Vec::new();
+            write_rfc3339(t, &mut out).unwrap();
+            prop_assert_eq!(String::from_utf8(out).unwrap(), format!("\"{}\"", rfc3339(t)));
+        }
+
+        #[test]
+        fn the_written_metadata_is_the_json_of_the_metadata(row in any_row()) {
+            prop_assert_eq!(
+                written_metadata(&row),
+                serde_json::to_string(&Metadata::of(&row)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn the_written_time_keeps_the_edges_of_rfc3339() {
+        for (s, n) in [
+            (0, 0),
+            (0, 1),
+            (0, 1_000),
+            (0, 1_000_000),
+            (59, 1_500_000_000),
+            (-62_167_219_201, 0),
+            (-62_167_219_200, 0),
+            (253_402_300_799, 999_999_999),
+            (253_402_300_800, 0),
+        ] {
+            let t = DateTime::from_timestamp(s, n).unwrap();
+            let mut out = Vec::new();
+            write_rfc3339(t, &mut out).unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("\"{}\"", rfc3339(t))
+            );
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn the_written_cursor_is_the_encoded_cursor(us in any::<i64>(), id in any::<u128>()) {
+            let cursor = Cursor { updated_at_us: us, id: Uuid::from_u128(id) };
+            let mut out = b"x".to_vec();
+            cursor.write_to(&mut out);
+            let want = cursor.encode();
+            prop_assert_eq!(&out[1..], want.as_bytes());
+        }
+    }
+
+    #[test]
+    fn the_written_cursor_keeps_the_edges_of_the_time() {
+        for us in [i64::MIN, -1, 0, 1, i64::MAX] {
+            let cursor = Cursor {
+                updated_at_us: us,
+                id: Uuid::max(),
+            };
+            let mut out = Vec::new();
+            cursor.write_to(&mut out);
+            assert_eq!(out, cursor.encode().into_bytes());
         }
     }
 

@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::connections::RefreshMode;
 use super::{Connection, GetOptions, SanMateo, invalid};
@@ -122,6 +123,23 @@ impl SanMateo {
         key: &ConnectionKey,
         request: ProxyRequest,
     ) -> Result<ProxyResponse> {
+        self.proxy_charged(env, key, request, &[]).await
+    }
+
+    /// Does [`Self::proxy`], and charges one call to each grant of
+    /// `grants` before each retry. The caller charged the first send. When
+    /// a grant has no call left, the proxy sends no retry and gives the last
+    /// reply. Thus the budget of a grant counts each send that goes
+    /// upstream, also a retry that the grant holder asked for (ADR 0014).
+    /// The send after a token refresh is not charged: the provider refused
+    /// the first send with a 401.
+    pub(super) async fn proxy_charged(
+        &self,
+        env: &str,
+        key: &ConnectionKey,
+        request: ProxyRequest,
+        grants: &[Uuid],
+    ) -> Result<ProxyResponse> {
         let mut conn = self.get_connection(env, key, GetOptions::default()).await?;
         let provider = self.catalog().require(&conn.provider)?;
         let retry = provider.proxy.as_ref().and_then(|p| p.retry.as_ref());
@@ -182,6 +200,15 @@ impl SanMateo {
                     None,
                     &rule,
                 ),
+            };
+            let step = match step {
+                Step::Retry(_)
+                    if !grants.is_empty()
+                        && !self.inner.store.charge_grants(grants, self.now()).await? =>
+                {
+                    Step::GiveUp
+                }
+                other => other,
             };
             match step {
                 Step::Retry(wait_ms) => {

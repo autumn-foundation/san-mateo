@@ -273,6 +273,46 @@ impl Cursor {
         URL_SAFE_NO_PAD.encode(format!("{}:{}", self.updated_at_us, self.id))
     }
 
+    /// Writes the text of [`Cursor::encode`] into `out`. It makes no heap
+    /// block when `out` has the capacity, and it uses no `fmt` machinery.
+    pub(crate) fn write_to(&self, out: &mut Vec<u8>) {
+        // The text before base64: `-`, at most 19 digits, `:` and the 36
+        // bytes of the id.
+        let mut plain = [0_u8; 57];
+        let mut digits = [0_u8; 19];
+        let mut n = self.updated_at_us.unsigned_abs();
+        let mut first = digits.len();
+        while first > 0 {
+            first -= 1;
+            digits[first] = b"0123456789"[usize::try_from(n % 10).unwrap_or(0)];
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        // A negative time starts with `-`. Else the digits write over it.
+        plain[0] = b'-';
+        let mut len = usize::from(self.updated_at_us < 0);
+        let digits = &digits[first..];
+        plain[len..len + digits.len()].copy_from_slice(digits);
+        len += digits.len();
+        plain[len] = b':';
+        len += 1;
+        let mut id = Uuid::encode_buffer();
+        let id = self.id.hyphenated().encode_lower(&mut id).as_bytes();
+        plain[len..len + id.len()].copy_from_slice(id);
+        len += id.len();
+        let start = out.len();
+        if let Some(size) = base64::encoded_len(len, false) {
+            out.resize(start + size, 0);
+            if URL_SAFE_NO_PAD.encode_slice(&plain[..len], &mut out[start..]) == Ok(size) {
+                return;
+            }
+        }
+        out.truncate(start);
+        out.extend_from_slice(self.encode().as_bytes());
+    }
+
     /// Decodes a cursor.
     ///
     /// # Errors

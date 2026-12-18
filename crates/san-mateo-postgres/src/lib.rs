@@ -841,6 +841,44 @@ impl Store for PgStore {
         rows.into_iter().map(rows::ConnectionDb::into_row).collect()
     }
 
+    async fn list_connection_keys(
+        &self,
+        env: &str,
+        integration: &str,
+    ) -> Result<Vec<(Uuid, String)>> {
+        use schema::sm_connections::dsl as cn;
+        let mut c = self.conn().await?;
+        // The order of `load_connections`. The statement reads only the
+        // two key columns.
+        cn::sm_connections
+            .filter(cn::environment.eq(env))
+            .filter(cn::provider_config_key.eq(integration))
+            .order((cn::created_at, cn::id))
+            .select((cn::id, cn::connection_id))
+            .load(&mut c)
+            .await
+            .map_err(db)
+    }
+
+    async fn get_connections(&self, env: &str, ids: &[Uuid]) -> Result<Vec<ConnectionRow>> {
+        use schema::sm_connections::dsl as cn;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut c = self.conn().await?;
+        // The primary key finds each id.
+        cn::sm_connections
+            .filter(cn::environment.eq(env))
+            .filter(cn::id.eq_any(ids))
+            .select(rows::ConnectionDb::as_select())
+            .load(&mut c)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(rows::ConnectionDb::into_row)
+            .collect()
+    }
+
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>> {
         use schema::sm_connections::dsl as cn;
         let new = rows::ConnectionDb::from_row(row)?;
