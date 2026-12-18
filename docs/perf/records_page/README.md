@@ -133,3 +133,29 @@ What is left (callgrind, inclusive):
 | `metadata_place` (the key scan) | 1,235,658 | 34.2 % |
 | `KeyRing::open` (base64 and AES-GCM) | 1,231,823 | 34.1 % |
 | `Metadata::of` (times and cursor) | 398,614 | 11.0 % |
+
+## Baseline: the metadata of each record makes six heap blocks (main @ 611e1a4)
+
+`cargo xtask bench records_page --calls 20`:
+
+| Counter | Value for each call |
+|---|---|
+| Instructions | 3,636,919 |
+| Heap blocks | 1,365 |
+| Heap bytes | 510,688 |
+
+The cost of the `_nango_metadata` of each record (callgrind, inclusive):
+
+| Function | Instructions for each call | Part of the call |
+|---|---|---|
+| `Metadata::of` (100 records) | 405,463 | 11.1 % |
+| of it: `format!` in `Cursor::encode` | 154,600 | 4.3 % |
+| of it: `DateTime::to_rfc3339_opts` (2 for each record) | 147,400 | 4.1 % |
+| of it: base64 of the cursor | 80,035 | 2.2 % |
+| drop of the `Metadata` | 30,932 | 0.9 % |
+
+DHAT gives 13.65 heap blocks for each record. Six of them are for the
+metadata: three for the `format!` text of the cursor (it grows two
+times), one for its base64 text and one for each of the two times. That
+is 600 of the 1,365 blocks of a call (44 %). The route writes these
+strings into the reply and then drops them.
