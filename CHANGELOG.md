@@ -6,6 +6,24 @@ version change can break the API.
 
 ## Unreleased
 
+### Security
+
+- **An `OAUTH1` consumer secret goes only to a permitted host.** San
+  Mateo signs each `OAUTH1` request with the consumer secret, and a
+  `PLAINTEXT` signature is the consumer secret. An end user could set the
+  host of the request token URL with a connection config value, and an
+  import (`environment:connections:create`) could set the proxy base host
+  of an `OAUTH1` connection. Both now get the host rule of a token URL: an
+  `allowed` list, a pattern that fixes the domain, or a host in
+  `proxy.allowed_hosts`. This needs a catalog entry whose host is a free
+  config value with no pattern. The built-in catalog and the Nango catalog
+  have no such `OAUTH1` entry.
+  Upgrade: a custom `OAUTH1` provider whose request token URL or proxy
+  base URL takes its host from a config value with no pattern now refuses
+  an end-user or import value for it (400 `invalid_body`). Give the value
+  a pattern or an `allowed` list, add the host to `proxy.allowed_hosts`,
+  or set it in the session defaults.
+
 ### Added
 
 - **Grant release.** `POST /grant/release`: the holder of a grant token
