@@ -43,6 +43,8 @@ where
     connection_touch_keeps_the_version(make().await).await;
     connection_list_filters(make().await).await;
     connection_list_of_an_environment_orders_ties_by_id(make().await).await;
+    connection_keys_match_the_list(make().await).await;
+    connections_by_id(make().await).await;
     connection_list_by_config_value(make().await).await;
     connection_list_by_config_value_edges(make().await).await;
     connection_delete_cascades(make().await).await;
@@ -353,6 +355,124 @@ pub async fn connection_list_of_an_environment_orders_ties_by_id(s: Arc<dyn Stor
             .unwrap()
             .is_empty()
     );
+}
+
+/// `list_connection_keys` gives the id and the connection id of each row
+/// of `list_connections` for the integration, in the same order. Ties of
+/// the creation time sort by id.
+pub async fn connection_keys_match_the_list(s: Arc<dyn Store>) {
+    let e = env();
+    let other = env();
+    for (n, key) in ["gh", "slack", "gh", "gh", "slack", "gh", "gh"]
+        .iter()
+        .enumerate()
+    {
+        let mut r = connection(&e, key, &format!("c{n}"));
+        // Rows at t(5) and at t(9), so that some creation times are equal.
+        r.created_at = if n % 3 == 0 { t(9) } else { t(5) };
+        if n == 2 {
+            r.end_user = None;
+        }
+        s.upsert_connection(r).await.unwrap();
+    }
+    let mut x = connection(&other, "gh", "c0");
+    x.created_at = t(5);
+    s.upsert_connection(x).await.unwrap();
+    let list = async |env: &str, key: &str| -> Vec<(Uuid, String)> {
+        let filter = ConnectionFilter {
+            provider_config_key: Some(key.to_owned()),
+            ..ConnectionFilter::default()
+        };
+        s.list_connections(env, &filter)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.id, r.connection_id))
+            .collect()
+    };
+    for (env, key, count) in [(&e, "gh", 5), (&e, "slack", 2), (&other, "gh", 1)] {
+        let got = s.list_connection_keys(env, key).await.unwrap();
+        assert_eq!(got.len(), count, "{key}");
+        assert_eq!(got, list(env, key).await, "{key}");
+    }
+    // A replace keeps the id and the place in the list.
+    let mut r = connection(&e, "gh", "c3");
+    r.created_at = t(1);
+    s.upsert_connection(r).await.unwrap();
+    assert_eq!(
+        s.list_connection_keys(&e, "gh").await.unwrap(),
+        list(&e, "gh").await
+    );
+    // A deleted connection is not in the list.
+    assert!(s.delete_connection(&e, "gh", "c2").await.unwrap().is_some());
+    let got = s.list_connection_keys(&e, "gh").await.unwrap();
+    assert_eq!(got.len(), 4);
+    assert!(got.iter().all(|(_, cid)| cid != "c2"));
+    assert_eq!(got, list(&e, "gh").await);
+    // No match gives an empty list.
+    assert!(s.list_connection_keys(&e, "nope").await.unwrap().is_empty());
+    assert!(
+        s.list_connection_keys(&env(), "gh")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// `get_connections` gives the full row of each id in the environment, as
+/// `get_connection` does, and no row for an id of another environment or an
+/// unknown id.
+pub async fn connections_by_id(s: Arc<dyn Store>) {
+    let e = env();
+    let other = env();
+    let a = s
+        .upsert_connection(connection(&e, "gh", "c1"))
+        .await
+        .unwrap()
+        .row;
+    let mut b = connection(&e, "slack", "c2");
+    b.end_user = None;
+    let b = s.upsert_connection(b).await.unwrap().row;
+    let c = s
+        .upsert_connection(connection(&e, "gh", "c3"))
+        .await
+        .unwrap()
+        .row;
+    let x = s
+        .upsert_connection(connection(&other, "gh", "c1"))
+        .await
+        .unwrap()
+        .row;
+    let sorted = |mut rows: Vec<ConnectionRow>| {
+        rows.sort_by_key(|r| r.id);
+        rows
+    };
+    // Each row is the row of `get_connection`.
+    let got = sorted(s.get_connections(&e, &[c.id, a.id, b.id]).await.unwrap());
+    let mut want = Vec::new();
+    for r in [&a, &b, &c] {
+        want.push(
+            s.get_connection(&e, &r.provider_config_key, &r.connection_id)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_eq!(got, sorted(want));
+    // Another environment, an unknown id: no row. A repeated id: one row.
+    let got = s
+        .get_connections(&e, &[a.id, x.id, Uuid::new_v4(), a.id])
+        .await
+        .unwrap();
+    assert_eq!(got.iter().map(|r| r.id).collect::<Vec<_>>(), vec![a.id]);
+    let got = s.get_connections(&other, &[a.id, x.id]).await.unwrap();
+    assert_eq!(got.iter().map(|r| r.id).collect::<Vec<_>>(), vec![x.id]);
+    // No ids: no rows.
+    assert!(s.get_connections(&e, &[]).await.unwrap().is_empty());
+    // A deleted connection has no row.
+    assert!(s.delete_connection(&e, "gh", "c3").await.unwrap().is_some());
+    let got = sorted(s.get_connections(&e, &[a.id, c.id]).await.unwrap());
+    assert_eq!(got.iter().map(|r| r.id).collect::<Vec<_>>(), vec![a.id]);
 }
 
 pub async fn connection_list_by_config_value(s: Arc<dyn Store>) {

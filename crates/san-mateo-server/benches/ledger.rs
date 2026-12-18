@@ -582,6 +582,22 @@ impl Probe {
                         ),
                     ),
                     (
+                        "list_connection_keys",
+                        format!(
+                            "SELECT id, connection_id FROM sm_connections \
+                             WHERE environment = '{PROD}' AND provider_config_key = 'app-00' \
+                             ORDER BY created_at, id"
+                        ),
+                    ),
+                    (
+                        "get_connections (due rows of the tick)",
+                        format!(
+                            "SELECT id FROM (SELECT value AS want FROM json_each('[\"{id}\"]')) AS j \
+                             CROSS JOIN sm_connections ON sm_connections.id = j.want \
+                             WHERE environment = '{PROD}'"
+                        ),
+                    ),
+                    (
                         "list_integration_sync_states",
                         format!(
                             "SELECT s.connection, s.data FROM sm_connections AS c \
@@ -638,6 +654,14 @@ impl Probe {
                         "list_connections by environment",
                         format!(
                             "SELECT * FROM sm_connections WHERE environment = '{PROD}' \
+                             ORDER BY created_at, id"
+                        ),
+                    ),
+                    (
+                        "list_connection_keys",
+                        format!(
+                            "SELECT id, connection_id FROM sm_connections \
+                             WHERE environment = '{PROD}' AND provider_config_key = 'app-00' \
                              ORDER BY created_at, id"
                         ),
                     ),
@@ -1509,16 +1533,18 @@ async fn main() {
             if args.check {
                 // The scheduler reads each synced integration and its
                 // connections one time in each environment, not one time
-                // for each auto-start sync.
+                // for each auto-start sync. The lists read only the keys:
+                // the full rows come in one read of the due connections.
                 let once = SYNCED as u64 * ENVIRONMENTS;
                 assert_eq!(
                     reads,
                     TickReads {
                         connection_lists: once,
                         integration_reads: once,
-                        full_row_lists: reads.full_row_lists,
+                        full_row_lists: 0,
                     },
-                    "the sync scheduler reads an integration more than one time"
+                    "the sync scheduler reads an integration more than one time, \
+                     or reads the full rows of all its connections"
                 );
                 // The pages of one connection come in one minute: the
                 // proxy writes the read time one time for each connection.

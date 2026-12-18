@@ -124,12 +124,12 @@ impl SanMateo {
     async fn states_of(
         &self,
         env: &str,
-        conns: &[ConnectionRow],
+        conns: &[Uuid],
         sync: &dyn SyncFunction,
     ) -> Result<Vec<SyncStateRow>> {
         match conns {
             [] => Ok(Vec::new()),
-            [one] => Ok(vec![self.state_of(one.id, sync).await?]),
+            [one] => Ok(vec![self.state_of(*one, sync).await?]),
             _ => {
                 let spec = sync.spec();
                 let mut found: HashMap<Uuid, SyncStateRow> = self
@@ -144,8 +144,8 @@ impl SanMateo {
                     .iter()
                     .map(|c| {
                         found
-                            .remove(&c.id)
-                            .unwrap_or_else(|| Self::default_state(c.id, sync))
+                            .remove(c)
+                            .unwrap_or_else(|| Self::default_state(*c, sync))
                     })
                     .collect())
             }
@@ -394,6 +394,28 @@ impl SanMateo {
         }
     }
 
+    /// Returns the id and the connection id of the connection, or of each
+    /// connection of the integration, like [`Self::pick_connections`]. It
+    /// reads only the keys of an integration list, not the full rows.
+    async fn pick_connection_keys(
+        &self,
+        env: &str,
+        integration: &str,
+        connection_id: Option<&str>,
+    ) -> Result<Vec<(Uuid, String)>> {
+        if let Some(id) = connection_id {
+            self.integration_row(env, integration).await?;
+            let row = self
+                .connection_row(env, &ConnectionKey::new(integration, id))
+                .await?;
+            Ok(vec![(row.id, row.connection_id)])
+        } else {
+            self.integration_connection_keys(env, integration)
+                .await?
+                .ok_or_else(|| Error::UnknownIntegration(integration.to_owned()))
+        }
+    }
+
     /// Starts syncs in the background. With no connection id, it starts them
     /// for each connection of the integration.
     ///
@@ -613,12 +635,12 @@ impl SanMateo {
         paused: bool,
     ) -> Result<()> {
         let picked = self.pick_syncs(integration, syncs)?;
-        for conn in self
-            .pick_connections(env, integration, connection_id)
+        for (conn, _) in self
+            .pick_connection_keys(env, integration, connection_id)
             .await?
         {
             for sync in &picked {
-                let mut state = Self::default_state(conn.id, sync.as_ref());
+                let mut state = Self::default_state(conn, sync.as_ref());
                 state.paused = paused;
                 // This write changes only `paused` of a stored state.
                 self.inner.store.set_sync_paused(state).await?;
@@ -641,18 +663,15 @@ impl SanMateo {
     ) -> Result<Vec<SyncStatusEntry>> {
         let picked = self.pick_syncs(integration, syncs)?;
         let conns = self
-            .pick_connections(env, integration, connection_id)
+            .pick_connection_keys(env, integration, connection_id)
             .await?;
+        let ids: Vec<Uuid> = conns.iter().map(|(id, _)| *id).collect();
         let mut states = Vec::with_capacity(picked.len());
         for sync in &picked {
-            states.push(
-                self.states_of(env, &conns, sync.as_ref())
-                    .await?
-                    .into_iter(),
-            );
+            states.push(self.states_of(env, &ids, sync.as_ref()).await?.into_iter());
         }
         let mut out = Vec::new();
-        for conn in &conns {
+        for (_, connection_id) in &conns {
             for (sync, column) in picked.iter().zip(states.iter_mut()) {
                 let Some(state) = column.next() else {
                     continue;
@@ -670,7 +689,7 @@ impl SanMateo {
                 });
                 out.push(SyncStatusEntry {
                     name: state.sync_name.clone(),
-                    connection_id: conn.connection_id.clone(),
+                    connection_id: connection_id.clone(),
                     status: if state.paused {
                         SyncStatus::Paused
                     } else {
@@ -742,15 +761,42 @@ impl SanMateo {
         Ok(Some(self.inner.store.list_connections(env, &filter).await?))
     }
 
+    /// Returns the id and the connection id of each connection of an
+    /// integration, or `None` when the integration is not in the
+    /// environment.
+    async fn integration_connection_keys(
+        &self,
+        env: &str,
+        integration: &str,
+    ) -> Result<Option<Vec<(Uuid, String)>>> {
+        if self
+            .inner
+            .store
+            .get_integration(env, integration)
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.inner
+                .store
+                .list_connection_keys(env, integration)
+                .await?,
+        ))
+    }
+
     /// Returns the auto-start syncs that are due and do not run now.
     async fn due_syncs(&self) -> Result<Vec<Due>> {
         let now_ms = self.now_ms();
         let mut due = Vec::new();
         for env in &self.inner.config.environments {
-            // The connections of each integration, read one time for all
+            // The connection ids of each integration, read one time for all
             // its auto-start syncs. `None`: the integration is not in this
             // environment.
-            let mut lists: HashMap<String, Option<Vec<ConnectionRow>>> = HashMap::new();
+            let mut lists: HashMap<String, Option<Vec<Uuid>>> = HashMap::new();
+            // The due (connection, sync) pairs, in the order of the lists.
+            let mut found: Vec<(Uuid, Arc<dyn SyncFunction>)> = Vec::new();
             for sync in self.registry().syncs() {
                 let spec = sync.spec();
                 if !spec.auto_start {
@@ -759,22 +805,44 @@ impl SanMateo {
                 let list = match lists.entry(spec.integration.clone()) {
                     Entry::Occupied(e) => e.into_mut(),
                     Entry::Vacant(e) => e.insert(
-                        self.integration_connections(&env.id, &spec.integration)
-                            .await?,
+                        self.integration_connection_keys(&env.id, &spec.integration)
+                            .await?
+                            .map(|keys| keys.into_iter().map(|(id, _)| id).collect()),
                     ),
                 };
-                let Some(conns) = list.as_ref() else {
+                let Some(ids) = list.as_ref() else {
                     continue;
                 };
-                let states = self.states_of(&env.id, conns, sync.as_ref()).await?;
-                for (conn, state) in conns.iter().zip(states) {
+                let states = self.states_of(&env.id, ids, sync.as_ref()).await?;
+                for (id, state) in ids.iter().zip(states) {
                     let next = state.last_started_at.map_or(0, |t| {
                         crate::clock::to_ms(t)
                             .saturating_add(effective_frequency_ms(&state, sync.as_ref()))
                     });
-                    if !state.paused && now_ms >= next && !self.is_running(conn.id, &spec.name) {
-                        due.push((env.id.clone(), conn.clone(), sync.clone()));
+                    if !state.paused && now_ms >= next && !self.is_running(*id, &spec.name) {
+                        found.push((*id, sync.clone()));
                     }
+                }
+            }
+            if found.is_empty() {
+                continue;
+            }
+            // Only the due connections need the full row: one read for all
+            // of them. A connection that is gone since the list has no run.
+            let mut ids: Vec<Uuid> = found.iter().map(|(id, _)| *id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let rows: HashMap<Uuid, ConnectionRow> = self
+                .inner
+                .store
+                .get_connections(&env.id, &ids)
+                .await?
+                .into_iter()
+                .map(|r| (r.id, r))
+                .collect();
+            for (id, sync) in found {
+                if let Some(conn) = rows.get(&id) {
+                    due.push((env.id.clone(), conn.clone(), sync));
                 }
             }
         }
