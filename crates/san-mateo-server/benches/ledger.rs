@@ -1221,6 +1221,9 @@ struct TickReads {
     connection_lists: u64,
     /// `get_integration` statements.
     integration_reads: u64,
+    /// Lists of one integration that read the full connection rows (the
+    /// credentials column), not only the keys.
+    full_row_lists: u64,
 }
 
 /// Counts the `UPDATE` statements on `sm_connections` in a profile.
@@ -1257,6 +1260,7 @@ fn tick_reads(profile: &Profile) -> TickReads {
     let mut reads = TickReads {
         connection_lists: 0,
         integration_reads: 0,
+        full_row_lists: 0,
     };
     for (sql, s) in profile {
         let t = sql.replace('"', "").to_lowercase();
@@ -1268,6 +1272,9 @@ fn tick_reads(profile: &Profile) -> TickReads {
             && t.contains("order by")
         {
             reads.connection_lists += s.calls;
+            if t.contains("credentials") {
+                reads.full_row_lists += s.calls;
+            }
         }
         if t.contains("from sm_integrations where") && t.contains("unique_key = ") {
             reads.integration_reads += s.calls;
@@ -1344,8 +1351,8 @@ async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, u64, u64, u
     out.push_str(&render("workload tick", &tick_m, unit));
     writeln!(
         out,
-        "\nscheduler reads: connection lists {}, integration reads {}",
-        reads.connection_lists, reads.integration_reads
+        "\nscheduler reads: connection lists {} (full rows {}), integration reads {}",
+        reads.connection_lists, reads.full_row_lists, reads.integration_reads
     )
     .unwrap();
     out.push('\n');
@@ -1509,6 +1516,7 @@ async fn main() {
                     TickReads {
                         connection_lists: once,
                         integration_reads: once,
+                        full_row_lists: reads.full_row_lists,
                     },
                     "the sync scheduler reads an integration more than one time"
                 );
