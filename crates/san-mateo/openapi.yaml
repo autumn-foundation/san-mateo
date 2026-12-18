@@ -1725,6 +1725,37 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /grant/tree:
+    get:
+      tags: [Grants]
+      operationId: getHolderGrantTree
+      security: [{ grantToken: [] }]
+      summary: The holder of a grant sees the delegation tree below its grant.
+      description: |
+        The caller sends its grant token. With no `grant_id`, the reply is
+        the tree of the grant of the token. With `grant_id`, it is the
+        tree of that grant, which must be the grant of the token or a
+        grant narrowed from it at any depth. A grant above or beside the
+        caller gives 404 `unknown_grant`, the same as an id that is no
+        grant. The reply has the shape of `GET /grants/{id}/tree`: an
+        orchestrator sees the standing and the calls left of each
+        sub-agent, and which grants are oversubscribed. A revoked,
+        expired or exhausted grant still sees its tree. The read writes
+        nothing and holds no token (ADR 0041).
+      parameters:
+        - name: grant_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The tree.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GrantTree" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /grant/mcp:
     post:
       tags: [MCP]
@@ -1735,8 +1766,9 @@ paths:
         One JSON-RPC 2.0 message for each request: `initialize`,
         `server/discover`, `ping`, `tools/list` and `tools/call`. The tools
         are grant_get (`GET /grant`), proxy (`/grant/proxy`), grant_check
-        (`POST /grant/check`), grant_narrow (`POST /grants/narrow`) and
-        grant_release (`POST /grant/release`). Each
+        (`POST /grant/check`), grant_narrow (`POST /grants/narrow`),
+        grant_release (`POST /grant/release`) and grant_tree
+        (`GET /grant/tree`). Each
         tool calls its route with the grant token of the caller. When the
         end user has no connection, a client
         that declares URL elicitation in its `_meta` client capabilities
@@ -1970,44 +2002,7 @@ paths:
           description: The tree.
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  data:
-                    type: object
-                    required: [root_id, grants, live, oversubscribed, nodes]
-                    properties:
-                      root_id: { type: string, format: uuid }
-                      grants: { type: integer }
-                      live: { type: integer, description: The grants that are live in their full chain. }
-                      oversubscribed: { type: integer, description: The oversubscribed grants. }
-                      nodes:
-                        type: array
-                        items:
-                          type: object
-                          properties:
-                            id: { type: string, format: uuid }
-                            parent_id: { type: [string, "null"], format: uuid }
-                            depth: { type: integer }
-                            display_name: { type: string }
-                            integrations:
-                              type: array
-                              items:
-                                type: object
-                                properties:
-                                  key: { type: string }
-                                  write: { type: boolean }
-                            expires_at: { type: string, format: date-time }
-                            last_used_at: { type: [string, "null"], format: date-time }
-                            uses: { type: integer }
-                            max_uses: { type: [integer, "null"] }
-                            calls_left: { type: [integer, "null"], description: The calls that the grant alone has left. Null with no limit. }
-                            standing: { type: string, enum: [live, revoked, expired, exhausted] }
-                            effective_standing: { type: string, enum: [live, revoked, expired, exhausted] }
-                            effective_calls_left: { type: [integer, "null"], description: The fewest calls left of a grant in the full chain. Null with no limit. }
-                            children: { type: integer }
-                            promised: { type: integer }
-                            oversubscribed: { type: boolean }
+              schema: { $ref: "#/components/schemas/GrantTree" }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
@@ -2641,6 +2636,44 @@ components:
                   event_type: { type: [string, "null"] }
                   body_json: { type: boolean }
   schemas:
+    GrantTree:
+      type: object
+      properties:
+        data:
+          type: object
+          required: [root_id, grants, live, oversubscribed, nodes]
+          properties:
+            root_id: { type: string, format: uuid }
+            grants: { type: integer }
+            live: { type: integer, description: The grants that are live in their full chain. }
+            oversubscribed: { type: integer, description: The oversubscribed grants. }
+            nodes:
+              type: array
+              items:
+                type: object
+                properties:
+                  id: { type: string, format: uuid }
+                  parent_id: { type: [string, "null"], format: uuid }
+                  depth: { type: integer }
+                  display_name: { type: string }
+                  integrations:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        key: { type: string }
+                        write: { type: boolean }
+                  expires_at: { type: string, format: date-time }
+                  last_used_at: { type: [string, "null"], format: date-time }
+                  uses: { type: integer }
+                  max_uses: { type: [integer, "null"] }
+                  calls_left: { type: [integer, "null"], description: The calls that the grant alone has left. Null with no limit. }
+                  standing: { type: string, enum: [live, revoked, expired, exhausted] }
+                  effective_standing: { type: string, enum: [live, revoked, expired, exhausted] }
+                  effective_calls_left: { type: [integer, "null"], description: The fewest calls left of a grant in the full chain. Null with no limit. }
+                  children: { type: integer }
+                  promised: { type: integer }
+                  oversubscribed: { type: boolean }
     WebhookCheck:
       type: object
       required: [mode, secret_set, signature_present, signature_valid, fresh, check]

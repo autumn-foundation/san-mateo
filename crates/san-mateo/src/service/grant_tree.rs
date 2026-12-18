@@ -7,6 +7,9 @@
 //! that their parent has left, and a grant with calls left can still
 //! refuse each call. The row of one grant does not show this. The tree
 //! does.
+//!
+//! The owner reads the tree with a secret key. The holder of a grant
+//! token reads the tree below its own grant (ADR 0041).
 
 use std::collections::{HashMap, HashSet};
 
@@ -194,5 +197,24 @@ impl SanMateo {
             });
         }
         Ok(GrantTree { root_id: id, nodes })
+    }
+
+    /// Gives the delegation tree that the holder of `token` sees: the tree
+    /// of its own grant when `target` is `None`, else the tree of the
+    /// grant `target`, which must be the grant of the token or a grant
+    /// narrowed from it at any depth (ADR 0041). Each grant of the tree is
+    /// then in the reach of the holder. It writes nothing.
+    ///
+    /// The holder of a grant that is revoked, expired or exhausted still
+    /// sees its tree, so that it can see why its calls are refused.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unauthorized`] for a token that is not valid, and
+    /// [`Error::UnknownGrant`] for a grant that does not exist or that the
+    /// holder does not reach. The two look the same. Store errors.
+    pub async fn holder_grant_tree(&self, token: &str, target: Option<Uuid>) -> Result<GrantTree> {
+        let (holder, id) = self.holder_reach(token, target).await?;
+        self.grant_tree(&holder.environment, id).await
     }
 }

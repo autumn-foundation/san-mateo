@@ -222,7 +222,8 @@ async fn the_grant_mcp_server_lists_its_tools_and_needs_a_grant_token() {
             "proxy",
             "grant_check",
             "grant_narrow",
-            "grant_release"
+            "grant_release",
+            "grant_tree"
         ]
     );
 
@@ -467,4 +468,66 @@ async fn the_release_tool_ends_a_sub_agent_grant_and_then_its_own() {
         serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(reply["data"]["ended"], 1);
     assert!(reply["data"]["revoked_at"].is_string());
+}
+
+#[tokio::test]
+async fn the_tree_tool_shows_the_sub_agents_of_the_caller_only() {
+    let h = ready().await;
+    let token = grant_in(&h, "dev", &[("crm", false)]).await;
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "grant_narrow", "arguments": {"display_name": "sub", "max_uses": 3}}),
+    )
+    .await;
+    let child: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let child_id = child["data"]["id"].as_str().unwrap().to_owned();
+    let parent_id = child["data"]["parent_id"].as_str().unwrap().to_owned();
+    let child_token = child["data"]["token"].as_str().unwrap().to_owned();
+
+    let r = rpc(&h, &token, "tools/call", json!({"name": "grant_tree"})).await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let reply: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reply["data"]["root_id"], parent_id.as_str());
+    assert_eq!(reply["data"]["grants"], 2);
+    assert_eq!(reply["data"]["nodes"][1]["id"], child_id.as_str());
+    assert_eq!(reply["data"]["nodes"][1]["calls_left"], 3);
+
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "grant_tree", "arguments": {"grant_id": child_id}}),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let reply: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reply["data"]["grants"], 1);
+
+    // The sub-agent cannot read the grant above it.
+    let r = rpc(
+        &h,
+        &child_token,
+        "tools/call",
+        json!({"name": "grant_tree", "arguments": {"grant_id": parent_id}}),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], true, "{r}");
+
+    // A grant_id that is not an id does not go into the query.
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "grant_tree", "arguments": {"grant_id": "x&y=1"}}),
+    )
+    .await;
+    assert!(
+        r.get("error").is_some() || r["result"]["isError"] == true,
+        "{r}"
+    );
 }

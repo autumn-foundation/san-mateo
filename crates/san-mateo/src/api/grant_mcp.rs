@@ -4,7 +4,8 @@
 //! An agent connects with its grant token as `Authorization: Bearer`. Each
 //! tool sends one request to a grant route of the REST router with the same
 //! token: `GET /grant`, `/grant/proxy/{key}/{path}`, `POST /grant/check`,
-//! `POST /grants/narrow` and `POST /grant/release`. Thus a tool can do only
+//! `POST /grants/narrow`, `POST /grant/release` and `GET /grant/tree`. Thus
+//! a tool can do only
 //! what the grant allows.
 //!
 //! When the end user has no connection for an integration of the grant,
@@ -103,6 +104,16 @@ fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "grant_id": {"type": "string", "description": "The id of the grant to end: this grant or one below it. Default: this grant."},
+                },
+            },
+        },
+        {
+            "name": "grant_tree",
+            "description": "Shows this grant and each grant that you or your sub-agents narrowed from it: the standing, the calls left, and the calls that the children share. A child is oversubscribed when its siblings were promised more calls than its parent has. It cannot show a grant above or beside yours.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "grant_id": {"type": "string", "description": "The id of the top of the tree: this grant or one below it. Default: this grant."},
                 },
             },
         },
@@ -345,10 +356,32 @@ async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value,
             headers: Vec::new(),
             body: Some(Value::Object(args)),
         },
+        "grant_tree" => Call {
+            method: "GET".to_owned(),
+            uri: tree_uri(&args)?,
+            headers: Vec::new(),
+            body: None,
+        },
         other => return Err(bad_params(format!("unknown tool {other}"))),
     };
     let reply = run(san, token, call).await?;
     Ok(tool_result(reply.status, &reply.body))
+}
+
+/// The URI of the `grant_tree` tool. Only an id goes into the query.
+fn tree_uri(args: &Map<String, Value>) -> Result<String, RpcError> {
+    for name in args.keys() {
+        if name != "grant_id" {
+            return Err(bad_params(format!("unknown argument {name}")));
+        }
+    }
+    match args.get("grant_id") {
+        None | Some(Value::Null) => Ok("/grant/tree".to_owned()),
+        Some(Value::String(id)) => uuid::Uuid::parse_str(id)
+            .map(|id| format!("/grant/tree?grant_id={id}"))
+            .map_err(|_| bad_params("grant_id must be a grant id")),
+        Some(_) => Err(bad_params("grant_id must be a string")),
+    }
 }
 
 fn initialize(params: &Value) -> Value {
@@ -420,7 +453,8 @@ mod tests {
                 "proxy",
                 "grant_check",
                 "grant_narrow",
-                "grant_release"
+                "grant_release",
+                "grant_tree"
             ]
         );
     }
@@ -440,6 +474,30 @@ mod tests {
                 section.contains(name),
                 "the /grant/mcp description does not name the tool {name}"
             );
+        }
+    }
+
+    #[test]
+    fn the_tree_tool_puts_only_an_id_in_the_query() {
+        let id = "6f9c1d2e-0000-4000-8000-000000000001";
+        assert_eq!(
+            tree_uri(&args(&json!({}))).ok().as_deref(),
+            Some("/grant/tree")
+        );
+        assert_eq!(
+            tree_uri(&args(&json!({"grant_id": null}))).ok().as_deref(),
+            Some("/grant/tree")
+        );
+        assert_eq!(
+            tree_uri(&args(&json!({"grant_id": id}))).ok(),
+            Some(format!("/grant/tree?grant_id={id}"))
+        );
+        for bad in [
+            json!({"grant_id": "x&grant_id=y"}),
+            json!({"grant_id": 7}),
+            json!({"grant_id": id, "depth": 1}),
+        ] {
+            assert!(tree_uri(&args(&bad)).is_err(), "{bad}");
         }
     }
 

@@ -8,6 +8,12 @@ version change can break the API.
 
 ### Added
 
+- **Holder grant tree.** `GET /grant/tree`: the holder of a grant token
+  sees the delegation tree of its grant, or with `?grant_id=` of a grant
+  narrowed from it, in the shape of `GET /grants/{id}/tree`. It never
+  shows a grant above or beside the holder (404 `unknown_grant`). The
+  grant MCP server has a `grant_tree` tool. `SanMateo::holder_grant_tree`
+  in Rust. The reach is the reach of the release. ADR 0041.
 - **Grant release.** `POST /grant/release`: the holder of a grant token
   ends its own grant, or with `grant_id` a grant narrowed from it, and
   each grant below. It never reaches a grant above or beside the holder
