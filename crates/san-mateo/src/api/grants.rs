@@ -19,7 +19,9 @@ use super::{
 };
 use crate::error::Error;
 use crate::purpose::{CallPurpose, GOAL_HEADER, INTENT_HEADER};
-use crate::service::{Grant, GrantCreated, GrantSpec, NarrowSpec, SanMateo, verdict_name};
+use crate::service::{
+    Grant, GrantCreated, GrantSpec, GrantTree, NarrowSpec, SanMateo, verdict_name,
+};
 use crate::store::{GrantCallRow, GrantIntegration};
 
 /// The default number of call log rows.
@@ -221,6 +223,29 @@ pub(super) async fn grant_tree(
     Path(id): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
     let t = san.grant_tree(&env, grant_id(&id)?).await?;
+    Ok(axum::Json(tree_json(&t)))
+}
+
+/// `GET /grant/tree`: the holder of a grant token reads the tree below
+/// its own grant, or with `grant_id` the tree of a grant narrowed from it
+/// (ADR 0041). The reply has the shape of `GET /grants/{id}/tree`.
+pub(super) async fn holder_tree(
+    State(san): State<SanMateo>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> ApiResult<axum::Json<Value>> {
+    let token = grant_token(&headers)?;
+    let pairs = query_pairs(q.as_deref());
+    if let Some((name, _)) = pairs.iter().find(|(k, _)| k != "grant_id") {
+        return Err(invalid(format!("unknown query parameter {name}")));
+    }
+    let target = query_get(&pairs, "grant_id").map(grant_id).transpose()?;
+    let t = san.holder_grant_tree(token, target).await?;
+    Ok(axum::Json(tree_json(&t)))
+}
+
+/// The reply of a tree route. It holds no token.
+fn tree_json(t: &GrantTree) -> Value {
     let nodes: Vec<Value> = t
         .nodes
         .iter()
@@ -246,13 +271,13 @@ pub(super) async fn grant_tree(
             })
         })
         .collect();
-    Ok(axum::Json(json!({ "data": {
+    json!({ "data": {
         "root_id": t.root_id,
         "grants": t.nodes.len(),
         "live": t.live(),
         "oversubscribed": t.oversubscribed(),
         "nodes": nodes,
-    }})))
+    }})
 }
 
 /// The name of a standing: `live`, or the verdict name of the refusal.
