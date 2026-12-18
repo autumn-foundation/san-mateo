@@ -133,3 +133,66 @@ What is left (callgrind, inclusive):
 | `metadata_place` (the key scan) | 1,235,658 | 34.2 % |
 | `KeyRing::open` (base64 and AES-GCM) | 1,231,823 | 34.1 % |
 | `Metadata::of` (times and cursor) | 398,614 | 11.0 % |
+
+## Baseline: the metadata of each record makes six heap blocks (main @ 611e1a4)
+
+`cargo xtask bench records_page --calls 20`:
+
+| Counter | Value for each call |
+|---|---|
+| Instructions | 3,636,919 |
+| Heap blocks | 1,365 |
+| Heap bytes | 510,688 |
+
+The cost of the `_nango_metadata` of each record (callgrind, inclusive):
+
+| Function | Instructions for each call | Part of the call |
+|---|---|---|
+| `Metadata::of` (100 records) | 405,463 | 11.1 % |
+| of it: `format!` in `Cursor::encode` | 154,600 | 4.3 % |
+| of it: `DateTime::to_rfc3339_opts` (2 for each record) | 147,400 | 4.1 % |
+| of it: base64 of the cursor | 80,035 | 2.2 % |
+| drop of the `Metadata` | 30,932 | 0.9 % |
+
+DHAT gives 13.65 heap blocks for each record. Six of them are for the
+metadata: three for the `format!` text of the cursor (it grows two
+times), one for its base64 text and one for each of the two times. That
+is 600 of the 1,365 blocks of a call (44 %). The route writes these
+strings into the reply and then drops them.
+
+## After: write the metadata into the reply
+
+`write_metadata` writes the JSON text of `_nango_metadata` into the
+buffer of the page. `Cursor::write_to` writes the text of the cursor
+before base64 into a stack buffer, then writes its base64 into the
+buffer of the page. `write_rfc3339` writes each time digit by digit, with
+the steps of `chrono` for `SecondsFormat::AutoSi` and `Z`. It uses
+`fmt` only for a year out of 0 to 9999. The bytes do not change. The
+proptests `the_written_metadata_is_the_json_of_the_metadata`,
+`the_written_time_is_the_text_of_rfc3339` (all the range of
+`DateTime<Utc>`, leap seconds) and `the_written_cursor_is_the_encoded_cursor`
+compare them with `serde_json::to_string(&Metadata::of(row))`,
+`rfc3339` and `Cursor::encode`. The `Value` path and the cursor of the
+next page do not change.
+
+`cargo xtask bench records_page --calls 20`, same machine and session:
+
+| Counter | Before | After | Change |
+|---|---|---|---|
+| Instructions | 3,636,919 | 3,197,784 | -12.1 % |
+| Heap blocks | 1,365 | 764 | -44.0 % |
+| Heap bytes | 510,688 | 484,680 | -5.1 % |
+
+The metadata now costs about 270,000 instructions for each call
+(`write_rfc3339` 168,200, `Cursor::write_to` 98,500), not about 560,000.
+
+What is left (callgrind, inclusive):
+
+| Function | Instructions for each call | Part of the call |
+|---|---|---|
+| `metadata_place` (the key scan) | 1,235,482 | 38.6 % |
+| `KeyRing::open` (base64 and AES-GCM) | 1,217,421 | 38.0 % |
+| of it: base64 decode of the nonce and the sealed bytes | 525,566 | 16.4 % |
+
+The heap blocks left for each record are the store row (3 blocks in
+`MemoryStore`), the two base64 decodes, the decrypt and the AAD.
