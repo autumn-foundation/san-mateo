@@ -30,6 +30,11 @@ version change can break the API.
   same bytes. `cargo xtask bench records_page`: instructions -55 %, heap
   blocks -79 % for each call (`docs/perf/records_page/README.md`).
   `SanMateo::list_records` does not change.
+- **`GET /records` writes the `_nango_metadata` of each record with no
+  heap blocks.** The cursor and the RFC 3339 times go into the reply
+  directly, not into a `String` for each field first. The bytes do not
+  change. `cargo xtask bench records_page`: instructions -12.1 %, heap
+  blocks -44.0 % for each call (`docs/perf/records_page/README.md`).
 
 ### Fixed
 
