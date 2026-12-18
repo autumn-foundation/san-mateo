@@ -6,6 +6,21 @@ version change can break the API.
 
 ## Unreleased
 
+### Security
+
+- **A grant retry uses the call budget.** The grant proxy charged one call
+  and then sent the retries that the grant holder asked for with `Retries`
+  and `Retry-On`. Thus an agent with a write grant of 1 call could send a
+  `POST` up to 10 times. After a 5xx the provider possibly did each write.
+  Now the proxy charges each grant of the chain before each retry, and
+  sends no retry when a grant has no call left. The send after a token
+  refresh is not charged.
+
+### Upgrade
+
+- An agent that asks for retries uses more of its grant budget: one call
+  for each send. Give such a grant a larger `max_uses`.
+
 ### Added
 
 - **Grant release.** `POST /grant/release`: the holder of a grant token

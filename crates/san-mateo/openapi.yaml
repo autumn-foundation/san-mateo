@@ -2054,7 +2054,10 @@ paths:
         required: true
         description: The upstream path. San Mateo adds the provider base URL.
         schema: { type: string }
-      - { name: Retries, in: header, schema: { type: integer, minimum: 0, maximum: 10 } }
+      - name: Retries
+        in: header
+        description: Retries after a failed send. Each retry uses one call of the budget of each grant of the chain. The proxy stops the retries when a grant has no call left.
+        schema: { type: integer, minimum: 0, maximum: 10 }
       - name: Retry-On
         in: header
         description: Comma-separated status codes to retry, also for non-idempotent methods.
