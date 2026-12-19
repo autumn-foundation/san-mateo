@@ -1,4 +1,4 @@
-# ADR 0042: Provider catalogs in TOML
+# ADR 0043: Provider catalogs in TOML
 
 - Status: Accepted
 - Date: 2026-12-19

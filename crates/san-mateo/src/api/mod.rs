@@ -167,6 +167,7 @@ pub const ROUTES: &[RouteSpec] = &[
     r("GET", "/grants/{id}/calls", "environment:grants:read"),
     r("GET", "/grants/{id}/fit", "environment:grants:read"),
     r("GET", "/grants/{id}/tree", "environment:grants:read"),
+    r("GET", "/grants/{id}/runway", "environment:grants:read"),
     r("GET", "/audit/ocsf", "environment:audit:read"),
     open("POST", "/grants/narrow"),
     open("ANY", "/grant/proxy/{key}/{*path}"),
@@ -174,6 +175,7 @@ pub const ROUTES: &[RouteSpec] = &[
     open("POST", "/grant/check"),
     open("POST", "/grant/release"),
     open("GET", "/grant/tree"),
+    open("GET", "/grant/runway"),
     open("POST", "/grant/mcp"),
     open("GET", "/.well-known/oauth-protected-resource/mcp"),
     open("GET", "/.well-known/oauth-protected-resource/grant/mcp"),
@@ -331,12 +333,14 @@ pub fn router(san: SanMateo) -> Router {
         .route("/grants/{id}/calls", get(grants::grant_calls))
         .route("/grants/{id}/fit", get(grants::grant_fit))
         .route("/grants/{id}/tree", get(grants::grant_tree))
+        .route("/grants/{id}/runway", get(grants::grant_runway))
         .route("/audit/ocsf", get(grants::audit_ocsf))
         .route("/grant/proxy/{key}/{*path}", any(grants::grant_proxy))
         .route("/grant", get(grants::view_grant))
         .route("/grant/check", post(grants::check_grant))
         .route("/grant/release", post(grants::release_grant))
         .route("/grant/tree", get(grants::holder_tree))
+        .route("/grant/runway", get(grants::holder_runway))
         .merge(mcp_oauth::routes(&san))
         .with_state(san)
 }

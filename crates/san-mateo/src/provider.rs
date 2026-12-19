@@ -1,5 +1,5 @@
 //! The provider catalog. It reads the Nango `providers.yaml` format, and
-//! the same schema in TOML (ADR 0042).
+//! the same schema in TOML (ADR 0043).
 //!
 //! In TOML, each provider is a table with the provider name:
 //!

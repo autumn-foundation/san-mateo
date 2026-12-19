@@ -1756,6 +1756,43 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /grant/runway:
+    get:
+      tags: [Grants]
+      operationId: getHolderGrantRunway
+      security: [{ grantToken: [] }]
+      summary: The holder of a grant sees when its grant stops.
+      description: |
+        The caller sends its grant token. With no `grant_id`, the reply is
+        the runway of the grant of the token. With `grant_id`, it is the
+        runway of that grant, which must be the grant of the token or a
+        grant narrowed from it at any depth. A grant above or beside the
+        caller gives 404 `unknown_grant`, the same as an id that is no
+        grant. The reply has the shape of `GET /grants/{id}/runway`, but
+        the chain shows no `grant_id` of a grant above the caller, and
+        `limit_grant_id` is null when such a grant stops the grant first.
+        The calls and the expiry of those grants show, because the
+        siblings of the caller share their calls. The read writes nothing
+        and holds no token (ADR 0042).
+      parameters:
+        - name: grant_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+        - name: window_ms
+          in: query
+          required: false
+          description: The window of the call rate, in milliseconds. Default 3600000 (one hour).
+          schema: { type: integer, minimum: 60000, maximum: 604800000 }
+      responses:
+        "200":
+          description: The runway.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GrantRunway" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /grant/mcp:
     post:
       tags: [MCP]
@@ -1767,8 +1804,8 @@ paths:
         `server/discover`, `ping`, `tools/list` and `tools/call`. The tools
         are grant_get (`GET /grant`), proxy (`/grant/proxy`), grant_check
         (`POST /grant/check`), grant_narrow (`POST /grants/narrow`),
-        grant_release (`POST /grant/release`) and grant_tree
-        (`GET /grant/tree`). Each
+        grant_release (`POST /grant/release`), grant_tree
+        (`GET /grant/tree`) and grant_runway (`GET /grant/runway`). Each
         tool calls its route with the grant token of the caller. When the
         end user has no connection, a client
         that declares URL elicitation in its `_meta` client capabilities
@@ -2003,6 +2040,48 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/GrantTree" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /grants/{id}/runway:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Grants]
+      operationId: getGrantRunway
+      x-scope: "environment:grants:read"
+      summary: Tells when the grant proxy starts to refuse the calls of a grant.
+      description: |
+        A grant stops at the first expiry of its chain, or earlier when a
+        grant of its chain has no calls left. The children of a grant
+        share its calls. For each grant of the chain, root first, `calls`
+        counts the allowed calls of the grant and of each grant below it
+        in the window, and `runs_out_at` is the time when its calls run
+        out at that rate (null with no limit or no call). `ends_at` is
+        the earliest of these times and the expiries, and `ends_by` tells
+        which: `calls` or `expiry`. A chain that does not stand now has
+        `ends_by` `ended` and `ends_at` now; `standing` gives the reason.
+        The forecast never gives more time than the calls left buy at the
+        window rate (Verus). A retry of the proxy uses a call but has no
+        call log entry, so many retries make the forecast late.
+        `complete` is false when a call log has more entries in the
+        window than the read takes. The reply holds no token. See ADR 0042.
+      parameters:
+        - name: window_ms
+          in: query
+          required: false
+          description: The window of the call rate, in milliseconds. Default 3600000 (one hour).
+          schema: { type: integer, minimum: 60000, maximum: 604800000 }
+      responses:
+        "200":
+          description: The runway.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GrantRunway" }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
@@ -2677,6 +2756,32 @@ components:
                   children: { type: integer }
                   promised: { type: integer }
                   oversubscribed: { type: boolean }
+    GrantRunway:
+      type: object
+      properties:
+        data:
+          type: object
+          required: [grant_id, window_ms, standing, ends_at, ends_by, limit_grant_id, complete, chain]
+          properties:
+            grant_id: { type: string, format: uuid }
+            window_ms: { type: integer }
+            standing: { type: string, enum: [live, revoked, expired, exhausted] }
+            ends_at: { type: string, format: date-time }
+            ends_by: { type: string, enum: [ended, calls, expiry] }
+            limit_grant_id: { type: [string, "null"], format: uuid, description: The grant that stops the grant first. Null for a grant above the holder. }
+            complete: { type: boolean }
+            chain:
+              type: array
+              description: The chain, root first, the grant last.
+              items:
+                type: object
+                properties:
+                  grant_id: { type: [string, "null"], format: uuid, description: Null for a grant above the holder. }
+                  calls_left: { type: [integer, "null"], description: Null with no limit. }
+                  calls: { type: integer, description: The allowed calls of the grant and of each grant below it in the window. }
+                  span_ms: { type: integer, description: The part of the window in which the grant existed. }
+                  runs_out_at: { type: [string, "null"], format: date-time }
+                  expires_at: { type: string, format: date-time }
     WebhookCheck:
       type: object
       required: [mode, secret_set, signature_present, signature_valid, fresh, check]
