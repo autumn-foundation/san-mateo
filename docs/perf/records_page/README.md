@@ -196,3 +196,32 @@ What is left (callgrind, inclusive):
 
 The heap blocks left for each record are the store row (3 blocks in
 `MemoryStore`), the two base64 decodes, the decrypt and the AAD.
+
+## Baseline: each open of a sealed value makes three heap blocks (main @ 506c345)
+
+`KeyRing::open` decoded the nonce and the sealed bytes into two new
+buffers. Then AES-GCM wrote the plaintext into a third buffer. The open
+of each record is 1,223,054 instructions for each call (38.2 %). Of the
+7.65 heap blocks of each record, 3 are in `open` (DHAT: 2 in
+`base64::Engine::decode`, 1 in `AesGcm::decrypt`).
+
+## After: decode the nonce on the stack and decrypt in place
+
+`open` decodes the nonce into a 12-byte array with `decode_slice` and
+decrypts with `decrypt_in_place` in the buffer of the sealed bytes. The
+tag goes off the end of that buffer, and the buffer is the plaintext.
+The proptests `open_matches_the_model_for_changed_text` and
+`open_matches_the_model_for_any_nonce` compare the result with the first
+`open`, for good and bad text. Every caller of `open` and `open_json`
+gets the change.
+
+`cargo xtask bench records_page --calls 20`, same machine and session:
+
+| Counter | Before | After | Change |
+|---|---|---|---|
+| Instructions | 3,202,500 | 3,151,807 | -1.6 % |
+| Heap blocks | 765 | 565 | -26.1 % |
+| Heap bytes | 484,683 | 438,321 | -9.6 % |
+
+`cargo xtask bench proxy_load` (one open for each call): heap blocks
+131 to 129, heap bytes 14,740 to 14,562, instructions 89,342 to 89,179.

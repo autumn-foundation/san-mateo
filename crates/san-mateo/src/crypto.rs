@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -197,15 +197,21 @@ impl KeyRing {
             return Err(Error::Crypto);
         }
         let key = self.keys.get(id).ok_or(Error::Crypto)?;
-        let nonce = URL_SAFE_NO_PAD.decode(nonce).map_err(|_| Error::Crypto)?;
-        let ct = URL_SAFE_NO_PAD.decode(ct).map_err(|_| Error::Crypto)?;
-        if nonce.len() != 12 {
+        // Decode the nonce on the stack and decrypt in the buffer of the
+        // sealed bytes: one heap block for each open, not three.
+        let mut nonce_bytes = [0_u8; 12];
+        let nonce_len = URL_SAFE_NO_PAD
+            .decode_slice(nonce, &mut nonce_bytes)
+            .map_err(|_| Error::Crypto)?;
+        let mut buf = URL_SAFE_NO_PAD.decode(ct).map_err(|_| Error::Crypto)?;
+        if nonce_len != nonce_bytes.len() {
             return Err(Error::Crypto);
         }
         let cipher = Aes256Gcm::new(aes_gcm::Key::<Aes256Gcm>::from_slice(&key.0));
         cipher
-            .decrypt(Nonce::from_slice(&nonce), Payload { msg: &ct, aad })
-            .map_err(|_| Error::Crypto)
+            .decrypt_in_place(Nonce::from_slice(&nonce_bytes), aad, &mut buf)
+            .map_err(|_| Error::Crypto)?;
+        Ok(buf)
     }
 
     /// Seals a value as JSON.
