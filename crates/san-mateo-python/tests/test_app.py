@@ -169,6 +169,41 @@ def test_a_bad_key_is_invalid_input() -> None:
     run(scenario)
 
 
+CATALOG_TOML = """
+[acme-toml]
+display_name = "Acme TOML"
+auth_mode = "API_KEY"
+proxy = { base_url = "https://api.acme.example.com" }
+"""
+
+
+def test_a_toml_catalog_joins_the_builtin_one(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "providers.toml"
+    path.write_text(CATALOG_TOML)
+    settings = san_mateo.Settings.from_toml(
+        '[[integration]]\nkey = "a"\nprovider = "acme-toml"\n'
+    )
+
+    async def scenario() -> None:
+        for kwargs in ({"catalog_toml": CATALOG_TOML}, {"catalog": path}):
+            san = await san_mateo.SanMateo.open(
+                server_url="http://127.0.0.1:3003",
+                secret_key=SECRET_KEY,
+                key=san_mateo.generate_key(),
+                **kwargs,
+            )
+            await san.apply_integrations(settings)
+        with pytest.raises(san_mateo.InvalidInput):
+            await san_mateo.SanMateo.open(
+                server_url="http://127.0.0.1:3003",
+                secret_key=SECRET_KEY,
+                key=san_mateo.generate_key(),
+                catalog_toml="[broken",
+            )
+
+    run(scenario)
+
+
 def test_the_server_serves_the_rest_api(fake: san_mateo.FakeTransport) -> None:
     async def scenario() -> None:
         san = await open_san(fake)

@@ -20,7 +20,7 @@
 //! | `SAN_MATEO_<ENV>_WEBHOOK_SECRET` | Webhook signing secret. |
 //! | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. |
 //! | `SAN_MATEO_<ENV>_OAUTH_LOGIN_URL` | The login page of the app for MCP sign-in (ADR 0018). |
-//! | `SAN_MATEO_PROVIDERS_FILE` | A Nango-format YAML file. It adds to the built-in catalog. |
+//! | `SAN_MATEO_PROVIDERS_FILE` | A provider catalog file: TOML for a `.toml` name, else Nango-format YAML. It adds to the built-in catalog. |
 //! | `SAN_MATEO_ALLOWED_HOSTS` | Extra hosts for `Base-Url-Override` and end-user host values, comma separated. |
 //! | `SAN_MATEO_ALLOW_PRIVATE_HOSTS`, `SAN_MATEO_ALLOW_PLAIN_HTTP` | Development only. Default `false`. |
 //! | `SAN_MATEO_BACKGROUND` | Run the refresh sweep, the sync scheduler and the session purge. Default `true`. |
@@ -99,7 +99,7 @@ pub struct ServerConfig {
     pub old_keys: Vec<NamedKey>,
     /// The key id for lookup hashes.
     pub lookup_key_id: Option<String>,
-    /// An extra catalog file.
+    /// An extra catalog file: TOML for a `.toml` name, else Nango YAML.
     pub providers_file: Option<String>,
     /// Run the background loops.
     pub background: bool,
@@ -448,10 +448,10 @@ fn integration_secret(config: &ServerConfig, var: &str) -> Option<String> {
 async fn open(config: &ServerConfig, migrate: bool) -> Result<SanMateo> {
     let mut catalog = Catalog::builtin()?;
     if let Some(path) = &config.providers_file {
-        catalog = catalog.merge(Catalog::from_yaml_file(path)?);
+        catalog = catalog.merge(Catalog::from_file(path)?);
     }
     if let Some(path) = config.settings.as_ref().and_then(|s| s.catalog.as_ref()) {
-        catalog = catalog.merge(Catalog::from_yaml_file(path)?);
+        catalog = catalog.merge(Catalog::from_file(path)?);
     }
     let url = config
         .database_url

@@ -23,6 +23,15 @@ version change can break the API.
 
 ### Added
 
+- **Provider catalogs in TOML.** A catalog file can now be TOML, with the
+  keys of the Nango `providers.yaml` format: one table for each provider,
+  `alias` and `inbound_webhook` included. A `.toml` name gives TOML, and
+  each other name gives YAML as before. This holds for `catalog` in
+  `[san_mateo]`, `SAN_MATEO_PROVIDERS_FILE`, the autumn-web
+  `providers_file` and the Python `catalog` path. New in Rust:
+  `Catalog::from_toml_str`, `Catalog::from_toml_file` and
+  `Catalog::from_file`. New in Python: the `catalog_toml` keyword of
+  `SanMateo.open`. ADR 0042.
 - **Holder grant tree.** `GET /grant/tree`: the holder of a grant token
   sees the delegation tree of its grant, or with `?grant_id=` of a grant
   narrowed from it, in the shape of `GET /grants/{id}/tree`. It never

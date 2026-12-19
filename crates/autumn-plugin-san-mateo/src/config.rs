@@ -71,8 +71,9 @@ pub struct SanMateoConfig {
     /// with `old_encryption_keys`: keep the first key id here during
     /// rotation, so that lookup hashes stay the same.
     pub lookup_key_id: Option<String>,
-    /// A Nango-format YAML file. Its providers replace the built-in ones with
-    /// the same name. A relative path starts at the manifest directory.
+    /// A provider catalog file: TOML for a `.toml` name, else the Nango YAML
+    /// format. Its providers replace the built-in ones with the same name.
+    /// A relative path starts at the manifest directory.
     pub providers_file: Option<String>,
     /// The environments, by id.
     pub environments: BTreeMap<String, EnvironmentSettings>,
@@ -571,7 +572,7 @@ impl SanMateoConfig {
         };
         match &self.providers_file {
             Some(file) => {
-                let extra = Catalog::from_yaml_file(file)
+                let extra = Catalog::from_file(file)
                     .map_err(|e| PluginError::config(format!("providers_file: {e}")))?;
                 Ok(base.merge(extra))
             }
@@ -1281,5 +1282,22 @@ enabled = false
         c.providers_file = Some(dir.join("missing.yaml").to_str().unwrap().to_owned());
         let e = c.catalog(None).unwrap_err().to_string();
         assert!(e.contains("missing.yaml"), "{e}");
+    }
+
+    #[test]
+    fn catalog_merges_a_toml_providers_file() {
+        let dir = scratch_dir("catalog-toml");
+        let file = dir.join("providers.toml");
+        std::fs::write(
+            &file,
+            "[acme]\ndisplay_name = \"Acme\"\nauth_mode = \"API_KEY\"\nproxy = { base_url = \"https://api.acme.example.com\" }\n",
+        )
+        .unwrap();
+        let c = SanMateoConfig {
+            providers_file: Some(file.to_str().unwrap().to_owned()),
+            ..SanMateoConfig::default()
+        };
+        let only = c.catalog(Some(Catalog::default())).unwrap();
+        assert_eq!(only.get("acme").unwrap().display_name, "Acme");
     }
 }

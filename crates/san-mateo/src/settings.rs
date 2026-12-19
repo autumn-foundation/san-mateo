@@ -80,7 +80,8 @@ pub struct Settings {
     /// that serves them itself.
     #[serde(default)]
     pub bind: Option<SocketAddr>,
-    /// A Nango-format YAML file. Its providers join the built-in catalog.
+    /// A provider catalog file. Its providers join the built-in catalog. A
+    /// `.toml` name reads TOML. Each other name reads the Nango YAML format.
     #[serde(default)]
     pub catalog: Option<PathBuf>,
     /// A hosted San Mateo that keeps the connections.

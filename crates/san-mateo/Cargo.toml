@@ -89,6 +89,8 @@ test = true
 
 [dev-dependencies]
 proptest.workspace = true
+# Writes the YAML catalogs as TOML text in the provider tests.
+toml = { workspace = true, features = ["display"] }
 # Assembles the WAT guests of `tests/wasm_functions.rs`.
 wat = "1"
 rcgen.workspace = true

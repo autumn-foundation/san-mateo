@@ -36,6 +36,7 @@ struct Options {
     sqlite: Option<PathBuf>,
     catalog: Option<PathBuf>,
     catalog_yaml: Option<String>,
+    catalog_toml: Option<String>,
     grant_connect_url: Option<String>,
     transport: Option<Arc<san_mateo::MemoryTransport>>,
 }
@@ -45,10 +46,13 @@ impl Options {
     async fn build(self) -> san_mateo::Result<san_mateo::SanMateo> {
         let mut catalog = Catalog::builtin()?;
         if let Some(path) = &self.catalog {
-            catalog = catalog.merge(Catalog::from_yaml_file(path)?);
+            catalog = catalog.merge(Catalog::from_file(path)?);
         }
         if let Some(yaml) = &self.catalog_yaml {
             catalog = catalog.merge(Catalog::from_yaml_str(yaml)?);
+        }
+        if let Some(toml) = &self.catalog_toml {
+            catalog = catalog.merge(Catalog::from_toml_str(toml)?);
         }
         let store: Arc<dyn Store> = match &self.sqlite {
             Some(path) => {
@@ -113,8 +117,10 @@ impl SanMateo {
     /// - `key`: 32 random bytes in base64 (`generate_key()`). It seals the
     ///   tokens. `key_id` names it in each sealed value.
     /// - `sqlite`: the database file. `None` keeps the data in memory.
-    /// - `catalog`, `catalog_yaml`: Nango-format providers that join the
-    ///   built-in catalog.
+    /// - `catalog`, `catalog_yaml`, `catalog_toml`: providers that join the
+    ///   built-in catalog. `catalog` is a file: a `.toml` name reads TOML, and
+    ///   each other name reads the Nango YAML format. `catalog_yaml` and
+    ///   `catalog_toml` are the text of a catalog in that format.
     /// - `transport`: a `FakeTransport` for tests.
     ///
     /// # Errors
@@ -122,7 +128,7 @@ impl SanMateo {
     /// The awaitable raises `InvalidInput` for a wrong key or catalog, and
     /// `SanMateoError` when the store fails.
     #[staticmethod]
-    #[pyo3(signature = (*, server_url, secret_key, key, key_id = "k1".to_owned(), environment = "dev".to_owned(), sqlite = None, catalog = None, catalog_yaml = None, grant_connect_url = None, transport = None))]
+    #[pyo3(signature = (*, server_url, secret_key, key, key_id = "k1".to_owned(), environment = "dev".to_owned(), sqlite = None, catalog = None, catalog_yaml = None, catalog_toml = None, grant_connect_url = None, transport = None))]
     #[allow(
         clippy::too_many_arguments,
         reason = "the keyword arguments of the Python method"
@@ -137,6 +143,7 @@ impl SanMateo {
         sqlite: Option<PathBuf>,
         catalog: Option<PathBuf>,
         catalog_yaml: Option<String>,
+        catalog_toml: Option<String>,
         grant_connect_url: Option<String>,
         transport: Option<&Bound<'py, FakeTransport>>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -149,6 +156,7 @@ impl SanMateo {
             sqlite,
             catalog,
             catalog_yaml,
+            catalog_toml,
             grant_connect_url,
             transport: transport.map(|t| t.get().inner.clone()),
         };
@@ -204,6 +212,7 @@ impl SanMateo {
             sqlite,
             catalog: settings.catalog.clone(),
             catalog_yaml: None,
+            catalog_toml: None,
             grant_connect_url,
             transport: transport.map(|t| t.get().inner.clone()),
         };
