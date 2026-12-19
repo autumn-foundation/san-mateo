@@ -223,7 +223,8 @@ async fn the_grant_mcp_server_lists_its_tools_and_needs_a_grant_token() {
             "grant_check",
             "grant_narrow",
             "grant_release",
-            "grant_tree"
+            "grant_tree",
+            "grant_runway"
         ]
     );
 
@@ -530,4 +531,75 @@ async fn the_tree_tool_shows_the_sub_agents_of_the_caller_only() {
         r.get("error").is_some() || r["result"]["isError"] == true,
         "{r}"
     );
+}
+
+#[tokio::test]
+async fn the_runway_tool_tells_a_sub_agent_when_its_grant_stops() {
+    let h = ready().await;
+    let token = grant_in(&h, "dev", &[("crm", false)]).await;
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "grant_narrow", "arguments": {"display_name": "sub", "max_uses": 3}}),
+    )
+    .await;
+    let child: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let child_id = child["data"]["id"].as_str().unwrap().to_owned();
+    let parent_id = child["data"]["parent_id"].as_str().unwrap().to_owned();
+    let child_token = child["data"]["token"].as_str().unwrap().to_owned();
+
+    let r = rpc(
+        &h,
+        &child_token,
+        "tools/call",
+        json!({"name": "grant_runway", "arguments": {"window_ms": 600_000}}),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let reply: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reply["data"]["grant_id"], child_id.as_str());
+    assert_eq!(reply["data"]["window_ms"], 600_000);
+    assert_eq!(reply["data"]["ends_by"], "expiry");
+    assert_eq!(reply["data"]["chain"][1]["calls_left"], 3);
+    assert!(!reply.to_string().contains(&parent_id), "no id above");
+
+    // The caller reaches the grant below it, not the grant above it.
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "grant_runway", "arguments": {"grant_id": child_id}}),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let r = rpc(
+        &h,
+        &child_token,
+        "tools/call",
+        json!({"name": "grant_runway", "arguments": {"grant_id": parent_id}}),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], true, "{r}");
+
+    for bad in [
+        json!({"grant_id": "x&y=1"}),
+        json!({"window_ms": "1&grant_id=2"}),
+        json!({"window_ms": -1}),
+        json!({"depth": 1}),
+    ] {
+        let r = rpc(
+            &h,
+            &token,
+            "tools/call",
+            json!({"name": "grant_runway", "arguments": bad}),
+        )
+        .await;
+        assert!(
+            r.get("error").is_some() || r["result"]["isError"] == true,
+            "{r}"
+        );
+    }
 }

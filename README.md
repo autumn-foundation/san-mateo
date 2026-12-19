@@ -868,6 +868,17 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   children were promised more calls than it has. `?grant_id=...` gives
   the tree of a grant below the holder. A grant above or beside the
   holder gives 404. See [ADR 0041](docs/adr/0041-holder-grant-tree.md).
+- **Runway.** `GET /grants/{id}/runway` tells when a grant stops: at the
+  first expiry of its chain, or earlier when the calls of a grant of the
+  chain run out at the rate of the last hour (`?window_ms=` from one
+  minute to seven days). The calls of the children count, because they
+  share the calls of their parent. `ends_at`, `ends_by` (`calls`,
+  `expiry` or `ended`) and `limit_grant_id` give the answer; `chain`
+  gives `calls_left`, `calls` and `runs_out_at` for each grant, root
+  first. The holder reads `GET /grant/runway` with its grant token: it
+  sees no id of a grant above it. The forecast never gives more time
+  than the calls left buy at the window rate (Verus). See
+  [ADR 0042](docs/adr/0042-grant-runway.md).
 - **Preflight.** `POST /grant/check` with the grant token and
   `{"integration": "github", "method": "POST"}` tells if the call would go
   through now: `allowed`, `refusal` (the error code of the proxy),
@@ -913,8 +924,8 @@ An agent can use its grant through MCP: `POST /grant/mcp` with
 `Authorization: Bearer <grant token>`. The tools are `grant_get`
 (`GET /grant`), `proxy` (`/grant/proxy`), `grant_check`
 (`POST /grant/check`), `grant_narrow` (`POST /grants/narrow`),
-`grant_release` (`POST /grant/release`) and `grant_tree`
-(`GET /grant/tree`). Each tool calls its route with the same token, so
+`grant_release` (`POST /grant/release`), `grant_tree`
+(`GET /grant/tree`) and `grant_runway` (`GET /grant/runway`). Each tool calls its route with the same token, so
 a tool can do only what the grant allows.
 
 When the end user has no connection for an integration of the grant, the

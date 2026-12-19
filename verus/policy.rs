@@ -8,6 +8,11 @@
 //! state the refresh lease and the version fence of
 //! `src/service/connections.rs` and the stores.
 
+use vstd::arithmetic::div_mod::{
+    lemma_div_is_ordered, lemma_div_is_ordered_by_denominator, lemma_div_pos_is_pos,
+    lemma_fundamental_div_mod, lemma_mod_pos_bound,
+};
+use vstd::arithmetic::mul::{lemma_mul_inequality, lemma_mul_upper_bound};
 use vstd::prelude::*;
 
 verus! {
@@ -2412,6 +2417,122 @@ proof fn lemma_release_never_reaches_up(holder_chain: Seq<u128>, n: int)
         let j = choose|j: int| 0 <= j < t.len() && t[j] == holder_chain.last();
         assert(holder_chain[j] == holder_chain[holder_chain.len() - 1]);
     }
+}
+
+// ------------------------------------------------------------- grant runway
+
+/// Spec: the span of a window, with a zero span as 1 ms.
+pub open spec fn spec_span(span: int) -> int {
+    if span == 0 { 1 } else { span }
+}
+
+/// Spec: the milliseconds until a grant with `left` calls left has no
+/// calls left, at `charged` calls in `span` ms (ADR 0042). `u64::MAX`:
+/// no end. A forecast that ends is at most `u64::MAX - 1`.
+pub open spec fn spec_runway(left: int, charged: int, span: int) -> int {
+    if left == 0 {
+        0
+    } else if left == u64::MAX as int || charged == 0 {
+        u64::MAX as int
+    } else {
+        spec_min(left * spec_span(span) / charged, u64::MAX as int - 1)
+    }
+}
+
+/// Returns the milliseconds until a grant has no calls left, at the rate
+/// of a past window (ADR 0042).
+pub fn grant_runway_ms(left: u64, charged: u64, span_ms: u64) -> (r: u64)
+    ensures
+        r as int == spec_runway(left as int, charged as int, span_ms as int),
+{
+    if left == 0 {
+        0
+    } else if left == u64::MAX || charged == 0 {
+        u64::MAX
+    } else {
+        let span = if span_ms == 0 { 1 } else { span_ms };
+        proof {
+            lemma_mul_upper_bound(left as int, u64::MAX as int, span as int, u64::MAX as int);
+            assert((u64::MAX as int) * (u64::MAX as int) <= u128::MAX as int) by (compute_only);
+        }
+        let t = (left as u128) * (span as u128) / (charged as u128);
+        if t >= (u64::MAX as u128) {
+            u64::MAX - 1
+        } else {
+            t as u64
+        }
+    }
+}
+
+/// The forecast never gives more time than the calls left buy: at the
+/// window rate, the calls in the forecast time are at most the calls left.
+proof fn lemma_runway_never_overstates(left: u64, charged: u64, span: u64)
+    requires
+        0 < left < u64::MAX,
+        0 < charged,
+    ensures
+        spec_runway(left as int, charged as int, span as int) * (charged as int) <= (left as int)
+            * spec_span(span as int),
+{
+    let x = (left as int) * spec_span(span as int);
+    let c = charged as int;
+    lemma_mul_inequality(0, left as int, spec_span(span as int));
+    lemma_fundamental_div_mod(x, c);
+    lemma_mod_pos_bound(x, c);
+    assert((x / c) * c <= x) by (nonlinear_arith)
+        requires
+            x == c * (x / c) + (x % c),
+            0 <= x % c,
+    ;
+    let r = spec_runway(left as int, charged as int, span as int);
+    assert(r <= x / c);
+    lemma_mul_inequality(r, x / c, c);
+}
+
+/// More calls left never give an earlier end.
+proof fn lemma_runway_monotonic_in_calls_left(lo: u64, hi: u64, charged: u64, span: u64)
+    requires
+        lo <= hi,
+    ensures
+        spec_runway(lo as int, charged as int, span as int) <= spec_runway(
+            hi as int,
+            charged as int,
+            span as int,
+        ),
+{
+    let s = spec_span(span as int);
+    if lo > 0 && hi < u64::MAX && charged > 0 {
+        lemma_mul_inequality(lo as int, hi as int, s);
+        lemma_div_is_ordered((lo as int) * s, (hi as int) * s, charged as int);
+    } else if lo == 0 && hi > 0 && hi < u64::MAX && charged > 0 {
+        lemma_mul_inequality(0, hi as int, s);
+        lemma_div_pos_is_pos((hi as int) * s, charged as int);
+    }
+}
+
+/// A faster rate never gives a later end.
+proof fn lemma_runway_faster_rate_never_later(left: u64, slow: u64, fast: u64, span: u64)
+    requires
+        0 < slow <= fast,
+    ensures
+        spec_runway(left as int, fast as int, span as int) <= spec_runway(
+            left as int,
+            slow as int,
+            span as int,
+        ),
+{
+    if left > 0 && left < u64::MAX {
+        let x = (left as int) * spec_span(span as int);
+        lemma_mul_inequality(0, left as int, spec_span(span as int));
+        lemma_div_is_ordered_by_denominator(x, slow as int, fast as int);
+    }
+}
+
+/// A grant with no limit never runs out of calls, at any rate.
+proof fn lemma_runway_no_limit_never_ends(charged: u64, span: u64)
+    ensures
+        spec_runway(u64::MAX as int, charged as int, span as int) == u64::MAX as int,
+{
 }
 
 } // verus!

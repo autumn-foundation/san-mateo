@@ -825,6 +825,42 @@ pub const fn grant_release_reaches(target_chain: &[u128], holder: u128) -> bool 
     false
 }
 
+// ------------------------------------------------------------- grant runway
+
+/// Returns the milliseconds until a grant has no calls left, at the rate
+/// of a past window: `charged` calls in `span_ms` milliseconds, with
+/// `left` calls left (ADR 0042). A zero span counts as 1 ms.
+///
+/// `0`: no call is left. `u64::MAX`: the calls do not run out at this
+/// rate, because the grant has no limit or no call was charged. A
+/// forecast that ends is at most `u64::MAX - 1`, so it never reads as no
+/// end.
+///
+/// The Verus spec proves that the forecast never gives more time than the
+/// calls left buy at the window rate, that more calls left never give an
+/// earlier end, and that a faster rate never gives a later end.
+#[must_use]
+#[allow(
+    clippy::cast_lossless,
+    clippy::cast_possible_truncation,
+    reason = "`u128::from` is not `const`, and the last cast is below `u64::MAX`; the body must match the Verus spec"
+)]
+pub const fn grant_runway_ms(left: u64, charged: u64, span_ms: u64) -> u64 {
+    if left == 0 {
+        0
+    } else if left == u64::MAX || charged == 0 {
+        u64::MAX
+    } else {
+        let span = if span_ms == 0 { 1 } else { span_ms };
+        let t = (left as u128) * (span as u128) / (charged as u128);
+        if t >= (u64::MAX as u128) {
+            u64::MAX - 1
+        } else {
+            t as u64
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1132,6 +1168,49 @@ mod tests {
         assert!(grant_release_reaches(&[u128::MAX], u128::MAX));
     }
 
+    #[test]
+    fn grant_runway_forecasts_the_end_of_the_calls() {
+        // 10 calls left, 5 calls in one hour: two hours left.
+        assert_eq!(grant_runway_ms(10, 5, 3_600_000), 7_200_000);
+        assert_eq!(grant_runway_ms(0, 5, 3_600_000), 0, "no call left");
+        assert_eq!(grant_runway_ms(0, 0, 3_600_000), 0, "no call left, idle");
+        assert_eq!(grant_runway_ms(u64::MAX, 5, 1), u64::MAX, "no limit");
+        assert_eq!(grant_runway_ms(10, 0, 3_600_000), u64::MAX, "no call");
+        assert_eq!(grant_runway_ms(3, 2, 0), 1, "a zero span is 1 ms");
+        assert_eq!(grant_runway_ms(1, 1_000, 10), 0, "a fast burn rounds down");
+        assert_eq!(
+            grant_runway_ms(u64::MAX - 1, 1, u64::MAX),
+            u64::MAX - 1,
+            "a finite forecast never reads as no end"
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn grant_runway_never_gives_more_time_than_the_calls_left_buy(
+            left in 1_u64..u64::MAX,
+            charged in 1_u64..,
+            span: u64,
+        ) {
+            let r = grant_runway_ms(left, charged, span);
+            prop_assert!(r < u64::MAX);
+            let span = u128::from(span.max(1));
+            prop_assert!(u128::from(r) * u128::from(charged) <= u128::from(left) * span);
+        }
+
+        #[test]
+        fn grant_runway_is_monotonic(
+            a: u64, b: u64, c1: u64, c2: u64, span: u64,
+        ) {
+            let (lo, hi) = (a.min(b), a.max(b));
+            prop_assert!(grant_runway_ms(lo, c1, span) <= grant_runway_ms(hi, c1, span));
+            let (slow, fast) = (c1.min(c2), c1.max(c2));
+            if slow > 0 {
+                prop_assert!(grant_runway_ms(a, fast, span) <= grant_runway_ms(a, slow, span));
+            }
+        }
+    }
+
     proptest! {
         #[test]
         fn release_reaches_each_extension_and_no_strict_prefix(
@@ -1347,6 +1426,7 @@ mod tests {
             "grant_standing",
             "grant_chain_standing",
             "grant_release_reaches",
+            "grant_runway_ms",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }
