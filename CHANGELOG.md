@@ -53,6 +53,17 @@ version change can break the API.
   said `oversubscribed`. `POST /grant/check` gave `null`.
 ### Changed
 
+- **A SQLite record batch reads its records with one statement.**
+  `SqliteStore` and `DoStore` read the state of each record of a save or
+  delete batch with its own `SELECT`. Now one statement reads the states
+  of all records of the batch (`json_each` over the ids, then a primary
+  key search for each id), as in `PgStore`. A batch with a repeated id
+  still reads one record at a time, so each write sees the write before
+  it. In the ledger profile (20 save batches of 100 records and 20 delete
+  batches of 20), the statements go from 3,795 to 1,435 (-62 %) and the
+  VM steps from 107,628 to 98,108 (-8.8 %), with the same results. On a
+  Durable Object, each statement is a call into the SQL API: a save of
+  100 records makes 99 fewer calls. See `docs/perf/ledger/record-read-*`.
 - **`GET /records` writes the stored JSON of each record with no parse.**
   The route puts `_nango_metadata` into the JSON text that `save_records`
   stored, in the place that the `Value` path gave it. The reply has the
