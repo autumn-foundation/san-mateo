@@ -117,7 +117,7 @@ impl GrantFit {
 }
 
 /// The grant `root` and each grant that was narrowed from it, root first.
-fn subtree(rows: &[GrantRow], root: Uuid) -> Vec<Uuid> {
+pub(super) fn subtree(rows: &[GrantRow], root: Uuid) -> Vec<Uuid> {
     let mut children: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
     for r in rows {
         if let Some(p) = r.parent_id {

@@ -15,14 +15,40 @@ version change can break the API.
   Now the proxy charges each grant of the chain before each retry, and
   sends no retry when a grant has no call left. The send after a token
   refresh is not charged.
+- **An `OAUTH1` consumer secret goes only to a permitted host.** San
+  Mateo signs each `OAUTH1` request with the consumer secret, and a
+  `PLAINTEXT` signature is the consumer secret. An end user could set the
+  host of the request token URL with a connection config value, and an
+  import (`environment:connections:create`) could set the proxy base host
+  of an `OAUTH1` connection. Both now get the host rule of a token URL: an
+  `allowed` list, a pattern that fixes the domain, or a host in
+  `proxy.allowed_hosts`. This needs a catalog entry whose host is a free
+  config value with no pattern. The built-in catalog and the Nango catalog
+  have no such `OAUTH1` entry.
 
 ### Upgrade
 
 - An agent that asks for retries uses more of its grant budget: one call
   for each send. Give such a grant a larger `max_uses`.
+- A custom `OAUTH1` provider whose request token URL or proxy
+  base URL takes its host from a config value with no pattern now refuses
+  an end-user or import value for it (400 `invalid_body`). Give the value
+  a pattern or an `allowed` list, add the host to `proxy.allowed_hosts`,
+  or set it in the session defaults.
 
 ### Added
 
+- **Grant runway.** `GET /grants/{id}/runway` (scope
+  `environment:grants:read`) tells when a grant stops: at the first
+  expiry of its chain, or earlier when the calls of a grant of the chain
+  run out at the rate of a recent window (`?window_ms=`, default one
+  hour). The calls of the grants below count, because they share the
+  calls. The holder of a grant token reads `GET /grant/runway` (and
+  `?grant_id=` for a grant below it); it sees no id of a grant above
+  it. The grant MCP server has a `grant_runway` tool.
+  `SanMateo::grant_runway`, `SanMateo::holder_grant_runway` and
+  `GrantRunway` in Rust. `policy::grant_runway_ms`, proved in Verus
+  never to give more time than the calls left buy. ADR 0042.
 - **Holder grant tree.** `GET /grant/tree`: the holder of a grant token
   sees the delegation tree of its grant, or with `?grant_id=` of a grant
   narrowed from it, in the shape of `GET /grants/{id}/tree`. It never
@@ -53,6 +79,17 @@ version change can break the API.
   said `oversubscribed`. `POST /grant/check` gave `null`.
 ### Changed
 
+- **A SQLite record batch reads its records with one statement.**
+  `SqliteStore` and `DoStore` read the state of each record of a save or
+  delete batch with its own `SELECT`. Now one statement reads the states
+  of all records of the batch (`json_each` over the ids, then a primary
+  key search for each id), as in `PgStore`. A batch with a repeated id
+  still reads one record at a time, so each write sees the write before
+  it. In the ledger profile (20 save batches of 100 records and 20 delete
+  batches of 20), the statements go from 3,795 to 1,435 (-62 %) and the
+  VM steps from 107,628 to 98,108 (-8.8 %), with the same results. On a
+  Durable Object, each statement is a call into the SQL API: a save of
+  100 records makes 99 fewer calls. See `docs/perf/ledger/record-read-*`.
 - **`GET /records` writes the stored JSON of each record with no parse.**
   The route puts `_nango_metadata` into the JSON text that `save_records`
   stored, in the place that the `Value` path gave it. The reply has the

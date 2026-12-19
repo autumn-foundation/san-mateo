@@ -1250,7 +1250,19 @@ struct TickReads {
     full_row_lists: u64,
 }
 
-/// Counts the `UPDATE` statements on `sm_connections` in a profile.
+/// Counts the calls of the statements that read the state of records
+/// (`data_hash`) before a write, in the SQL text of both stores.
+fn record_reads(profile: &Profile) -> u64 {
+    profile
+        .iter()
+        .filter(|(sql, _)| {
+            let sql = sql.replace('"', "").to_lowercase();
+            sql.starts_with("select") && sql.contains("data_hash") && sql.contains("sm_records")
+        })
+        .map(|(_, s)| s.calls)
+        .sum()
+}
+
 /// Counts the calls of the statement that puts back the data of a pruned
 /// record, in the SQL text of both stores.
 fn record_restores(profile: &Profile) -> u64 {
@@ -1266,6 +1278,7 @@ fn record_restores(profile: &Profile) -> u64 {
         .sum()
 }
 
+/// Counts the `UPDATE` statements on `sm_connections` in a profile.
 fn connection_writes(profile: &Profile) -> u64 {
     profile
         .iter()
@@ -1354,7 +1367,18 @@ fn tick_reads(profile: &Profile) -> TickReads {
     reads
 }
 
-async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, TickWork, u64, u64, u64, u64) {
+/// The counters of one run that the checks in `main` use.
+struct Counts {
+    reads: TickReads,
+    work: TickWork,
+    proxy_writes: u64,
+    record_stmts: u64,
+    record_reads: u64,
+    restores: u64,
+    hook_cost: u64,
+}
+
+async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     let store = open(probe).await;
     let clock = Arc::new(ManualClock::new(t0()));
     let san = service(store, clock.clone());
@@ -1394,6 +1418,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, TickWork, u
     let records_after = record_state(&san, &targets).await;
     let record_stmts: u64 = records_m.profile.values().map(|s| s.calls).sum();
     let restores = record_restores(&records_m.profile);
+    let record_reads = record_reads(&records_m.profile);
     let hooks = hook_targets(&san).await;
     let hooks_m = measure(probe, || webhooks(&san, &hooks)).await;
     let imports_m = measure(probe, || imports(&san, &clock)).await;
@@ -1483,15 +1508,16 @@ async fn run_one(probe: &Probe, total: usize) -> (String, TickReads, TickWork, u
         &imports_m,
         unit,
     ));
-    (
-        out,
+    let counts = Counts {
         reads,
         work,
         proxy_writes,
         record_stmts,
+        record_reads,
         restores,
         hook_cost,
-    )
+    };
+    (out, counts)
 }
 
 struct Args {
@@ -1559,8 +1585,16 @@ async fn main() {
             other => panic!("unknown store {other}: use sqlite, postgres or all"),
         };
         for &size in &args.sizes {
-            let (report, reads, work, proxy_writes, record_stmts, restores, hook_cost) =
-                run_one(&probe, size).await;
+            let (report, counts) = run_one(&probe, size).await;
+            let Counts {
+                reads,
+                work,
+                proxy_writes,
+                record_stmts,
+                record_reads,
+                restores,
+                hook_cost,
+            } = counts;
             // Write the profile before the checks: a failed check also shows
             // the profile.
             let file = args.out.join(format!("{}-{size}.txt", probe.name()));
@@ -1579,6 +1613,13 @@ async fn main() {
                 "the tick started {} transactions for {} sync runs",
                 work.transactions,
                 work.runs
+            );
+            // Each store reads the states of the records of a batch with one
+            // statement, not one statement for each record.
+            assert!(
+                record_reads <= RECORD_BATCHES,
+                "{} sent {record_reads} record state reads for {RECORD_BATCHES} record batches",
+                probe.name()
             );
             if matches!(probe, Probe::Postgres { .. }) {
                 // The webhook routing reads the route table: a few buffers

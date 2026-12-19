@@ -3,6 +3,7 @@
 //! Each statement is the statement of `san-mateo-sqlite`. Keep the two
 //! stores in step: a change to one is a change to the other.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -463,6 +464,49 @@ fn record_state(
     .optional()
 }
 
+/// The states of the records of a batch, by id. The value is
+/// `(state, pruned)`, as in [`record_state`].
+type RecordStates = HashMap<String, (RecordState, bool)>;
+
+/// Reads the states of the records with the ids `ids` in one statement.
+/// A record that does not exist has no entry. The ids are one time each
+/// in `ids`: the caller reads a batch with a repeated id one record at a
+/// time, so that each write sees the write before it.
+fn record_states(
+    c: &Connection,
+    connection: &str,
+    model: &str,
+    ids: &[String],
+) -> sql::Result<RecordStates> {
+    let ids = serde_json::to_string(ids).map_err(|e| conversion(2, Type::Text, e))?;
+    // `CROSS JOIN` keeps `json_each` as the outer loop: one primary key
+    // search for each id.
+    let mut stmt = c.prepare(
+        "SELECT r.id, r.data_hash, r.deleted_at, r.data = '' \
+         FROM json_each(?3) AS j CROSS JOIN sm_records AS r \
+         WHERE r.connection = ?1 AND r.model = ?2 AND r.id = j.value",
+    )?;
+    stmt.query_map(params![connection, model, ids], |r| {
+        Ok((
+            r.get(0)?,
+            (
+                RecordState {
+                    data_hash: r.get(1)?,
+                    deleted: r.get::<_, Option<i64>>(2)?.is_some(),
+                },
+                r.get(3)?,
+            ),
+        ))
+    })?
+    .collect()
+}
+
+/// `true` when an id occurs more than one time in `ids`.
+fn repeats<'a>(ids: impl IntoIterator<Item = &'a String>) -> bool {
+    let mut seen = HashSet::new();
+    ids.into_iter().any(|id| !seen.insert(id))
+}
+
 /// Writes one record. Returns its change. The caller holds the write lock.
 fn upsert_record(
     c: &Connection,
@@ -473,6 +517,20 @@ fn upsert_record(
 ) -> sql::Result<Change> {
     let id = w.id.to_string();
     let state = record_state(c, connection, model, &id)?;
+    write_record(c, connection, model, w, &id, state, at)
+}
+
+/// Writes one record with its stored state `state`. Returns its change.
+/// The caller holds the write lock.
+fn write_record(
+    c: &Connection,
+    connection: &str,
+    model: &str,
+    w: &RecordWrite,
+    id: &str,
+    state: Option<(RecordState, bool)>,
+    at: i64,
+) -> sql::Result<Change> {
     let change = classify_upsert(state.as_ref().map(|(s, _)| s), &w.data_hash);
     match (change, state) {
         (Change::Added, None) => {
@@ -1344,10 +1402,21 @@ impl Store for DoStore {
             }
             let conn = connection.to_string();
             let at = us(write_time(&tx, &conn, &model, now)?);
+            let ids: Vec<String> = rows.iter().map(|w| w.id.to_string()).collect();
             let mut done = Vec::with_capacity(rows.len());
-            for w in &rows {
-                let change = upsert_record(&tx, &conn, &model, w, at)?;
-                done.push((w.external_id.clone(), change));
+            if repeats(&ids) {
+                // A later write of an id sees the earlier one: one at a time.
+                for w in &rows {
+                    let change = upsert_record(&tx, &conn, &model, w, at)?;
+                    done.push((w.external_id.clone(), change));
+                }
+            } else {
+                let mut states = record_states(&tx, &conn, &model, &ids)?;
+                for (w, id) in rows.iter().zip(&ids) {
+                    let state = states.remove(id);
+                    let change = write_record(&tx, &conn, &model, w, id, state, at)?;
+                    done.push((w.external_id.clone(), change));
+                }
             }
             tx.commit()?;
             Ok(Some(done))
@@ -1371,14 +1440,20 @@ impl Store for DoStore {
             }
             let conn = connection.to_string();
             let at = us(write_time(&tx, &conn, &model, now)?);
+            let keys: Vec<String> = ids.iter().map(|(id, _)| id.to_string()).collect();
+            // A later delete of an id sees the earlier one: one at a time.
+            let mut states = if repeats(&keys) {
+                None
+            } else {
+                Some(record_states(&tx, &conn, &model, &keys)?)
+            };
             let mut done = Vec::with_capacity(ids.len());
-            for (id, external) in ids {
-                let id = id.to_string();
-                let change = classify_delete(
-                    record_state(&tx, &conn, &model, &id)?
-                        .as_ref()
-                        .map(|(s, _)| s),
-                );
+            for ((_, external), id) in ids.into_iter().zip(keys) {
+                let state = match states.as_mut() {
+                    Some(states) => states.remove(&id),
+                    None => record_state(&tx, &conn, &model, &id)?,
+                };
+                let change = classify_delete(state.as_ref().map(|(s, _)| s));
                 if change == Change::Deleted {
                     tx.execute(
                         "UPDATE sm_records SET deleted_at = ?4, updated_at = ?4 \
