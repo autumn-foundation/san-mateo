@@ -38,6 +38,17 @@ version change can break the API.
 
 ### Added
 
+- **Grant runway.** `GET /grants/{id}/runway` (scope
+  `environment:grants:read`) tells when a grant stops: at the first
+  expiry of its chain, or earlier when the calls of a grant of the chain
+  run out at the rate of a recent window (`?window_ms=`, default one
+  hour). The calls of the grants below count, because they share the
+  calls. The holder of a grant token reads `GET /grant/runway` (and
+  `?grant_id=` for a grant below it); it sees no id of a grant above
+  it. The grant MCP server has a `grant_runway` tool.
+  `SanMateo::grant_runway`, `SanMateo::holder_grant_runway` and
+  `GrantRunway` in Rust. `policy::grant_runway_ms`, proved in Verus
+  never to give more time than the calls left buy. ADR 0042.
 - **Holder grant tree.** `GET /grant/tree`: the holder of a grant token
   sees the delegation tree of its grant, or with `?grant_id=` of a grant
   narrowed from it, in the shape of `GET /grants/{id}/tree`. It never

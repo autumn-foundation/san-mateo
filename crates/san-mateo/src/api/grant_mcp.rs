@@ -117,6 +117,17 @@ fn tools() -> Value {
                 },
             },
         },
+        {
+            "name": "grant_runway",
+            "description": "Tells when this grant stops: at the first expiry of its chain, or earlier when the calls of a grant above or of this grant run out at the call rate of a recent window. Your siblings use the calls of your parent too. Use it to pace your work, or to ask for more before the grant stops.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "grant_id": {"type": "string", "description": "The id of the grant: this grant or one below it. Default: this grant."},
+                    "window_ms": {"type": "integer", "minimum": 60_000, "maximum": 604_800_000, "description": "The window of the call rate, in milliseconds. Default: one hour."},
+                },
+            },
+        },
     ]})
 }
 
@@ -362,6 +373,12 @@ async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value,
             headers: Vec::new(),
             body: None,
         },
+        "grant_runway" => Call {
+            method: "GET".to_owned(),
+            uri: runway_uri(&args)?,
+            headers: Vec::new(),
+            body: None,
+        },
         other => return Err(bad_params(format!("unknown tool {other}"))),
     };
     let reply = run(san, token, call).await?;
@@ -370,17 +387,52 @@ async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value,
 
 /// The URI of the `grant_tree` tool. Only an id goes into the query.
 fn tree_uri(args: &Map<String, Value>) -> Result<String, RpcError> {
-    for name in args.keys() {
-        if name != "grant_id" {
-            return Err(bad_params(format!("unknown argument {name}")));
-        }
-    }
+    only_args(args, &["grant_id"])?;
+    Ok(with_query("/grant/tree", &[grant_id_arg(args)?]))
+}
+
+/// The URI of the `grant_runway` tool. Only an id and a whole number go
+/// into the query.
+fn runway_uri(args: &Map<String, Value>) -> Result<String, RpcError> {
+    only_args(args, &["grant_id", "window_ms"])?;
+    let window = match args.get("window_ms") {
+        None | Some(Value::Null) => None,
+        Some(w) => Some(
+            w.as_u64()
+                .map(|w| format!("window_ms={w}"))
+                .ok_or_else(|| bad_params("window_ms must be a whole number"))?,
+        ),
+    };
+    Ok(with_query("/grant/runway", &[grant_id_arg(args)?, window]))
+}
+
+/// Refuses an argument that is not in `known`.
+fn only_args(args: &Map<String, Value>, known: &[&str]) -> Result<(), RpcError> {
+    args.keys()
+        .find(|k| !known.contains(&k.as_str()))
+        .map_or(Ok(()), |name| {
+            Err(bad_params(format!("unknown argument {name}")))
+        })
+}
+
+/// The `grant_id=` query part of a tool, from a parsed id only.
+fn grant_id_arg(args: &Map<String, Value>) -> Result<Option<String>, RpcError> {
     match args.get("grant_id") {
-        None | Some(Value::Null) => Ok("/grant/tree".to_owned()),
+        None | Some(Value::Null) => Ok(None),
         Some(Value::String(id)) => uuid::Uuid::parse_str(id)
-            .map(|id| format!("/grant/tree?grant_id={id}"))
+            .map(|id| Some(format!("grant_id={id}")))
             .map_err(|_| bad_params("grant_id must be a grant id")),
         Some(_) => Err(bad_params("grant_id must be a string")),
+    }
+}
+
+/// `path` with the query parts that are present.
+fn with_query(path: &str, parts: &[Option<String>]) -> String {
+    let q: Vec<&str> = parts.iter().flatten().map(String::as_str).collect();
+    if q.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{}", q.join("&"))
     }
 }
 
@@ -454,7 +506,8 @@ mod tests {
                 "grant_check",
                 "grant_narrow",
                 "grant_release",
-                "grant_tree"
+                "grant_tree",
+                "grant_runway"
             ]
         );
     }
@@ -498,6 +551,41 @@ mod tests {
             json!({"grant_id": id, "depth": 1}),
         ] {
             assert!(tree_uri(&args(&bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_runway_tool_puts_only_an_id_and_a_number_in_the_query() {
+        let id = "6f9c1d2e-0000-4000-8000-000000000001";
+        assert_eq!(
+            runway_uri(&args(&json!({}))).ok().as_deref(),
+            Some("/grant/runway")
+        );
+        assert_eq!(
+            runway_uri(&args(&json!({"grant_id": null, "window_ms": null})))
+                .ok()
+                .as_deref(),
+            Some("/grant/runway")
+        );
+        assert_eq!(
+            runway_uri(&args(&json!({"grant_id": id, "window_ms": 60_000}))).ok(),
+            Some(format!("/grant/runway?grant_id={id}&window_ms=60000"))
+        );
+        assert_eq!(
+            runway_uri(&args(&json!({"window_ms": 60_000})))
+                .ok()
+                .as_deref(),
+            Some("/grant/runway?window_ms=60000")
+        );
+        for bad in [
+            json!({"grant_id": "x&grant_id=y"}),
+            json!({"grant_id": 7}),
+            json!({"window_ms": "60000"}),
+            json!({"window_ms": -1}),
+            json!({"window_ms": 1.5}),
+            json!({"grant_id": id, "depth": 1}),
+        ] {
+            assert!(runway_uri(&args(&bad)).is_err(), "{bad}");
         }
     }
 
