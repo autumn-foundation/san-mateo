@@ -1497,6 +1497,8 @@ pub async fn writes_for_an_unknown_connection_fail(s: Arc<dyn Store>) {
         );
         unknown(s.put_sync_state(sync_state(conn, "s")).await);
         unknown(s.set_sync_paused(sync_state(conn, "s")).await);
+        unknown(s.set_sync_frequency(sync_state(conn, "s")).await);
+        unknown(s.set_sync_checkpoint(sync_state(conn, "s")).await);
         let q = RecordQuery {
             model: "m".to_owned(),
             limit: 10,
