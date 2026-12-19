@@ -417,6 +417,14 @@ mod tests {
             "sm2.k1.AAAA.AAAA",
             "sm1.k1.!!.AAAA",
             "sm1.k1.AAAAAAAAAAAAAAAA.AAAA",
+            // A nonce of 11, 13 and 48 bytes.
+            "sm1.k1.AAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA",
+            "sm1.k1.AAAAAAAAAAAAAAAAAQ.AAAAAAAAAAAAAAAAAAAAAA",
+            "sm1.k1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA",
+            // Bits after the last byte of the nonce.
+            "sm1.k1.AAAAAAAAAAAAAAAB.AAAAAAAAAAAAAAAAAAAAAA",
+            // Sealed bytes shorter than the tag.
+            "sm1.k1.AAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAA",
         ] {
             assert_eq!(r.open(bad, b""), Err(Error::Crypto), "{bad}");
         }
@@ -610,7 +618,63 @@ mod tests {
         assert!(!constant_time_eq(b"abc", b"ab"));
     }
 
+    /// The first `open`: it decodes the nonce and the sealed bytes into
+    /// new buffers and decrypts into a third buffer.
+    fn open_model(r: &KeyRing, sealed: &str, aad: &[u8]) -> Result<Vec<u8>> {
+        let parts: Vec<&str> = sealed.split('.').collect();
+        let [prefix, id, nonce, ct] = parts[..] else {
+            return Err(Error::Crypto);
+        };
+        if prefix != SEALED_PREFIX {
+            return Err(Error::Crypto);
+        }
+        let key = r.keys.get(id).ok_or(Error::Crypto)?;
+        let nonce = URL_SAFE_NO_PAD.decode(nonce).map_err(|_| Error::Crypto)?;
+        let ct = URL_SAFE_NO_PAD.decode(ct).map_err(|_| Error::Crypto)?;
+        if nonce.len() != 12 {
+            return Err(Error::Crypto);
+        }
+        Aes256Gcm::new(aes_gcm::Key::<Aes256Gcm>::from_slice(&key.0))
+            .decrypt(Nonce::from_slice(&nonce), Payload { msg: &ct, aad })
+            .map_err(|_| Error::Crypto)
+    }
+
     proptest! {
+        #[test]
+        fn open_matches_the_model_for_changed_text(
+            data in proptest::collection::vec(any::<u8>(), 0..256),
+            part in 0_usize..4,
+            text in "[A-Za-z0-9_+/=!-]{0,40}",
+            aad_bytes in proptest::collection::vec(any::<u8>(), 0..8),
+        ) {
+            let r = ring();
+            let s = r.seal(&data, b"row").unwrap();
+            prop_assert_eq!(r.open(&s, b"row"), open_model(&r, &s, b"row"));
+            let mut parts: Vec<&str> = s.split('.').collect();
+            parts[part] = &text;
+            let changed = parts.join(".");
+            prop_assert_eq!(r.open(&changed, &aad_bytes), open_model(&r, &changed, &aad_bytes));
+            prop_assert_eq!(r.open(&changed, b"row"), open_model(&r, &changed, b"row"));
+        }
+
+        #[test]
+        fn open_matches_the_model_for_any_nonce(
+            data in proptest::collection::vec(any::<u8>(), 0..64),
+            nonce in proptest::collection::vec(any::<u8>(), 0..40),
+        ) {
+            let r = ring();
+            let s = r.seal(&data, b"row").unwrap();
+            let parts: Vec<&str> = s.split('.').collect();
+            let changed = format!(
+                "{}.{}.{}.{}",
+                parts[0],
+                parts[1],
+                URL_SAFE_NO_PAD.encode(&nonce),
+                parts[3]
+            );
+            prop_assert_eq!(r.open(&changed, b"row"), open_model(&r, &changed, b"row"));
+        }
+
         #[test]
         fn any_value_round_trips(data in proptest::collection::vec(any::<u8>(), 0..512), aad_bytes in proptest::collection::vec(any::<u8>(), 0..64)) {
             let r = ring();
