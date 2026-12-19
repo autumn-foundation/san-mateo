@@ -20,7 +20,8 @@ use super::{
 use crate::error::Error;
 use crate::purpose::{CallPurpose, GOAL_HEADER, INTENT_HEADER};
 use crate::service::{
-    Grant, GrantCreated, GrantSpec, GrantTree, NarrowSpec, SanMateo, verdict_name,
+    DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCreated, GrantRunway, GrantSpec, GrantTree, NarrowSpec,
+    SanMateo, verdict_name,
 };
 use crate::store::{GrantCallRow, GrantIntegration};
 
@@ -242,6 +243,82 @@ pub(super) async fn holder_tree(
     let target = query_get(&pairs, "grant_id").map(grant_id).transpose()?;
     let t = san.holder_grant_tree(token, target).await?;
     Ok(axum::Json(tree_json(&t)))
+}
+
+/// `GET /grants/{id}/runway`: when the grant proxy starts to refuse the
+/// calls of a grant, at its expiry or when the calls of its chain run out
+/// at the rate of a recent window (ADR 0042).
+pub(super) async fn grant_runway(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(id): Path<String>,
+    RawQuery(q): RawQuery,
+) -> ApiResult<axum::Json<Value>> {
+    let id = grant_id(&id)?;
+    let (_, window) = runway_query(q.as_deref(), &["window_ms"])?;
+    let r = san.grant_runway(&env, id, window).await?;
+    Ok(axum::Json(runway_json(&r)))
+}
+
+/// `GET /grant/runway`: the holder of a grant token reads the runway of
+/// its own grant, or with `grant_id` of a grant narrowed from it
+/// (ADR 0042). The chain shows no id of a grant above the holder.
+pub(super) async fn holder_runway(
+    State(san): State<SanMateo>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> ApiResult<axum::Json<Value>> {
+    let token = grant_token(&headers)?;
+    let (target, window) = runway_query(q.as_deref(), &["grant_id", "window_ms"])?;
+    let r = san.holder_grant_runway(token, target, window).await?;
+    Ok(axum::Json(runway_json(&r)))
+}
+
+/// The `grant_id` and the `window_ms` of a runway query. Only the names in
+/// `known` are allowed.
+fn runway_query(q: Option<&str>, known: &[&str]) -> ApiResult<(Option<Uuid>, u64)> {
+    let pairs = query_pairs(q);
+    if let Some((name, _)) = pairs.iter().find(|(k, _)| !known.contains(&k.as_str())) {
+        return Err(invalid(format!("unknown query parameter {name}")));
+    }
+    let target = query_get(&pairs, "grant_id").map(grant_id).transpose()?;
+    let window = query_get(&pairs, "window_ms")
+        .map(|w| {
+            w.parse::<u64>()
+                .map_err(|_| invalid("window_ms must be a whole number"))
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_RUNWAY_WINDOW_MS);
+    crate::service::check_runway_window(window)?;
+    Ok((target, window))
+}
+
+/// The reply of a runway route. It holds no token.
+fn runway_json(r: &GrantRunway) -> Value {
+    let chain: Vec<Value> = r
+        .chain
+        .iter()
+        .map(|l| {
+            json!({
+                "grant_id": l.grant_id,
+                "calls_left": l.calls_left,
+                "calls": l.calls,
+                "span_ms": l.span_ms,
+                "runs_out_at": l.runs_out_at.map(rfc3339),
+                "expires_at": rfc3339(l.expires_at),
+            })
+        })
+        .collect();
+    json!({ "data": {
+        "grant_id": r.grant_id,
+        "window_ms": r.window_ms,
+        "standing": standing_name(r.standing),
+        "ends_at": rfc3339(r.ends_at),
+        "ends_by": r.ends_by.name(),
+        "limit_grant_id": r.limit_grant_id(),
+        "complete": r.complete,
+        "chain": chain,
+    }})
 }
 
 /// The reply of a tree route. It holds no token.

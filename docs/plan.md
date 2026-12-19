@@ -255,8 +255,10 @@ narrowest grant that allows each past call, ADR 0038), and
 `/grants/:id/tree` (the delegation tree of a grant, with the standing
 and the shared calls of each grant in its chain, ADR 0039), and
 `/grant/release` (the holder of a grant token ends its grant or a grant
-below it, ADR 0040), and `/grant/tree` (the holder of a grant token
-sees the tree below its grant, ADR 0041).
+below it, ADR 0040), `/grant/tree` (the holder of a grant token
+sees the tree below its grant, ADR 0041), and `/grants/:id/runway` and
+`/grant/runway` (when a grant stops, at its expiry or when the calls of
+its chain run out at a recent rate, ADR 0042).
 San Mateo also has `/health`, `/openapi.yaml` (the OpenAPI 3.1 document; `tests/openapi.rs` checks it against `api::ROUTES`) and the
 connect page `/connect`. `api::ROUTES` lists all routes. Differences are in
 `README.md`.
