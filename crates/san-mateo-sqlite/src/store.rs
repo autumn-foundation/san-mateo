@@ -691,34 +691,49 @@ fn upsert_record(
     Ok(change)
 }
 
-/// Adds a sync state, or changes the stored one with `merge`. Returns
-/// `false` when the connection does not exist.
-fn write_sync_state(
-    c: &mut Connection,
-    row: &SyncStateRow,
-    merge: impl FnOnce(SyncData) -> SyncData,
-) -> rusqlite::Result<bool> {
-    let tx = write_tx(c)?;
-    let conn = row.connection.to_string();
-    if !connection_exists(&tx, row.connection)? {
-        return Ok(false);
-    }
-    let stored: Option<SyncData> = tx
-        .query_row(
-            "SELECT data FROM sm_sync_states WHERE connection = ?1 AND sync_name = ?2",
-            params![conn, row.sync_name],
-            |r| get_json(r, 0),
-        )
-        .optional()?;
-    let data = stored.map_or_else(|| SyncData::of(row), merge);
-    let text = serde_json::to_string(&data).map_err(|e| conversion(0, Type::Text, e))?;
-    tx.execute(
-        "INSERT INTO sm_sync_states (connection, sync_name, data) VALUES (?1, ?2, ?3) \
-         ON CONFLICT (connection, sync_name) DO UPDATE SET data = excluded.data",
-        params![conn, row.sync_name, text],
+/// The change of a stored sync state at the end of a run: the new state,
+/// with the stored `paused`, `frequency_override_ms` and `checkpoint`. These
+/// fields have their own writes. The same as in the Postgres store. A row
+/// from before `frequency_override_ms` and `checkpoint` has no key for them:
+/// `json(NULL)` is NULL, and `json_set` writes a JSON `null` for it.
+const SYNC_STATE_RUN: &str = "json_set(excluded.data, \
+     '$.paused', json(COALESCE(sm_sync_states.data -> '$.paused', 'false')), \
+     '$.frequency_override_ms', json(sm_sync_states.data -> '$.frequency_override_ms'), \
+     '$.checkpoint', json(sm_sync_states.data -> '$.checkpoint'))";
+
+/// The change of a stored sync state for a pause: only `paused`.
+const SYNC_STATE_PAUSED: &str =
+    "json_set(sm_sync_states.data, '$.paused', json(excluded.data -> '$.paused'))";
+
+/// The change of a stored sync state for a frequency: only
+/// `frequency_override_ms`.
+const SYNC_STATE_FREQUENCY: &str = "json_set(sm_sync_states.data, \
+     '$.frequency_override_ms', json(excluded.data -> '$.frequency_override_ms'))";
+
+/// The change of a stored sync state for a checkpoint: only `checkpoint`.
+const SYNC_STATE_CHECKPOINT: &str =
+    "json_set(sm_sync_states.data, '$.checkpoint', json(excluded.data -> '$.checkpoint'))";
+
+/// Adds a sync state, or changes the stored one with `update` (one of the
+/// `SYNC_STATE_*` expressions). Returns `false` when the connection does not
+/// exist.
+///
+/// It is one statement, so it needs no transaction: no read of the stored
+/// state and no check of the connection before the write.
+fn write_sync_state(c: &Connection, row: &SyncStateRow, update: &str) -> rusqlite::Result<bool> {
+    let text =
+        serde_json::to_string(&SyncData::of(row)).map_err(|e| conversion(0, Type::Text, e))?;
+    // `WHERE` in the `SELECT` also removes the parse ambiguity of an upsert
+    // after `INSERT ... SELECT`.
+    let n = c.execute(
+        &format!(
+            "INSERT INTO sm_sync_states (connection, sync_name, data) \
+             SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM sm_connections WHERE id = ?1) \
+             ON CONFLICT (connection, sync_name) DO UPDATE SET data = {update}"
+        ),
+        params![row.connection.to_string(), row.sync_name, text],
     )?;
-    tx.commit()?;
-    Ok(true)
+    Ok(n == 1)
 }
 
 #[async_trait]
@@ -1673,12 +1688,7 @@ impl Store for SqliteStore {
             .write(move |c| {
                 // `paused`, `frequency_override_ms` and `checkpoint` have
                 // their own writes: keep the stored values.
-                write_sync_state(c, &row, |old| SyncData {
-                    paused: old.paused,
-                    frequency_override_ms: old.frequency_override_ms,
-                    checkpoint: old.checkpoint,
-                    ..SyncData::of(&row)
-                })
+                write_sync_state(c, &row, SYNC_STATE_RUN)
             })
             .await?;
         if written {
@@ -1691,10 +1701,7 @@ impl Store for SqliteStore {
     async fn set_sync_paused(&self, row: SyncStateRow) -> Result<()> {
         let id = row.connection;
         let written = self
-            .write(move |c| {
-                let paused = row.paused;
-                write_sync_state(c, &row, |old| SyncData { paused, ..old })
-            })
+            .write(move |c| write_sync_state(c, &row, SYNC_STATE_PAUSED))
             .await?;
         if written {
             Ok(())
@@ -1706,13 +1713,7 @@ impl Store for SqliteStore {
     async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
         let id = row.connection;
         let written = self
-            .write(move |c| {
-                let f = row.frequency_override_ms;
-                write_sync_state(c, &row, |old| SyncData {
-                    frequency_override_ms: f,
-                    ..old
-                })
-            })
+            .write(move |c| write_sync_state(c, &row, SYNC_STATE_FREQUENCY))
             .await?;
         if written {
             Ok(())
@@ -1724,13 +1725,7 @@ impl Store for SqliteStore {
     async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()> {
         let id = row.connection;
         let written = self
-            .write(move |c| {
-                let cp = row.checkpoint.clone();
-                write_sync_state(c, &row, |old| SyncData {
-                    checkpoint: cp,
-                    ..old
-                })
-            })
+            .write(move |c| write_sync_state(c, &row, SYNC_STATE_CHECKPOINT))
             .await?;
         if written {
             Ok(())
