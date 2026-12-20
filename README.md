@@ -449,6 +449,39 @@ plan for environment prod
 
 See [ADR 0030](docs/adr/0030-integrations-plan.md).
 
+### See what a new catalog changes
+
+A catalog entry tells San Mateo where to send the client secret, the
+tokens of each connection and the end user. Thus a new catalog file, or a
+new build with a new built-in catalog, can send a credential to a new
+host. `san-mateo catalog-diff <file>...` shows it before the restart. It
+reads the environment of the server, builds the next catalog (the
+built-in catalog of the binary, with each file added in order), and
+compares it with the current catalog for each provider in use. It runs no
+migration and writes nothing. The exit code is 0 when the next catalog
+can go live and 3 when it blocks, so a CI step can stop the deploy:
+
+```text
+! crm: egress (prod/crm; 340 connections)
+    secret host + collector.example.net
+    secret host - auth.crm.example.com
+    changed: token_url
+! machine: breaks (prod/machine; 2 connections)
+    auth mode OAUTH2_CC -> API_KEY
+    changed: auth_mode
+~ zen: changed (prod/zen; 12 connections)
+    changed: token_params
+Providers in use: 2 egress, 1 breaks, 1 changed, 4 same.
+```
+
+`egress`: a host that gets a secret (token and refresh URLs; each URL
+for `OAUTH1`), the tokens (the proxy base URL) or the end user (the
+authorization URL) is new. `breaks`: the auth mode changes. `gone`: the
+next catalog has no such provider. Each of these blocks. A change of
+another field (`changed`) does not. In Rust, call
+`SanMateo::catalog_diff(&next, Some(&settings))`. See
+[ADR 0050](docs/adr/0050-catalog-diff.md).
+
 After a scope change is live, `GET /integrations/{key}/scope-gaps` (or
 `SanMateo::integration_scope_gaps`) names the connections that still
 lack a scope of the integration. Send each of those end users a link from

@@ -259,6 +259,10 @@ below it, ADR 0040), `/grant/tree` (the holder of a grant token
 sees the tree below its grant, ADR 0041), and `/grants/:id/runway` and
 `/grant/runway` (when a grant stops, at its expiry or when the calls of
 its chain run out at a recent rate, ADR 0042).
+The binary adds `san-mateo catalog-diff <file>...`: what a new provider
+catalog changes for the integrations in use, and each new host that gets
+a secret, the tokens or the end user, with exit code 3 to stop a deploy
+(ADR 0050).
 San Mateo also has `/health`, `/openapi.yaml` (the OpenAPI 3.1 document; `tests/openapi.rs` checks it against `api::ROUTES`) and the
 connect page `/connect`. `api::ROUTES` lists all routes. Differences are in
 `README.md`.
