@@ -636,7 +636,10 @@ async fn the_config_file_takes_signals_from_a_transmitter() {
     let san = build(&c).await.unwrap();
     assert!(san.receives_signals("dev"));
     assert!(san.ssf_configuration("dev").is_none(), "no transmitter");
-    assert_eq!(san.signal_push_url("dev"), "http://localhost:3003/ssf/dev/push");
+    assert_eq!(
+        san.signal_push_url("dev"),
+        "http://localhost:3003/ssf/dev/push"
+    );
 }
 
 #[tokio::test]

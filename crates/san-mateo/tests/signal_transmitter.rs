@@ -137,10 +137,8 @@ async fn sets(h: &Harness, url: &str) -> Vec<Value> {
             assert_eq!(jwt.header_str("kid"), Some("ssf-1"));
             assert_eq!(jwt.claim_str("iss"), Some(ISSUER));
             assert!(jwt.claim_str("jti").is_some() && !jwt.has_claim("sub"));
-            let claims: Value = serde_json::from_slice(
-                &base64_decode(text.split('.').nth(1).unwrap()),
-            )
-            .unwrap();
+            let claims: Value =
+                serde_json::from_slice(&base64_decode(text.split('.').nth(1).unwrap())).unwrap();
             assert_eq!(claims["events"].as_object().unwrap().len(), 1);
             claims
         })
@@ -172,7 +170,10 @@ async fn an_owner_revocation_sends_a_set_for_the_grant_and_each_live_child() {
         .narrow_grant(root.token.expose(), NarrowSpec::default())
         .await
         .unwrap();
-    h.san.revoke_grant("dev", dead_child.grant.id).await.unwrap();
+    h.san
+        .revoke_grant("dev", dead_child.grant.id)
+        .await
+        .unwrap();
     let before = sets(&h, RP).await.len();
     assert_eq!(before, 1, "the child revocation sent one SET");
 
@@ -190,18 +191,29 @@ async fn an_owner_revocation_sends_a_set_for_the_grant_and_each_live_child() {
         assert_eq!(event["initiating_entity"], "admin");
         assert!(event["event_timestamp"].is_i64());
         assert_eq!(set["sub_id"]["format"], "complex");
-        assert_eq!(set["sub_id"]["user"], json!({"format": "opaque", "id": "u1"}));
+        assert_eq!(
+            set["sub_id"]["user"],
+            json!({"format": "opaque", "id": "u1"})
+        );
     }
     assert_eq!(new[0]["txn"], new[1]["txn"], "one action, one txn");
     // Each push has the Authorization header of its stream.
     let pushes = h.http.requests_to(RP);
-    assert!(pushes.iter().all(|r| r.header_value("authorization") == Some(RP_AUTH)));
+    assert!(
+        pushes
+            .iter()
+            .all(|r| r.header_value("authorization") == Some(RP_AUTH))
+    );
     // The second stream has its own audience and no header.
     let other = sets(&h, RP_SESSIONS).await;
     assert_eq!(other.len(), all.len());
     assert!(other.iter().all(|s| s["aud"] == "urn:sessions"));
     let pushes = h.http.requests_to(RP_SESSIONS);
-    assert!(pushes.iter().all(|r| r.header_value("authorization").is_none()));
+    assert!(
+        pushes
+            .iter()
+            .all(|r| r.header_value("authorization").is_none())
+    );
 }
 
 #[tokio::test]
@@ -213,7 +225,10 @@ async fn a_release_sends_one_set_and_a_second_release_none() {
     let all = sets(&h, RP).await;
     assert_eq!(all.len(), 1);
     assert_eq!(session_of(&all[0]), g.grant.id.to_string());
-    assert_eq!(all[0]["events"][CAEP_SESSION_REVOKED]["initiating_entity"], "user");
+    assert_eq!(
+        all[0]["events"][CAEP_SESSION_REVOKED]["initiating_entity"],
+        "user"
+    );
 }
 
 #[tokio::test]
@@ -221,7 +236,8 @@ async fn the_last_call_of_a_grant_sends_one_set() {
     const NOTES: &str = "https://api.crm.example.com/v3/notes";
     let h = ready_harness().await;
     connect_crm(&h, "at-1", None, None).await;
-    h.http.reply("GET", NOTES, HttpResponse::json(200, &json!([])));
+    h.http
+        .reply("GET", NOTES, HttpResponse::json(200, &json!([])));
     let g = h
         .san
         .create_grant("dev", spec(&end_user().id, Some(2)))
@@ -287,7 +303,11 @@ async fn a_failed_push_is_retried() {
     h.san.flush().await;
     assert_eq!(h.http.requests_to(RP).len(), 3, "one retry after the 503");
     // A 400 is final.
-    h.http.reply("POST", RP, HttpResponse::new(400, r#"{"err":"invalid_audience"}"#));
+    h.http.reply(
+        "POST",
+        RP,
+        HttpResponse::new(400, r#"{"err":"invalid_audience"}"#),
+    );
     let g = h.san.create_grant("dev", spec("u1", None)).await.unwrap();
     h.san.revoke_grant("dev", g.grant.id).await.unwrap();
     h.san.flush().await;
@@ -325,7 +345,9 @@ async fn get(h: &Harness, uri: &str) -> (StatusCode, Value) {
         .await
         .unwrap();
     let status = res.status();
-    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
@@ -337,12 +359,18 @@ async fn the_metadata_and_the_key_set_are_public() {
     assert_eq!(doc["spec_version"], "1_0");
     assert_eq!(doc["issuer"], ISSUER);
     assert_eq!(doc["jwks_uri"], format!("{ISSUER}/jwks.json"));
-    assert_eq!(doc["delivery_methods_supported"], json!(["urn:ietf:rfc:8935"]));
+    assert_eq!(
+        doc["delivery_methods_supported"],
+        json!(["urn:ietf:rfc:8935"])
+    );
     let (status, keys) = get(&h, "/ssf/dev/jwks.json").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(keys["keys"][0]["kid"], "ssf-1");
     assert!(keys["keys"][0].get("d").is_none(), "no private part");
-    for uri in ["/ssf/prod/jwks.json", "/.well-known/ssf-configuration/ssf/prod"] {
+    for uri in [
+        "/ssf/prod/jwks.json",
+        "/.well-known/ssf-configuration/ssf/prod",
+    ] {
         let (status, body) = get(&h, uri).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
         assert_eq!(body["error"]["code"], "unknown_transmitter");

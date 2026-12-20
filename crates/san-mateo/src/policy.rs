@@ -1054,17 +1054,35 @@ mod tests {
     fn set_checks_give_the_first_failed_rule() {
         let (now, skew, age) = (1_000_000, 60_000, 86_400_000);
         assert_eq!(set_check(true, true, true, now, now, age, skew), SET_ACCEPT);
-        assert_eq!(set_check(false, false, false, now, now, age, skew), SET_UNTRUSTED);
-        assert_eq!(set_check(true, false, false, now, now, age, skew), SET_WRONG_AUDIENCE);
-        assert_eq!(set_check(true, true, false, now, now, age, skew), SET_MALFORMED);
-        assert_eq!(set_check(true, true, true, now, now + skew, age, skew), SET_ACCEPT);
+        assert_eq!(
+            set_check(false, false, false, now, now, age, skew),
+            SET_UNTRUSTED
+        );
+        assert_eq!(
+            set_check(true, false, false, now, now, age, skew),
+            SET_WRONG_AUDIENCE
+        );
+        assert_eq!(
+            set_check(true, true, false, now, now, age, skew),
+            SET_MALFORMED
+        );
+        assert_eq!(
+            set_check(true, true, true, now, now + skew, age, skew),
+            SET_ACCEPT
+        );
         assert_eq!(
             set_check(true, true, true, now, now + skew + 1, age, skew),
             SET_NOT_YET_VALID
         );
         let old = now + age;
-        assert_eq!(set_check(true, true, true, old - 1, now, age, skew), SET_ACCEPT);
-        assert_eq!(set_check(true, true, true, old, now, age, skew), SET_TOO_OLD);
+        assert_eq!(
+            set_check(true, true, true, old - 1, now, age, skew),
+            SET_ACCEPT
+        );
+        assert_eq!(
+            set_check(true, true, true, old, now, age, skew),
+            SET_TOO_OLD
+        );
         assert_eq!(set_check(true, true, true, 0, 0, 0, 0), SET_TOO_OLD);
     }
 

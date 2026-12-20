@@ -215,15 +215,14 @@ async fn push_dev(f: &Fixture, set: &str) -> Reply {
 async fn a_session_revoked_event_ends_each_live_grant_of_the_end_user() {
     let f = fixture();
     let root = f.grant("dev", "acme:u1").await;
-    let child = f
-        .h
-        .san
-        .narrow_grant(&root, NarrowSpec::default())
-        .await
-        .unwrap()
-        .token
-        .expose()
-        .to_owned();
+    let child =
+        f.h.san
+            .narrow_grant(&root, NarrowSpec::default())
+            .await
+            .unwrap()
+            .token
+            .expose()
+            .to_owned();
     let second = f.grant("dev", "acme:u1").await;
     let other = f.grant("dev", "acme:u2").await;
     let unprefixed = f.grant("dev", "u1").await;
@@ -245,7 +244,11 @@ async fn a_session_revoked_event_ends_each_live_grant_of_the_end_user() {
         assert!(!f.revoked(t).await, "another end user or environment");
     }
     // The grant proxy refuses the revoked grants.
-    let check = f.h.san.grant_preflight(&child, "crm", "GET", san_mateo::CallPurpose::default()).await.unwrap();
+    let check =
+        f.h.san
+            .grant_preflight(&child, "crm", "GET", san_mateo::CallPurpose::default())
+            .await
+            .unwrap();
     assert!(!check.allowed());
 }
 
@@ -254,13 +257,12 @@ async fn a_replayed_set_changes_nothing() {
     let f = fixture();
     let first = f.grant("dev", "acme:u1").await;
     let set = f.sign(&f.claims(CAEP_SESSION_REVOKED, &json!({}), &iss_sub("u1")));
-    let outcome = f
-        .h
-        .san
-        .receive_signal("dev", None, &set)
-        .await
-        .unwrap()
-        .unwrap();
+    let outcome =
+        f.h.san
+            .receive_signal("dev", None, &set)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(
         outcome,
         SignalOutcome::Revoked {
@@ -292,8 +294,14 @@ async fn verification_and_other_events_are_accepted_and_change_nothing() {
         Ok(SignalOutcome::Verified)
     );
     for (event, body) in [
-        (CAEP_CREDENTIAL_CHANGE, json!({"credential_type": "password", "change_type": "update"})),
-        (CAEP_CREDENTIAL_CHANGE, json!({"credential_type": "fido2-roaming", "change_type": "create"})),
+        (
+            CAEP_CREDENTIAL_CHANGE,
+            json!({"credential_type": "password", "change_type": "update"}),
+        ),
+        (
+            CAEP_CREDENTIAL_CHANGE,
+            json!({"credential_type": "fido2-roaming", "change_type": "create"}),
+        ),
         (
             "https://schemas.openid.net/secevent/caep/event-type/assurance-level-change",
             json!({"namespace": "NIST-AAL", "current_level": "aal1"}),
@@ -356,7 +364,10 @@ async fn each_bad_set_is_refused_with_an_rfc_8935_error() {
     let other_key = SigningKey::p256("idp-1");
     let mut cases: Vec<(String, &str)> = vec![
         ("not a jwt".to_owned(), "invalid_request"),
-        (other_key.sign(&json!({"typ": "secevent+jwt"}), &good()), "invalid_key"),
+        (
+            other_key.sign(&json!({"typ": "secevent+jwt"}), &good()),
+            "invalid_key",
+        ),
         (f.idp.sign(&json!({"typ": "JWT"}), &good()), "invalid_key"),
     ];
     let mut add = |edit: &dyn Fn(&mut Value), err: &'static str| {
@@ -364,24 +375,45 @@ async fn each_bad_set_is_refused_with_an_rfc_8935_error() {
         edit(&mut c);
         cases.push((f.sign(&c), err));
     };
-    add(&|c| c["iss"] = json!("https://evil.example.com"), "invalid_issuer");
-    add(&|c| c["aud"] = json!("https://other.example.com"), "invalid_audience");
+    add(
+        &|c| c["iss"] = json!("https://evil.example.com"),
+        "invalid_issuer",
+    );
+    add(
+        &|c| c["aud"] = json!("https://other.example.com"),
+        "invalid_audience",
+    );
     add(&|c| c["sub"] = json!("u1"), "invalid_request");
     add(&|c| c["exp"] = json!(now_secs(&f) + 60), "invalid_request");
-    add(&|c| {
-        c.as_object_mut().unwrap().remove("jti");
-    }, "invalid_request");
-    add(&|c| {
-        c.as_object_mut().unwrap().remove("iat");
-    }, "invalid_request");
+    add(
+        &|c| {
+            c.as_object_mut().unwrap().remove("jti");
+        },
+        "invalid_request",
+    );
+    add(
+        &|c| {
+            c.as_object_mut().unwrap().remove("iat");
+        },
+        "invalid_request",
+    );
     add(&|c| c["events"] = json!({}), "invalid_request");
     add(&|c| c["iat"] = json!(now_secs(&f) + 120), "invalid_request");
-    add(&|c| c["iat"] = json!(now_secs(&f) - 24 * 3600), "invalid_request");
-    add(&|c| c["sub_id"] = json!({"format": "email", "email": "a@example.com"}), "invalid_request");
+    add(
+        &|c| c["iat"] = json!(now_secs(&f) - 24 * 3600),
+        "invalid_request",
+    );
+    add(
+        &|c| c["sub_id"] = json!({"format": "email", "email": "a@example.com"}),
+        "invalid_request",
+    );
     add(&|c| c["sub_id"] = iss_sub(""), "invalid_request");
-    add(&|c| {
-        c.as_object_mut().unwrap().remove("sub_id");
-    }, "invalid_request");
+    add(
+        &|c| {
+            c.as_object_mut().unwrap().remove("sub_id");
+        },
+        "invalid_request",
+    );
     for (set, err) in cases {
         let r = push_dev(&f, &set).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{err}: {}", r.body);
@@ -398,7 +430,14 @@ async fn the_route_checks_the_media_type_and_the_environment() {
     let r = push(&f, "dev", &set, None, "application/json").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(r.body["err"], "invalid_request");
-    let r = push(&f, "dev", &set, None, "application/secevent+jwt; charset=utf-8").await;
+    let r = push(
+        &f,
+        "dev",
+        &set,
+        None,
+        "application/secevent+jwt; charset=utf-8",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
     for env in ["prod", "nope"] {
         let r = push(&f, env, &set, None, "application/secevent+jwt").await;

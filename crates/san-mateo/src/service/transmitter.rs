@@ -88,7 +88,11 @@ impl SignalStream {
                 "endpoint_url must be an https URL with no user and no fragment",
             ));
         }
-        if self.audience.as_deref().is_some_and(|a| a.trim().is_empty()) {
+        if self
+            .audience
+            .as_deref()
+            .is_some_and(|a| a.trim().is_empty())
+        {
             return Err(bad("audience must not be empty"));
         }
         if self
@@ -470,7 +474,8 @@ mod tests {
     #[test]
     fn a_transmitter_needs_a_good_key_and_good_streams() {
         let mut t = SignalTransmitter::new(PEM, "k1");
-        t.streams.push(SignalStream::new("https://rp.example.com/ssf"));
+        t.streams
+            .push(SignalStream::new("https://rp.example.com/ssf"));
         assert!(t.validate().is_ok());
         let mut bad = t.clone();
         bad.signing_key = Secret::new("not a key");
@@ -479,7 +484,8 @@ mod tests {
         bad.key_id = " ".to_owned();
         assert!(bad.validate().is_err());
         let mut bad = t.clone();
-        bad.streams.push(SignalStream::new("https://rp.example.com/ssf"));
+        bad.streams
+            .push(SignalStream::new("https://rp.example.com/ssf"));
         assert!(bad.validate().is_err(), "twice");
         for url in [
             "http://rp.example.com/ssf",

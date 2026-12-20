@@ -1093,16 +1093,35 @@ async fn a_revoked_grant_ends_its_sign_in() {
         let r = get(&h, "/grant", Some(&access)).await;
         let grant_id = s(&r.body["data"], "id");
         if by_holder {
-            let r = send(&h, "POST", "/grant/release", Some(&access), "application/json", "").await;
+            let r = send(
+                &h,
+                "POST",
+                "/grant/release",
+                Some(&access),
+                "application/json",
+                "",
+            )
+            .await;
             assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         } else {
-            let r = send(&h, "DELETE", &format!("/grants/{grant_id}"), Some(SECRET), "", "").await;
+            let r = send(
+                &h,
+                "DELETE",
+                &format!("/grants/{grant_id}"),
+                Some(SECRET),
+                "",
+                "",
+            )
+            .await;
             assert!(r.status.is_success(), "{} {}", r.status, r.body);
         }
         let r = refresh(&h, &s(&body, "refresh_token"), CLIENT).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
         assert_eq!(r.body["error"], "invalid_grant");
-        assert_eq!(r.body["error_description"], "the grant of the sign-in is revoked");
+        assert_eq!(
+            r.body["error_description"],
+            "the grant of the sign-in is revoked"
+        );
         // The sign-in is revoked: its next refresh token fails too, and no
         // new grant exists.
         let r = refresh(&h, &s(&body, "refresh_token"), CLIENT).await;

@@ -159,11 +159,7 @@ pub struct SignalStreamSettings {
     pub events: Vec<String>,
 }
 
-fn read_secret(
-    secret: &impl Fn(&str) -> Option<String>,
-    var: &str,
-    key: &str,
-) -> Result<Secret> {
+fn read_secret(secret: &impl Fn(&str) -> Option<String>, var: &str, key: &str) -> Result<Secret> {
     secret(var)
         .filter(|v| !v.is_empty())
         .map(Secret::new)
@@ -215,8 +211,11 @@ impl SignalTransmitterSettings {
     /// Checks the variable names. The key and the streams are checked when
     /// the variables are read.
     fn validate(&self) -> Result<()> {
-        let names = std::iter::once(self.signing_key_env.as_str())
-            .chain(self.streams.iter().filter_map(|s| s.authorization_env.as_deref()));
+        let names = std::iter::once(self.signing_key_env.as_str()).chain(
+            self.streams
+                .iter()
+                .filter_map(|s| s.authorization_env.as_deref()),
+        );
         for var in names {
             if !is_variable(var) {
                 return Err(invalid(
@@ -281,9 +280,13 @@ impl SignalIssuerSettings {
             .transpose()
             .map_err(|_| invalid("signal_issuer.jwks", "must be JSON text"))?;
         let authorization = match &self.authorization_env {
-            Some(var) => Some(Secret::new(secret(var).filter(|v| !v.is_empty()).ok_or_else(
-                || Error::Invalid(format!("{var}: is not set (signal_issuer.authorization_env)")),
-            )?)),
+            Some(var) => Some(Secret::new(
+                secret(var).filter(|v| !v.is_empty()).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "{var}: is not set (signal_issuer.authorization_env)"
+                    ))
+                })?,
+            )),
             None => None,
         };
         let issuer = SignalIssuer {
@@ -917,7 +920,10 @@ authorization_env = "ACME_SSF_AUTH"
         assert_eq!(t.issuer, "https://acme.okta.com");
         assert_eq!(t.subject, SignalSubject::Email);
         assert_eq!(t.end_user_prefix, "acme:");
-        assert_eq!(t.authorization.as_ref().map(Secret::expose), Some("Bearer abc"));
+        assert_eq!(
+            t.authorization.as_ref().map(Secret::expose),
+            Some("Bearer abc")
+        );
         assert_eq!(t.audience, None);
         let e = s.signal_issuers(|_| None).unwrap_err().to_string();
         assert!(e.contains("ACME_SSF_AUTH"), "{e}");
@@ -953,10 +959,16 @@ authorization_env = "ACME_SSF_AUTH"
             built.streams[0].authorization.as_ref().map(Secret::expose),
             Some("Bearer rp")
         );
-        let e = t.to_transmitter(|k| get(k).filter(|_| k != "RP_AUTH")).unwrap_err();
+        let e = t
+            .to_transmitter(|k| get(k).filter(|_| k != "RP_AUTH"))
+            .unwrap_err();
         assert!(e.to_string().contains("RP_AUTH"), "{e}");
         let e = t
-            .to_transmitter(|k| (k == "SSF_KEY").then(|| "not a key".to_owned()).or_else(|| get(k)))
+            .to_transmitter(|k| {
+                (k == "SSF_KEY")
+                    .then(|| "not a key".to_owned())
+                    .or_else(|| get(k))
+            })
             .unwrap_err()
             .to_string();
         assert!(e.contains("signing_key"), "{e}");

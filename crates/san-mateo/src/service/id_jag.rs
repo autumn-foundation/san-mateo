@@ -372,7 +372,12 @@ impl SanMateo {
     }
 
     /// Records one use of an assertion. `false` when it was used before.
-    pub(super) async fn first_use(&self, parts: &[&str], exp_ms: u64, now: DateTime<Utc>) -> Result<bool> {
+    pub(super) async fn first_use(
+        &self,
+        parts: &[&str],
+        exp_ms: u64,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
         let key = self.inner.keys.lookup_hash(&parts.join("\n"));
         let exp = crate::clock::from_ms(exp_ms);
         self.inner.store.use_assertion(&key, exp, now).await

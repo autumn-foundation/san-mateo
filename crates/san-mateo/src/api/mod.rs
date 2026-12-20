@@ -40,8 +40,8 @@ mod html;
 pub mod mcp;
 mod mcp_oauth;
 mod mcp_protocol;
-mod ssf;
 pub mod reach;
+mod ssf;
 
 /// One route of the API, for route listings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

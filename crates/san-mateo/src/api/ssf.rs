@@ -3,10 +3,10 @@
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::routing::{get, post};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use serde_json::json;
 
 use super::ApiResult;
@@ -90,9 +90,10 @@ pub(super) async fn jwks(
     State(san): State<SanMateo>,
     Path(env): Path<String>,
 ) -> ApiResult<Response> {
-    Ok(san
-        .signal_jwks(&env)
-        .map_or_else(|| no_transmitter(&env), |set| axum::Json(set).into_response()))
+    Ok(san.signal_jwks(&env).map_or_else(
+        || no_transmitter(&env),
+        |set| axum::Json(set).into_response(),
+    ))
 }
 
 /// The SSF transmitter metadata
@@ -101,7 +102,8 @@ pub(super) async fn configuration(
     State(san): State<SanMateo>,
     Path(env): Path<String>,
 ) -> ApiResult<Response> {
-    Ok(san
-        .ssf_configuration(&env)
-        .map_or_else(|| no_transmitter(&env), |doc| axum::Json(doc).into_response()))
+    Ok(san.ssf_configuration(&env).map_or_else(
+        || no_transmitter(&env),
+        |doc| axum::Json(doc).into_response(),
+    ))
 }

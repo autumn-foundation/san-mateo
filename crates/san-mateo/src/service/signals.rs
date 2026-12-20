@@ -160,7 +160,11 @@ impl SignalIssuer {
             }
             _ => return Err(bad("set jwks_uri or jwks, not both")),
         }
-        if self.audience.as_deref().is_some_and(|a| a.trim().is_empty()) {
+        if self
+            .audience
+            .as_deref()
+            .is_some_and(|a| a.trim().is_empty())
+        {
             return Err(bad("audience must not be empty"));
         }
         if self
@@ -268,7 +272,10 @@ pub enum SignalOutcome {
 /// The reason of a verdict, for `description`.
 const fn verdict_error(verdict: u8) -> (&'static str, &'static str) {
     match verdict {
-        SET_UNTRUSTED => ("invalid_key", "the type, the key or the signature is not valid"),
+        SET_UNTRUSTED => (
+            "invalid_key",
+            "the type, the key or the signature is not valid",
+        ),
         SET_WRONG_AUDIENCE => ("invalid_audience", "the audience is not this receiver"),
         SET_MALFORMED => (
             "invalid_request",
@@ -337,8 +344,9 @@ impl SanMateo {
         env: &str,
         authorization: Option<&str>,
         set: &str,
-    ) -> Result<std::result::Result<(&'a SignalIssuer, Jwt, chrono::DateTime<chrono::Utc>), SignalError>>
-    {
+    ) -> Result<
+        std::result::Result<(&'a SignalIssuer, Jwt, chrono::DateTime<chrono::Utc>), SignalError>,
+    > {
         if !self.receives_signals(env) {
             return Ok(Err(SignalError::new(
                 404,
@@ -537,12 +545,18 @@ mod tests {
             "user": {"format": "email", "email": "a@example.com"},
             "session": {"format": "opaque", "id": "s-1"},
         });
-        assert_eq!(t.end_user_of(&complex).as_deref(), Some("acme:a@example.com"));
+        assert_eq!(
+            t.end_user_of(&complex).as_deref(),
+            Some("acme:a@example.com")
+        );
         let aliases = json!({"format": "aliases", "identifiers": [
             {"format": "opaque", "id": "x"},
             {"format": "email", "email": "b@example.com"},
         ]});
-        assert_eq!(t.end_user_of(&aliases).as_deref(), Some("acme:b@example.com"));
+        assert_eq!(
+            t.end_user_of(&aliases).as_deref(),
+            Some("acme:b@example.com")
+        );
         let nested = json!({"format": "complex", "user": complex});
         assert_eq!(t.end_user_of(&nested), None);
         assert_eq!(t.end_user_of(&json!({"format": "complex"})), None);
@@ -553,7 +567,10 @@ mod tests {
         let t = issuer(SignalSubject::Opaque);
         assert_eq!(t.end_user_of(&json!({"format": "opaque", "id": ""})), None);
         let long = "x".repeat(256);
-        assert_eq!(t.end_user_of(&json!({"format": "opaque", "id": long})), None);
+        assert_eq!(
+            t.end_user_of(&json!({"format": "opaque", "id": long})),
+            None
+        );
         assert_eq!(t.end_user_of(&json!({"id": "x"})), None, "no format");
         assert_eq!(t.end_user_of(&json!("x")), None);
     }
@@ -566,10 +583,16 @@ mod tests {
             }
         }
         for change in ["revoke", "delete"] {
-            assert!(revokes(CAEP_CREDENTIAL_CHANGE, &json!({"change_type": change})));
+            assert!(revokes(
+                CAEP_CREDENTIAL_CHANGE,
+                &json!({"change_type": change})
+            ));
         }
         for change in ["create", "update"] {
-            assert!(!revokes(CAEP_CREDENTIAL_CHANGE, &json!({"change_type": change})));
+            assert!(!revokes(
+                CAEP_CREDENTIAL_CHANGE,
+                &json!({"change_type": change})
+            ));
         }
         assert!(!revokes(CAEP_CREDENTIAL_CHANGE, &json!({})));
         assert!(!revokes(SSF_VERIFICATION, &json!({})));
