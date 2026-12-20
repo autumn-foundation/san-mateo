@@ -187,6 +187,44 @@ fn app_page_ok(page: &str) -> bool {
     })
 }
 
+/// Checks the settings of one environment, other than the uniqueness of
+/// its id and its secret key.
+fn check_environment(env: &EnvironmentConfig) -> Result<()> {
+    if env.secret_key.is_empty() {
+        return Err(invalid("each environment needs a secret key"));
+    }
+    if let Some(page) = &env.grant_connect_url
+        && !app_page_ok(page)
+    {
+        return Err(invalid("the grant connect URL is not a valid http(s) URL"));
+    }
+    if let Some(page) = &env.oauth_login_url
+        && !app_page_ok(page)
+    {
+        return Err(invalid("the OAuth login URL is not a valid http(s) URL"));
+    }
+    // `/oauth2/auth/{key}` and `/oauth2/requests/{id}` use these
+    // names, so a sign-in issuer cannot.
+    let sign_in = env.oauth_login_url.is_some() || !env.trusted_issuers.is_empty();
+    if sign_in && matches!(env.id.as_str(), "auth" | "requests") {
+        return Err(invalid(
+            "an environment with MCP sign-in cannot have the id auth or requests",
+        ));
+    }
+    let mut issuers = std::collections::BTreeSet::new();
+    for t in &env.trusted_issuers {
+        t.validate()?;
+        if !issuers.insert(t.issuer.as_str()) {
+            return Err(invalid("a trusted issuer is listed twice"));
+        }
+    }
+    check_signal_issuers(&env.signal_issuers)?;
+    if let Some(t) = &env.signal_transmitter {
+        t.validate()?;
+    }
+    Ok(())
+}
+
 /// Service settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -812,38 +850,7 @@ impl SanMateoBuilder {
             if env.id.is_empty() || !ids.insert(env.id.clone()) {
                 return Err(invalid("each environment needs a unique, non-empty id"));
             }
-            if env.secret_key.is_empty() {
-                return Err(invalid("each environment needs a secret key"));
-            }
-            if let Some(page) = &env.grant_connect_url
-                && !app_page_ok(page)
-            {
-                return Err(invalid("the grant connect URL is not a valid http(s) URL"));
-            }
-            if let Some(page) = &env.oauth_login_url
-                && !app_page_ok(page)
-            {
-                return Err(invalid("the OAuth login URL is not a valid http(s) URL"));
-            }
-            // `/oauth2/auth/{key}` and `/oauth2/requests/{id}` use these
-            // names, so a sign-in issuer cannot.
-            let sign_in = env.oauth_login_url.is_some() || !env.trusted_issuers.is_empty();
-            if sign_in && matches!(env.id.as_str(), "auth" | "requests") {
-                return Err(invalid(
-                    "an environment with MCP sign-in cannot have the id auth or requests",
-                ));
-            }
-            let mut issuers = std::collections::BTreeSet::new();
-            for t in &env.trusted_issuers {
-                t.validate()?;
-                if !issuers.insert(t.issuer.as_str()) {
-                    return Err(invalid("a trusted issuer is listed twice"));
-                }
-            }
-            check_signal_issuers(&env.signal_issuers)?;
-            if let Some(t) = &env.signal_transmitter {
-                t.validate()?;
-            }
+            check_environment(env)?;
             if env_by_hash
                 .insert(keys.lookup_hash(env.secret_key.expose()), i)
                 .is_some()
