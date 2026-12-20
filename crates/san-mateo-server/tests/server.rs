@@ -592,6 +592,28 @@ async fn a_toml_providers_file_adds_to_the_catalog() {
 }
 
 #[tokio::test]
+async fn the_config_file_signs_transaction_tokens() {
+    let path = temp_file(
+        "txn",
+        "[san_mateo]\n\n[san_mateo.txn_token]\nkey_env = \"SM_TXN_KEY\"\nkid = \"t1\"\n\
+         integrations = [{ key = \"billing\", audience = \"billing.acme\" }]\n",
+    );
+    let pem = include_str!("../../san-mateo/tests/data/test-only-rsa-pkcs8.pem");
+    let mut e = base();
+    e.push(("SAN_MATEO_CONFIG", path.as_str()));
+    let missing = ServerConfig::from_env(env(&e)).unwrap_err().to_string();
+    assert!(missing.contains("txn_token.key_env"), "{missing}");
+    e.push(("SM_TXN_KEY", pem));
+    let c = ServerConfig::from_env(env(&e)).unwrap();
+    let txn = c.service.environments[0].txn_tokens.as_ref().unwrap();
+    assert_eq!(txn.kid, "t1");
+    assert_eq!(txn.audience_of("billing"), Some("billing.acme"));
+    let san = build(&c).await.unwrap();
+    let keys = san.txn_token_jwks("dev").unwrap().unwrap();
+    assert_eq!(keys["keys"][0]["kid"], "t1");
+}
+
+#[tokio::test]
 async fn the_config_file_trusts_an_id_jag_issuer() {
     let path = temp_file(
         "issuer",

@@ -30,7 +30,8 @@ use crate::webhook::{WebhookEvent, WebhookSender, WebhookSettings};
 mod api_keys;
 mod audit;
 pub use audit::{
-    AuditPage, MAX_AUDIT_PAGE, OCSF_API_ACTIVITY, OCSF_VERSION, ocsf_event, verdict_name,
+    ActChain, AuditPage, MAX_AUDIT_PAGE, OCSF_API_ACTIVITY, OCSF_VERSION, ocsf_event,
+    ocsf_event_in_chain, verdict_name,
 };
 mod connect;
 mod connections;
@@ -102,9 +103,14 @@ pub use grant_approval::{
     APPROVAL_USE_MS, APPROVAL_WAIT_MS, ApprovalStatus, ApprovalTicket, GrantApproval,
     MAX_APPROVAL_POLL_MS, MAX_GRANT_APPROVALS,
 };
+mod txn_token;
 pub use grant_runway::{
     DEFAULT_RUNWAY_WINDOW_MS, GrantRunway, MAX_RUNWAY_WINDOW_MS, MIN_RUNWAY_WINDOW_MS, RunwayEnd,
     RunwayLink, check_runway_window,
+};
+pub use txn_token::{
+    DEFAULT_TXN_TOKEN_TTL_MS, GRANT_ACTOR_PREFIX, TXN_TOKEN_HEADER, TXN_TOKEN_TYP,
+    TXN_TOKEN_WORKLOAD, TxnCall, TxnTokenAudience, TxnTokenConfig, grant_actor, txn_token_claims,
 };
 mod records;
 pub(crate) use records::RecordsText;
@@ -144,6 +150,9 @@ pub struct EnvironmentConfig {
     /// The identity providers whose ID-JAGs the token endpoint accepts (ADR 0021). An
     /// environment with one has MCP sign-in, also with no login page.
     pub trusted_issuers: Vec<TrustedIssuer>,
+    /// The transaction tokens that grant calls carry upstream (ADR 0045).
+    /// `None`: no grant call carries one.
+    pub txn_tokens: Option<TxnTokenConfig>,
     /// The transmitters whose security events `POST /ssf/{env}/push`
     /// accepts (ADR 0044). A revoking event ends the grants of its end
     /// user.
@@ -166,10 +175,32 @@ impl EnvironmentConfig {
             grant_approval_url: None,
             oauth_login_url: None,
             trusted_issuers: Vec::new(),
+            txn_tokens: None,
             signal_issuers: Vec::new(),
             signal_transmitter: None,
         }
     }
+}
+
+/// Checks the parts of an environment that hold keys or trust issuers:
+/// the trusted ID-JAG issuers, the SSF transmitters and the transaction
+/// tokens.
+fn check_keys_and_issuers(env: &EnvironmentConfig) -> Result<()> {
+    if let Some(t) = &env.txn_tokens {
+        t.validate()?;
+    }
+    let mut issuers = std::collections::BTreeSet::new();
+    for t in &env.trusted_issuers {
+        t.validate()?;
+        if !issuers.insert(t.issuer.as_str()) {
+            return Err(invalid("a trusted issuer is listed twice"));
+        }
+    }
+    check_signal_issuers(&env.signal_issuers)?;
+    if let Some(t) = &env.signal_transmitter {
+        t.validate()?;
+    }
+    Ok(())
 }
 
 /// Checks the transmitters of an environment: each one valid, no issuer
@@ -743,6 +774,7 @@ impl SanMateoBuilder {
     /// - there is no key ring or no environment,
     /// - an environment id or a secret key is empty or repeats,
     /// - a grant connect URL is not valid,
+    /// - a transaction token configuration is not valid,
     /// - the server URL is not valid,
     /// - there is no runtime and no `tokio` feature,
     /// - there is no transport and no `reqwest` feature.
@@ -779,17 +811,7 @@ impl SanMateoBuilder {
                     "an environment with MCP sign-in cannot have the id auth or requests",
                 ));
             }
-            let mut issuers = std::collections::BTreeSet::new();
-            for t in &env.trusted_issuers {
-                t.validate()?;
-                if !issuers.insert(t.issuer.as_str()) {
-                    return Err(invalid("a trusted issuer is listed twice"));
-                }
-            }
-            check_signal_issuers(&env.signal_issuers)?;
-            if let Some(t) = &env.signal_transmitter {
-                t.validate()?;
-            }
+            check_keys_and_issuers(env)?;
             if env_by_hash
                 .insert(keys.lookup_hash(env.secret_key.expose()), i)
                 .is_some()
