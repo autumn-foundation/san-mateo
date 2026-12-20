@@ -2147,7 +2147,7 @@ paths:
         schema: { type: string }
       - name: San-Mateo-Intent
         in: header
-        description: Why the agent makes this call. Percent-encoded UTF-8, at most 255 characters, no control character. It goes in the call log, never to the provider.
+        description: Why the agent makes this call. Percent-encoded UTF-8, at most 255 characters, no control character. It goes in the call log. It goes to the provider only inside a transaction token, when the owner turns on `txn_token.intent` (ADR 0045).
         schema: { type: string }
     get:
       tags: [Grants]
@@ -2278,6 +2278,30 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ProtectedResourceMetadata" }
+        "404": { $ref: "#/components/responses/Error" }
+  /txn-token/{env}/jwks:
+    parameters:
+      - { name: env, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [Grants]
+      operationId: txnTokenJwks
+      security: []
+      summary: The public keys of the transaction tokens of one environment (ADR 0045).
+      description: |
+        A grant call to an integration that the environment lists in
+        `txn_token` carries a `Txn-Token` header: a JWT with `typ`
+        `txntoken+jwt`, signed with RS256. The issuer is
+        `<server_url>/txn-token/{env}`. `sub` is the end user, `act` the
+        grant of the call, `actchain` the grants above it, root first, and
+        `txn` the id of the call, which is the `metadata.uid` of its OCSF
+        event. The upstream checks the token with these keys. An unknown
+        environment and one with no transaction tokens give the same 404.
+      responses:
+        "200":
+          description: The JWK Set.
+          content:
+            application/jwk-set+json:
+              schema: { type: object }
         "404": { $ref: "#/components/responses/Error" }
   /.well-known/oauth-authorization-server/oauth2/{env}:
     parameters:
