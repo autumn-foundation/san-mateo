@@ -1066,6 +1066,52 @@ async fn a_grant_sign_in_refreshes_to_a_new_grant() {
     assert!(r.body["data"]["revoked_at"].is_null());
 }
 
+/// A revoked current grant ends its sign-in. Before ADR 0044 the owner
+/// revoked the grant of a sign-in, and the client refreshed to a new one.
+/// A security event revokes grants the same way, so it must end the
+/// sign-in too.
+#[tokio::test]
+async fn a_revoked_grant_ends_its_sign_in() {
+    for by_holder in [false, true] {
+        let h = ready().await;
+        serve_client(&h, &refresh_doc());
+        let id = authorize(&h, &grant_resource()).await;
+        let code = code_for(
+            &h,
+            &id,
+            &json!({
+                "end_user_id": end_user().id,
+                "integrations": [{"key": "crm", "write": false}],
+                "expires_in_ms": HOUR_MS,
+                "refresh_for_ms": DAY_MS,
+            }),
+        )
+        .await;
+        let resource = grant_resource();
+        let body = token(&h, &exchange(&code, &resource)).await.body;
+        let access = s(&body, "access_token");
+        let r = get(&h, "/grant", Some(&access)).await;
+        let grant_id = s(&r.body["data"], "id");
+        if by_holder {
+            let r = send(&h, "POST", "/grant/release", Some(&access), "application/json", "").await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        } else {
+            let r = send(&h, "DELETE", &format!("/grants/{grant_id}"), Some(SECRET), "", "").await;
+            assert!(r.status.is_success(), "{} {}", r.status, r.body);
+        }
+        let r = refresh(&h, &s(&body, "refresh_token"), CLIENT).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert_eq!(r.body["error"], "invalid_grant");
+        assert_eq!(r.body["error_description"], "the grant of the sign-in is revoked");
+        // The sign-in is revoked: its next refresh token fails too, and no
+        // new grant exists.
+        let r = refresh(&h, &s(&body, "refresh_token"), CLIENT).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        let grants = h.san.list_grants("dev").await.unwrap();
+        assert_eq!(grants.len(), 1, "no grant after the revocation");
+    }
+}
+
 /// Warden: an agent with a grant sign-in that allows 2 calls must not get
 /// more calls with a refresh. Before the fix, each refresh made a new root
 /// grant with the full `max_uses` of the approval, so the agent got 2 more

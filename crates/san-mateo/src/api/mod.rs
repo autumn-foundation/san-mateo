@@ -40,6 +40,7 @@ mod html;
 pub mod mcp;
 mod mcp_oauth;
 mod mcp_protocol;
+mod ssf;
 pub mod reach;
 
 /// One route of the API, for route listings.
@@ -186,6 +187,7 @@ pub const ROUTES: &[RouteSpec] = &[
     open("GET", "/oauth2/{env}/authorize"),
     open("POST", "/oauth2/{env}/token"),
     open("POST", "/oauth2/{env}/revoke"),
+    open("POST", "/ssf/{env}/push"),
     r(
         "GET",
         "/oauth2/requests/{id}",
@@ -341,6 +343,7 @@ pub fn router(san: SanMateo) -> Router {
         .route("/grant/release", post(grants::release_grant))
         .route("/grant/tree", get(grants::holder_tree))
         .route("/grant/runway", get(grants::holder_runway))
+        .route("/ssf/{env}/push", post(ssf::push))
         .merge(mcp_oauth::routes(&san))
         .with_state(san)
 }

@@ -1035,7 +1035,9 @@ so the app signs in the person and approves each request.
    it). Each access token lives `expires_in_ms`, but never past the end of
    the sign-in. A refresh rotates the refresh token and removes the old
    access token. A used refresh token that comes back revokes the
-   sign-in. The client revokes a sign-in with `/oauth2/<env>/revoke`.
+   sign-in. So does a refresh after the owner, the holder or a security
+   event revoked the current grant. The client revokes a sign-in with
+   `/oauth2/<env>/revoke`.
 
 #### Enterprise sign-in with an ID-JAG
 
@@ -1073,6 +1075,34 @@ require_purpose = true      # each grant needs a goal and an intent
 
 An environment with only trusted issuers needs no login page. See
 [ADR 0021](docs/adr/0021-id-jag-bearer-grant.md).
+
+#### Revocation signals (SSF)
+
+The IdP can also end the grants of a person when it ends the session of
+the person. San Mateo is an SSF receiver: the IdP pushes a signed Security
+Event Token to `POST /ssf/<env>/push` (RFC 8935). List the transmitter:
+
+```toml
+[[san_mateo.signal_issuer]]
+issuer = "https://acme.okta.com"
+jwks_uri = "https://acme.okta.com/oauth2/v1/keys"
+subject = "iss_sub"         # or "email" or "opaque"
+end_user_prefix = "acme:"   # the prefix of the ID-JAG issuer
+authorization_env = "ACME_SSF_AUTHORIZATION"   # optional
+```
+
+- The SET has `typ` `secevent+jwt`, RS256 or ES256, `aud` equal to the
+  push URL (or `audience`), a `jti`, and an `iat` of less than one day
+  ago. A `jti` works one time.
+- A CAEP `session-revoked`, a CAEP `credential-change` with `change_type`
+  `revoke` or `delete`, and a RISC `account-disabled`, `account-purged`,
+  `credential-compromise` or `sessions-revoked` event revoke each live
+  grant of the end user, and the grants narrowed from them. A grant
+  sign-in of a revoked grant cannot refresh.
+- Other events, the verification event and a replay get 202 and change
+  nothing. A refused SET gets the RFC 8935 error object.
+
+See [ADR 0044](docs/adr/0044-revocation-signals.md).
 
 A server with more than one sign-in environment lists each issuer in the
 resource metadata, in the order of the configuration. Many clients use the

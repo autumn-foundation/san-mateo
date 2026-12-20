@@ -27,6 +27,7 @@ tags:
   - name: MCP
   - name: Grants
   - name: MCP sign-in
+  - name: Security events
   - name: Audit
 paths:
   /health:
@@ -2436,6 +2437,36 @@ paths:
                   error: { type: string }
                   error_description: { type: string }
         "404": { $ref: "#/components/responses/Error" }
+  /ssf/{env}/push:
+    parameters:
+      - { name: env, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [Security events]
+      operationId: pushSecurityEvent
+      security: []
+      summary: Takes one Security Event Token from a trusted transmitter (RFC 8935).
+      description: |
+        The SSF push receiver of an environment (ADR 0044). The body is one
+        signed SET (RFC 8417, `typ` `secevent+jwt`) of a transmitter that
+        the environment lists, for the audience of that transmitter. A CAEP
+        `session-revoked`, a CAEP `credential-change` with `change_type`
+        `revoke` or `delete`, and a RISC `account-disabled`,
+        `account-purged`, `credential-compromise` or `sessions-revoked`
+        event revoke each live grant of the end user that the subject
+        names. Each MCP sign-in of a revoked grant can then not refresh. A
+        verification event, another event and a replayed `jti` also get
+        202 and change nothing. A transmitter with an `authorization`
+        setting must send that `Authorization` header.
+      requestBody:
+        required: true
+        content:
+          application/secevent+jwt:
+            schema: { type: string }
+      responses:
+        "202": { description: The SET is accepted. }
+        "400": { $ref: "#/components/responses/SetError" }
+        "401": { $ref: "#/components/responses/SetError" }
+        "404": { $ref: "#/components/responses/SetError" }
   /oauth2/requests/{id}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
@@ -2580,6 +2611,18 @@ components:
                     - { type: string }
                     - { type: object, properties: { name: { type: string }, variant: { type: string } } }
   responses:
+    SetError:
+      description: The SET is refused (RFC 8935 section 2.3).
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [err]
+            properties:
+              err:
+                type: string
+                enum: [invalid_request, invalid_key, invalid_issuer, invalid_audience, authentication_failed]
+              description: { type: string }
     SignInRedirect:
       description: The redirect URI of the client, with `code` or `error`, `state` and `iss`.
       content:

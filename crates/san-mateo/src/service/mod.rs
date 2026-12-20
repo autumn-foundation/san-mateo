@@ -51,6 +51,13 @@ pub use id_jag::{
 };
 mod integrations;
 mod mcp_auth;
+mod signals;
+pub use signals::{
+    CAEP_CREDENTIAL_CHANGE, CAEP_SESSION_REVOKED, MAX_SET_AGE_MS, REVOKING_EVENTS,
+    RISC_ACCOUNT_DISABLED, RISC_ACCOUNT_PURGED, RISC_CREDENTIAL_COMPROMISE, RISC_SESSIONS_REVOKED,
+    SET_MEDIA_TYPE, SET_SKEW_MS, SET_TYP, SSF_VERIFICATION, SignalError, SignalIssuer,
+    SignalOutcome, SignalSubject,
+};
 pub use mcp_auth::{
     CLIENT_DOC_TTL_MS, MAX_CLIENT_DOC_BYTES, MCP_CODE_PREFIX, MCP_CODE_TTL_MS, MCP_REFRESH_PREFIX,
     MCP_REQUEST_TTL_MS, McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest, McpEndpoint,
@@ -120,6 +127,10 @@ pub struct EnvironmentConfig {
     /// The identity providers whose ID-JAGs the token endpoint accepts (ADR 0021). An
     /// environment with one has MCP sign-in, also with no login page.
     pub trusted_issuers: Vec<TrustedIssuer>,
+    /// The transmitters whose security events `POST /ssf/{env}/push`
+    /// accepts (ADR 0044). A revoking event ends the grants of its end
+    /// user.
+    pub signal_issuers: Vec<SignalIssuer>,
 }
 
 impl EnvironmentConfig {
@@ -134,8 +145,22 @@ impl EnvironmentConfig {
             grant_connect_url: None,
             oauth_login_url: None,
             trusted_issuers: Vec::new(),
+            signal_issuers: Vec::new(),
         }
     }
+}
+
+/// Checks the transmitters of an environment: each one valid, no issuer
+/// twice.
+fn check_signal_issuers(list: &[SignalIssuer]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for t in list {
+        t.validate()?;
+        if !seen.insert(t.issuer.as_str()) {
+            return Err(invalid("a signal issuer is listed twice"));
+        }
+    }
+    Ok(())
 }
 
 /// Returns `true` for a page of the app: an `http(s)` URL with a host, no
@@ -740,6 +765,7 @@ impl SanMateoBuilder {
                     return Err(invalid("a trusted issuer is listed twice"));
                 }
             }
+            check_signal_issuers(&env.signal_issuers)?;
             if env_by_hash
                 .insert(keys.lookup_hash(env.secret_key.expose()), i)
                 .is_some()

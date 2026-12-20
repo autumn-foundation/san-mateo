@@ -612,6 +612,33 @@ async fn the_config_file_trusts_an_id_jag_issuer() {
 }
 
 #[tokio::test]
+async fn the_config_file_takes_signals_from_a_transmitter() {
+    let path = temp_file(
+        "transmitter",
+        "[san_mateo]\n\n[[san_mateo.signal_issuer]]\nissuer = \"https://acme.okta.com\"\n\
+         jwks_uri = \"https://acme.okta.com/keys\"\nsubject = \"email\"\n\
+         authorization_env = \"ACME_SSF_AUTH\"\n",
+    );
+    let mut e = base();
+    e.push(("SAN_MATEO_CONFIG", path.as_str()));
+    // The variable is required, and the error names it.
+    let err = ServerConfig::from_env(env(&e)).unwrap_err().to_string();
+    assert!(err.contains("ACME_SSF_AUTH"), "{err}");
+    e.push(("ACME_SSF_AUTH", "Bearer ssf-secret"));
+    let c = ServerConfig::from_env(env(&e)).unwrap();
+    let t = &c.service.environments[0].signal_issuers;
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].issuer, "https://acme.okta.com");
+    assert_eq!(
+        t[0].authorization.as_ref().map(san_mateo::Secret::expose),
+        Some("Bearer ssf-secret")
+    );
+    let san = build(&c).await.unwrap();
+    assert!(san.receives_signals("dev"));
+    assert_eq!(san.signal_push_url("dev"), "http://localhost:3003/ssf/dev/push");
+}
+
+#[tokio::test]
 async fn an_environment_can_have_a_grant_connect_page() {
     let mut e = base();
     e.push((
