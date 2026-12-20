@@ -49,7 +49,7 @@ flowchart LR
     MCP[MCP server /mcp] -->|one REST call for each tool| API
     IN[Provider webhooks /webhook] --> SVC
     CONNECT[Connect page and auth flows] --> SVC
-    SVC --> CAT[Catalog: Nango-format YAML]
+    SVC --> CAT[Catalog: Nango-format YAML or TOML]
     SVC --> POL{{policy: proved with Verus}}
     SVC --> KR[KeyRing: AES-256-GCM]
     SVC --> ST[(Store)]
@@ -180,7 +180,7 @@ The server reads these variables:
 | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. See [Grants for agents](#grants-for-agents). |
 | `SAN_MATEO_<ENV>_OAUTH_LOGIN_URL` | The login page of the app for MCP sign-in. See [Sign in from an MCP client](#sign-in-from-an-mcp-client). |
 | `SAN_MATEO_<ENV>_WEBHOOK_SECRET` | Webhook signing secret. A key set with `POST /environment/webhook-signing-key/rotate` replaces it. |
-| `SAN_MATEO_PROVIDERS_FILE` | A Nango-format YAML file. It adds to the built-in catalog. |
+| `SAN_MATEO_PROVIDERS_FILE` | A provider catalog file: TOML for a `.toml` name, else Nango-format YAML. It adds to the built-in catalog. |
 | `SAN_MATEO_ALLOWED_HOSTS` | Extra hosts for `Base-Url-Override` and end-user host values, comma separated. |
 | `SAN_MATEO_ALLOW_PRIVATE_HOSTS`, `SAN_MATEO_ALLOW_PLAIN_HTTP` | Development only. Default `false`. |
 | `SAN_MATEO_BACKGROUND` | Run the refresh sweep, the sync scheduler and the session purge. Default `true`. |
@@ -359,6 +359,55 @@ san.apply_integrations(settings.environment(), &settings.integrations, |var| {
 The server reads the file of `SAN_MATEO_CONFIG` at each start.
 `SAN_MATEO_BIND` wins over `bind`, and a relative `catalog` path starts at
 the directory of the file.
+
+### Providers in TOML
+
+A provider catalog file can be TOML or the Nango `providers.yaml` format.
+A `.toml` name gives TOML. Each other name gives YAML, so Nango files work
+with no change. The TOML has the same keys: one table for each provider.
+
+```toml
+[acme]
+display_name = "Acme"
+auth_mode = "API_KEY"
+docs = "https://docs.acme.example"
+proxy = { base_url = "https://api.acme.example", headers = { authorization = "Bearer ${apiKey}" } }
+
+[acme.inbound_webhook]
+signature = { header = "x-acme-signature", prefix = "sha256=" }
+routing = [{ pointer = "/account/id", connection_config = "account_id" }]
+
+[acme-eu]
+alias = "acme"
+proxy = { base_url = "https://eu.acme.example" }
+```
+
+`catalog` in `[san_mateo]`, `SAN_MATEO_PROVIDERS_FILE`, the autumn-web
+`providers_file` and the Python `catalog` path all choose the format by
+the name. In code:
+
+```rust
+use san_mateo::Catalog;
+
+# fn demo() -> san_mateo::Result<()> {
+let extra = Catalog::from_toml_str(
+    r#"
+[acme]
+display_name = "Acme"
+auth_mode = "API_KEY"
+proxy = { base_url = "https://api.acme.example" }
+"#,
+)?;
+let catalog = Catalog::builtin()?.merge(extra);
+assert!(catalog.get("acme").is_some());
+# Ok(())
+# }
+# demo().unwrap();
+```
+
+`Catalog::from_file` chooses by the name. `from_toml_file` and
+`from_yaml_file` read one format. See
+[ADR 0043](docs/adr/0043-providers-in-toml.md).
 
 ### See the plan before you apply
 

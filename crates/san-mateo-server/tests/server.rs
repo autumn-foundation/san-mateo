@@ -560,6 +560,38 @@ async fn the_config_file_catalog_is_relative_to_the_file() {
 }
 
 #[tokio::test]
+async fn a_toml_providers_file_adds_to_the_catalog() {
+    let path = temp_file(
+        "providers-toml",
+        "[san_mateo]\ncatalog = \"extra.toml\"\n\n[[san_mateo.integration]]\nkey = \"y\"\nprovider = \"toml-extra\"\n",
+    );
+    let dir = std::path::Path::new(&path).parent().unwrap();
+    std::fs::write(
+        dir.join("extra.toml"),
+        "[toml-extra]\ndisplay_name = \"Extra\"\nauth_mode = \"API_KEY\"\nproxy = { base_url = \"https://api.extra.example.com\" }\n",
+    )
+    .unwrap();
+    let env_file = dir.join("env-providers.toml");
+    std::fs::write(
+        &env_file,
+        "[toml-env]\ndisplay_name = \"Env\"\nauth_mode = \"NONE\"\nproxy = { base_url = \"https://api.env.example.com\" }\n",
+    )
+    .unwrap();
+    let env_path = env_file.to_string_lossy().into_owned();
+    let mut e = base();
+    e.push(("SAN_MATEO_CONFIG", path.as_str()));
+    e.push(("SAN_MATEO_PROVIDERS_FILE", &env_path));
+    let san = build(&ServerConfig::from_env(env(&e)).unwrap())
+        .await
+        .unwrap();
+    assert!(san.catalog().get("toml-env").is_some());
+    assert_eq!(
+        san.get_integration("dev", "y").await.unwrap().provider,
+        "toml-extra"
+    );
+}
+
+#[tokio::test]
 async fn the_config_file_trusts_an_id_jag_issuer() {
     let path = temp_file(
         "issuer",

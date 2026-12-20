@@ -10,7 +10,7 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo/src/policy.rs` | Verified core: token expiry, refresh gate, failure count, retry decision, backoff, refresh lease, read time interval, SSRF IP classes, inbound webhook decision, scope relation, grant check, JWT assertion check, OCSF outcome, call purpose check, function capability grants, grant fit, grant standing, grant release reach, grant runway. Pure. |
 | `verus/policy.rs` | Verus spec and proofs for `policy.rs`. Make the same change in both files. |
 | `crates/san-mateo/src/crypto.rs` | `KeyRing`: AES-256-GCM with row AAD, lookup HMAC. |
-| `crates/san-mateo/src/provider.rs`, `providers/` | Nango-format catalog and the built-in providers. |
+| `crates/san-mateo/src/provider.rs`, `providers/` | Nango-format catalog, the same schema in TOML (ADR 0043), and the built-in providers. |
 | `crates/san-mateo/src/tokens.rs`, `oauth1.rs` | Pure token code: TWO_STEP, JWT (HS256, RS256), GitHub App JWT; OAuth 1.0a signatures. ADR 0012. |
 | `crates/san-mateo/src/jwt.rs` | Pure JWT and JWKS checks (RS256, ES256) for ID-JAGs and client assertions. ADR 0021. |
 | `crates/san-mateo/src/scopes.rs` | Nango scope parse and `ScopeSet` over `policy::scope_grants`. ADR 0011. |
