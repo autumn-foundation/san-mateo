@@ -21,7 +21,7 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo/src/settings.rs` | The shared `[san_mateo]` TOML table and `apply_integrations`. ADR 0017. |
 | `crates/san-mateo/src/caller.rs` | `ProviderCaller`: `GrantCaller` (same process) and `RemoteClient` (hosted). ADR 0017. |
 | `crates/san-mateo/src/proxy.rs` | Upstream URL, auth headers, header rules, SSRF checks. |
-| `crates/san-mateo/src/call_policy.rs` | `CallPolicy`: the hook where an outside engine can refuse a grant call, and `AuthzenPolicy` (AuthZEN 1.0). ADR 0047. |
+| `crates/san-mateo/src/call_policy.rs` | `CallPolicy`: the hook where an outside engine can refuse a grant call, and `AuthzenPolicy` (AuthZEN 1.0). ADR 0049. |
 | `crates/san-mateo/src/purpose.rs` | `CallPurpose`: the goal and the intent of a grant call, their limits and their headers. ADR 0023. |
 | `crates/san-mateo/src/wasm.rs` | Feature `wasm-functions`: `WasmSync` and `WasmAction`, syncs and actions as WASM guests in the `autumn-harvest-wasm` sandbox. ADR 0032. |
 | `crates/san-mateo/src/store/` | `Store` trait, `MemoryStore`, `conformance` suite. |

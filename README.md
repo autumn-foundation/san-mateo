@@ -995,7 +995,7 @@ entry. The query string, the headers and the body never go to the engine.
 - In Rust: `SanMateo::builder().authzen(AuthzenConfig::new(url))`, or
   your own engine with `.call_policy(Arc<dyn CallPolicy>)`.
 
-See [ADR 0047](docs/adr/0047-call-policy-hook.md).
+See [ADR 0049](docs/adr/0049-call-policy-hook.md).
 
 ### The grant MCP server
 

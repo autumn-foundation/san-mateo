@@ -26,7 +26,7 @@
 //! | `SAN_MATEO_BACKGROUND` | Run the refresh sweep, the sync scheduler and the session purge. Default `true`. |
 //! | `SAN_MATEO_TICK_SECS` | Seconds between background ticks. Default `30`. |
 //! | `SAN_MATEO_CONFIG` | A TOML file with a `[san_mateo]` table: integrations, `bind` and `catalog`. See below. |
-//! | `SAN_MATEO_AUTHZEN_URL` | The AuthZEN Access Evaluation endpoint of a policy engine that can refuse a grant call, for example `https://pdp.example.com/access/v1/evaluation`. See ADR 0047. |
+//! | `SAN_MATEO_AUTHZEN_URL` | The AuthZEN Access Evaluation endpoint of a policy engine that can refuse a grant call, for example `https://pdp.example.com/access/v1/evaluation`. See ADR 0049. |
 //! | `SAN_MATEO_AUTHZEN_TOKEN` | The bearer token for that endpoint. |
 //! | `SAN_MATEO_AUTHZEN_TIMEOUT_MS` | The time limit of one decision. Default `2000`. A slower decision refuses the call. |
 //! | `SAN_MATEO_TLS_KEY_EXCHANGE` | Outbound TLS key exchange: `prefer-post-quantum` (default), `post-quantum-only` or `cnsa2`. See ADR 0009. |
@@ -111,7 +111,7 @@ pub struct ServerConfig {
     pub tick_secs: u64,
     /// The key exchange of outbound TLS.
     pub tls_key_exchange: KeyExchange,
-    /// The AuthZEN policy engine that can refuse a grant call (ADR 0047).
+    /// The AuthZEN policy engine that can refuse a grant call (ADR 0049).
     pub authzen: Option<AuthzenConfig>,
     /// The time limit of one decision of `authzen`.
     pub authzen_timeout: Duration,
@@ -132,7 +132,7 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
             .filter(|v| !v.is_empty())
     }
 
-    /// The AuthZEN hook and its time limit (ADR 0047).
+    /// The AuthZEN hook and its time limit (ADR 0049).
     fn authzen(&self) -> Result<(Option<AuthzenConfig>, Duration)> {
         let authzen = match self.get("SAN_MATEO_AUTHZEN_URL") {
             Some(url) => {

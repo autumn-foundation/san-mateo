@@ -1,4 +1,4 @@
-# ADR 0047: Call policy hook
+# ADR 0049: Call policy hook
 
 - Status: Accepted
 - Date: 2026-12-20

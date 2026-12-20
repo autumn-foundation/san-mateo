@@ -39,7 +39,7 @@ struct Options {
     catalog_yaml: Option<String>,
     catalog_toml: Option<String>,
     grant_connect_url: Option<String>,
-    /// The AuthZEN endpoint and token of a call policy (ADR 0047).
+    /// The AuthZEN endpoint and token of a call policy (ADR 0049).
     authzen: Option<AuthzenConfig>,
     transport: Option<Arc<san_mateo::MemoryTransport>>,
 }
@@ -129,7 +129,7 @@ impl SanMateo {
     ///   `catalog_toml` are the text of a catalog in that format.
     /// - `authzen_url`, `authzen_token`: the AuthZEN Access Evaluation
     ///   endpoint of a policy engine that can refuse a grant call, and its
-    ///   bearer token (ADR 0047).
+    ///   bearer token (ADR 0049).
     /// - `transport`: a `FakeTransport` for tests.
     ///
     /// # Errors

@@ -589,14 +589,14 @@ pub const PDP_DENY: u8 = 1;
 /// The outside policy engine gave no decision: it failed, timed out, or sent
 /// a reply that is not a decision.
 pub const PDP_ERROR: u8 = 2;
-/// The outside policy engine denies the call (ADR 0047).
+/// The outside policy engine denies the call (ADR 0049).
 pub const GRANT_POLICY_DENIED: u8 = 8;
 /// The outside policy engine gave no decision, so the call does not go
-/// through (ADR 0047).
+/// through (ADR 0049).
 pub const GRANT_POLICY_UNAVAILABLE: u8 = 9;
 
 /// Turns the outcome of the call policy hook into a `GRANT_*` verdict
-/// (ADR 0047).
+/// (ADR 0049).
 ///
 /// `outcome` is a `PDP_*` value. The hook fails closed: only `PDP_PERMIT`
 /// gives `GRANT_ALLOW`. Each other value refuses the call, also a value

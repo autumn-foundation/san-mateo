@@ -723,7 +723,7 @@ impl SanMateoBuilder {
         self
     }
 
-    /// Sets an outside engine that can refuse a grant call (ADR 0047).
+    /// Sets an outside engine that can refuse a grant call (ADR 0049).
     ///
     /// San Mateo asks it after the grant chain allows a call, before it
     /// charges the call. The hook fails closed: an error or a time out
@@ -735,7 +735,7 @@ impl SanMateoBuilder {
     }
 
     /// Asks an AuthZEN Policy Decision Point about each grant call
-    /// (ADR 0047). The requests go through the transport of the service.
+    /// (ADR 0049). The requests go through the transport of the service.
     /// It replaces a hook of [`Self::call_policy`].
     #[must_use]
     pub fn authzen(mut self, config: AuthzenConfig) -> Self {
@@ -901,7 +901,7 @@ pub(crate) struct Inner {
     pub(crate) tasks: TaskTracker,
     /// The lease owner id of this process.
     pub(crate) owner: String,
-    /// The call policy hook (ADR 0047). `None`: the grant chain alone
+    /// The call policy hook (ADR 0049). `None`: the grant chain alone
     /// decides.
     pub(crate) policy: Option<PolicyHook>,
 }
