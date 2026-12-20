@@ -17,6 +17,14 @@ version change can break the API.
   revoke each live grant of the end user that the subject names.
   `policy::set_check` decides each SET, and the Verus spec proves it.
   ADR 0044.
+- **Revocation signals (SSF transmitter).** With `signal_transmitter`
+  (`[san_mateo.signal_transmitter]`), an environment signs an RS256 SET
+  when a grant is revoked, released, revoked by a security event or uses
+  its last call (CAEP `session-revoked`, also for each live grant below
+  it), and when a connection is deleted (CAEP `credential-change`). It
+  pushes each SET to its streams, with retries. The key set is at
+  `GET /ssf/{env}/jwks.json`, the metadata at
+  `GET /.well-known/ssf-configuration/ssf/{env}`. New `sig::rs256_public`.
 
 ### Security
 

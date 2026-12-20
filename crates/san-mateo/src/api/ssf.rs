@@ -1,6 +1,9 @@
-//! The SSF push receiver (ADR 0044): `POST /ssf/{env}/push`.
+//! SSF routes (ADR 0044): the push receiver `POST /ssf/{env}/push`, and
+//! the key set and the metadata of the transmitter.
 
+use axum::Router;
 use axum::body::Bytes;
+use axum::routing::{get, post};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -8,6 +11,17 @@ use serde_json::json;
 
 use super::ApiResult;
 use crate::service::{SET_MEDIA_TYPE, SanMateo, SignalError};
+
+/// The SSF routes. The state comes later.
+pub(super) fn routes() -> Router<SanMateo> {
+    Router::new()
+        .route("/ssf/{env}/push", post(push))
+        .route("/ssf/{env}/jwks.json", get(jwks))
+        .route(
+            "/.well-known/ssf-configuration/ssf/{env}",
+            get(configuration),
+        )
+}
 
 /// The largest pushed SET that the route reads: 16 KiB, as a JWT.
 const MAX_SET_BODY: usize = crate::jwt::MAX_JWT_BYTES;
@@ -58,4 +72,36 @@ pub(super) async fn push(
         Ok(_) => StatusCode::ACCEPTED.into_response(),
         Err(e) => refusal(&e),
     })
+}
+
+fn no_transmitter(env: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        axum::Json(json!({"error": {
+            "code": "unknown_transmitter",
+            "message": format!("the environment {env} has no signal transmitter"),
+        }})),
+    )
+        .into_response()
+}
+
+/// The public key set of the transmitter (`GET /ssf/{env}/jwks.json`).
+pub(super) async fn jwks(
+    State(san): State<SanMateo>,
+    Path(env): Path<String>,
+) -> ApiResult<Response> {
+    Ok(san
+        .signal_jwks(&env)
+        .map_or_else(|| no_transmitter(&env), |set| axum::Json(set).into_response()))
+}
+
+/// The SSF transmitter metadata
+/// (`GET /.well-known/ssf-configuration/ssf/{env}`).
+pub(super) async fn configuration(
+    State(san): State<SanMateo>,
+    Path(env): Path<String>,
+) -> ApiResult<Response> {
+    Ok(san
+        .ssf_configuration(&env)
+        .map_or_else(|| no_transmitter(&env), |doc| axum::Json(doc).into_response()))
 }

@@ -2467,6 +2467,57 @@ paths:
         "400": { $ref: "#/components/responses/SetError" }
         "401": { $ref: "#/components/responses/SetError" }
         "404": { $ref: "#/components/responses/SetError" }
+  /ssf/{env}/jwks.json:
+    parameters:
+      - { name: env, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [Security events]
+      operationId: getSignalKeys
+      security: []
+      summary: The public key set of the SSF transmitter of an environment.
+      description: |
+        One RS256 key with the `kid` of the transmitter. A receiver checks
+        the SETs of the environment with it (ADR 0044).
+      responses:
+        "200":
+          description: A JSON Web Key Set.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  keys: { type: array, items: { type: object } }
+        "404": { $ref: "#/components/responses/Error" }
+  /.well-known/ssf-configuration/ssf/{env}:
+    parameters:
+      - { name: env, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [Security events]
+      operationId: getSsfConfiguration
+      security: []
+      summary: The SSF transmitter metadata of an environment (SSF 1.0, section 7).
+      description: |
+        The issuer is `<server_url>/ssf/<env>`. Delivery is push only
+        (`urn:ietf:rfc:8935`), to the streams of the configuration. A
+        revoked, released, exhausted or signal-revoked grant gives a CAEP
+        `session-revoked` (subject `complex`: `user` the end user, `session`
+        the grant), and so does each live grant below it. A deleted
+        connection gives a CAEP `credential-change` with `change_type`
+        `delete` (`application` the integration).
+      responses:
+        "200":
+          description: The transmitter metadata.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  spec_version: { type: string }
+                  issuer: { type: string }
+                  jwks_uri: { type: string }
+                  delivery_methods_supported: { type: array, items: { type: string } }
+                  default_subjects: { type: string }
+        "404": { $ref: "#/components/responses/Error" }
   /oauth2/requests/{id}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string, format: uuid } }

@@ -1,4 +1,4 @@
-# ADR 0044: Revocation signals (SSF receiver)
+# ADR 0044: Revocation signals (SSF receiver and transmitter)
 
 - Status: Accepted
 - Date: 2026-12-20
@@ -114,6 +114,55 @@ security event), the refresh revokes the sign-in and gives
 this check. Before this change a revocation by the owner did not end the
 sign-in.
 
+### Transmitter
+
+An environment can also send SETs (`EnvironmentConfig::signal_transmitter`,
+`[san_mateo.signal_transmitter]`). A downstream service that took a grant
+id or a connection from San Mateo can then drop what it cached. The
+transmitter has:
+
+- `signing_key`: an RS256 private key as PEM, 2048 to 8192 bits. The TOML
+  names its variable (`signing_key_env`). RS256 is the one algorithm that
+  `sig` signs on both backends, so a Worker transmits too.
+- `key_id`: the `kid` of the key.
+- `streams`: each with an `https` `endpoint_url`, an `audience` (default
+  the endpoint), an optional `Authorization` header, and an optional list
+  of event types.
+
+The issuer is `<server_url>/ssf/<env>`. `GET /ssf/{env}/jwks.json` gives
+the public key. `GET /.well-known/ssf-configuration/ssf/{env}` gives the
+SSF metadata: `spec_version` `1_0`, push delivery only, and
+`default_subjects` `ALL`.
+
+These changes give a SET:
+
+| Change | Event | `initiating_entity` |
+|---|---|---|
+| The owner revokes a grant | CAEP `session-revoked` | `admin` |
+| The holder releases a grant (ADR 0040) | CAEP `session-revoked` | `user` |
+| A security event revokes a grant | CAEP `session-revoked` | `policy` |
+| A charge uses the last call of a grant | CAEP `session-revoked` | `policy` |
+| The owner deletes a connection | CAEP `credential-change`, `change_type` `delete` | `admin` |
+
+The subject of a grant event is `complex`: `user` is the end user and
+`session` the grant id, each `opaque`. A revoked or exhausted grant also
+gives one event for each grant below it that was live in itself, because
+the grant proxy now refuses those too. The events of one change share one
+`txn`. The subject of a connection event has `user` (when the connection
+has an end user) and `application`, the integration. An expiry gives no
+SET: the receiver knows `expires_at`.
+
+Each SET has `iss`, `aud`, `iat`, `jti`, `txn`, `sub_id` and one event,
+and no `sub` and no `exp` (SSF 1.0 section 4.1). San Mateo signs it in the
+request and pushes it in the background, through the SSRF checks of the
+proxy. A 429, a 5xx or a network error gets up to 3 retries with backoff.
+Delivery is at least once. A receiver drops a second `jti`.
+
+A SET of one San Mateo environment is a valid SET for the receiver of
+another: the tests push one into a receiver that trusts the published key
+set, with the `opaque` subject format, and it revokes the grant of the
+same end user there.
+
 ## Not in this ADR
 
 - A sign-in for `/mcp` is an API key. It has no end user, so a security
@@ -126,8 +175,6 @@ sign-in.
   The receiver has a static configuration, as webhooks do. The operator
   makes the stream at the identity provider and gives it the push URL,
   the audience and the `Authorization` header.
-- The transmitter side: San Mateo sends SETs when a grant or a
-  connection ends. It is a separate change.
 
 ## Consequences
 
@@ -138,3 +185,7 @@ sign-in.
   signature check each, and a `jwks_uri` fetch at most each 30 seconds.
 - An operator who sets a wrong `subject` format sees 400 at the
   transmitter, not a silent miss.
+- A grant call that uses a last call reads the chain one more time, only
+  when the environment has a stream.
+- No stream management API: a receiver cannot add itself. The owner
+  lists each stream.

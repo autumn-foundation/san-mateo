@@ -635,7 +635,29 @@ async fn the_config_file_takes_signals_from_a_transmitter() {
     );
     let san = build(&c).await.unwrap();
     assert!(san.receives_signals("dev"));
+    assert!(san.ssf_configuration("dev").is_none(), "no transmitter");
     assert_eq!(san.signal_push_url("dev"), "http://localhost:3003/ssf/dev/push");
+}
+
+#[tokio::test]
+async fn the_config_file_sends_signals_with_a_key_from_the_environment() {
+    let path = temp_file(
+        "signal_out",
+        "[san_mateo]\n\n[san_mateo.signal_transmitter]\nsigning_key_env = \"SSF_KEY\"\n\
+         key_id = \"ssf-1\"\n\n[[san_mateo.signal_transmitter.stream]]\n\
+         endpoint_url = \"https://rp.example.com/ssf\"\n",
+    );
+    let mut e = base();
+    e.push(("SAN_MATEO_CONFIG", path.as_str()));
+    let err = ServerConfig::from_env(env(&e)).unwrap_err().to_string();
+    assert!(err.contains("SSF_KEY"), "{err}");
+    let pem = include_str!("../../san-mateo/tests/data/test-only-rsa-pkcs8.pem");
+    e.push(("SSF_KEY", pem));
+    let c = ServerConfig::from_env(env(&e)).unwrap();
+    let san = build(&c).await.unwrap();
+    let doc = san.ssf_configuration("dev").unwrap();
+    assert_eq!(doc["issuer"], "http://localhost:3003/ssf/dev");
+    assert_eq!(san.signal_jwks("dev").unwrap()["keys"][0]["kid"], "ssf-1");
 }
 
 #[tokio::test]

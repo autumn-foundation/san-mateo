@@ -52,6 +52,11 @@ pub use id_jag::{
 mod integrations;
 mod mcp_auth;
 mod signals;
+mod transmitter;
+pub use transmitter::{
+    PUSH_DELIVERY, SIGNAL_PUSH_RETRIES, SSF_SPEC_VERSION, SignalStream, SignalTransmitter,
+    TRANSMITTED_EVENTS,
+};
 pub use signals::{
     CAEP_CREDENTIAL_CHANGE, CAEP_SESSION_REVOKED, MAX_SET_AGE_MS, REVOKING_EVENTS,
     RISC_ACCOUNT_DISABLED, RISC_ACCOUNT_PURGED, RISC_CREDENTIAL_COMPROMISE, RISC_SESSIONS_REVOKED,
@@ -131,6 +136,9 @@ pub struct EnvironmentConfig {
     /// accepts (ADR 0044). A revoking event ends the grants of its end
     /// user.
     pub signal_issuers: Vec<SignalIssuer>,
+    /// The SSF transmitter (ADR 0044): it signs a SET when a grant ends
+    /// early or a connection is deleted, and pushes it to each stream.
+    pub signal_transmitter: Option<SignalTransmitter>,
 }
 
 impl EnvironmentConfig {
@@ -146,6 +154,7 @@ impl EnvironmentConfig {
             oauth_login_url: None,
             trusted_issuers: Vec::new(),
             signal_issuers: Vec::new(),
+            signal_transmitter: None,
         }
     }
 }
@@ -766,6 +775,9 @@ impl SanMateoBuilder {
                 }
             }
             check_signal_issuers(&env.signal_issuers)?;
+            if let Some(t) = &env.signal_transmitter {
+                t.validate()?;
+            }
             if env_by_hash
                 .insert(keys.lookup_hash(env.secret_key.expose()), i)
                 .is_some()

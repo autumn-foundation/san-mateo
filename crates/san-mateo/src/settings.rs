@@ -61,6 +61,19 @@
 //! authorization_env = "ACME_SSF_AUTHORIZATION"
 //! ```
 //!
+//! An environment can also send SETs when a grant ends early or a
+//! connection is deleted (ADR 0044):
+//!
+//! ```toml
+//! [san_mateo.signal_transmitter]
+//! signing_key_env = "SAN_MATEO_SSF_SIGNING_KEY"
+//! key_id = "ssf-1"
+//!
+//! [[san_mateo.signal_transmitter.stream]]
+//! endpoint_url = "https://rp.example.com/ssf/push"
+//! authorization_env = "RP_SSF_AUTHORIZATION"
+//! ```
+//!
 //! A secret never sits in the file. A `*_env` key names the environment
 //! variable that holds it. [`SanMateo::apply_integrations`] reads it at
 //! that time.
@@ -75,7 +88,7 @@ use crate::error::{Error, Result};
 use crate::secret::Secret;
 use crate::service::{
     DEFAULT_ID_JAG_TOKEN_TTL_MS, EndUserClaim, IntegrationPatch, NewIntegration, SanMateo,
-    SignalIssuer, SignalSubject, TrustedIssuer,
+    SignalIssuer, SignalStream, SignalSubject, SignalTransmitter, TrustedIssuer,
 };
 use crate::store::GrantIntegration;
 
@@ -110,6 +123,113 @@ pub struct Settings {
     /// (ADR 0044).
     #[serde(default, rename = "signal_issuer")]
     pub signal_issuers: Vec<SignalIssuerSettings>,
+    /// The SSF transmitter of the environment (ADR 0044).
+    #[serde(default)]
+    pub signal_transmitter: Option<SignalTransmitterSettings>,
+}
+
+/// The SSF transmitter. [`crate::service::SignalTransmitter`] tells what
+/// each key does.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalTransmitterSettings {
+    /// The variable that holds the RS256 private key, as PEM.
+    pub signing_key_env: String,
+    /// The `kid` of the key.
+    pub key_id: String,
+    /// The receivers.
+    #[serde(default, rename = "stream")]
+    pub streams: Vec<SignalStreamSettings>,
+}
+
+/// One receiver of the SETs.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalStreamSettings {
+    /// The `https` push URL.
+    pub endpoint_url: String,
+    /// The `aud` of each SET. Default: `endpoint_url`.
+    #[serde(default)]
+    pub audience: Option<String>,
+    /// The variable that holds the `Authorization` header of each push.
+    #[serde(default)]
+    pub authorization_env: Option<String>,
+    /// The event types to send. Empty: each one.
+    #[serde(default)]
+    pub events: Vec<String>,
+}
+
+fn read_secret(
+    secret: &impl Fn(&str) -> Option<String>,
+    var: &str,
+    key: &str,
+) -> Result<Secret> {
+    secret(var)
+        .filter(|v| !v.is_empty())
+        .map(Secret::new)
+        .ok_or_else(|| Error::Invalid(format!("{var}: is not set (san_mateo.{key})")))
+}
+
+impl SignalTransmitterSettings {
+    /// The transmitter for
+    /// [`crate::service::EnvironmentConfig::signal_transmitter`]. `secret`
+    /// reads the `*_env` variables.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a variable that is unset or empty, and a
+    /// transmitter that [`SignalTransmitter::validate`] refuses. An error
+    /// names the variable, never its value.
+    pub fn to_transmitter(
+        &self,
+        secret: impl Fn(&str) -> Option<String>,
+    ) -> Result<SignalTransmitter> {
+        let mut streams = Vec::new();
+        for s in &self.streams {
+            let authorization = s
+                .authorization_env
+                .as_deref()
+                .map(|v| read_secret(&secret, v, "signal_transmitter.stream.authorization_env"))
+                .transpose()?;
+            streams.push(SignalStream {
+                endpoint_url: s.endpoint_url.clone(),
+                audience: s.audience.clone(),
+                authorization,
+                events: s.events.clone(),
+            });
+        }
+        let t = SignalTransmitter {
+            signing_key: read_secret(
+                &secret,
+                &self.signing_key_env,
+                "signal_transmitter.signing_key_env",
+            )?,
+            key_id: self.key_id.clone(),
+            streams,
+        };
+        t.validate()
+            .map_err(|e| Error::Invalid(format!("san_mateo.signal_transmitter: {e}")))?;
+        Ok(t)
+    }
+
+    /// Checks the variable names. The key and the streams are checked when
+    /// the variables are read.
+    fn validate(&self) -> Result<()> {
+        let names = std::iter::once(self.signing_key_env.as_str())
+            .chain(self.streams.iter().filter_map(|s| s.authorization_env.as_deref()));
+        for var in names {
+            if !is_variable(var) {
+                return Err(invalid(
+                    "signal_transmitter",
+                    "each *_env value must be an upper-case variable name",
+                ));
+            }
+        }
+        if self.key_id.trim().is_empty() {
+            return Err(invalid("signal_transmitter.key_id", "must not be empty"));
+        }
+        Ok(())
+    }
 }
 
 /// One transmitter of security events. [`crate::service::SignalIssuer`]
@@ -444,8 +564,14 @@ impl Settings {
                 return Err(invalid("signal_issuer.issuer", "must be unique"));
             }
         }
+        if let Some(t) = &self.signal_transmitter {
+            t.validate()?;
+        }
         if let Some(remote) = &self.remote {
             remote.validate()?;
+            if self.signal_transmitter.is_some() {
+                return Err(remote_only("signal_transmitter"));
+            }
             if !self.trusted_issuers.is_empty() {
                 return Err(remote_only("trusted_issuer"));
             }
@@ -805,6 +931,44 @@ authorization_env = "ACME_SSF_AUTH"
         let t = &plain.signal_issuers(|_| None).unwrap()[0];
         assert_eq!(t.subject, SignalSubject::IssSub);
         assert!(t.authorization.is_none());
+    }
+
+    #[test]
+    fn a_signal_transmitter_reads_its_key_and_stream_secrets() {
+        let text = "[signal_transmitter]\nsigning_key_env = \"SSF_KEY\"\nkey_id = \"k1\"\n\
+                    [[signal_transmitter.stream]]\nendpoint_url = \"https://rp.example.com/ssf\"\n\
+                    authorization_env = \"RP_AUTH\"\n";
+        let s = Settings::from_toml_str(text).unwrap();
+        let t = s.signal_transmitter.as_ref().unwrap();
+        let pem = include_str!("../tests/data/test-only-rsa-pkcs1.pem");
+        let get = |k: &str| match k {
+            "SSF_KEY" => Some(pem.to_owned()),
+            "RP_AUTH" => Some("Bearer rp".to_owned()),
+            _ => None,
+        };
+        let built = t.to_transmitter(get).unwrap();
+        assert_eq!(built.key_id, "k1");
+        assert_eq!(built.streams.len(), 1);
+        assert_eq!(
+            built.streams[0].authorization.as_ref().map(Secret::expose),
+            Some("Bearer rp")
+        );
+        let e = t.to_transmitter(|k| get(k).filter(|_| k != "RP_AUTH")).unwrap_err();
+        assert!(e.to_string().contains("RP_AUTH"), "{e}");
+        let e = t
+            .to_transmitter(|k| (k == "SSF_KEY").then(|| "not a key".to_owned()).or_else(|| get(k)))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("signing_key"), "{e}");
+        assert!(!e.contains("not a key"));
+        for bad in [
+            "[signal_transmitter]\nsigning_key_env = \"lower\"\nkey_id = \"k\"\n",
+            "[signal_transmitter]\nsigning_key_env = \"K\"\nkey_id = \" \"\n",
+            "remote = { url = \"https://sm.example.com\", token_env = \"T\" }\n\
+             [signal_transmitter]\nsigning_key_env = \"K\"\nkey_id = \"k\"\n",
+        ] {
+            assert!(Settings::from_toml_str(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

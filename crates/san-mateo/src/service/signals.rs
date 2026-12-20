@@ -473,6 +473,7 @@ impl SanMateo {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<u64> {
         let mut revoked = 0;
+        let mut events = Vec::new();
         for g in self.inner.store.list_grants(env).await? {
             if g.end_user_id == end_user_id
                 && g.revoked_at.is_none()
@@ -480,8 +481,15 @@ impl SanMateo {
                 && self.inner.store.revoke_grant(env, g.id, now).await?
             {
                 revoked += 1;
+                events.push(super::transmitter::OutEvent::grant_ended(
+                    g.id,
+                    &g.end_user_id,
+                    super::transmitter::GrantEnd::Signal,
+                    now,
+                ));
             }
         }
+        self.emit_signals(env, &events);
         Ok(revoked)
     }
 }

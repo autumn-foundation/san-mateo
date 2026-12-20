@@ -1102,6 +1102,29 @@ authorization_env = "ACME_SSF_AUTHORIZATION"   # optional
 - Other events, the verification event and a replay get 202 and change
   nothing. A refused SET gets the RFC 8935 error object.
 
+San Mateo can also be the transmitter. It signs a SET when a grant ends
+early (the owner revokes it, the holder releases it, a security event
+revokes it, or it uses its last call) or when a connection is deleted,
+and pushes it to each stream:
+
+```toml
+[san_mateo.signal_transmitter]
+signing_key_env = "SAN_MATEO_SSF_SIGNING_KEY"   # RS256 PEM
+key_id = "ssf-1"
+
+[[san_mateo.signal_transmitter.stream]]
+endpoint_url = "https://rp.example.com/ssf/push"
+authorization_env = "RP_SSF_AUTHORIZATION"      # optional
+```
+
+- The issuer is `<server_url>/ssf/<env>`. The key set is at
+  `/ssf/<env>/jwks.json`, the SSF metadata at
+  `/.well-known/ssf-configuration/ssf/<env>`.
+- A grant gives a CAEP `session-revoked` with a `complex` subject: `user`
+  is the end user, `session` the grant. Each live grant below it gives one
+  too. A deleted connection gives a CAEP `credential-change` with
+  `change_type` `delete`.
+
 See [ADR 0044](docs/adr/0044-revocation-signals.md).
 
 A server with more than one sign-in environment lists each issuer in the
