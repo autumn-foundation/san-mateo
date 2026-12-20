@@ -84,9 +84,22 @@ impl SanMateo {
         let env = holder.environment.clone();
         let unknown = || Error::UnknownGrant(id.to_string());
         let ended = self.grant_tree(&env, id).await?.live();
+        let already = self
+            .inner
+            .store
+            .get_grant(&env, id)
+            .await?
+            .is_none_or(|g| g.revoked_at.is_some());
+        let events = if already {
+            Vec::new()
+        } else {
+            self.grant_end_events(&env, id, super::transmitter::GrantEnd::Holder)
+                .await?
+        };
         if !self.inner.store.revoke_grant(&env, id, self.now()).await? {
             return Err(unknown());
         }
+        self.emit_signals(&env, &events);
         let grant = self.get_grant(&env, id).await?;
         tracing::info!(grant_id = %id, holder_id = %holder.id, ended, "a grant holder released a grant");
         Ok(GrantRelease { grant, ended })

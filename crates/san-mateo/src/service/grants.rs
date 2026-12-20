@@ -34,6 +34,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::grant_rules::{GrantCall, checked_rules, narrow_rules, rules_verdict};
+use super::transmitter::GrantEnd;
 use super::{Principal, SanMateo, invalid};
 use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
@@ -460,7 +461,14 @@ impl SanMateo {
     /// [`Error::UnknownGrant`].
     pub async fn revoke_grant(&self, env: &str, id: Uuid) -> Result<()> {
         self.environment(env)?;
+        let events = match self.inner.store.get_grant(env, id).await? {
+            Some(g) if g.revoked_at.is_none() => {
+                self.grant_end_events(env, id, GrantEnd::Owner).await?
+            }
+            _ => Vec::new(),
+        };
         if self.inner.store.revoke_grant(env, id, self.now()).await? {
+            self.emit_signals(env, &events);
             Ok(())
         } else {
             Err(Error::UnknownGrant(id.to_string()))
@@ -693,7 +701,7 @@ impl SanMateo {
         };
         let log = GrantCallRow {
             id: self.inner.entropy.uuid(),
-            environment: env,
+            environment: env.clone(),
             grant_id: grant.id,
             integration: integration.to_owned(),
             connection_id: connection.as_ref().map(|c| c.connection_id.clone()),
@@ -738,6 +746,8 @@ impl SanMateo {
             };
             return refuse(log, verdict).await;
         }
+        let ids: Vec<Uuid> = chain.iter().map(|g| g.id).collect();
+        self.signal_exhausted(&env, &ids).await?;
         Ok((connection, charges, log))
     }
 

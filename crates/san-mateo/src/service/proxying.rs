@@ -209,6 +209,11 @@ impl SanMateo {
                 {
                     Step::GiveUp
                 }
+                Step::Retry(wait) if !grants.is_empty() => {
+                    let ids: Vec<uuid::Uuid> = grants.iter().map(|g| g.id).collect();
+                    self.signal_exhausted(env, &ids).await?;
+                    Step::Retry(wait)
+                }
                 other => other,
             };
             match step {

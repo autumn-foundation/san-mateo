@@ -2914,4 +2914,125 @@ proof fn lemma_runway_no_limit_never_ends(charged: u64, span: u64)
 {
 }
 
+// ---------------------------------------------------------- security events
+
+/// The verdict of a security event check: the SET is good.
+pub const SET_ACCEPT: u8 = 0;
+/// The issuer is not trusted, or the type, the key or the signature is
+/// wrong.
+pub const SET_UNTRUSTED: u8 = 1;
+/// The audience is not this receiver.
+pub const SET_WRONG_AUDIENCE: u8 = 2;
+/// The SET breaks the SET rules of SSF.
+pub const SET_MALFORMED: u8 = 3;
+/// The SET is issued after `now`, by more than the clock skew.
+pub const SET_NOT_YET_VALID: u8 = 4;
+/// The SET is as old as the age limit, or older.
+pub const SET_TOO_OLD: u8 = 5;
+
+/// Spec: a SET (RFC 8417) is accepted when it is trusted, for this
+/// receiver and well formed, is issued at most `skew` after `now`, and is
+/// younger than `max_age` (ADR 0044).
+pub open spec fn spec_set_accepts(
+    trusted: bool,
+    audience_ok: bool,
+    well_formed: bool,
+    now: int,
+    iat: int,
+    max_age: int,
+    skew: int,
+) -> bool {
+    &&& trusted
+    &&& audience_ok
+    &&& well_formed
+    &&& iat <= now + skew
+    &&& now < iat + max_age
+}
+
+/// Checks one Security Event Token and returns a `SET_*` verdict.
+pub fn set_check(
+    trusted: bool,
+    audience_ok: bool,
+    well_formed: bool,
+    now_ms: u64,
+    iat_ms: u64,
+    max_age_ms: u64,
+    skew_ms: u64,
+) -> (r: u8)
+    ensures
+        (r == SET_ACCEPT) == spec_set_accepts(
+            trusted,
+            audience_ok,
+            well_formed,
+            now_ms as int,
+            iat_ms as int,
+            max_age_ms as int,
+            skew_ms as int,
+        ),
+        r <= SET_TOO_OLD,
+        !trusted ==> r == SET_UNTRUSTED,
+{
+    if !trusted {
+        SET_UNTRUSTED
+    } else if !audience_ok {
+        SET_WRONG_AUDIENCE
+    } else if !well_formed {
+        SET_MALFORMED
+    } else if iat_ms > now_ms && iat_ms - now_ms > skew_ms {
+        SET_NOT_YET_VALID
+    } else if now_ms >= iat_ms && now_ms - iat_ms >= max_age_ms {
+        SET_TOO_OLD
+    } else {
+        SET_ACCEPT
+    }
+}
+
+/// Deny by default: a SET of an untrusted issuer, for another audience or
+/// against the SSF rules is never accepted, whatever its times.
+proof fn lemma_set_denies_by_default(
+    trusted: bool,
+    audience_ok: bool,
+    well_formed: bool,
+    now: int,
+    iat: int,
+    max_age: int,
+    skew: int,
+)
+    requires
+        !trusted || !audience_ok || !well_formed,
+    ensures
+        !spec_set_accepts(trusted, audience_ok, well_formed, now, iat, max_age, skew),
+{
+}
+
+/// Age is final: once a SET is too old, no later time accepts it. So the
+/// store can drop a used `jti` at `iat + max_age`: a replay after that
+/// time fails the age check.
+proof fn lemma_set_age_is_final(t1: int, t2: int, iat: int, max_age: int, skew: int)
+    requires
+        t1 >= iat + max_age,
+        t2 >= t1,
+    ensures
+        !spec_set_accepts(true, true, true, t1, iat, max_age, skew),
+        !spec_set_accepts(true, true, true, t2, iat, max_age, skew),
+{
+}
+
+/// An accepted SET is in its replay window: `now` is before `iat +
+/// max_age`, where the store keeps its `jti`, and its `iat` is at most
+/// `skew` after `now`.
+proof fn lemma_set_accept_is_in_the_window(
+    now: int,
+    iat: int,
+    max_age: int,
+    skew: int,
+)
+    requires
+        spec_set_accepts(true, true, true, now, iat, max_age, skew),
+    ensures
+        now < iat + max_age,
+        iat - skew <= now,
+{
+}
+
 } // verus!

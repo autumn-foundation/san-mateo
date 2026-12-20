@@ -1324,9 +1324,11 @@ async fn the_route_list_matches_the_router() {
             spec.method
         };
         let r = call(&h, method, &path, &[], None).await;
-        assert_ne!(
-            r.status,
-            StatusCode::NOT_FOUND,
+        // A route can answer 404 for a missing resource, with an error
+        // body. The router answers 404 with no body when no route matches.
+        let routed = !r.body.is_empty();
+        assert!(
+            r.status != StatusCode::NOT_FOUND || routed,
             "{} {}",
             spec.method,
             spec.path
