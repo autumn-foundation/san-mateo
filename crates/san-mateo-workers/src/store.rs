@@ -346,6 +346,15 @@ fn connection_list_sql(env: &str, filter: &ConnectionFilter) -> (String, Vec<Str
              CROSS JOIN sm_connections ON sm_connections.id = r.connection \
              WHERE r.key = ? AND r.value = ? AND environment = ?"
         )
+    } else if filter.end_user_id.is_some() && filter.connection_id.is_none() {
+        // An end user has few connections. Without `INDEXED BY`, SQLite
+        // takes a list index for the `ORDER BY` and reads each connection
+        // of the integration or of the environment. The sort of the few
+        // rows of the end user costs less.
+        format!(
+            "SELECT {CONNECTION_COLUMNS} FROM sm_connections \
+             INDEXED BY sm_connections_end_user WHERE environment = ?"
+        )
     } else {
         format!("SELECT {CONNECTION_COLUMNS} FROM sm_connections WHERE environment = ?")
     };

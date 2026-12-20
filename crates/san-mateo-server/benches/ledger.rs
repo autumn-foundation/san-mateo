@@ -73,8 +73,8 @@ use san_mateo::credentials::OAuth2Credentials;
 use san_mateo::store::{SyncCounts, SyncStateRow, SyncStatus};
 use san_mateo::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError};
 use san_mateo::{
-    Catalog, Credentials, EndUser, EnvironmentConfig, ImportConnection, KeyRing, NewIntegration,
-    GrantSpec, Registry, SanMateo, Secret, Store, SyncContext, SyncFunction, SyncSpec,
+    Catalog, Credentials, EndUser, EnvironmentConfig, GrantSpec, ImportConnection, KeyRing,
+    NewIntegration, Registry, SanMateo, Secret, Store, SyncContext, SyncFunction, SyncSpec,
 };
 use san_mateo_postgres::PgStore;
 use san_mateo_sqlite::SqliteStore;
@@ -592,7 +592,8 @@ impl Probe {
                     (
                         "list_connections by integration and end user (grant calls)",
                         format!(
-                            "SELECT id FROM sm_connections WHERE environment = '{PROD}' \
+                            "SELECT id FROM sm_connections \
+                             INDEXED BY sm_connections_end_user WHERE environment = '{PROD}' \
                              AND provider_config_key = 'app-00' AND end_user_id = 'user-1' \
                              ORDER BY created_at, id"
                         ),
@@ -600,7 +601,8 @@ impl Probe {
                     (
                         "list_connections by end user (GET /connections?endUserId)",
                         format!(
-                            "SELECT id FROM sm_connections WHERE environment = '{PROD}' \
+                            "SELECT id FROM sm_connections \
+                             INDEXED BY sm_connections_end_user WHERE environment = '{PROD}' \
                              AND end_user_id = 'user-1' ORDER BY created_at, id"
                         ),
                     ),
@@ -1044,7 +1046,9 @@ fn end_user_lists(profile: &Profile) -> (u64, u64) {
             let sql = sql.replace('"', "");
             sql.contains("FROM sm_connections") && sql.contains("end_user_id = ")
         })
-        .fold((0, 0), |(calls, cost), (_, s)| (calls + s.calls, cost + s.cost))
+        .fold((0, 0), |(calls, cost), (_, s)| {
+            (calls + s.calls, cost + s.cost)
+        })
 }
 
 /// The installation id of the connection with seed number `n`.
