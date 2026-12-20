@@ -26,6 +26,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::transmitter::GrantEnd;
+use super::txn_token::{TXN_TOKEN_HEADER, TxnCall};
 use super::{Principal, SanMateo, invalid};
 use crate::call_policy::{PolicyCall, PolicyDecision};
 use crate::error::{Error, Result};
@@ -579,6 +580,12 @@ impl SanMateo {
     /// intent of `request.purpose`, which never go upstream. A grant with
     /// `require_purpose` refuses a call without them (ADR 0023).
     ///
+    /// For an integration that the environment lists in
+    /// [`super::TxnTokenConfig`], the call carries a signed transaction
+    /// token in the `Txn-Token` header, with the end user, the grant and
+    /// the grants above it (ADR 0045). A `Txn-Token` header of the agent
+    /// never goes upstream.
+    ///
     /// # Errors
     ///
     /// [`Error::Unauthorized`] for an unknown token, [`Error::GrantRefused`]
@@ -636,6 +643,28 @@ impl SanMateo {
             self.log_grant_call(log).await;
             return Err(Error::GrantRefused(GRANT_OTHER_END_USER));
         };
+        // Only San Mateo signs a transaction token, so the token of the agent
+        // never goes upstream (ADR 0045). The token is made before the
+        // charge, so a key that fails charges no call.
+        request
+            .headers
+            .retain(|(name, _)| !name.eq_ignore_ascii_case(TXN_TOKEN_HEADER));
+        let txn = self.txn_token(
+            &env,
+            &chain,
+            &TxnCall {
+                id: log.id,
+                integration,
+                method: &log.method,
+                path: &log.path,
+                write: needs_write,
+                intent: log.intent.as_deref(),
+                at: now,
+            },
+        )?;
+        if let Some(token) = txn {
+            request.headers.push((TXN_TOKEN_HEADER.to_owned(), token));
+        }
         let ids: Vec<Uuid> = chain.iter().map(|g| g.id).collect();
         // The hook decides after the chain and before the charge, so a
         // refused call costs no call of the budget (ADR 0049).

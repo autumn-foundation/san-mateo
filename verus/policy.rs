@@ -2607,6 +2607,71 @@ proof fn lemma_runway_no_limit_never_ends(charged: u64, span: u64)
 {
 }
 
+// -------------------------------------------------------- transaction token
+
+/// The longest life of a transaction token: 5 minutes (ADR 0045).
+pub const MAX_TXN_TOKEN_TTL_MS: u64 = 300_000;
+
+/// Spec: the expiry of a transaction token. Its life is `ttl`, at most
+/// `MAX_TXN_TOKEN_TTL_MS`, cut at `u64::MAX` and at the chain expiry.
+pub open spec fn spec_txn_token_expiry(now: int, ttl: int, chain: int) -> int {
+    spec_min(
+        spec_min(now + spec_min(ttl, MAX_TXN_TOKEN_TTL_MS as int), u64::MAX as int),
+        chain,
+    )
+}
+
+/// Returns the expiry of a transaction token for a grant call (ADR 0045).
+pub fn txn_token_expiry_ms(now_ms: u64, ttl_ms: u64, chain_expires_at_ms: u64) -> (r: u64)
+    ensures
+        r as int == spec_txn_token_expiry(now_ms as int, ttl_ms as int, chain_expires_at_ms as int),
+{
+    let ttl = if ttl_ms > MAX_TXN_TOKEN_TTL_MS {
+        MAX_TXN_TOKEN_TTL_MS
+    } else {
+        ttl_ms
+    };
+    let wanted = if now_ms > u64::MAX - ttl {
+        u64::MAX
+    } else {
+        now_ms + ttl
+    };
+    if wanted < chain_expires_at_ms {
+        wanted
+    } else {
+        chain_expires_at_ms
+    }
+}
+
+/// A transaction token never outlives its grant chain. Thus a downstream
+/// never holds a live token of a grant that has expired.
+proof fn lemma_txn_token_never_outlives_the_chain(now: u64, ttl: u64, chain: u64)
+    ensures
+        spec_txn_token_expiry(now as int, ttl as int, chain as int) <= chain as int,
+{
+}
+
+/// A transaction token never lives longer than `MAX_TXN_TOKEN_TTL_MS`,
+/// whatever life the configuration asks for.
+proof fn lemma_txn_token_is_short(now: u64, ttl: u64, chain: u64)
+    ensures
+        spec_txn_token_expiry(now as int, ttl as int, chain as int) <= now as int
+            + MAX_TXN_TOKEN_TTL_MS as int,
+{
+}
+
+/// A transaction token of a live chain with a life that is not zero is
+/// live after `now`. Thus the proxy never sends a token that is already
+/// expired.
+proof fn lemma_txn_token_live_while_the_chain_is_live(now: u64, ttl: u64, chain: u64)
+    requires
+        now < chain,
+        0 < ttl,
+    ensures
+        spec_txn_token_expiry(now as int, ttl as int, chain as int) > now as int,
+{
+}
+
 // ---------------------------------------------------------- security events
 
 /// The verdict of a security event check: the SET is good.

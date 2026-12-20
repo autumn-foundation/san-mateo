@@ -946,7 +946,9 @@ API keys use the scopes `environment:grants:list`, `:read`, `:create` and
 An agent can tell why it makes a call: the `goal` of the user (the task,
 in the words of the user) and its `intent` (the reason for this call).
 The call log keeps both, and the OCSF export puts them in
-`api.request.data`. They never go to the provider.
+`api.request.data`. They go to the provider only in a transaction token,
+when the owner turns on `intent` (see
+[Delegation chains downstream](#delegation-chains-downstream)).
 
 ```bash
 curl -s "$SM/grant/proxy/github/repos/acme/app/issues" \
@@ -996,6 +998,39 @@ entry. The query string, the headers and the body never go to the engine.
   your own engine with `.call_policy(Arc<dyn CallPolicy>)`.
 
 See [ADR 0049](docs/adr/0049-call-policy-hook.md).
+
+### Delegation chains downstream
+
+An upstream can read who calls it: the end user, the grant of the call
+and the grants above it. For each integration that the owner names, a
+grant call carries a signed transaction token in the `Txn-Token` header
+(OAuth Transaction Tokens, with `act` and `actchain` of Transaction
+Tokens for Agents).
+
+```toml
+[san_mateo.txn_token]
+key_env = "SAN_MATEO_TXN_TOKEN_KEY"
+kid = "txn-2026-12"
+integrations = [{ key = "billing", audience = "billing.acme.example" }]
+```
+
+- The token is a JWT with `typ` `txntoken+jwt`, signed with RS256. The
+  upstream reads the keys at `GET /txn-token/{env}/jwks` and trusts the
+  issuer `<server_url>/txn-token/{env}`.
+- `sub` is the end user. `act.sub` is `urn:san-mateo:grant:<id>`, the grant
+  of the call. `actchain` holds the grants above it, root first. `tctx`
+  has the integration, the method and the path. `scope` is
+  `<integration>:read` or `<integration>:write`.
+- `txn` is the `metadata.uid` of the OCSF event of the call, so the log
+  of the upstream joins the audit export.
+- A token lives `ttl_ms` (default 1 minute, at most 5 minutes) and never
+  past the first expiry of a grant of the chain. Verus proves both.
+- `intent = true` adds `agentic_ctx.intent`. It is off by default: the
+  intent is untrusted text of the agent. The goal never goes upstream.
+- A `Txn-Token` header of the agent never goes upstream.
+
+In Rust: `EnvironmentConfig::txn_tokens` with `TxnTokenConfig`. See
+[ADR 0045](docs/adr/0045-readable-delegation-chain.md).
 
 ### The grant MCP server
 
@@ -1183,6 +1218,10 @@ GET /audit/ocsf?limit=500&cursor=<next_cursor>
   a provider status of 400 or more is `Failure` with severity `Low`.
 - An event has no token, secret or query string. The goal and the intent
   of a call, when the agent sent them, are in `api.request.data`.
+- `unmapped.san_mateo.act` is the grant of the call and
+  `unmapped.san_mateo.actchain` the grants above it, root first, as in the
+  transaction token. `actchain_truncated` is `true` when a grant of the
+  chain is gone. See [ADR 0045](docs/adr/0045-readable-delegation-chain.md).
 
 See [ADR 0022](docs/adr/0022-ocsf-audit-export.md).
 
