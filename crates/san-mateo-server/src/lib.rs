@@ -302,6 +302,17 @@ impl ServerConfig {
             let workloads = s
                 .trusted_workloads()
                 .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+            // An `authorization_env` error names the variable, never its
+            // value.
+            let transmitters = s
+                .signal_issuers(|k| v.get(k))
+                .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+            let signal_out = s
+                .signal_transmitter
+                .as_ref()
+                .map(|t| t.to_transmitter(|k| v.get(k)))
+                .transpose()
+                .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
             let Some(env) = config
                 .service
                 .environments
@@ -317,6 +328,9 @@ impl ServerConfig {
             env.trusted_issuers = issuers;
             // The workload issuers of the file go there too (ADR 0048).
             env.trusted_workloads = workloads;
+            // The SSF transmitters of the file go there too (ADR 0044).
+            env.signal_issuers = transmitters;
+            env.signal_transmitter = signal_out;
         }
         Ok(config)
     }

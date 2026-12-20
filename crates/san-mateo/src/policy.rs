@@ -878,6 +878,65 @@ pub const fn exchange_access(parent: u8, actor: u8, asked: u8) -> u8 {
     if r > FIT_WRITE { FIT_WRITE } else { r }
 }
 
+// ---------------------------------------------------------- security events
+
+/// The verdict of a security event check: the SET is good.
+pub const SET_ACCEPT: u8 = 0;
+/// The issuer is not trusted, or the type, the key or the signature is
+/// wrong.
+pub const SET_UNTRUSTED: u8 = 1;
+/// The audience is not this receiver.
+pub const SET_WRONG_AUDIENCE: u8 = 2;
+/// The SET breaks the SET rules of SSF: it has `sub` or `exp`, or it has
+/// no `jti` or no single event.
+pub const SET_MALFORMED: u8 = 3;
+/// The SET is issued after `now`, by more than the clock skew.
+pub const SET_NOT_YET_VALID: u8 = 4;
+/// The SET is as old as the age limit, or older.
+pub const SET_TOO_OLD: u8 = 5;
+
+/// Checks one Security Event Token (RFC 8417) that a transmitter pushes
+/// to San Mateo (RFC 8935, ADR 0044) and returns a `SET_*` verdict.
+///
+/// `trusted` is true when the type, the issuer, the key and the signature
+/// are good. `audience_ok` compares `aud` with this receiver.
+/// `well_formed` is true when the SET keeps the SET rules of SSF. A SET
+/// has no `exp`, so `max_age_ms` limits its age from `iat`. The caller
+/// keeps the `jti` until `iat + max_age` after an accept.
+///
+/// The Verus spec proves that an accept needs every condition, that no
+/// SET is accepted at or after `iat + max_age` (so a dropped `jti` cannot
+/// come back), and that an accepted SET is issued at most `skew` after
+/// `now`.
+#[must_use]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the Verus spec states the check over plain values; the body must match it"
+)]
+pub const fn set_check(
+    trusted: bool,
+    audience_ok: bool,
+    well_formed: bool,
+    now_ms: u64,
+    iat_ms: u64,
+    max_age_ms: u64,
+    skew_ms: u64,
+) -> u8 {
+    if !trusted {
+        SET_UNTRUSTED
+    } else if !audience_ok {
+        SET_WRONG_AUDIENCE
+    } else if !well_formed {
+        SET_MALFORMED
+    } else if iat_ms > now_ms && iat_ms - now_ms > skew_ms {
+        SET_NOT_YET_VALID
+    } else if now_ms >= iat_ms && now_ms - iat_ms >= max_age_ms {
+        SET_TOO_OLD
+    } else {
+        SET_ACCEPT
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1006,6 +1065,42 @@ mod tests {
             .join("\n");
         let text = if spec { strip_verus(&text) } else { text };
         text.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    #[test]
+    fn set_checks_give_the_first_failed_rule() {
+        let (now, skew, age) = (1_000_000, 60_000, 86_400_000);
+        assert_eq!(set_check(true, true, true, now, now, age, skew), SET_ACCEPT);
+        assert_eq!(
+            set_check(false, false, false, now, now, age, skew),
+            SET_UNTRUSTED
+        );
+        assert_eq!(
+            set_check(true, false, false, now, now, age, skew),
+            SET_WRONG_AUDIENCE
+        );
+        assert_eq!(
+            set_check(true, true, false, now, now, age, skew),
+            SET_MALFORMED
+        );
+        assert_eq!(
+            set_check(true, true, true, now, now + skew, age, skew),
+            SET_ACCEPT
+        );
+        assert_eq!(
+            set_check(true, true, true, now, now + skew + 1, age, skew),
+            SET_NOT_YET_VALID
+        );
+        let old = now + age;
+        assert_eq!(
+            set_check(true, true, true, old - 1, now, age, skew),
+            SET_ACCEPT
+        );
+        assert_eq!(
+            set_check(true, true, true, old, now, age, skew),
+            SET_TOO_OLD
+        );
+        assert_eq!(set_check(true, true, true, 0, 0, 0, 0), SET_TOO_OLD);
     }
 
     #[test]
@@ -1466,6 +1561,7 @@ mod tests {
             "grant_release_reaches",
             "grant_runway_ms",
             "exchange_access",
+            "set_check",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }
@@ -1956,6 +2052,25 @@ mod tests {
             prop_assert!(limit < ttl);
             prop_assert!(u128::from(limit) * 4 >= u128::from(ttl) * 3);
             prop_assert!(now.saturating_add(limit) <= lease_until_ms(now, ttl));
+        }
+
+        #[test]
+        fn a_set_accept_needs_every_condition(
+            trusted: bool, aud: bool, wf: bool,
+            now in 0_u64..u64::MAX / 2, iat in 0_u64..u64::MAX / 2,
+            max_age in 0_u64..10_000_000, skew in 0_u64..100_000,
+        ) {
+            let accepted = set_check(trusted, aud, wf, now, iat, max_age, skew) == SET_ACCEPT;
+            let spec = trusted && aud && wf
+                && u128::from(iat) <= u128::from(now) + u128::from(skew)
+                && u128::from(now) < u128::from(iat) + u128::from(max_age);
+            prop_assert_eq!(accepted, spec);
+        }
+
+        #[test]
+        fn a_too_old_set_stays_too_old(iat in 0_u64..1_000_000, max_age in 0_u64..1_000_000, later in 0_u64..1_000_000) {
+            let t = iat + max_age + later;
+            prop_assert_eq!(set_check(true, true, true, t, iat, max_age, 60_000), SET_TOO_OLD);
         }
 
         #[test]

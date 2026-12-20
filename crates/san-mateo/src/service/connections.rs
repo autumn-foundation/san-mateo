@@ -726,6 +726,15 @@ impl SanMateo {
             |_| "unknown".to_owned(),
             |p| p.auth_mode.as_str().to_owned(),
         );
+        self.emit_signals(
+            env,
+            &[super::transmitter::OutEvent::connection_deleted(
+                &row.provider_config_key,
+                &row.connection_id,
+                row.end_user.as_ref().map(|u| u.id.as_str()),
+                self.now(),
+            )],
+        );
         self.spawn_webhook(
             env,
             row.webhook_url_override.clone(),

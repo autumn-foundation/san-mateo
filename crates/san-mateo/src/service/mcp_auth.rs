@@ -917,6 +917,24 @@ impl SanMateo {
         Ok(())
     }
 
+    /// `true` when the current access token of a grant sign-in is a
+    /// revoked grant. A refresh revokes the grant that it replaces only
+    /// after this check, so a revoked current grant was revoked by someone
+    /// else.
+    async fn current_grant_revoked(&self, family: &McpRefreshFamilyRow) -> Result<bool> {
+        let (Some(id), Some(McpEndpoint::Grant)) =
+            (family.access_id, self.endpoint_of(&family.resource))
+        else {
+            return Ok(false);
+        };
+        Ok(self
+            .inner
+            .store
+            .get_grant(&family.environment, id)
+            .await?
+            .is_some_and(|g| g.revoked_at.is_some()))
+    }
+
     /// The approval for the next access token of `family`. A grant approval
     /// with `max_uses` keeps only the calls that the old grant has left, so
     /// a refresh gives no new calls. Call it after [`Self::drop_access`]:
@@ -989,6 +1007,20 @@ impl SanMateo {
             }
             McpRefreshRotation::Rotated(f) => f,
         };
+        // A revoked current grant ends the sign-in: the owner, the holder
+        // or a security event (ADR 0044) took it back, so a refresh must
+        // not give a new one.
+        if self.current_grant_revoked(&family).await? {
+            tracing::info!(family = %family.id, "the grant of an MCP sign-in is revoked: the sign-in ends");
+            self.inner
+                .store
+                .revoke_mcp_refresh_family(env, &new_hash, now)
+                .await?;
+            return Ok(Err(token_error(
+                "invalid_grant",
+                "the grant of the sign-in is revoked",
+            )));
+        }
         let wrong_client = family.client_id != client_id;
         let wrong_resource = request
             .resource
