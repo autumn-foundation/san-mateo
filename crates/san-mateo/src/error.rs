@@ -122,6 +122,10 @@ const fn grant_reason(verdict: u8) -> &'static str {
         crate::policy::GRANT_READ_ONLY => "read only",
         crate::policy::GRANT_EXHAUSTED => "no calls left",
         crate::policy::GRANT_NO_PURPOSE => "the grant needs a goal and an intent",
+        crate::policy::GRANT_METHOD => "the grant does not allow this method",
+        crate::policy::GRANT_PATH => "the grant does not allow this path",
+        crate::policy::GRANT_TOOL => "the grant does not name this tool",
+        crate::policy::GRANT_RATE_LIMITED => "no calls left in the rate window",
         // Another end user and a missing integration look the same, so a
         // caller cannot learn which connections exist.
         _ => "no such integration",
@@ -136,6 +140,10 @@ const fn grant_code(verdict: u8) -> &'static str {
         crate::policy::GRANT_READ_ONLY => "grant_read_only",
         crate::policy::GRANT_EXHAUSTED => "grant_exhausted",
         crate::policy::GRANT_NO_PURPOSE => "grant_no_purpose",
+        crate::policy::GRANT_METHOD => "grant_method",
+        crate::policy::GRANT_PATH => "grant_path",
+        crate::policy::GRANT_TOOL => "grant_tool",
+        crate::policy::GRANT_RATE_LIMITED => "grant_rate_limited",
         _ => "unknown_provider_config",
     }
 }
@@ -144,8 +152,11 @@ const fn grant_code(verdict: u8) -> &'static str {
 const fn grant_status(verdict: u8) -> u16 {
     match verdict {
         crate::policy::GRANT_REVOKED | crate::policy::GRANT_EXPIRED => 401,
-        crate::policy::GRANT_READ_ONLY => 403,
-        crate::policy::GRANT_EXHAUSTED => 429,
+        crate::policy::GRANT_READ_ONLY
+        | crate::policy::GRANT_METHOD
+        | crate::policy::GRANT_PATH
+        | crate::policy::GRANT_TOOL => 403,
+        crate::policy::GRANT_EXHAUSTED | crate::policy::GRANT_RATE_LIMITED => 429,
         crate::policy::GRANT_NO_PURPOSE => 400,
         _ => 404,
     }

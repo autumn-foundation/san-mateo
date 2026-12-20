@@ -63,6 +63,21 @@ fn tools() -> Value {
             },
         },
         {
+            "name": "tool_call",
+            "description": "Calls a tool (action) of one integration of the grant, as the end user of the grant. The grant must name the tool. A read grant calls no tool.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "integration": {"type": "string", "description": "The integration key."},
+                    "tool": {"type": "string", "description": "The tool name."},
+                    "input": {"description": "The input of the tool."},
+                    "goal": {"type": "string", "maxLength": MAX_GOAL_CHARS, "description": GOAL_DESCRIPTION},
+                    "intent": {"type": "string", "maxLength": MAX_INTENT_CHARS, "description": INTENT_DESCRIPTION},
+                },
+                "required": ["integration", "tool", "goal", "intent"],
+            },
+        },
+        {
             "name": "grant_check",
             "description": "Tells if a proxy call would go through now, before you make it. It sends nothing to the provider and uses no call of the grant. A refusal has the error code that the proxy would give.",
             "inputSchema": {
@@ -70,6 +85,8 @@ fn tools() -> Value {
                 "properties": {
                     "integration": {"type": "string", "description": "The integration key."},
                     "method": {"type": "string", "description": "The HTTP method. Default GET."},
+                    "path": {"type": "string", "description": "The provider path, to check the path rules of the grant too."},
+                    "tool": {"type": "string", "description": "A tool name, to check a tool call instead of a proxy call."},
                     "goal": {"type": "string", "maxLength": MAX_GOAL_CHARS, "description": GOAL_DESCRIPTION},
                     "intent": {"type": "string", "maxLength": MAX_INTENT_CHARS, "description": INTENT_DESCRIPTION},
                 },
@@ -87,7 +104,18 @@ fn tools() -> Value {
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "properties": {"key": {"type": "string"}, "write": {"type": "boolean"}},
+                            "properties": {
+                                "key": {"type": "string"},
+                                "write": {"type": "boolean"},
+                                "methods": {"type": "array", "items": {"type": "string"}, "description": "The HTTP methods. Omitted: those of this grant."},
+                                "paths": {"type": "array", "items": {"type": "string"}, "description": "Path patterns, for example /repos/acme/*/issues/**. Omitted: those of this grant."},
+                                "tools": {"type": "array", "items": {"type": "string"}, "description": "The tools. Omitted: those of this grant."},
+                                "rate": {
+                                    "type": "object",
+                                    "properties": {"calls": {"type": "integer", "minimum": 1}, "window_ms": {"type": "integer", "minimum": 1000}},
+                                    "required": ["calls", "window_ms"],
+                                },
+                            },
                             "required": ["key", "write"],
                         },
                     },
@@ -361,6 +389,7 @@ async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value,
             headers: Vec::new(),
             body: Some(Value::Object(args)),
         },
+        "tool_call" => tool_call(&args)?,
         "grant_release" => Call {
             method: "POST".to_owned(),
             uri: "/grant/release".to_owned(),
@@ -383,6 +412,24 @@ async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value,
     };
     let reply = run(san, token, call).await?;
     Ok(tool_result(reply.status, &reply.body))
+}
+
+/// The REST call of the `tool_call` tool.
+fn tool_call(args: &Map<String, Value>) -> Result<Call, RpcError> {
+    only_args(args, &["integration", "tool", "input", "goal", "intent"])?;
+    let key = str_arg(args, "integration")?;
+    let tool = str_arg(args, "tool")?;
+    // The REST route checks the texts. Here they only become headers.
+    let purpose = CallPurpose {
+        goal: opt_str(args, "goal").map(str::to_owned),
+        intent: opt_str(args, "intent").map(str::to_owned),
+    };
+    Ok(Call {
+        method: "POST".to_owned(),
+        uri: format!("/grant/tools/{}/{}", seg(key), seg(tool)),
+        headers: purpose.headers().into_iter().collect(),
+        body: Some(json!({ "input": args.get("input").cloned().unwrap_or(Value::Null) })),
+    })
 }
 
 /// The URI of the `grant_tree` tool. Only an id goes into the query.
@@ -503,6 +550,7 @@ mod tests {
             [
                 "grant_get",
                 "proxy",
+                "tool_call",
                 "grant_check",
                 "grant_narrow",
                 "grant_release",

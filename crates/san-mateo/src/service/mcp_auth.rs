@@ -294,6 +294,9 @@ pub struct McpToken {
     pub scope: Option<String>,
     /// The refresh token, when the sign-in has one.
     pub refresh_token: Option<crate::Secret>,
+    /// The integrations of a grant token as RFC 9396 authorization
+    /// details (ADR 0047). `None` for an API key.
+    pub authorization_details: Option<Vec<super::AuthorizationDetail>>,
 }
 
 /// The parameters of a token request, as the client sent them.
@@ -655,7 +658,7 @@ impl SanMateo {
                     return Err(invalid("end_user_id must not be empty"));
                 }
                 check_ttl(*expires_in_ms)?;
-                check_integrations(integrations)?;
+                check_integrations(integrations.clone())?;
                 for i in integrations {
                     self.inner
                         .store
@@ -1070,6 +1073,7 @@ impl SanMateo {
                     expires_in: life_ms / 1000,
                     scope: Some(scopes.join(" ")),
                     refresh_token: None,
+                    authorization_details: None,
                 })
             }
             McpApproval::Grant {
@@ -1098,6 +1102,9 @@ impl SanMateo {
                     expires_in: life_ms / 1000,
                     scope: None,
                     refresh_token: None,
+                    authorization_details: Some(super::to_authorization_details(
+                        &created.grant.integrations,
+                    )),
                 })
             }
         }

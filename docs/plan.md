@@ -258,7 +258,9 @@ and the shared calls of each grant in its chain, ADR 0039), and
 below it, ADR 0040), `/grant/tree` (the holder of a grant token
 sees the tree below its grant, ADR 0041), and `/grants/:id/runway` and
 `/grant/runway` (when a grant stops, at its expiry or when the calls of
-its chain run out at a recent rate, ADR 0042).
+its chain run out at a recent rate, ADR 0042), and
+`/grant/tools/:key/:name` (a tool call with a grant that names the tool,
+ADR 0047).
 San Mateo also has `/health`, `/openapi.yaml` (the OpenAPI 3.1 document; `tests/openapi.rs` checks it against `api::ROUTES`) and the
 connect page `/connect`. `api::ROUTES` lists all routes. Differences are in
 `README.md`.

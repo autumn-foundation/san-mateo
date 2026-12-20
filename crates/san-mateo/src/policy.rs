@@ -580,6 +580,179 @@ pub const fn grant_narrow_purpose(parent: bool, asked: bool) -> bool {
     parent || asked
 }
 
+// ------------------------------------------------------------ finer grants
+
+/// The grant does not allow the HTTP method of the call (ADR 0047).
+pub const GRANT_METHOD: u8 = 8;
+/// No path pattern of the grant matches the path of the call, or the path
+/// is not in its plain form (ADR 0047).
+pub const GRANT_PATH: u8 = 9;
+/// The grant does not name the tool of the call (ADR 0047).
+pub const GRANT_TOOL: u8 = 10;
+/// The grant has used all of the calls of its rate window (ADR 0047).
+pub const GRANT_RATE_LIMITED: u8 = 11;
+
+/// Method bit: `GET`.
+pub const METHOD_GET: u16 = 1;
+/// Method bit: `HEAD`.
+pub const METHOD_HEAD: u16 = 2;
+/// Method bit: `OPTIONS`.
+pub const METHOD_OPTIONS: u16 = 4;
+/// Method bit: `POST`.
+pub const METHOD_POST: u16 = 8;
+/// Method bit: `PUT`.
+pub const METHOD_PUT: u16 = 16;
+/// Method bit: `PATCH`.
+pub const METHOD_PATCH: u16 = 32;
+/// Method bit: `DELETE`.
+pub const METHOD_DELETE: u16 = 64;
+/// Method bit: each other method. Only a grant with no method list allows
+/// it.
+pub const METHOD_OTHER: u16 = 128;
+/// The method mask of a grant with no method list: each method.
+pub const METHODS_ANY: u16 = 255;
+
+/// Checks the method and the path of one call against one integration of
+/// a grant, and returns a `GRANT_*` verdict (ADR 0047).
+///
+/// `methods` is the method mask of the integration. `method` is the bit of
+/// the method of the call: one bit, or 0 for no method. `path_ok` is true
+/// when a path pattern of the integration matches the path, or the
+/// integration has no path list. The Verus spec proves that an allowed
+/// call has its method bit in the mask and a matched path.
+#[must_use]
+pub const fn grant_detail_check(methods: u16, method: u16, path_ok: bool) -> u8 {
+    if method == 0 || methods & method != method {
+        GRANT_METHOD
+    } else if !path_ok {
+        GRANT_PATH
+    } else {
+        GRANT_ALLOW
+    }
+}
+
+/// Returns the method mask of a narrowed integration: the methods that
+/// both masks allow. The Verus spec proves that the result allows no
+/// method that the parent refuses.
+#[must_use]
+pub const fn grant_narrow_methods(parent: u16, asked: u16) -> u16 {
+    parent & asked
+}
+
+/// Path pattern segment: `*`, one segment of any text.
+pub const SEG_ONE: u128 = 0;
+/// Path pattern segment: `**`, the rest of the path, empty or not.
+pub const SEG_REST: u128 = 1;
+
+/// Returns `true` when the path pattern `pattern` matches the path `path`
+/// (ADR 0047).
+///
+/// Each element is one segment. [`SEG_ONE`] and [`SEG_REST`] are the
+/// wildcards. Each other value is the id of one literal segment, and the
+/// caller gives equal text the same id. The first [`SEG_REST`] matches the
+/// rest of the path.
+#[must_use]
+pub const fn path_glob_matches(pattern: &[u128], path: &[u128]) -> bool {
+    let mut i: usize = 0;
+    while i < pattern.len() {
+        let p = pattern[i];
+        if p == SEG_REST {
+            return true;
+        }
+        if i >= path.len() {
+            return false;
+        }
+        if p != SEG_ONE && p != path[i] {
+            return false;
+        }
+        i += 1;
+    }
+    i == path.len()
+}
+
+/// Returns `true` when the path pattern `parent` matches each path that
+/// the path pattern `child` matches. A narrowed grant keeps a child
+/// pattern only when a pattern of its parent covers it.
+///
+/// The check is by segment. A `**` covers the rest. A `*` covers a `*` and
+/// a literal. A literal covers the same literal only. The Verus spec
+/// proves that a covered pattern matches no path that its cover refuses.
+#[must_use]
+pub const fn path_glob_covers(parent: &[u128], child: &[u128]) -> bool {
+    let mut i: usize = 0;
+    while i < parent.len() {
+        let q = parent[i];
+        if q == SEG_REST {
+            return true;
+        }
+        if i >= child.len() {
+            return false;
+        }
+        let p = child[i];
+        if p == SEG_REST {
+            return false;
+        }
+        if q != SEG_ONE && q != p {
+            return false;
+        }
+        i += 1;
+    }
+    i == child.len()
+}
+
+/// Checks a tool call against one integration of a grant (ADR 0047).
+///
+/// `listed` is true when the integration names the tool. A grant with no
+/// tool list names no tool. The Verus spec proves that an allowed tool call
+/// names a listed tool.
+#[must_use]
+pub const fn tool_check(listed: bool) -> u8 {
+    if listed { GRANT_ALLOW } else { GRANT_TOOL }
+}
+
+/// Charges one call against a rate window, and returns `(allowed, start,
+/// uses)`: the verdict, and the window after the charge (ADR 0047).
+///
+/// `has_window` is false before the first call. A window starts at the
+/// first call after the last window ended, and holds `calls` calls for
+/// `window_ms` milliseconds. A clock that goes back starts a new window. A
+/// refused charge changes nothing.
+///
+/// The Verus spec proves that a window never holds more than `calls`
+/// calls, that each allowed call in a running window adds exactly one use,
+/// and that a refusal leaves the window as it is.
+#[must_use]
+pub const fn rate_window_charge(
+    now_ms: u64,
+    has_window: bool,
+    start_ms: u64,
+    uses: u64,
+    calls: u64,
+    window_ms: u64,
+) -> (bool, u64, u64) {
+    if !has_window || now_ms < start_ms || now_ms - start_ms >= window_ms {
+        if calls == 0 {
+            (false, start_ms, uses)
+        } else {
+            (true, now_ms, 1)
+        }
+    } else if uses < calls {
+        (true, start_ms, uses + 1)
+    } else {
+        (false, start_ms, uses)
+    }
+}
+
+/// Returns the method mask that the fit of a grant suggests (ADR 0047).
+///
+/// The result holds the methods of the allowed calls, of those that the
+/// grant allows. The Verus spec proves that the fit keeps the method of each counted call,
+/// and adds no method.
+#[must_use]
+pub const fn grant_fit_methods(granted: u16, used: u16) -> u16 {
+    granted & used
+}
+
 // ---------------------------------------------------------------- read time
 
 /// Shortest time between two writes of the read time (`last_fetched_at`)
@@ -1427,6 +1600,13 @@ mod tests {
             "grant_chain_standing",
             "grant_release_reaches",
             "grant_runway_ms",
+            "grant_detail_check",
+            "grant_narrow_methods",
+            "path_glob_matches",
+            "path_glob_covers",
+            "tool_check",
+            "rate_window_charge",
+            "grant_fit_methods",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }

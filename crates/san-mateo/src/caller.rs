@@ -27,7 +27,6 @@ use crate::proxy::{ProxyRequest, ProxyResponse};
 use crate::secret::Secret;
 use crate::service::{NarrowSpec, SanMateo};
 use crate::settings::RemoteSettings;
-use crate::store::GrantIntegration;
 use crate::transport::{HttpRequest, HttpTransport};
 
 /// The response header that marks a refusal of San Mateo. Its value is the
@@ -293,10 +292,7 @@ impl ProviderCaller for RemoteClient {
         }
         let body = serde_json::json!({
             "display_name": spec.display_name,
-            "integrations": spec.integrations.map(|list| list
-                .into_iter()
-                .map(|GrantIntegration { key, write }| serde_json::json!({"key": key, "write": write}))
-                .collect::<Vec<_>>()),
+            "integrations": spec.integrations,
             "expires_in_ms": spec.expires_in_ms,
             "max_uses": spec.max_uses,
             "require_purpose": spec.require_purpose,
@@ -406,6 +402,10 @@ fn remote_error(status: u16, code: &str, body: &[u8]) -> Error {
         "grant_read_only" => Error::GrantRefused(policy::GRANT_READ_ONLY),
         "grant_exhausted" => Error::GrantRefused(policy::GRANT_EXHAUSTED),
         "grant_no_purpose" => Error::GrantRefused(policy::GRANT_NO_PURPOSE),
+        "grant_method" => Error::GrantRefused(policy::GRANT_METHOD),
+        "grant_path" => Error::GrantRefused(policy::GRANT_PATH),
+        "grant_tool" => Error::GrantRefused(policy::GRANT_TOOL),
+        "grant_rate_limited" => Error::GrantRefused(policy::GRANT_RATE_LIMITED),
         // The proxy gives this code for a missing integration and for
         // another end user, and a grant call gets only this code.
         "unknown_provider_config" => Error::GrantRefused(policy::GRANT_NO_INTEGRATION),
@@ -451,6 +451,10 @@ mod tests {
             Error::GrantRefused(policy::GRANT_READ_ONLY),
             Error::GrantRefused(policy::GRANT_EXHAUSTED),
             Error::GrantRefused(policy::GRANT_NO_PURPOSE),
+            Error::GrantRefused(policy::GRANT_METHOD),
+            Error::GrantRefused(policy::GRANT_PATH),
+            Error::GrantRefused(policy::GRANT_TOOL),
+            Error::GrantRefused(policy::GRANT_RATE_LIMITED),
             Error::Forbidden(m()),
             Error::WebhookRejected,
             Error::Invalid(m()),
@@ -529,6 +533,10 @@ mod tests {
         ("grant_read_only", "grant_read_only"),
         ("grant_exhausted", "grant_exhausted"),
         ("grant_no_purpose", "grant_no_purpose"),
+        ("grant_method", "grant_method"),
+        ("grant_path", "grant_path"),
+        ("grant_tool", "grant_tool"),
+        ("grant_rate_limited", "grant_rate_limited"),
         ("invalid_body", "invalid_body"),
         ("missing_field", "invalid_body"),
         ("forbidden_host", "forbidden_host"),

@@ -120,6 +120,12 @@ impl Jwt {
         self.claims.contains_key(name)
     }
 
+    /// A claim, as JSON.
+    #[must_use]
+    pub fn claim(&self, name: &str) -> Option<&Value> {
+        self.claims.get(name)
+    }
+
     /// A time claim (a `NumericDate` in seconds), in milliseconds since the
     /// epoch. `None` for a missing, negative or too large value.
     #[must_use]

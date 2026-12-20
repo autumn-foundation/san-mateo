@@ -18,9 +18,10 @@ use uuid::Uuid;
 use super::{SanMateo, invalid};
 use crate::error::Result;
 use crate::policy::{
-    GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_EXPIRED, GRANT_NO_INTEGRATION, GRANT_NO_PURPOSE,
-    GRANT_OTHER_END_USER, GRANT_READ_ONLY, GRANT_REVOKED, OCSF_INFORMATIONAL, OCSF_LOW,
-    OCSF_MEDIUM, OCSF_SUCCESS, ocsf_outcome,
+    GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_EXPIRED, GRANT_METHOD, GRANT_NO_INTEGRATION,
+    GRANT_NO_PURPOSE, GRANT_OTHER_END_USER, GRANT_PATH, GRANT_RATE_LIMITED, GRANT_READ_ONLY,
+    GRANT_REVOKED, GRANT_TOOL, OCSF_INFORMATIONAL, OCSF_LOW, OCSF_MEDIUM, OCSF_SUCCESS,
+    ocsf_outcome,
 };
 use crate::store::{GrantCallRow, GrantRow};
 
@@ -52,6 +53,10 @@ pub const fn verdict_name(verdict: u8) -> &'static str {
         GRANT_READ_ONLY => "read_only",
         GRANT_EXHAUSTED => "exhausted",
         GRANT_NO_PURPOSE => "no_purpose",
+        GRANT_METHOD => "method",
+        GRANT_PATH => "path",
+        GRANT_TOOL => "tool",
+        GRANT_RATE_LIMITED => "rate_limited",
         _ => "unknown",
     }
 }
@@ -308,7 +313,7 @@ mod tests {
 
     #[test]
     fn each_verdict_has_a_name() {
-        for v in 0..=GRANT_NO_PURPOSE {
+        for v in 0..=GRANT_RATE_LIMITED {
             assert_ne!(verdict_name(v), "unknown");
         }
         assert_eq!(verdict_name(200), "unknown");

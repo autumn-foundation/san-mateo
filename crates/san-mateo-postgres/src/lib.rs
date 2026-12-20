@@ -39,9 +39,9 @@ use san_mateo::records::{
 };
 use san_mateo::store::{
     ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
-    McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, Store,
-    SyncStateRow, Upserted,
+    GrantCallRow, GrantCharge, GrantRow, GrantWindowRow, IntegrationRow, McpAuthDecision,
+    McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow,
+    RecordWrite, Store, SyncStateRow, Upserted, charge_window,
 };
 use san_mateo::{Error, Result};
 use serde_json::Value;
@@ -115,6 +115,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     (
         "20261214120000_connection_env_list_index",
         include_str!("../migrations/20261214120000_connection_env_list_index/up.sql"),
+    ),
+    (
+        "20261220053945_grant_windows",
+        include_str!("../migrations/20261220053945_grant_windows/up.sql"),
     ),
 ];
 
@@ -1883,16 +1887,17 @@ impl Store for PgStore {
         Ok(n > 0)
     }
 
-    async fn charge_grants(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<bool> {
+    async fn charge_grants(&self, charges: &[GrantCharge], at: DateTime<Utc>) -> Result<bool> {
+        use schema::sm_grant_windows::dsl as w;
         use schema::sm_grants::dsl as g;
-        let ids = ids.to_vec();
+        let list = charges.to_vec();
         let mut c = self.conn().await?;
-        let charged = c
+        let outcome = c
             .transaction(async |c| {
-                for id in &ids {
+                for charge in &list {
                     let n = diesel::update(
                         g::sm_grants
-                            .filter(g::id.eq(id))
+                            .filter(g::id.eq(charge.id))
                             .filter(g::revoked_at.is_null())
                             .filter(
                                 g::max_uses
@@ -1906,15 +1911,75 @@ impl Store for PgStore {
                     if n == 0 {
                         return Err(diesel::result::Error::RollbackTransaction);
                     }
+                    let Some(rate) = &charge.rate else {
+                        continue;
+                    };
+                    // The update above holds the grant row until the commit,
+                    // so no other charge moves this window in between.
+                    let row: Option<(DateTime<Utc>, i64)> = w::sm_grant_windows
+                        .filter(w::grant_id.eq(charge.id))
+                        .filter(w::integration.eq(&rate.integration))
+                        .select((w::window_start, w::uses))
+                        .first(c)
+                        .await
+                        .optional()?;
+                    let row = row.map(|(window_start, uses)| GrantWindowRow {
+                        grant_id: charge.id,
+                        integration: rate.integration.clone(),
+                        window_start,
+                        uses: u64::try_from(uses).unwrap_or(0),
+                    });
+                    let Some((start, uses)) = charge_window(row.as_ref(), rate.window, at) else {
+                        return Err(diesel::result::Error::RollbackTransaction);
+                    };
+                    let uses = i64::try_from(uses).unwrap_or(i64::MAX);
+                    diesel::insert_into(w::sm_grant_windows)
+                        .values((
+                            w::grant_id.eq(charge.id),
+                            w::integration.eq(&rate.integration),
+                            w::window_start.eq(start),
+                            w::uses.eq(uses),
+                        ))
+                        .on_conflict((w::grant_id, w::integration))
+                        .do_update()
+                        .set((w::window_start.eq(start), w::uses.eq(uses)))
+                        .execute(c)
+                        .await?;
                 }
                 Ok::<_, diesel::result::Error>(())
             })
             .await;
-        match charged {
+        match outcome {
             Ok(()) => Ok(true),
             Err(diesel::result::Error::RollbackTransaction) => Ok(false),
             Err(e) => Err(db(e)),
         }
+    }
+
+    async fn list_grant_windows(&self, ids: &[Uuid]) -> Result<Vec<GrantWindowRow>> {
+        use schema::sm_grant_windows::dsl as w;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut c = self.conn().await?;
+        let rows: Vec<(Uuid, String, DateTime<Utc>, i64)> = w::sm_grant_windows
+            .filter(w::grant_id.eq_any(ids))
+            .order((w::grant_id, w::integration))
+            .select((w::grant_id, w::integration, w::window_start, w::uses))
+            .load(&mut c)
+            .await
+            .map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(grant_id, integration, window_start, uses)| GrantWindowRow {
+                    grant_id,
+                    integration,
+                    window_start,
+                    uses: u64::try_from(uses).unwrap_or(0),
+                },
+            )
+            .collect())
     }
 
     async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {

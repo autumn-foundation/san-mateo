@@ -16,6 +16,13 @@
 //! revocation are final, and a narrowed grant allows only what its parent
 //! allows.
 //!
+//! An integration of a grant can also carry finer rules (ADR 0047): the
+//! HTTP methods and path patterns that the proxy allows, the tools that
+//! [`SanMateo::grant_tool`] can call, and a rate window beside the call
+//! limit. Each rule only takes calls away, the kernels in
+//! [`crate::policy`] decide them, and a narrowed grant keeps no more than
+//! its parent.
+//!
 //! The store keeps only the lookup hash of a grant token: the token shows
 //! one time, in the reply of [`SanMateo::create_grant`] or
 //! [`SanMateo::narrow_grant`].
@@ -23,19 +30,28 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 use uuid::Uuid;
 
+use super::grant_rules::{GrantCall, checked_rules, narrow_rules, rules_verdict};
 use super::{Principal, SanMateo, invalid};
 use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
 use crate::policy::{
-    GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_OTHER_END_USER, grant_check, grant_narrow_purpose,
-    purpose_check,
+    GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_OTHER_END_USER, GRANT_RATE_LIMITED, grant_check,
+    grant_narrow_purpose, purpose_check, rate_window_charge,
 };
 use crate::proxy::{ProxyRequest, ProxyResponse};
 use crate::purpose::CallPurpose;
 use crate::secret::Secret;
-use crate::store::{ConnectionFilter, ConnectionRow, GrantCallRow, GrantIntegration, GrantRow};
+use crate::store::{
+    ConnectionFilter, ConnectionRow, GrantCallRow, GrantCharge, GrantIntegration, GrantRow,
+    GrantWindowRow, RateCharge,
+};
+
+/// The method that the call log shows for a tool call. Its path is the
+/// name of the tool.
+pub const TOOL_CALL_METHOD: &str = "TOOL";
 
 /// The prefix of a grant token.
 pub const GRANT_TOKEN_PREFIX: &str = "smg_";
@@ -71,7 +87,8 @@ pub struct GrantSpec {
 pub struct NarrowSpec {
     /// The name to show. Empty: the name of the parent.
     pub display_name: String,
-    /// The integrations. `None`: those of the parent.
+    /// The integrations. `None`: those of the parent. A rule that an
+    /// integration omits keeps the rule of the parent.
     pub integrations: Option<Vec<GrantIntegration>>,
     /// The life of the child, in milliseconds. `None`: the expiry of the
     /// parent.
@@ -129,6 +146,9 @@ pub struct GrantIntegrationView {
     pub key: String,
     /// `true`: every method. `false`: `GET`, `HEAD` and `OPTIONS` only.
     pub write: bool,
+    /// The finer rules of the integration (ADR 0047). Its `key` and
+    /// `write` are those above.
+    pub rules: GrantIntegration,
     /// `true` when the end user has a connection that is not exhausted.
     pub connected: bool,
     /// The page where the end user connects an account. Only for an
@@ -148,6 +168,9 @@ pub struct GrantCheck {
     pub connected: Option<bool>,
     /// The fewest calls that a grant of the chain has left. `None`: no limit.
     pub calls_left: Option<u64>,
+    /// The fewest calls left in the rate windows of the chain for the
+    /// integration, now. `None`: no rate window.
+    pub window_calls_left: Option<u64>,
 }
 
 impl GrantCheck {
@@ -217,17 +240,19 @@ pub(super) fn check_ttl(ms: u64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_integrations(list: &[GrantIntegration]) -> Result<()> {
+/// Checks an integration list and returns it with its rules in their
+/// stored form ([`checked_rules`]).
+pub(super) fn check_integrations(list: Vec<GrantIntegration>) -> Result<Vec<GrantIntegration>> {
     if list.is_empty() {
         return Err(invalid("integrations must not be empty"));
     }
     let mut seen = BTreeSet::new();
-    for i in list {
+    for i in &list {
         if !seen.insert(i.key.as_str()) {
             return Err(invalid(format!("integration {} is listed twice", i.key)));
         }
     }
-    Ok(())
+    list.into_iter().map(checked_rules).collect()
 }
 
 /// The calls that a grant has left. `u64::MAX` when it has no limit.
@@ -237,7 +262,8 @@ fn left(row: &GrantRow) -> u64 {
 }
 
 /// The integrations of a child: those that both list, with write access
-/// only when both have it. The order is the order of the request.
+/// only when both have it, and the rules of [`narrow_rules`]. The order is
+/// the order of the request.
 pub(super) fn narrow_integrations(
     parent: &[GrantIntegration],
     asked: &[GrantIntegration],
@@ -248,10 +274,7 @@ pub(super) fn narrow_integrations(
             parent
                 .iter()
                 .find(|p| p.key == a.key)
-                .map(|p| GrantIntegration {
-                    key: a.key.clone(),
-                    write: p.write && a.write,
-                })
+                .map(|p| narrow_rules(p, a))
         })
         .collect()
 }
@@ -288,8 +311,8 @@ impl SanMateo {
             return Err(invalid("end_user_id must not be empty"));
         }
         check_ttl(spec.expires_in_ms)?;
-        check_integrations(&spec.integrations)?;
-        for i in &spec.integrations {
+        let integrations = check_integrations(spec.integrations)?;
+        for i in &integrations {
             self.inner
                 .store
                 .get_integration(env, &i.key)
@@ -305,7 +328,7 @@ impl SanMateo {
             display_name: spec.display_name,
             end_user_id: spec.end_user_id,
             token_hash: String::new(),
-            integrations: spec.integrations,
+            integrations,
             expires_at,
             require_purpose: spec.require_purpose,
             max_uses: spec.max_uses,
@@ -348,11 +371,8 @@ impl SanMateo {
             spec.display_name
         };
         check_name(&name)?;
-        let integrations = match &spec.integrations {
-            Some(asked) => {
-                check_integrations(asked)?;
-                narrow_integrations(&parent.integrations, asked)
-            }
+        let integrations = match spec.integrations {
+            Some(asked) => narrow_integrations(&parent.integrations, &check_integrations(asked)?),
             None => parent.integrations.clone(),
         };
         if integrations.is_empty() {
@@ -527,6 +547,7 @@ impl SanMateo {
             integrations.push(GrantIntegrationView {
                 key: i.key.clone(),
                 write: i.write,
+                rules: i.clone(),
                 connected,
                 connect_url,
             });
@@ -568,7 +589,9 @@ impl SanMateo {
     /// the retries. Each call, allowed or refused, gets an entry in the call log,
     /// with no body, header or query string. The entry has the goal and the
     /// intent of `request.purpose`, which never go upstream. A grant with
-    /// `require_purpose` refuses a call without them (ADR 0023).
+    /// `require_purpose` refuses a call without them (ADR 0023). The method
+    /// and the path must pass the finer rules of each grant of the chain,
+    /// and each send counts against their rate windows (ADR 0047).
     ///
     /// # Errors
     ///
@@ -585,23 +608,96 @@ impl SanMateo {
     ) -> Result<ProxyResponse> {
         let grant = self.grant_by_token(token).await?;
         let purpose = std::mem::take(&mut request.purpose).checked()?;
-        let env = grant.environment.clone();
-        let chain = self.grant_chain(&grant).await?;
-        let needs_write = method_needs_write(&request.method);
         let path = request
             .endpoint
             .split_once('?')
             .map_or(request.endpoint.as_str(), |(p, _)| p)
             .to_owned();
-        let connection = self.grant_connection(&grant, integration).await?;
+        let method = request.method.clone();
+        let call = GrantCall::Proxy {
+            method: &method,
+            path: Some(&path),
+        };
+        let (connection, charges, mut log) = self
+            .admit_grant_call(&grant, integration, &call, purpose)
+            .await?;
+        request.base_url_override = None;
+        let key = ConnectionKey::new(integration, &connection.connection_id);
+        let result = self
+            .proxy_charged(&grant.environment, &key, request, &charges)
+            .await;
+        log.status = result.as_ref().ok().map(|r| r.status);
+        self.log_grant_call(log).await;
+        result
+    }
+
+    /// Calls the tool (action) `tool` of `integration` for the end user of
+    /// the grant of `token`, with the newest connection of that end user
+    /// that still works (ADR 0047).
+    ///
+    /// The integration must name the tool in each grant of the chain. A tool
+    /// call counts as a call that can change something, so a read grant
+    /// never calls a tool. Each grant of the chain is charged one call, and
+    /// the rate windows count it. The call log entry has the method
+    /// [`TOOL_CALL_METHOD`] and the name of the tool as its path. The calls
+    /// that the action makes run as the connection, as the actions of
+    /// `POST /connections/{id}/tools/{name}/calls` do: the grant decides
+    /// whether the action runs, not what it sends.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unauthorized`] for an unknown token, [`Error::GrantRefused`]
+    /// when a grant of the chain refuses the call, [`Error::Invalid`] for a
+    /// bad purpose, and the errors of [`SanMateo::run_action`].
+    pub async fn grant_tool(
+        &self,
+        token: &str,
+        integration: &str,
+        tool: &str,
+        input: Value,
+        purpose: CallPurpose,
+    ) -> Result<Value> {
+        let grant = self.grant_by_token(token).await?;
+        let purpose = purpose.checked()?;
+        let call = GrantCall::Tool { name: tool };
+        let (connection, _charges, mut log) = self
+            .admit_grant_call(&grant, integration, &call, purpose)
+            .await?;
+        let key = ConnectionKey::new(integration, &connection.connection_id);
+        let result = self.run_action(&grant.environment, &key, tool, input).await;
+        log.status = Some(if result.is_ok() { 200 } else { 500 });
+        self.log_grant_call(log).await;
+        result
+    }
+
+    /// Checks one call against the chain of `grant` and charges it. On a
+    /// refusal it writes the call log entry and gives
+    /// [`Error::GrantRefused`]. Otherwise it gives the connection, the
+    /// charges for retries, and the call log entry to finish.
+    async fn admit_grant_call(
+        &self,
+        grant: &GrantRow,
+        integration: &str,
+        call: &GrantCall<'_>,
+        purpose: CallPurpose,
+    ) -> Result<(ConnectionRow, Vec<GrantCharge>, GrantCallRow)> {
+        let env = grant.environment.clone();
+        let chain = self.grant_chain(grant).await?;
+        let connection = self.grant_connection(grant, integration).await?;
         let now = self.now();
-        let mut log = GrantCallRow {
+        let (method, path) = match call {
+            GrantCall::Proxy { method, path } => {
+                ((*method).to_owned(), path.unwrap_or_default().to_owned())
+            }
+            GrantCall::Tool { name } => (TOOL_CALL_METHOD.to_owned(), (*name).to_owned()),
+        };
+        let log = GrantCallRow {
             id: self.inner.entropy.uuid(),
-            environment: env.clone(),
+            environment: env,
             grant_id: grant.id,
             integration: integration.to_owned(),
             connection_id: connection.as_ref().map(|c| c.connection_id.clone()),
-            method: request.method.clone(),
+            method,
             path,
             status: None,
             verdict: GRANT_ALLOW,
@@ -609,42 +705,71 @@ impl SanMateo {
             goal: purpose.goal,
             intent: purpose.intent,
         };
+        let windows = self.chain_windows(&chain, integration).await?;
         let verdict = chain_verdict(
             &chain,
             now,
             integration,
-            same_end_user(&grant, connection.as_ref()),
-            needs_write,
+            same_end_user(grant, connection.as_ref()),
+            call,
             (log.goal.is_some(), log.intent.is_some()),
+            &windows,
         );
-        if verdict != GRANT_ALLOW {
+        let refuse = |mut log: GrantCallRow, verdict: u8| async move {
             log.verdict = verdict;
             self.log_grant_call(log).await;
-            return Err(Error::GrantRefused(verdict));
+            Err(Error::GrantRefused(verdict))
+        };
+        if verdict != GRANT_ALLOW {
+            return refuse(log, verdict).await;
         }
         let Some(connection) = connection else {
-            log.verdict = GRANT_OTHER_END_USER;
-            self.log_grant_call(log).await;
-            return Err(Error::GrantRefused(GRANT_OTHER_END_USER));
+            return refuse(log, GRANT_OTHER_END_USER).await;
         };
-        let ids: Vec<Uuid> = chain.iter().map(|g| g.id).collect();
-        if !self.inner.store.charge_grants(&ids, now).await? {
-            log.verdict = GRANT_EXHAUSTED;
-            self.log_grant_call(log).await;
-            return Err(Error::GrantRefused(GRANT_EXHAUSTED));
+        let charges = chain_charges(&chain, integration);
+        if !self.inner.store.charge_grants(&charges, now).await? {
+            // Another call took the last call or the last window slot. Say
+            // which one.
+            let windows = self.chain_windows(&chain, integration).await?;
+            let verdict = if rate_refuses(&chain, integration, now, &windows) {
+                GRANT_RATE_LIMITED
+            } else {
+                GRANT_EXHAUSTED
+            };
+            return refuse(log, verdict).await;
         }
-        request.base_url_override = None;
-        let key = ConnectionKey::new(integration, &connection.connection_id);
-        let result = self.proxy_charged(&env, &key, request, &ids).await;
-        log.status = result.as_ref().ok().map(|r| r.status);
-        self.log_grant_call(log).await;
-        result
+        Ok((connection, charges, log))
+    }
+
+    /// The rate windows of the chain for `integration`. No store read when
+    /// no grant of the chain has a rate window for it.
+    async fn chain_windows(
+        &self,
+        chain: &[GrantRow],
+        integration: &str,
+    ) -> Result<Vec<GrantWindowRow>> {
+        let ids: Vec<Uuid> = chain
+            .iter()
+            .filter(|g| {
+                g.integrations
+                    .iter()
+                    .any(|i| i.key == integration && i.rate.is_some())
+            })
+            .map(|g| g.id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut rows = self.inner.store.list_grant_windows(&ids).await?;
+        rows.retain(|w| w.integration == integration);
+        Ok(rows)
     }
 
     /// Tells the holder of `token` whether a `method` call to `integration`
     /// with `purpose` would go through now. This is the preflight of
     /// [`SanMateo::grant_proxy`]: it gives the same verdict, but it sends
-    /// nothing upstream, charges no call and writes no call log entry.
+    /// nothing upstream, charges no call and writes no call log entry. It
+    /// does not check a path: [`SanMateo::grant_preflight_call`] does.
     ///
     /// The verdict is advice. A call of another holder of the chain can use
     /// the last call between the check and the call, and the proxy decides
@@ -662,17 +787,41 @@ impl SanMateo {
         method: &str,
         purpose: CallPurpose,
     ) -> Result<GrantCheck> {
+        let call = GrantCall::Proxy { method, path: None };
+        self.grant_preflight_call(token, integration, call, purpose)
+            .await
+    }
+
+    /// Tells the holder of `token` whether `call` to `integration` with
+    /// `purpose` would go through now: a proxy call with its method and,
+    /// when given, its path, or a tool call. The preflight of
+    /// [`SanMateo::grant_proxy`] and [`SanMateo::grant_tool`], with the
+    /// rules of [`SanMateo::grant_preflight`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`SanMateo::grant_preflight`].
+    pub async fn grant_preflight_call(
+        &self,
+        token: &str,
+        integration: &str,
+        call: GrantCall<'_>,
+        purpose: CallPurpose,
+    ) -> Result<GrantCheck> {
         let grant = self.grant_by_token(token).await?;
         let purpose = purpose.checked()?;
         let chain = self.grant_chain(&grant).await?;
         let connection = self.grant_connection(&grant, integration).await?;
+        let windows = self.chain_windows(&chain, integration).await?;
+        let now = self.now();
         let mut verdict = chain_verdict(
             &chain,
-            self.now(),
+            now,
             integration,
             same_end_user(&grant, connection.as_ref()),
-            method_needs_write(method),
+            &call,
             (purpose.goal.is_some(), purpose.intent.is_some()),
+            &windows,
         );
         if verdict == GRANT_ALLOW && connection.is_none() {
             verdict = GRANT_OTHER_END_USER;
@@ -688,6 +837,7 @@ impl SanMateo {
                 .iter()
                 .filter_map(|g| g.max_uses.map(|m| m.saturating_sub(g.uses)))
                 .min(),
+            window_calls_left: window_calls_left(&chain, integration, now, &windows),
         })
     }
 
@@ -733,17 +883,21 @@ fn same_end_user(grant: &GrantRow, connection: Option<&ConnectionRow>) -> bool {
 
 /// The verdict of the chain for one call: the first refusal, root first,
 /// or [`GRANT_ALLOW`] when each grant allows the call.
+///
+/// For each grant: [`grant_check`], then the finer rules of its entry for
+/// the integration, then [`purpose_check`], then its rate window.
 fn chain_verdict(
     chain: &[GrantRow],
     now: DateTime<Utc>,
     integration: &str,
     same_end_user: bool,
-    needs_write: bool,
+    call: &GrantCall<'_>,
     (has_goal, has_intent): (bool, bool),
+    windows: &[GrantWindowRow],
 ) -> u8 {
     for g in chain {
         let entry = g.integrations.iter().find(|i| i.key == integration);
-        let verdict = grant_check(
+        let mut verdict = grant_check(
             g.revoked_at.is_some(),
             ms(now),
             ms(g.expires_at),
@@ -752,18 +906,100 @@ fn chain_verdict(
             same_end_user,
             entry.is_some(),
             entry.is_some_and(|i| i.write),
-            needs_write,
+            call.needs_write(),
         );
-        let verdict = if verdict == GRANT_ALLOW {
-            purpose_check(g.require_purpose, has_goal, has_intent)
-        } else {
-            verdict
-        };
+        if verdict == GRANT_ALLOW
+            && let Some(entry) = entry
+        {
+            verdict = rules_verdict(entry, call);
+        }
+        if verdict == GRANT_ALLOW {
+            verdict = purpose_check(g.require_purpose, has_goal, has_intent);
+        }
+        if verdict == GRANT_ALLOW && window_left(g, integration, now, windows) == Some(0) {
+            verdict = GRANT_RATE_LIMITED;
+        }
         if verdict != GRANT_ALLOW {
             return verdict;
         }
     }
     GRANT_ALLOW
+}
+
+/// The calls left now in the rate window of `grant` for `integration`.
+/// `None`: the grant has no rate window for it.
+fn window_left(
+    grant: &GrantRow,
+    integration: &str,
+    now: DateTime<Utc>,
+    windows: &[GrantWindowRow],
+) -> Option<u64> {
+    let rate = grant
+        .integrations
+        .iter()
+        .find(|i| i.key == integration)?
+        .rate?;
+    let row = windows
+        .iter()
+        .find(|w| w.grant_id == grant.id && w.integration == integration);
+    let (allowed, _, uses) = rate_window_charge(
+        ms(now),
+        row.is_some(),
+        row.map_or(0, |w| ms(w.window_start)),
+        row.map_or(0, |w| w.uses),
+        rate.calls,
+        rate.window_ms,
+    );
+    // An allowed charge leaves `calls - uses` after it, so one more before.
+    Some(if allowed {
+        rate.calls.saturating_sub(uses).saturating_add(1)
+    } else {
+        0
+    })
+}
+
+/// The fewest calls left now in the rate windows of the chain for
+/// `integration`. `None`: no grant of the chain has a rate window for it.
+fn window_calls_left(
+    chain: &[GrantRow],
+    integration: &str,
+    now: DateTime<Utc>,
+    windows: &[GrantWindowRow],
+) -> Option<u64> {
+    chain
+        .iter()
+        .filter_map(|g| window_left(g, integration, now, windows))
+        .min()
+}
+
+/// `true` when a rate window of the chain refuses a call now.
+fn rate_refuses(
+    chain: &[GrantRow],
+    integration: &str,
+    now: DateTime<Utc>,
+    windows: &[GrantWindowRow],
+) -> bool {
+    window_calls_left(chain, integration, now, windows) == Some(0)
+}
+
+/// One charge for each grant of the chain, each with the rate window of
+/// its entry for `integration`.
+fn chain_charges(chain: &[GrantRow], integration: &str) -> Vec<GrantCharge> {
+    chain
+        .iter()
+        .map(|g| GrantCharge {
+            id: g.id,
+            rate: g
+                .integrations
+                .iter()
+                .find(|i| i.key == integration)
+                .and_then(|i| i.rate)
+                .map(|window| RateCharge {
+                    integration: integration.to_owned(),
+                    window,
+                }),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -784,10 +1020,7 @@ mod tests {
 
     #[test]
     fn narrowing_keeps_common_integrations_and_the_weaker_access() {
-        let gi = |k: &str, w: bool| GrantIntegration {
-            key: k.to_owned(),
-            write: w,
-        };
+        let gi = |k: &str, w: bool| GrantIntegration::new(k, w);
         let parent = [gi("github", false), gi("linear", true)];
         let asked = [gi("linear", true), gi("github", true), gi("slack", true)];
         assert_eq!(

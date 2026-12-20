@@ -20,8 +20,9 @@ use super::{
 use crate::error::Error;
 use crate::purpose::{CallPurpose, GOAL_HEADER, INTENT_HEADER};
 use crate::service::{
-    DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCreated, GrantRunway, GrantSpec, GrantTree, NarrowSpec,
-    SanMateo, verdict_name,
+    AuthorizationDetail, DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCall, GrantCreated, GrantRunway,
+    GrantSpec, GrantTree, NarrowSpec, SanMateo, from_authorization_details,
+    to_authorization_details, verdict_name,
 };
 use crate::store::{GrantCallRow, GrantIntegration};
 
@@ -35,6 +36,7 @@ fn grant_json(g: &Grant) -> Value {
         "display_name": g.display_name,
         "end_user_id": g.end_user_id,
         "integrations": g.integrations,
+        "authorization_details": to_authorization_details(&g.integrations),
         "expires_at": rfc3339(g.expires_at),
         "require_purpose": g.require_purpose,
         "max_uses": g.max_uses,
@@ -90,7 +92,10 @@ pub(super) fn grant_token(headers: &HeaderMap) -> ApiResult<&str> {
 struct CreateGrantBody {
     display_name: String,
     end_user_id: String,
-    integrations: Vec<GrantIntegration>,
+    #[serde(default)]
+    integrations: Option<Vec<GrantIntegration>>,
+    #[serde(default)]
+    authorization_details: Option<Vec<AuthorizationDetail>>,
     expires_in_ms: u64,
     #[serde(default)]
     max_uses: Option<u64>,
@@ -106,11 +111,29 @@ struct NarrowGrantBody {
     #[serde(default)]
     integrations: Option<Vec<GrantIntegration>>,
     #[serde(default)]
+    authorization_details: Option<Vec<AuthorizationDetail>>,
+    #[serde(default)]
     expires_in_ms: Option<u64>,
     #[serde(default)]
     max_uses: Option<u64>,
     #[serde(default)]
     require_purpose: bool,
+}
+
+/// The integrations of a request: `integrations`, or RFC 9396
+/// `authorization_details` (ADR 0047). Never both.
+fn asked_integrations(
+    integrations: Option<Vec<GrantIntegration>>,
+    details: Option<Vec<AuthorizationDetail>>,
+) -> ApiResult<Option<Vec<GrantIntegration>>> {
+    match (integrations, details) {
+        (Some(_), Some(_)) => Err(invalid(
+            "give integrations or authorization_details, not both",
+        )),
+        (Some(list), None) => Ok(Some(list)),
+        (None, Some(details)) => Ok(Some(from_authorization_details(&details)?)),
+        (None, None) => Ok(None),
+    }
 }
 
 pub(super) async fn create_grant(
@@ -120,13 +143,15 @@ pub(super) async fn create_grant(
     body: Bytes,
 ) -> ApiResult<axum::Json<Value>> {
     let b: CreateGrantBody = body_json(&body)?;
+    let integrations = asked_integrations(b.integrations, b.authorization_details)?
+        .ok_or_else(|| invalid("give integrations or authorization_details"))?;
     let created = san
         .create_grant_as(
             &caller,
             GrantSpec {
                 display_name: b.display_name,
                 end_user_id: b.end_user_id,
-                integrations: b.integrations,
+                integrations,
                 expires_in_ms: b.expires_in_ms,
                 max_uses: b.max_uses,
                 require_purpose: b.require_purpose,
@@ -199,6 +224,10 @@ pub(super) async fn grant_fit(
                 "calls": i.calls,
                 "writes": i.writes,
                 "fit": fit_name(i.fit),
+                "methods": i.methods,
+                "fit_methods": i.fit_methods,
+                "tools": i.tools,
+                "fit_tools": i.fit_tools,
             })
         })
         .collect();
@@ -416,12 +445,10 @@ pub(super) async fn view_grant(
         .integrations
         .iter()
         .map(|i| {
-            json!({
-                "key": i.key,
-                "write": i.write,
-                "connected": i.connected,
-                "connect_url": i.connect_url,
-            })
+            let mut v = json!(i.rules);
+            v["connected"] = json!(i.connected);
+            v["connect_url"] = json!(i.connect_url);
+            v
         })
         .collect();
     Ok(axum::Json(json!({ "data": data })))
@@ -433,6 +460,10 @@ struct CheckBody {
     integration: String,
     #[serde(default)]
     method: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    tool: Option<String>,
     #[serde(default)]
     goal: Option<String>,
     #[serde(default)]
@@ -454,12 +485,20 @@ pub(super) async fn check_grant(
     if Method::from_bytes(method.as_bytes()).is_err() {
         return Err(invalid("method is not a valid HTTP method"));
     }
+    let call = match (&b.tool, &b.path) {
+        (Some(_), Some(_)) => return Err(invalid("give path or tool, not both")),
+        (Some(name), None) => GrantCall::Tool { name },
+        (None, path) => GrantCall::Proxy {
+            method: &method,
+            path: path.as_deref(),
+        },
+    };
     let purpose = CallPurpose {
         goal: b.goal,
         intent: b.intent,
     };
     let check = san
-        .grant_preflight(token, &b.integration, &method, purpose)
+        .grant_preflight_call(token, &b.integration, call, purpose)
         .await?;
     let refusal = (!check.allowed()).then(|| Error::GrantRefused(check.verdict).code());
     Ok(axum::Json(json!({ "data": {
@@ -467,6 +506,7 @@ pub(super) async fn check_grant(
         "refusal": refusal,
         "connected": check.connected,
         "calls_left": check.calls_left,
+        "window_calls_left": check.window_calls_left,
     }})))
 }
 
@@ -516,7 +556,7 @@ pub(super) async fn narrow_grant(
             token,
             NarrowSpec {
                 display_name: b.display_name,
-                integrations: b.integrations,
+                integrations: asked_integrations(b.integrations, b.authorization_details)?,
                 expires_in_ms: b.expires_in_ms,
                 max_uses: b.max_uses,
                 require_purpose: b.require_purpose,
@@ -554,4 +594,32 @@ pub(super) async fn grant_proxy(
     )?;
     let reply = san.grant_proxy(token, &key, request).await?;
     Ok(proxy_response(reply))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct GrantToolBody {
+    #[serde(default)]
+    input: Value,
+}
+
+/// `POST /grant/tools/{key}/{name}`: the agent calls a tool (action) of an
+/// integration for the end user of its grant (ADR 0047). The integration
+/// must name the tool in each grant of the chain.
+pub(super) async fn grant_tool(
+    State(san): State<SanMateo>,
+    Path((key, name)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let token = grant_token(&headers)?;
+    let b: Option<GrantToolBody> = body_json(&body)?;
+    let purpose = CallPurpose::from_headers(
+        header_str(&headers, GOAL_HEADER),
+        header_str(&headers, INTENT_HEADER),
+    )?;
+    let output = san
+        .grant_tool(token, &key, &name, b.unwrap_or_default().input, purpose)
+        .await?;
+    Ok(axum::Json(output))
 }

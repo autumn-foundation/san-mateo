@@ -124,6 +124,7 @@ async fn a_check_says_yes_or_no_and_touches_nothing() {
             "refusal": null,
             "connected": true,
             "calls_left": 3,
+            "window_calls_left": null,
         })
     );
 
