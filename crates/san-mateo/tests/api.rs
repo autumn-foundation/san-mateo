@@ -1324,9 +1324,11 @@ async fn the_route_list_matches_the_router() {
             spec.method
         };
         let r = call(&h, method, &path, &[], None).await;
-        assert_ne!(
-            r.status,
-            StatusCode::NOT_FOUND,
+        // A route can answer 404 with an error code of its own, as
+        // `/txn-token/{env}/jwks` does for an environment with no key. The
+        // router fallback gives a 404 with no error code.
+        assert!(
+            r.status != StatusCode::NOT_FOUND || r.header("san-mateo-error").is_some(),
             "{} {}",
             spec.method,
             spec.path

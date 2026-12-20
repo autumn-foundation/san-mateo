@@ -37,7 +37,9 @@
 //! start. `SAN_MATEO_BIND` wins over `bind`. A relative `catalog` path starts
 //! at the directory of the file. The `catalog` adds to
 //! `SAN_MATEO_PROVIDERS_FILE`. A server is not a client of another server,
-//! so the file cannot have `remote`.
+//! so the file cannot have `remote`. A `[san_mateo.txn_token]` table
+//! signs a transaction token on the grant calls to its integrations (ADR
+//! 0045). Its `key_env` names the variable that holds the PEM key.
 //!
 //! `san-mateo plan` reads the same variables and writes the plan of the
 //! file to stdout: what the next start would do to each integration, and
@@ -312,6 +314,14 @@ impl ServerConfig {
             };
             // The ID-JAG issuers of the file go to its environment (ADR 0021).
             env.trusted_issuers = issuers;
+            // So do its transaction tokens (ADR 0045). The key comes from
+            // the variable that `key_env` names.
+            env.txn_tokens = s
+                .txn_token
+                .as_ref()
+                .map(|t| t.to_config(|name| v.get(name)))
+                .transpose()
+                .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
         }
         Ok(config)
     }

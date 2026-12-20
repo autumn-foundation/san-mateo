@@ -30,7 +30,8 @@ use crate::webhook::{WebhookEvent, WebhookSender, WebhookSettings};
 mod api_keys;
 mod audit;
 pub use audit::{
-    AuditPage, MAX_AUDIT_PAGE, OCSF_API_ACTIVITY, OCSF_VERSION, ocsf_event, verdict_name,
+    ActChain, AuditPage, MAX_AUDIT_PAGE, OCSF_API_ACTIVITY, OCSF_VERSION, ocsf_event,
+    ocsf_event_in_chain, verdict_name,
 };
 mod connect;
 mod connections;
@@ -85,9 +86,14 @@ pub use grant_tree::{GrantTree, GrantTreeNode};
 mod grant_release;
 pub use grant_release::GrantRelease;
 mod grant_runway;
+mod txn_token;
 pub use grant_runway::{
     DEFAULT_RUNWAY_WINDOW_MS, GrantRunway, MAX_RUNWAY_WINDOW_MS, MIN_RUNWAY_WINDOW_MS, RunwayEnd,
     RunwayLink, check_runway_window,
+};
+pub use txn_token::{
+    DEFAULT_TXN_TOKEN_TTL_MS, GRANT_ACTOR_PREFIX, TXN_TOKEN_HEADER, TXN_TOKEN_TYP,
+    TXN_TOKEN_WORKLOAD, TxnCall, TxnTokenAudience, TxnTokenConfig, grant_actor, txn_token_claims,
 };
 mod records;
 pub(crate) use records::RecordsText;
@@ -120,6 +126,9 @@ pub struct EnvironmentConfig {
     /// The identity providers whose ID-JAGs the token endpoint accepts (ADR 0021). An
     /// environment with one has MCP sign-in, also with no login page.
     pub trusted_issuers: Vec<TrustedIssuer>,
+    /// The transaction tokens that grant calls carry upstream (ADR 0045).
+    /// `None`: no grant call carries one.
+    pub txn_tokens: Option<TxnTokenConfig>,
 }
 
 impl EnvironmentConfig {
@@ -134,6 +143,7 @@ impl EnvironmentConfig {
             grant_connect_url: None,
             oauth_login_url: None,
             trusted_issuers: Vec::new(),
+            txn_tokens: None,
         }
     }
 }
@@ -696,6 +706,7 @@ impl SanMateoBuilder {
     /// - there is no key ring or no environment,
     /// - an environment id or a secret key is empty or repeats,
     /// - a grant connect URL is not valid,
+    /// - a transaction token configuration is not valid,
     /// - the server URL is not valid,
     /// - there is no runtime and no `tokio` feature,
     /// - there is no transport and no `reqwest` feature.
@@ -732,6 +743,9 @@ impl SanMateoBuilder {
                 return Err(invalid(
                     "an environment with MCP sign-in cannot have the id auth or requests",
                 ));
+            }
+            if let Some(t) = &env.txn_tokens {
+                t.validate()?;
             }
             let mut issuers = std::collections::BTreeSet::new();
             for t in &env.trusted_issuers {

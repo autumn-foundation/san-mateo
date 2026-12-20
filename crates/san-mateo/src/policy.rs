@@ -861,6 +861,39 @@ pub const fn grant_runway_ms(left: u64, charged: u64, span_ms: u64) -> u64 {
     }
 }
 
+// -------------------------------------------------------- transaction token
+
+/// The longest life of a transaction token: 5 minutes (ADR 0045).
+pub const MAX_TXN_TOKEN_TTL_MS: u64 = 300_000;
+
+/// Returns the expiry of a transaction token for a grant call, in ms.
+///
+/// The token lives `ttl_ms`, at most [`MAX_TXN_TOKEN_TTL_MS`], and never
+/// past `chain_expires_at_ms`: the earliest expiry of a grant of the
+/// chain (ADR 0045).
+///
+/// The Verus spec proves that a token never outlives its grant chain,
+/// never lives longer than [`MAX_TXN_TOKEN_TTL_MS`], and is still live
+/// after `now_ms` when the chain is live and the life is not zero.
+#[must_use]
+pub const fn txn_token_expiry_ms(now_ms: u64, ttl_ms: u64, chain_expires_at_ms: u64) -> u64 {
+    let ttl = if ttl_ms > MAX_TXN_TOKEN_TTL_MS {
+        MAX_TXN_TOKEN_TTL_MS
+    } else {
+        ttl_ms
+    };
+    let wanted = if now_ms > u64::MAX - ttl {
+        u64::MAX
+    } else {
+        now_ms + ttl
+    };
+    if wanted < chain_expires_at_ms {
+        wanted
+    } else {
+        chain_expires_at_ms
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1427,6 +1460,7 @@ mod tests {
             "grant_chain_standing",
             "grant_release_reaches",
             "grant_runway_ms",
+            "txn_token_expiry_ms",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }
@@ -1454,6 +1488,34 @@ mod tests {
         // A change in the code is still seen.
         let changed = code.replace("i += 1", "i += 2");
         assert_ne!(body(spec, "g", true), body(&changed, "g", false));
+    }
+
+    #[test]
+    fn a_txn_token_lives_its_ttl_within_the_chain() {
+        let now = 1_000_000;
+        assert_eq!(txn_token_expiry_ms(now, 60_000, u64::MAX), now + 60_000);
+        assert_eq!(txn_token_expiry_ms(now, 60_000, now + 5_000), now + 5_000);
+        assert_eq!(
+            txn_token_expiry_ms(now, u64::MAX, u64::MAX),
+            now + MAX_TXN_TOKEN_TTL_MS
+        );
+        assert_eq!(
+            txn_token_expiry_ms(u64::MAX - 1, 60_000, u64::MAX),
+            u64::MAX
+        );
+        assert_eq!(txn_token_expiry_ms(now, 60_000, now), now, "an ended chain");
+    }
+
+    proptest! {
+        #[test]
+        fn a_txn_token_never_outlives_its_chain(now: u64, ttl: u64, chain: u64) {
+            let exp = txn_token_expiry_ms(now, ttl, chain);
+            prop_assert!(exp <= chain);
+            prop_assert!(u128::from(exp) <= u128::from(now) + u128::from(MAX_TXN_TOKEN_TTL_MS));
+            if now < chain && ttl > 0 {
+                prop_assert!(exp > now);
+            }
+        }
     }
 
     #[test]

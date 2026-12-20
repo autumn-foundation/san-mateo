@@ -48,6 +48,23 @@
 //! require_purpose = true
 //! ```
 //!
+//! A server can sign a transaction token on the grant calls to some
+//! integrations, so the upstream reads the end user, the agent and its
+//! delegation chain (ADR 0045). The key set is at
+//! `<server_url>/txn-token/<environment>/jwks`:
+//!
+//! ```toml
+//! [san_mateo]
+//! environment = "prod"
+//!
+//! [san_mateo.txn_token]
+//! key_env = "SAN_MATEO_TXN_TOKEN_KEY"
+//! kid = "txn-2026-12"
+//! ttl_ms = 60000
+//! intent = false
+//! integrations = [{ key = "billing", audience = "billing.acme.example" }]
+//! ```
+//!
 //! A secret never sits in the file. A `*_env` key names the environment
 //! variable that holds it. [`SanMateo::apply_integrations`] reads it at
 //! that time.
@@ -62,7 +79,7 @@ use crate::error::{Error, Result};
 use crate::secret::Secret;
 use crate::service::{
     DEFAULT_ID_JAG_TOKEN_TTL_MS, EndUserClaim, IntegrationPatch, NewIntegration, SanMateo,
-    TrustedIssuer,
+    TrustedIssuer, TxnTokenAudience, TxnTokenConfig,
 };
 use crate::store::GrantIntegration;
 
@@ -93,6 +110,76 @@ pub struct Settings {
     /// The identity providers whose ID-JAGs the environment accepts (ADR 0021).
     #[serde(default, rename = "trusted_issuer")]
     pub trusted_issuers: Vec<TrustedIssuerSettings>,
+    /// The transaction tokens of grant calls (ADR 0045).
+    #[serde(default)]
+    pub txn_token: Option<TxnTokenSettings>,
+}
+
+/// The `[san_mateo.txn_token]` table. [`TxnTokenConfig`] tells what each
+/// key does.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TxnTokenSettings {
+    /// The variable that holds the RSA private key, as PEM.
+    pub key_env: String,
+    /// The `kid` of the key.
+    pub kid: String,
+    /// The life of each token, in milliseconds. Default 1 minute.
+    #[serde(default = "default_txn_ttl_ms")]
+    pub ttl_ms: u64,
+    /// Put the intent of the call in the token.
+    #[serde(default)]
+    pub intent: bool,
+    /// The integrations whose calls get a token.
+    pub integrations: Vec<TxnTokenIntegration>,
+}
+
+/// One integration of [`TxnTokenSettings`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TxnTokenIntegration {
+    /// The integration key.
+    pub key: String,
+    /// The `aud` of its tokens.
+    pub audience: String,
+}
+
+const fn default_txn_ttl_ms() -> u64 {
+    crate::service::DEFAULT_TXN_TOKEN_TTL_MS
+}
+
+impl TxnTokenSettings {
+    /// The configuration for [`crate::service::EnvironmentConfig::txn_tokens`],
+    /// with the key that `get` gives for `key_env`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when `get` has no key, and for a configuration
+    /// that [`TxnTokenConfig::validate`] refuses. The error never holds
+    /// the key.
+    pub fn to_config(&self, get: impl Fn(&str) -> Option<String>) -> Result<TxnTokenConfig> {
+        let key = get(&self.key_env)
+            .filter(|k| !k.trim().is_empty())
+            .ok_or_else(|| invalid("txn_token.key_env", "names a variable that is not set"))?;
+        let config = TxnTokenConfig {
+            key: Secret::new(key),
+            kid: self.kid.clone(),
+            ttl_ms: self.ttl_ms,
+            intent: self.intent,
+            audiences: self
+                .integrations
+                .iter()
+                .map(|i| TxnTokenAudience {
+                    integration: i.key.clone(),
+                    audience: i.audience.clone(),
+                })
+                .collect(),
+        };
+        config
+            .validate()
+            .map_err(|e| Error::Invalid(format!("san_mateo.txn_token: {e}")))?;
+        Ok(config)
+    }
 }
 
 /// One trusted ID-JAG issuer. [`crate::service::TrustedIssuer`] tells what
@@ -281,8 +368,9 @@ impl Settings {
     /// - a `*_env` value that is not an upper-case variable name;
     /// - a remote URL that is not `https`;
     /// - in the remote mode, `bind`, `catalog`, `client_id`,
-    ///   `client_secret_env`, `scopes` or a trusted issuer, which the
-    ///   remote keeps;
+    ///   `client_secret_env`, `scopes`, a trusted issuer or `txn_token`,
+    ///   which the remote keeps;
+    /// - a `txn_token.key_env` that is not an upper-case variable name;
     /// - a trusted issuer that [`TrustedIssuerSettings::to_issuer`]
     ///   refuses.
     pub fn validate(&self) -> Result<()> {
@@ -321,10 +409,21 @@ impl Settings {
                 return Err(invalid("trusted_issuer.issuer", "must be unique"));
             }
         }
+        if let Some(t) = &self.txn_token
+            && !is_variable(&t.key_env)
+        {
+            return Err(invalid(
+                "txn_token.key_env",
+                "must be an upper-case variable name",
+            ));
+        }
         if let Some(remote) = &self.remote {
             remote.validate()?;
             if !self.trusted_issuers.is_empty() {
                 return Err(remote_only("trusted_issuer"));
+            }
+            if self.txn_token.is_some() {
+                return Err(remote_only("txn_token"));
             }
             if self.bind.is_some() {
                 return Err(remote_only("bind"));
@@ -501,6 +600,44 @@ scopes = ["repo"]
 key = "pat"
 provider = "github-pat"
 "#;
+
+    #[cfg(feature = "aws-lc")]
+    #[test]
+    fn a_txn_token_table_reads_its_key_from_the_environment() {
+        let doc = "[san_mateo]\nenvironment = \"prod\"\n\n[san_mateo.txn_token]\n\
+                   key_env = \"TXN_KEY\"\nkid = \"k1\"\nintent = true\n\
+                   integrations = [{ key = \"billing\", audience = \"billing.acme\" }]\n";
+        let s = Settings::from_document_str(doc).unwrap();
+        let t = s.txn_token.as_ref().unwrap();
+        assert_eq!(t.ttl_ms, crate::service::DEFAULT_TXN_TOKEN_TTL_MS);
+        let pem = crate::jwt::testing::rsa_pem();
+        let config = t
+            .to_config(|v| (v == "TXN_KEY").then(|| pem.clone()))
+            .unwrap();
+        assert_eq!(config.kid, "k1");
+        assert!(config.intent);
+        assert_eq!(config.audience_of("billing"), Some("billing.acme"));
+        let e = t.to_config(|_| None).unwrap_err();
+        assert!(e.to_string().contains("san_mateo.txn_token.key_env"));
+        let e = t.to_config(|_| Some("not a key".to_owned())).unwrap_err();
+        assert!(e.to_string().contains("san_mateo.txn_token"));
+        assert!(!e.to_string().contains("not a key"));
+    }
+
+    #[test]
+    fn a_txn_token_table_is_checked() {
+        let bad_var = "[san_mateo.txn_token]\nkey_env = \"lower\"\nkid = \"k\"\n\
+                       integrations = []\n";
+        let e = Settings::from_document_str(bad_var).unwrap_err();
+        assert!(e.to_string().contains("txn_token.key_env"));
+        let remote = "[san_mateo]\nremote = { url = \"https://sm.example.com\", token_env = \"T\" }\n\n\
+                      [san_mateo.txn_token]\nkey_env = \"K\"\nkid = \"k\"\nintegrations = []\n";
+        let e = Settings::from_document_str(remote).unwrap_err();
+        assert!(e.to_string().contains("txn_token"), "{e}");
+        let unknown =
+            "[san_mateo.txn_token]\nkey_env = \"K\"\nkid = \"k\"\nintegrations = []\nx = 1\n";
+        assert!(Settings::from_document_str(unknown).is_err());
+    }
 
     #[test]
     fn a_document_gives_its_san_mateo_table() {
