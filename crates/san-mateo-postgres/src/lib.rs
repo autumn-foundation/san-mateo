@@ -117,8 +117,8 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/20261214120000_connection_env_list_index/up.sql"),
     ),
     (
-        "20261220054626_grant_dpop",
-        include_str!("../migrations/20261220054626_grant_dpop/up.sql"),
+        "20261220054626_dpop",
+        include_str!("../migrations/20261220054626_dpop/up.sql"),
     ),
 ];
 

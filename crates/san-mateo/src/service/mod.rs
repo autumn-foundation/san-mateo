@@ -79,7 +79,7 @@ pub use webhook_explain::{
 mod scope_gaps;
 pub use scope_gaps::IntegrationScopeGaps;
 mod grant_dpop;
-pub use grant_dpop::GrantPresentation;
+pub use grant_dpop::TokenPresentation;
 mod grant_fit;
 pub use grant_fit::{FitChange, GrantFit, IntegrationFit, MAX_NOT_GRANTED};
 mod grant_tree;

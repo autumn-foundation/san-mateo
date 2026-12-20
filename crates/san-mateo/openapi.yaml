@@ -2360,6 +2360,20 @@ paths:
         rotates the refresh token and removes the old access token. A
         second use of a used refresh token, or a refresh with another
         `client_id` or `resource`, revokes the sign-in.
+
+
+        A `DPoP` header (RFC 9449, ADR 0046) binds the new tokens to the key
+        of the client. The proof names `POST` and this URL, and has no
+        `ath`. The reply then has `token_type` `DPoP`. A bad proof is
+        `invalid_dpop_proof`. A refresh of a bound sign-in needs a proof of
+        its key; a refresh with no proof or another key revokes the
+        sign-in. An ID-JAG with `cnf.jkt` needs a proof of that key.
+      parameters:
+        - name: DPoP
+          in: header
+          required: false
+          schema: { type: string }
+          description: A DPoP proof JWT of the client key.
       requestBody:
         required: true
         content:
@@ -2392,7 +2406,7 @@ paths:
                 type: object
                 properties:
                   access_token: { type: string }
-                  token_type: { type: string, const: Bearer }
+                  token_type: { type: string, enum: [Bearer, DPoP] }
                   expires_in: { type: integer }
                   scope: { type: string }
                   refresh_token: { type: string }
@@ -2524,6 +2538,11 @@ components:
         The secret key of an environment (full access), or an environment
         API key (`smk_...`). An API key needs the scope in the `x-scope` of
         the operation, else the reply is 403 `forbidden`.
+
+        An API key from a DPoP-bound MCP sign-in (ADR 0046) takes only
+        `Authorization: DPoP <key>` with a `DPoP` proof of its key, as for a
+        grant token below. Every other key takes only
+        `Authorization: Bearer`.
     grantToken:
       type: http
       scheme: bearer

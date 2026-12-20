@@ -1,4 +1,4 @@
-# ADR 0046: DPoP on grant tokens
+# ADR 0046: DPoP on grant tokens and sign-in tokens
 
 - Status: Accepted
 - Date: 2026-12-20
@@ -50,6 +50,10 @@ Identity working group (SEP-1932), and MCP SDKs ship it.
   new holder route gets the check by its signature. A grant with
   `require_dpop` takes only `Authorization: DPoP` with a good proof of its
   key. A grant without it takes only `Authorization: Bearer`.
+  A tool of `/grant/mcp` sends an inner request to a holder route. That
+  request has no proof of its own. It carries a request extension that
+  says the outer request passed the check with the same token. A client
+  cannot send an extension.
 - **Errors.** A failed check is 401 with a new error,
   `Error::DpopRefused`: `dpop_required`, `invalid_dpop_proof`,
   `dpop_wrong_key` or `dpop_not_required`. The reply has
@@ -68,6 +72,32 @@ Identity working group (SEP-1932), and MCP SDKs ship it.
   from `RemoteClient::narrow` keeps the key.
 - **In process.** `GrantCaller` calls the service in the same process. It
   has no network sender to prove, so it does not check DPoP.
+- **The token endpoint.** `POST /oauth2/{env}/token` takes a `DPoP`
+  header (RFC 9449, section 5). The proof names `POST` and the token
+  endpoint, and has no `ath`. Its `jti` goes to the same replay table. A
+  bad proof is `invalid_dpop_proof`, before the code or the refresh token
+  is used. A good proof binds the new tokens to its key, and the reply
+  has `token_type` `DPoP`. The server metadata lists
+  `dpop_signing_alg_values_supported`.
+- **Sign-in API keys.** An API key from a bound sign-in to `/mcp` has
+  `dpop_jkt` (`ApiKeyRow`). `SanMateo::authorize_sender` finds the caller
+  of each route that takes a secret key, `/mcp` included, and runs the
+  same `policy::sender_check`. A bound key takes only DPoP requests with a
+  proof of its key. Every other secret key takes only bearer requests.
+  `SanMateo::authorize` refuses a bound key, because it has no proof to
+  check. The protected resource metadata of `/mcp` lists the algorithms.
+- **Sign-in grants.** A bound sign-in to `/grant/mcp` makes a grant with
+  `require_dpop` and the key of the proof. The grant checks above apply.
+- **Refresh tokens.** The refresh family of a bound sign-in keeps the key
+  (`McpRefreshFamilyRow::dpop_jkt`). A refresh needs a proof of that key.
+  A refresh with no proof or another key revokes the sign-in, as a
+  refresh from another client does: the refresh token has already
+  rotated, and a sender without the key is a thief. A bearer sign-in with
+  a proof gets a bound access token, and its refresh token stays a bearer
+  token (RFC 9449, section 5).
+- **ID-JAG `cnf`.** An ID-JAG with `cnf.jkt` (ADR 0021) needs a proof of
+  that key at the token endpoint. A `cnf` with no `jkt` is refused. The
+  new token is bound to the key.
 
 ## Proofs
 
@@ -92,10 +122,13 @@ Identity working group (SEP-1932), and MCP SDKs ship it.
 - `GrantRow`, `GrantSpec`, `NarrowSpec` and `Grant` have `require_dpop`
   and `dpop_jkt`. Code that builds them with a struct literal must set
   them. `Store` has the new method `bind_grant_key`, so an outside store
-  must add it. The database stores add the migration `20261220054626_grant_dpop`.
-- A grant from an MCP sign-in or an ID-JAG does not require DPoP yet. A
-  DPoP-bound sign-in token, and the `cnf` claim of an ID-JAG, are the
-  next step.
+  must add it. The database stores add the migration `20261220054626_dpop`,
+  which also adds `dpop_jkt` to `sm_api_keys` and
+  `sm_mcp_refresh_families`. `ApiKeyRow`, `McpRefreshFamilyRow`,
+  `McpToken` and `McpTokenRequest` have new fields.
+- The authorization endpoint does not take `dpop_jkt` (RFC 9449, section
+  10), so a code is not bound to a key. PKCE already binds the code to
+  its client.
 - A first-use bind has a window: whoever sends the first good proof owns
   the grant. Give `dpop_jkt` at creation when the key is known.
 - Each good proof writes one row to the assertion use table. The purge

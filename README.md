@@ -1021,7 +1021,22 @@ let client = RemoteClient::new(
 ```
 
 The in-process `GrantCaller` has no network sender, so it does not check
-DPoP. See [ADR 0046](docs/adr/0046-dpop-grant-tokens.md).
+DPoP.
+
+MCP sign-in takes DPoP too. A client that sends a `DPoP` proof to
+`POST /oauth2/{env}/token` (with `htm` `POST`, `htu` the token URL and no
+`ath`) gets tokens bound to its key, with `token_type` `DPoP`:
+
+- An API key for `/mcp` then takes only DPoP requests with a proof of the
+  key, on `/mcp` and on each REST route.
+- A grant for `/grant/mcp` has `require_dpop` and the key.
+- A refresh needs a proof of the same key. A refresh with no proof or
+  another key revokes the sign-in.
+- An ID-JAG with `cnf.jkt` needs a proof of that key.
+
+The server metadata and the protected resource metadata list
+`dpop_signing_alg_values_supported`. See
+[ADR 0046](docs/adr/0046-dpop-grant-tokens.md).
 
 ### The grant MCP server
 

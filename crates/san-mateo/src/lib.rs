@@ -89,14 +89,15 @@ pub use service::{
     ConnectSession, ConnectSessionCreated, ConnectSessionInput, Connection, ConnectionHealth,
     ConnectionHealthItem, ConnectionPatch, ConnectionSummary, EnvironmentConfig, ExplainRefusal,
     ExplainedHeader, GRANT_TOKEN_PREFIX, GetOptions, Grant, GrantCreated, GrantIntegrationView,
-    GrantPresentation, GrantSpec, GrantView, HeaderSource, HealthCounts, HealthQuery, HealthState,
-    ImportConnection, InboundReply, InboundReport, Integration, IntegrationPatch, IntegrationPlan,
+    GrantSpec, GrantView, HeaderSource, HealthCounts, HealthQuery, HealthState, ImportConnection,
+    InboundReply, InboundReport, Integration, IntegrationPatch, IntegrationPlan,
     IntegrationScopeGaps, IntegrationsPlan, MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS,
     McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest, McpEndpoint, McpSignIn, McpSignInStatus,
     McpToken, McpTokenError, McpTokenRequest, NarrowSpec, NewIntegration, PlanAction, Principal,
     ProxyExplain, PruneOutcome, RecordPage, RecordsRequest, RefreshReport, RoutedBy, SanMateo,
     SanMateoBuilder, ScopeGaps, SecretPlan, ShortConnection, SignatureExplain, SignatureMode,
-    SyncRunReport, SyncStatusEntry, TargetExplain, TriggerOptions, WebhookExplain, WebhookOutcome,
+    SyncRunReport, SyncStatusEntry, TargetExplain, TokenPresentation, TriggerOptions,
+    WebhookExplain, WebhookOutcome,
 };
 pub use settings::{Applied, IntegrationSettings, RemoteSettings, Settings};
 pub use store::{MemoryStore, Store};

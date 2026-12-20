@@ -291,6 +291,9 @@ pub struct ApiKeyRow {
     pub last_used_at: Option<DateTime<Utc>>,
     /// The key works only before this time. `None`: no expiry.
     pub expires_at: Option<DateTime<Utc>>,
+    /// The JWK SHA-256 thumbprint of the key that the key is bound to with
+    /// DPoP (ADR 0046). Each request with the key needs a proof of it.
+    pub dpop_jkt: Option<String>,
 }
 
 /// A pending sign-in of an MCP client (ADR 0018). The store keeps only the
@@ -359,6 +362,9 @@ pub struct McpRefreshFamilyRow {
     pub expires_at: DateTime<Utc>,
     /// The time of the revocation. A revoked family stays revoked.
     pub revoked_at: Option<DateTime<Utc>>,
+    /// The DPoP key thumbprint of the sign-in (ADR 0046). A refresh needs a
+    /// proof of the same key.
+    pub dpop_jkt: Option<String>,
 }
 
 /// The result of [`Store::rotate_mcp_refresh_token`].

@@ -410,6 +410,7 @@ pub struct ApiKeyDb {
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
+    pub dpop_jkt: Option<String>,
 }
 
 impl ApiKeyDb {
@@ -423,6 +424,7 @@ impl ApiKeyDb {
             created_at: r.created_at,
             last_used_at: r.last_used_at,
             expires_at: r.expires_at,
+            dpop_jkt: r.dpop_jkt.clone(),
         })
     }
 
@@ -436,6 +438,7 @@ impl ApiKeyDb {
             created_at: self.created_at,
             last_used_at: self.last_used_at,
             expires_at: self.expires_at,
+            dpop_jkt: self.dpop_jkt,
         })
     }
 }
@@ -521,6 +524,7 @@ pub struct McpRefreshFamilyDb {
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+    pub dpop_jkt: Option<String>,
 }
 
 impl McpRefreshFamilyDb {
@@ -536,6 +540,7 @@ impl McpRefreshFamilyDb {
             created_at: r.created_at,
             expires_at: r.expires_at,
             revoked_at: r.revoked_at,
+            dpop_jkt: r.dpop_jkt,
         }
     }
 
@@ -551,6 +556,7 @@ impl McpRefreshFamilyDb {
             created_at: self.created_at,
             expires_at: self.expires_at,
             revoked_at: self.revoked_at,
+            dpop_jkt: self.dpop_jkt,
         }
     }
 }

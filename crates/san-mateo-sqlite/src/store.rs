@@ -1348,7 +1348,8 @@ impl Store for SqliteStore {
                 let a = tx.execute(
                     &format!(
                         "INSERT INTO sm_mcp_refresh_families ({FAMILY_COLUMNS}) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING"
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                         ON CONFLICT DO NOTHING"
                     ),
                     params![
                         row.id.to_string(),
@@ -1361,6 +1362,7 @@ impl Store for SqliteStore {
                         us(row.created_at),
                         us(row.expires_at),
                         row.revoked_at.map(us),
+                        row.dpop_jkt,
                     ],
                 )?;
                 let b = tx.execute(
@@ -1879,8 +1881,8 @@ impl Store for SqliteStore {
             .write(move |c| {
                 c.execute(
                     "INSERT INTO sm_api_keys (id, environment, display_name, key_hash, scopes, \
-                     created_at, last_used_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-                     ON CONFLICT DO NOTHING",
+                     created_at, last_used_at, expires_at, dpop_jkt) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT DO NOTHING",
                     params![
                         row.id.to_string(),
                         row.environment,
@@ -1890,6 +1892,7 @@ impl Store for SqliteStore {
                         us(row.created_at),
                         row.last_used_at.map(us),
                         row.expires_at.map(us),
+                        row.dpop_jkt,
                     ],
                 )
             })
@@ -2279,8 +2282,8 @@ fn read_grant(r: &Row<'_>) -> rusqlite::Result<GrantRow> {
     })
 }
 
-const API_KEY_COLUMNS: &str =
-    "id, environment, display_name, key_hash, scopes, created_at, last_used_at, expires_at";
+const API_KEY_COLUMNS: &str = "id, environment, display_name, key_hash, scopes, created_at, last_used_at, expires_at, \
+     dpop_jkt";
 
 fn read_api_key(r: &Row<'_>) -> rusqlite::Result<ApiKeyRow> {
     Ok(ApiKeyRow {
@@ -2292,6 +2295,7 @@ fn read_api_key(r: &Row<'_>) -> rusqlite::Result<ApiKeyRow> {
         created_at: get_time(r, 5)?,
         last_used_at: get_opt_time(r, 6)?,
         expires_at: get_opt_time(r, 7)?,
+        dpop_jkt: r.get(8)?,
     })
 }
 
@@ -2322,7 +2326,7 @@ fn read_mcp_auth(r: &Row<'_>) -> rusqlite::Result<McpAuthRequestRow> {
 }
 
 const FAMILY_COLUMNS: &str = "id, environment, client_id, client_name, resource, approval, \
-     access_id, created_at, expires_at, revoked_at";
+     access_id, created_at, expires_at, revoked_at, dpop_jkt";
 
 fn read_family(r: &Row<'_>) -> rusqlite::Result<McpRefreshFamilyRow> {
     let access: Option<String> = r.get(6)?;
@@ -2337,6 +2341,7 @@ fn read_family(r: &Row<'_>) -> rusqlite::Result<McpRefreshFamilyRow> {
         created_at: get_time(r, 7)?,
         expires_at: get_time(r, 8)?,
         revoked_at: get_opt_time(r, 9)?,
+        dpop_jkt: r.get(10)?,
     })
 }
 

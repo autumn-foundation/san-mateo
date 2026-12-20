@@ -66,8 +66,9 @@ pub struct ProofRequest<'a> {
     /// configured server URL, and the URL that the client used when the
     /// router is nested. Each is normalized with [`normalize_htu`].
     pub urls: &'a [String],
-    /// The access token that the request sends.
-    pub token: &'a str,
+    /// The access token that the request sends. `None` at the token
+    /// endpoint, where a proof has no `ath` (RFC 9449, section 4.3).
+    pub token: Option<&'a str>,
     /// The time now, in milliseconds since the epoch.
     pub now_ms: u64,
 }
@@ -121,7 +122,11 @@ pub fn check_proof(
     let htu = jwt.claim_str("htu").and_then(normalize_htu);
     let request_ok = jwt.claim_str("htm") == Some(request.method)
         && htu.is_some_and(|h| request.urls.contains(&h));
-    let token_ok = jwt.claim_str("ath") == Some(token_hash(request.token).as_str());
+    let ath = jwt.claim_str("ath");
+    let token_ok = request.token.map_or_else(
+        || ath.is_none(),
+        |token| ath == Some(token_hash(token).as_str()),
+    );
     let verdict = dpop_proof_check(
         true,
         request_ok,
@@ -264,9 +269,31 @@ mod tests {
         ProofRequest {
             method: "GET",
             urls,
-            token,
+            token: Some(token),
             now_ms: NOW,
         }
+    }
+
+    #[test]
+    fn a_token_endpoint_proof_has_no_ath() {
+        let key = SigningKey::p256("p");
+        let urls = urls();
+        let mut c = claims("smg_t");
+        let at_token = ProofRequest {
+            token: None,
+            ..request(&urls, "smg_t")
+        };
+        // A proof with an `ath` names an access token: not here.
+        let p = proof_of(&key, &json!({"typ": DPOP_TYP}), &c);
+        assert_eq!(check_proof(&p, &at_token), Err(DPOP_WRONG_TOKEN));
+        c.as_object_mut().unwrap().remove("ath");
+        let p = proof_of(&key, &json!({"typ": DPOP_TYP}), &c);
+        assert!(check_proof(&p, &at_token).is_ok());
+        // A resource request needs the `ath`.
+        assert_eq!(
+            check_proof(&p, &request(&urls, "smg_t")),
+            Err(DPOP_WRONG_TOKEN)
+        );
     }
 
     #[test]

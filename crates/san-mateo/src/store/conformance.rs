@@ -83,6 +83,7 @@ where
     environment_grant_calls_page_in_order(make().await).await;
     grant_purpose_round_trips(make().await).await;
     grant_dpop_binds_once(make().await).await;
+    dpop_keys_round_trip(make().await).await;
     environment_state(make().await).await;
     record_purge_removes_one_model(make().await).await;
     environments_are_isolated(make().await).await;
@@ -2072,6 +2073,39 @@ pub async fn grant_dpop_binds_once(s: Arc<dyn Store>) {
     );
 }
 
+pub async fn dpop_keys_round_trip(s: Arc<dyn Store>) {
+    let e = env();
+    let bound = ApiKeyRow {
+        dpop_jkt: Some("jkt-key".to_owned()),
+        ..api_key(&e, "bound", 1)
+    };
+    s.insert_api_key(bound.clone()).await.unwrap();
+    assert_eq!(
+        s.get_api_key_by_hash(&bound.key_hash).await.unwrap(),
+        Some(bound.clone())
+    );
+    let plain = api_key(&e, "plain", 2);
+    s.insert_api_key(plain.clone()).await.unwrap();
+    assert_eq!(s.list_api_keys(&e).await.unwrap(), vec![bound, plain]);
+
+    let f = McpRefreshFamilyRow {
+        dpop_jkt: Some("jkt-family".to_owned()),
+        ..family(&e, 1, 1_000)
+    };
+    let first = refresh_hash();
+    s.insert_mcp_refresh_family(f.clone(), &first)
+        .await
+        .unwrap();
+    let McpRefreshRotation::Rotated(got) = s
+        .rotate_mcp_refresh_token(&e, &first, &refresh_hash(), t(5))
+        .await
+        .unwrap()
+    else {
+        panic!("the first rotation rotates");
+    };
+    assert_eq!(got.dpop_jkt.as_deref(), Some("jkt-family"));
+}
+
 pub async fn grant_purpose_round_trips(s: Arc<dyn Store>) {
     let e = env();
     let g = GrantRow {
@@ -2213,6 +2247,7 @@ fn api_key(env: &str, name: &str, created: i64) -> ApiKeyRow {
         created_at: t(created),
         last_used_at: None,
         expires_at: None,
+        dpop_jkt: None,
     }
 }
 
@@ -2262,6 +2297,7 @@ fn family(env: &str, created: i64, life: i64) -> McpRefreshFamilyRow {
         created_at: t(created),
         expires_at: t(created + life),
         revoked_at: None,
+        dpop_jkt: None,
     }
 }
 

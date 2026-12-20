@@ -6,25 +6,24 @@
 //! secret key.
 
 use axum::body::Bytes;
-use axum::extract::{FromRequestParts, OriginalUri, Path, RawQuery, State};
+use axum::extract::{FromRequestParts, Path, RawQuery, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, Method, Uri, header};
+use axum::http::{HeaderMap, Method, Uri};
 use axum::response::Response;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::dpop::{one_proof, presented_token, request_urls};
 use super::{
     ApiError, ApiResult, Caller, Env, body_json, header_str, invalid, proxy_request,
     proxy_response, query_get, query_pairs, rfc3339,
 };
-use crate::dpop::{DPOP_HEADER, normalize_htu};
 use crate::error::Error;
-use crate::policy::SENDER_BAD_PROOF;
 use crate::purpose::{CallPurpose, GOAL_HEADER, INTENT_HEADER};
 use crate::service::{
-    DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCreated, GrantPresentation, GrantRunway, GrantSpec,
-    GrantTree, NarrowSpec, SanMateo, verdict_name,
+    DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCreated, GrantRunway, GrantSpec, GrantTree, NarrowSpec,
+    SanMateo, TokenPresentation, verdict_name,
 };
 use crate::store::{GrantCallRow, GrantIntegration};
 
@@ -75,69 +74,36 @@ fn grant_id(id: &str) -> ApiResult<Uuid> {
     Uuid::parse_str(id).map_err(|_| ApiError(Error::UnknownGrant(id.to_owned())))
 }
 
-/// The grant token of the caller and its scheme: `Authorization: Bearer`
-/// (`false`) or `Authorization: DPoP` (`true`).
-fn presented_token(headers: &HeaderMap) -> ApiResult<(bool, &str)> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once(' '))
-        .and_then(|(scheme, token)| {
-            let token = token.trim();
-            if scheme.eq_ignore_ascii_case("bearer") {
-                Some((false, token))
-            } else if scheme.eq_ignore_ascii_case("dpop") {
-                Some((true, token))
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| {
-            ApiError(Error::Unauthorized(
-                "send the grant token as Authorization: Bearer or Authorization: DPoP".to_owned(),
-            ))
-        })
-}
-
-/// The URLs of a request that a DPoP proof can name: the path under the
-/// configured server URL, and the path that the client sent on the origin
-/// of the server URL, for a router that an app nests under a prefix.
-fn request_urls(san: &SanMateo, parts: &Parts) -> Vec<String> {
-    let base = san.config().server_url.trim_end_matches('/');
-    let mut urls: Vec<String> = Vec::with_capacity(2);
-    urls.extend(normalize_htu(&format!("{base}{}", parts.uri.path())));
-    if let (Some(original), Ok(server)) =
-        (parts.extensions.get::<OriginalUri>(), url::Url::parse(base))
-    {
-        let origin = server.origin().ascii_serialization();
-        urls.extend(normalize_htu(&format!("{origin}{}", original.path())));
-    }
-    urls.dedup();
-    urls
-}
-
 /// The grant token of a holder request, after the DPoP sender check of
 /// [`SanMateo::grant_sender`] (ADR 0046). Each route that takes a grant
 /// token takes it through this extractor.
 pub(super) struct GrantHolder(pub(super) String);
 
+/// A mark on an inner request of a grant MCP tool: the outer request
+/// passed the sender check with this grant token. The mark is a request
+/// extension, so no client can send it.
+#[derive(Clone)]
+pub(super) struct SenderChecked(pub(super) String);
+
 impl FromRequestParts<SanMateo> for GrantHolder {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, san: &SanMateo) -> ApiResult<Self> {
-        let (dpop_scheme, token) = presented_token(&parts.headers)?;
-        let mut proofs = parts.headers.get_all(DPOP_HEADER).iter();
-        let proof = match (proofs.next(), proofs.next()) {
-            (None, _) => None,
-            // RFC 9449: exactly one proof, as text.
-            (Some(one), None) => Some(
-                one.to_str()
-                    .map_err(|_| ApiError(Error::DpopRefused(SENDER_BAD_PROOF)))?,
-            ),
-            (Some(_), Some(_)) => return Err(ApiError(Error::DpopRefused(SENDER_BAD_PROOF))),
-        };
+        let (dpop_scheme, token) = presented_token(&parts.headers).ok_or_else(|| {
+            ApiError(Error::Unauthorized(
+                "send the grant token as Authorization: Bearer or Authorization: DPoP".to_owned(),
+            ))
+        })?;
+        if parts
+            .extensions
+            .get::<SenderChecked>()
+            .is_some_and(|c| c.0 == token)
+        {
+            return Ok(Self(token.to_owned()));
+        }
+        let proof = one_proof(&parts.headers)?;
         let urls = request_urls(san, parts);
-        san.grant_sender(&GrantPresentation {
+        san.grant_sender(&TokenPresentation {
             token,
             dpop_scheme,
             proof,

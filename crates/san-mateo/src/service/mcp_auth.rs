@@ -294,6 +294,9 @@ pub struct McpToken {
     pub scope: Option<String>,
     /// The refresh token, when the sign-in has one.
     pub refresh_token: Option<crate::Secret>,
+    /// The DPoP key thumbprint that the access token is bound to (ADR
+    /// 0046). The token type is then `DPoP`, else `Bearer`.
+    pub dpop_jkt: Option<String>,
 }
 
 /// The parameters of a token request, as the client sent them.
@@ -320,6 +323,12 @@ pub struct McpTokenRequest {
     pub client_assertion: Option<String>,
     /// `client_assertion_type`.
     pub client_assertion_type: Option<String>,
+    /// The `DPoP` header: a proof of the client key (RFC 9449, ADR 0046).
+    /// A good proof binds the new tokens to the key.
+    pub dpop_proof: Option<String>,
+    /// The URLs of the token endpoint that a proof can name, each
+    /// normalized with [`crate::dpop::normalize_htu`].
+    pub dpop_urls: Vec<String>,
 }
 
 /// Returns `true` for a PKCE value: 43 to 128 characters of
@@ -774,10 +783,16 @@ impl SanMateo {
         request: McpTokenRequest,
     ) -> Result<std::result::Result<McpToken, McpTokenError>> {
         self.require_mcp_sign_in(env)?;
+        let jkt = match self.token_endpoint_key(&request).await? {
+            Ok(jkt) => jkt,
+            Err(e) => return Ok(Err(e)),
+        };
         match request.grant_type.as_deref() {
             Some("authorization_code") => {}
-            Some("refresh_token") => return self.mcp_refresh(env, request).await,
-            Some(super::id_jag::JWT_BEARER_GRANT) => return self.id_jag_token(env, request).await,
+            Some("refresh_token") => return self.mcp_refresh(env, request, jkt).await,
+            Some(super::id_jag::JWT_BEARER_GRANT) => {
+                return self.id_jag_token(env, request, jkt).await;
+            }
             _ => {
                 return Ok(Err(token_error(
                     "unsupported_grant_type",
@@ -844,29 +859,74 @@ impl SanMateo {
                 &approval,
                 access_life,
                 now,
+                jkt.as_deref(),
             )
             .await?;
         if let Some(life) = refresh_for {
-            let refresh = format!("{MCP_REFRESH_PREFIX}{}", self.random_token(32));
-            let family = McpRefreshFamilyRow {
-                id: self.inner.entropy.uuid(),
-                environment: row.environment.clone(),
-                client_id: row.client_id.clone(),
-                client_name: row.client_name.clone(),
-                resource: row.resource.clone(),
-                approval: row.approval.clone().unwrap_or_default(),
-                access_id: Some(token.access_id),
-                created_at: now,
-                expires_at: now + Duration::milliseconds(i64::try_from(life).unwrap_or(i64::MAX)),
-                revoked_at: None,
-            };
-            self.inner
-                .store
-                .insert_mcp_refresh_family(family, &self.inner.keys.lookup_hash(&refresh))
+            let refresh = self
+                .start_refresh_family(row, token.access_id, life, now, jkt)
                 .await?;
-            token.refresh_token = Some(crate::Secret::new(refresh));
+            token.refresh_token = Some(refresh);
         }
         Ok(Ok(token))
+    }
+
+    /// Starts the refresh family of a sign-in from its code. The family
+    /// lives `life_ms` and keeps the DPoP key `jkt` of the sign-in.
+    /// Returns the first refresh token.
+    ///
+    /// # Errors
+    ///
+    /// Store errors.
+    async fn start_refresh_family(
+        &self,
+        code: McpAuthRequestRow,
+        access_id: Uuid,
+        life_ms: u64,
+        now: DateTime<Utc>,
+        jkt: Option<String>,
+    ) -> Result<crate::Secret> {
+        let refresh = format!("{MCP_REFRESH_PREFIX}{}", self.random_token(32));
+        let family = McpRefreshFamilyRow {
+            id: self.inner.entropy.uuid(),
+            environment: code.environment,
+            client_id: code.client_id,
+            client_name: code.client_name,
+            resource: code.resource,
+            approval: code.approval.unwrap_or_default(),
+            access_id: Some(access_id),
+            created_at: now,
+            expires_at: now + Duration::milliseconds(i64::try_from(life_ms).unwrap_or(i64::MAX)),
+            revoked_at: None,
+            dpop_jkt: jkt,
+        };
+        self.inner
+            .store
+            .insert_mcp_refresh_family(family, &self.inner.keys.lookup_hash(&refresh))
+            .await?;
+        Ok(crate::Secret::new(refresh))
+    }
+
+    /// The key of the DPoP proof of a token request, or `None` with no
+    /// proof. RFC 9449, section 5: a proof at the token endpoint names
+    /// `POST` and the endpoint, and no access token. Its key binds the new
+    /// tokens.
+    ///
+    /// # Errors
+    ///
+    /// Store errors. `invalid_dpop_proof` is the inner error.
+    async fn token_endpoint_key(
+        &self,
+        request: &McpTokenRequest,
+    ) -> Result<std::result::Result<Option<String>, McpTokenError>> {
+        let Some(proof) = &request.dpop_proof else {
+            return Ok(Ok(None));
+        };
+        Ok(self
+            .fresh_proof(proof, "POST", &request.dpop_urls, None)
+            .await?
+            .map(|checked| Some(checked.jkt))
+            .ok_or_else(|| token_error("invalid_dpop_proof", "the DPoP proof is not valid")))
     }
 
     /// Removes the current access token of a family: deletes the API key,
@@ -926,7 +986,10 @@ impl SanMateo {
 
     /// Changes a refresh token for new tokens (`grant_type=refresh_token`).
     /// The refresh token rotates. A used token, another client or another
-    /// resource revokes the sign-in.
+    /// resource revokes the sign-in. A sign-in bound to a DPoP key needs a
+    /// proof of that key (`jkt`), else the sign-in is revoked. A bearer
+    /// sign-in with a proof gets a bound access token, and its refresh
+    /// token stays a bearer token.
     ///
     /// # Errors
     ///
@@ -935,6 +998,7 @@ impl SanMateo {
         &self,
         env: &str,
         request: McpTokenRequest,
+        jkt: Option<String>,
     ) -> Result<std::result::Result<McpToken, McpTokenError>> {
         let (Some(old), Some(client_id)) = (request.refresh_token, request.client_id) else {
             return Ok(Err(token_error(
@@ -970,14 +1034,30 @@ impl SanMateo {
             .resource
             .as_ref()
             .is_some_and(|r| *r != family.resource);
+        let wrong_key = family
+            .dpop_jkt
+            .as_ref()
+            .is_some_and(|bound| jkt.as_ref() != Some(bound));
         let approval = serde_json::from_value::<McpApproval>(family.approval.clone()).ok();
-        let (false, false, Some(approval)) = (wrong_client, wrong_resource, approval) else {
+        let (false, false, false, Some(approval)) =
+            (wrong_client, wrong_resource, wrong_key, approval)
+        else {
             self.inner
                 .store
                 .revoke_mcp_refresh_family(env, &new_hash, now)
                 .await?;
             self.drop_access(&family, now).await?;
-            if wrong_resource && !wrong_client {
+            if wrong_client {
+                return bad();
+            }
+            if wrong_key {
+                tracing::warn!(family = %family.id, "a DPoP-bound MCP refresh token came without its key: the sign-in is revoked");
+                return Ok(Err(token_error(
+                    "invalid_dpop_proof",
+                    "the refresh token needs a DPoP proof of its key",
+                )));
+            }
+            if wrong_resource {
                 return Ok(Err(token_error(
                     "invalid_target",
                     "resource is not the resource of the sign-in",
@@ -989,8 +1069,9 @@ impl SanMateo {
         let life = approval.expires_in_ms().min(left).max(1);
         self.drop_access(&family, now).await?;
         let approval = self.calls_left(&family, approval).await?;
+        let key = family.dpop_jkt.as_deref().or(jkt.as_deref());
         let mut token = self
-            .mint(env, &family.client_name, &approval, life, now)
+            .mint(env, &family.client_name, &approval, life, now, key)
             .await?;
         self.inner
             .store
@@ -1031,7 +1112,8 @@ impl SanMateo {
     }
 
     /// Makes an access token: an API key for `/mcp`, a root grant for
-    /// `/grant/mcp`. It lives `life_ms`.
+    /// `/grant/mcp`. It lives `life_ms`. With `jkt`, the token is bound to
+    /// that DPoP key (ADR 0046).
     pub(super) async fn mint(
         &self,
         env: &str,
@@ -1039,6 +1121,7 @@ impl SanMateo {
         approval: &McpApproval,
         life_ms: u64,
         now: DateTime<Utc>,
+        jkt: Option<&str>,
     ) -> Result<McpToken> {
         match approval {
             McpApproval::Mcp { scopes, .. } => {
@@ -1062,6 +1145,7 @@ impl SanMateo {
                         created_at: now,
                         last_used_at: None,
                         expires_at: Some(now + Duration::milliseconds(ttl)),
+                        dpop_jkt: jkt.map(str::to_owned),
                     })
                     .await?;
                 Ok(McpToken {
@@ -1070,6 +1154,7 @@ impl SanMateo {
                     expires_in: life_ms / 1000,
                     scope: Some(scopes.join(" ")),
                     refresh_token: None,
+                    dpop_jkt: jkt.map(str::to_owned),
                 })
             }
             McpApproval::Grant {
@@ -1089,8 +1174,8 @@ impl SanMateo {
                             expires_in_ms: life_ms,
                             max_uses: *max_uses,
                             require_purpose: *require_purpose,
-                            require_dpop: false,
-                            dpop_jkt: None,
+                            require_dpop: jkt.is_some(),
+                            dpop_jkt: jkt.map(str::to_owned),
                         },
                     )
                     .await?;
@@ -1100,6 +1185,7 @@ impl SanMateo {
                     expires_in: life_ms / 1000,
                     scope: None,
                     refresh_token: None,
+                    dpop_jkt: jkt.map(str::to_owned),
                 })
             }
         }

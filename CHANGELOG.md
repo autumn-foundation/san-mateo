@@ -32,7 +32,12 @@ version change can break the API.
   `require_dpop` and `dpop_jkt`. Set `require_dpop: false, dpop_jkt: None`
   in a struct literal for the old behaviour. A `Store` of your own needs
   the new method `bind_grant_key`. The database stores add the migration
-  `20261220054626_grant_dpop`. The new error `Error::DpopRefused` gives 401.
+  `20261220054626_dpop`. The new error `Error::DpopRefused` gives 401.
+- `ApiKeyRow` and `McpRefreshFamilyRow` have the new field `dpop_jkt`,
+  `McpToken` has `dpop_jkt`, and `McpTokenRequest` has `dpop_proof` and
+  `dpop_urls`. Set `None` (or an empty `Vec`) for the old behaviour.
+  `SanMateo::authorize` refuses an API key from a DPoP sign-in: use
+  `SanMateo::authorize_sender` with the proof.
 - An agent that asks for retries uses more of its grant budget: one call
   for each send. Give such a grant a larger `max_uses`.
 - A custom `OAUTH1` provider whose request token URL or proxy
@@ -52,6 +57,14 @@ version change can break the API.
   `dpop::DpopKey`, `RemoteClient::with_dpop`, `SanMateo::grant_sender`.
   The Verus spec proves that a DPoP grant never takes a bearer request.
   ADR 0046.
+- **DPoP on MCP sign-in tokens.** `POST /oauth2/{env}/token` takes a
+  `DPoP` proof. The new access token (an API key for `/mcp`, a grant for
+  `/grant/mcp`) and the refresh token are bound to the key of the client,
+  and the reply has `token_type` `DPoP`. A bound API key takes only DPoP
+  requests with a proof of its key. A bound refresh token needs a proof
+  of its key, else the sign-in is revoked. An ID-JAG with `cnf.jkt` now
+  works with a proof of that key, where it was refused before. New in
+  Rust: `SanMateo::authorize_sender` and `TokenPresentation`. ADR 0046.
 - **Provider catalogs in TOML.** A catalog file can now be TOML, with the
   keys of the Nango `providers.yaml` format: one table for each provider,
   `alias` and `inbound_webhook` included. A `.toml` name gives TOML, and

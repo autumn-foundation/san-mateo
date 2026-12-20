@@ -34,6 +34,7 @@ use crate::service::{
 };
 use crate::store::ConnectionFilter;
 
+mod dpop;
 mod grant_mcp;
 mod grants;
 mod html;
@@ -460,9 +461,19 @@ async fn principal(parts: &mut Parts, san: &SanMateo) -> ApiResult<Principal> {
     if let Some(p) = parts.extensions.get::<Principal>() {
         return Ok(p.clone());
     }
-    let key = bearer(parts)
+    let (dpop_scheme, key) = dpop::presented_token(&parts.headers)
         .ok_or_else(|| ApiError(Error::Unauthorized("a secret key is required".to_owned())))?;
-    let p = san.authorize(key).await?;
+    let proof = dpop::one_proof(&parts.headers)?;
+    let urls = dpop::request_urls(san, parts);
+    let p = san
+        .authorize_sender(&crate::service::TokenPresentation {
+            token: key,
+            dpop_scheme,
+            proof,
+            method: parts.method.as_str(),
+            urls: &urls,
+        })
+        .await?;
     parts.extensions.insert(p.clone());
     Ok(p)
 }

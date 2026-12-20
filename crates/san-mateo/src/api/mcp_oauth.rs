@@ -4,6 +4,7 @@
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -100,10 +101,8 @@ fn protected_resource(san: &SanMateo, endpoint: McpEndpoint) -> ApiResult<axum::
             McpEndpoint::Grant => "San Mateo grant MCP",
         },
     });
-    if endpoint == McpEndpoint::Grant {
-        // RFC 9728: a grant token can be DPoP-bound (ADR 0046).
-        body["dpop_signing_alg_values_supported"] = json!(crate::dpop::DPOP_ALGS);
-    }
+    // RFC 9728: a token of each endpoint can be DPoP-bound (ADR 0046).
+    body["dpop_signing_alg_values_supported"] = json!(crate::dpop::DPOP_ALGS);
     Ok(axum::Json(body))
 }
 
@@ -143,6 +142,8 @@ pub(super) async fn server_metadata(
     let mut body = json!({
         "issuer": issuer,
         "token_endpoint": format!("{issuer}/token"),
+        // RFC 9449, section 5.1: the token endpoint takes DPoP proofs.
+        "dpop_signing_alg_values_supported": crate::dpop::DPOP_ALGS,
         "response_types_supported": if login { json!(["code"]) } else { json!([]) },
         "grant_types_supported": grants,
         "token_endpoint_auth_methods_supported": auth_methods,
@@ -218,6 +219,7 @@ pub(super) async fn authorize(
 pub(super) async fn token(
     State(san): State<SanMateo>,
     Path(env): Path<String>,
+    parts: Parts,
     body: Bytes,
 ) -> ApiResult<Response> {
     if body.len() > MAX_TOKEN_BODY {
@@ -239,12 +241,16 @@ pub(super) async fn token(
         assertion: get("assertion"),
         client_assertion: get("client_assertion"),
         client_assertion_type: get("client_assertion_type"),
+        // Two proofs give an empty proof, which no check accepts.
+        dpop_proof: super::dpop::one_proof(&parts.headers)
+            .map_or_else(|_| Some(String::new()), |p| p.map(str::to_owned)),
+        dpop_urls: super::dpop::request_urls(&san, &parts),
     };
     Ok(match san.mcp_token(&env, request).await? {
         Ok(t) => {
             let mut body = json!({
                 "access_token": t.access_token.expose(),
-                "token_type": "Bearer",
+                "token_type": if t.dpop_jkt.is_some() { "DPoP" } else { "Bearer" },
                 "expires_in": t.expires_in,
             });
             if let Some(scope) = t.scope {
