@@ -899,6 +899,21 @@ impl Store for MemoryStore {
         }
     }
 
+    async fn bind_grant_key(&self, env: &str, id: Uuid, jkt: &str) -> Result<bool> {
+        let mut g = self.lock();
+        match g
+            .grants
+            .get_mut(&id)
+            .filter(|k| k.environment == env && k.require_dpop && k.dpop_jkt.is_none())
+        {
+            Some(k) => {
+                k.dpop_jkt = Some(jkt.to_owned());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     async fn charge_grants(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<bool> {
         let mut g = self.lock();
         let chargeable = ids.iter().all(|id| {

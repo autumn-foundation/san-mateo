@@ -368,13 +368,31 @@ impl IntoResponse for ApiError {
             Error::Store(_) | Error::Internal(_) => "an internal error occurred".to_owned(),
             other => other.to_string(),
         };
-        (
+        let mut res = (
             status,
             [(crate::caller::ERROR_HEADER, self.0.code())],
             axum::Json(json!({"error": {"code": self.0.code(), "message": message}})),
         )
-            .into_response()
+            .into_response();
+        if let Error::DpopRefused(v) = self.0 {
+            res.headers_mut()
+                .append(header::WWW_AUTHENTICATE, dpop_challenge(v));
+        }
+        res
     }
+}
+
+/// The `WWW-Authenticate` challenge of a failed DPoP check (RFC 9449,
+/// section 7.1).
+fn dpop_challenge(verdict: u8) -> HeaderValue {
+    let error = match verdict {
+        crate::policy::SENDER_NEEDS_DPOP => "",
+        crate::policy::SENDER_BAD_PROOF => ", error=\"invalid_dpop_proof\"",
+        _ => ", error=\"invalid_token\"",
+    };
+    let algs = crate::dpop::DPOP_ALGS.join(" ");
+    HeaderValue::from_str(&format!("DPoP algs=\"{algs}\"{error}"))
+        .unwrap_or_else(|_| HeaderValue::from_static("DPoP"))
 }
 
 type ApiResult<T> = std::result::Result<T, ApiError>;

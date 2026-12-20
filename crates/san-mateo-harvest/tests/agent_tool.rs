@@ -86,6 +86,8 @@ async fn grant(san: &SanMateo, user: &str) -> Secret {
             expires_in_ms: DAY_MS,
             max_uses: None,
             require_purpose: false,
+            require_dpop: false,
+            dpop_jkt: None,
         },
     )
     .await

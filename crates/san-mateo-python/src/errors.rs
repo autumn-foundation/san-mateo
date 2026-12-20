@@ -19,9 +19,10 @@ const ERRORS_MODULE: &str = "san_mateo._errors";
 #[must_use]
 pub const fn class_of(error: &Error) -> &'static str {
     match error {
-        Error::Unauthorized(_) | Error::InvalidConnectSession | Error::InvalidOAuthState => {
-            "Unauthorized"
-        }
+        Error::Unauthorized(_)
+        | Error::InvalidConnectSession
+        | Error::InvalidOAuthState
+        | Error::DpopRefused(_) => "Unauthorized",
         Error::GrantRefused(_) => "GrantRefused",
         Error::UnknownGrant(_) => "UnknownGrant",
         Error::UnknownProvider(_)

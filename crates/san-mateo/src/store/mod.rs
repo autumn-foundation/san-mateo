@@ -428,6 +428,12 @@ pub struct GrantRow {
     pub revoked_at: Option<DateTime<Utc>>,
     /// The last time that a call used the grant.
     pub last_used_at: Option<DateTime<Utc>>,
+    /// The grant takes only DPoP requests (ADR 0046).
+    pub require_dpop: bool,
+    /// The JWK SHA-256 thumbprint of the key of the holder. `None` with
+    /// `require_dpop`: the first good proof binds the grant. Once set, it
+    /// never changes.
+    pub dpop_jkt: Option<String>,
 }
 
 /// One entry of the append-only call log of the grants. It never holds a
@@ -821,6 +827,11 @@ pub trait Store: Send + Sync + 'static {
     /// Revokes a grant. A second revocation keeps the first time. Returns
     /// `false` when the grant does not exist.
     async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool>;
+    /// Binds a grant that requires DPoP and has no key to the key
+    /// thumbprint `jkt` (ADR 0046). Returns `false`, and changes nothing,
+    /// when the grant does not exist, does not require DPoP or already has
+    /// a key: the first bind wins.
+    async fn bind_grant_key(&self, env: &str, id: Uuid, jkt: &str) -> Result<bool>;
     /// Counts one call against each grant of `ids`, in one transaction.
     /// Each grant must exist, must not be revoked, and must have a call
     /// left. Otherwise nothing changes and the result is `false`.

@@ -1972,8 +1972,10 @@ impl Store for SqliteStore {
                 let n = tx.execute(
                     "INSERT INTO sm_grants (id, environment, parent_id, display_name, \
                      end_user_id, token_hash, integrations, expires_at, max_uses, uses, \
-                     created_at, revoked_at, last_used_at, require_purpose) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                     created_at, revoked_at, last_used_at, require_purpose, require_dpop, \
+                     dpop_jkt) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
+                     ?16) \
                      ON CONFLICT DO NOTHING",
                     params![
                         row.id.to_string(),
@@ -1990,6 +1992,8 @@ impl Store for SqliteStore {
                         row.revoked_at.map(us),
                         row.last_used_at.map(us),
                         row.require_purpose,
+                        row.require_dpop,
+                        row.dpop_jkt,
                     ],
                 )?;
                 tx.commit()?;
@@ -2058,6 +2062,22 @@ impl Store for SqliteStore {
                     "UPDATE sm_grants SET revoked_at = COALESCE(revoked_at, ?3) \
                      WHERE id = ?1 AND environment = ?2",
                     params![id.to_string(), env, us(at)],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn bind_grant_key(&self, env: &str, id: Uuid, jkt: &str) -> Result<bool> {
+        let env = env.to_owned();
+        let jkt = jkt.to_owned();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sm_grants SET dpop_jkt = ?3 \
+                     WHERE id = ?1 AND environment = ?2 AND require_dpop = 1 \
+                     AND dpop_jkt IS NULL",
+                    params![id.to_string(), env, jkt],
                 )
             })
             .await?;
@@ -2190,7 +2210,7 @@ impl Store for SqliteStore {
 
 const GRANT_COLUMNS: &str = "id, environment, parent_id, display_name, end_user_id, token_hash, \
      integrations, expires_at, max_uses, uses, created_at, revoked_at, last_used_at, \
-     require_purpose";
+     require_purpose, require_dpop, dpop_jkt";
 
 const GRANT_CALL_COLUMNS: &str = "id, environment, grant_id, integration, connection_id, method, \
      path, status, verdict, at, goal, intent";
@@ -2254,6 +2274,8 @@ fn read_grant(r: &Row<'_>) -> rusqlite::Result<GrantRow> {
         revoked_at: get_opt_time(r, 11)?,
         last_used_at: get_opt_time(r, 12)?,
         require_purpose: r.get(13)?,
+        require_dpop: r.get(14)?,
+        dpop_jkt: r.get(15)?,
     })
 }
 

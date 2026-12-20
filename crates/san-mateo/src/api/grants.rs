@@ -6,7 +6,8 @@
 //! secret key.
 
 use axum::body::Bytes;
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{FromRequestParts, OriginalUri, Path, RawQuery, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, Uri, header};
 use axum::response::Response;
 use serde::Deserialize;
@@ -17,11 +18,13 @@ use super::{
     ApiError, ApiResult, Caller, Env, body_json, header_str, invalid, proxy_request,
     proxy_response, query_get, query_pairs, rfc3339,
 };
+use crate::dpop::{DPOP_HEADER, normalize_htu};
 use crate::error::Error;
+use crate::policy::SENDER_BAD_PROOF;
 use crate::purpose::{CallPurpose, GOAL_HEADER, INTENT_HEADER};
 use crate::service::{
-    DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCreated, GrantRunway, GrantSpec, GrantTree, NarrowSpec,
-    SanMateo, verdict_name,
+    DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCreated, GrantPresentation, GrantRunway, GrantSpec,
+    GrantTree, NarrowSpec, SanMateo, verdict_name,
 };
 use crate::store::{GrantCallRow, GrantIntegration};
 
@@ -42,6 +45,8 @@ fn grant_json(g: &Grant) -> Value {
         "created_at": rfc3339(g.created_at),
         "revoked_at": g.revoked_at.map(rfc3339),
         "last_used_at": g.last_used_at.map(rfc3339),
+        "require_dpop": g.require_dpop,
+        "dpop_jkt": g.dpop_jkt,
     })
 }
 
@@ -70,19 +75,78 @@ fn grant_id(id: &str) -> ApiResult<Uuid> {
     Uuid::parse_str(id).map_err(|_| ApiError(Error::UnknownGrant(id.to_owned())))
 }
 
-/// The grant token of the caller, from `Authorization: Bearer`.
-pub(super) fn grant_token(headers: &HeaderMap) -> ApiResult<&str> {
+/// The grant token of the caller and its scheme: `Authorization: Bearer`
+/// (`false`) or `Authorization: DPoP` (`true`).
+fn presented_token(headers: &HeaderMap) -> ApiResult<(bool, &str)> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, token)| token.trim())
+        .and_then(|(scheme, token)| {
+            let token = token.trim();
+            if scheme.eq_ignore_ascii_case("bearer") {
+                Some((false, token))
+            } else if scheme.eq_ignore_ascii_case("dpop") {
+                Some((true, token))
+            } else {
+                None
+            }
+        })
         .ok_or_else(|| {
             ApiError(Error::Unauthorized(
-                "send the grant token as Authorization: Bearer".to_owned(),
+                "send the grant token as Authorization: Bearer or Authorization: DPoP".to_owned(),
             ))
         })
+}
+
+/// The URLs of a request that a DPoP proof can name: the path under the
+/// configured server URL, and the path that the client sent on the origin
+/// of the server URL, for a router that an app nests under a prefix.
+fn request_urls(san: &SanMateo, parts: &Parts) -> Vec<String> {
+    let base = san.config().server_url.trim_end_matches('/');
+    let mut urls: Vec<String> = Vec::with_capacity(2);
+    urls.extend(normalize_htu(&format!("{base}{}", parts.uri.path())));
+    if let (Some(original), Ok(server)) =
+        (parts.extensions.get::<OriginalUri>(), url::Url::parse(base))
+    {
+        let origin = server.origin().ascii_serialization();
+        urls.extend(normalize_htu(&format!("{origin}{}", original.path())));
+    }
+    urls.dedup();
+    urls
+}
+
+/// The grant token of a holder request, after the DPoP sender check of
+/// [`SanMateo::grant_sender`] (ADR 0046). Each route that takes a grant
+/// token takes it through this extractor.
+pub(super) struct GrantHolder(pub(super) String);
+
+impl FromRequestParts<SanMateo> for GrantHolder {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, san: &SanMateo) -> ApiResult<Self> {
+        let (dpop_scheme, token) = presented_token(&parts.headers)?;
+        let mut proofs = parts.headers.get_all(DPOP_HEADER).iter();
+        let proof = match (proofs.next(), proofs.next()) {
+            (None, _) => None,
+            // RFC 9449: exactly one proof, as text.
+            (Some(one), None) => Some(
+                one.to_str()
+                    .map_err(|_| ApiError(Error::DpopRefused(SENDER_BAD_PROOF)))?,
+            ),
+            (Some(_), Some(_)) => return Err(ApiError(Error::DpopRefused(SENDER_BAD_PROOF))),
+        };
+        let urls = request_urls(san, parts);
+        san.grant_sender(&GrantPresentation {
+            token,
+            dpop_scheme,
+            proof,
+            method: parts.method.as_str(),
+            urls: &urls,
+        })
+        .await?;
+        Ok(Self(token.to_owned()))
+    }
 }
 
 #[derive(Deserialize)]
@@ -96,6 +160,10 @@ struct CreateGrantBody {
     max_uses: Option<u64>,
     #[serde(default)]
     require_purpose: bool,
+    #[serde(default)]
+    require_dpop: bool,
+    #[serde(default)]
+    dpop_jkt: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -111,6 +179,10 @@ struct NarrowGrantBody {
     max_uses: Option<u64>,
     #[serde(default)]
     require_purpose: bool,
+    #[serde(default)]
+    require_dpop: bool,
+    #[serde(default)]
+    dpop_jkt: Option<String>,
 }
 
 pub(super) async fn create_grant(
@@ -130,6 +202,8 @@ pub(super) async fn create_grant(
                 expires_in_ms: b.expires_in_ms,
                 max_uses: b.max_uses,
                 require_purpose: b.require_purpose,
+                require_dpop: b.require_dpop,
+                dpop_jkt: b.dpop_jkt,
             },
         )
         .await?;
@@ -232,10 +306,10 @@ pub(super) async fn grant_tree(
 /// (ADR 0041). The reply has the shape of `GET /grants/{id}/tree`.
 pub(super) async fn holder_tree(
     State(san): State<SanMateo>,
-    headers: HeaderMap,
+    holder: GrantHolder,
     RawQuery(q): RawQuery,
 ) -> ApiResult<axum::Json<Value>> {
-    let token = grant_token(&headers)?;
+    let token = holder.0.as_str();
     let pairs = query_pairs(q.as_deref());
     if let Some((name, _)) = pairs.iter().find(|(k, _)| k != "grant_id") {
         return Err(invalid(format!("unknown query parameter {name}")));
@@ -265,10 +339,10 @@ pub(super) async fn grant_runway(
 /// (ADR 0042). The chain shows no id of a grant above the holder.
 pub(super) async fn holder_runway(
     State(san): State<SanMateo>,
-    headers: HeaderMap,
+    holder: GrantHolder,
     RawQuery(q): RawQuery,
 ) -> ApiResult<axum::Json<Value>> {
-    let token = grant_token(&headers)?;
+    let token = holder.0.as_str();
     let (target, window) = runway_query(q.as_deref(), &["grant_id", "window_ms"])?;
     let r = san.holder_grant_runway(token, target, window).await?;
     Ok(axum::Json(runway_json(&r)))
@@ -407,9 +481,9 @@ pub(super) async fn audit_ocsf(
 /// connect the others. It needs no secret key, only the grant token.
 pub(super) async fn view_grant(
     State(san): State<SanMateo>,
-    headers: HeaderMap,
+    holder: GrantHolder,
 ) -> ApiResult<axum::Json<Value>> {
-    let token = grant_token(&headers)?;
+    let token = holder.0.as_str();
     let view = san.grant_view(token).await?;
     let mut data = grant_json(&view.grant);
     data["integrations"] = view
@@ -445,10 +519,10 @@ struct CheckBody {
 /// has the error code that the proxy would give.
 pub(super) async fn check_grant(
     State(san): State<SanMateo>,
-    headers: HeaderMap,
+    holder: GrantHolder,
     body: Bytes,
 ) -> ApiResult<axum::Json<Value>> {
-    let token = grant_token(&headers)?;
+    let token = holder.0.as_str();
     let b: CheckBody = body_json(&body)?;
     let method = b.method.unwrap_or_else(|| "GET".to_owned());
     if Method::from_bytes(method.as_bytes()).is_err() {
@@ -482,10 +556,10 @@ struct ReleaseBody {
 /// (ADR 0040). `ended` is the number of grants that were live and are not.
 pub(super) async fn release_grant(
     State(san): State<SanMateo>,
-    headers: HeaderMap,
+    holder: GrantHolder,
     body: Bytes,
 ) -> ApiResult<axum::Json<Value>> {
-    let token = grant_token(&headers)?;
+    let token = holder.0.as_str();
     // A release cannot be undone. Take only an object or no body, so that
     // a JSON array (which serde reads as a struct) does not release.
     let b = match body_json::<Option<Value>>(&body)? {
@@ -505,10 +579,10 @@ pub(super) async fn release_grant(
 /// secret key, only the grant token.
 pub(super) async fn narrow_grant(
     State(san): State<SanMateo>,
-    headers: HeaderMap,
+    holder: GrantHolder,
     body: Bytes,
 ) -> ApiResult<axum::Json<Value>> {
-    let token = grant_token(&headers)?;
+    let token = holder.0.as_str();
     let b: Option<NarrowGrantBody> = body_json(&body)?;
     let b = b.unwrap_or_default();
     let created = san
@@ -520,6 +594,8 @@ pub(super) async fn narrow_grant(
                 expires_in_ms: b.expires_in_ms,
                 max_uses: b.max_uses,
                 require_purpose: b.require_purpose,
+                require_dpop: b.require_dpop,
+                dpop_jkt: b.dpop_jkt,
             },
         )
         .await?;
@@ -533,10 +609,11 @@ pub(super) async fn grant_proxy(
     Path((key, _path)): Path<(String, String)>,
     method: Method,
     uri: Uri,
+    holder: GrantHolder,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let token = grant_token(&headers)?;
+    let token = holder.0.as_str();
     let path_and_query = uri
         .path_and_query()
         .map_or_else(|| uri.path().to_owned(), |p| p.as_str().to_owned());

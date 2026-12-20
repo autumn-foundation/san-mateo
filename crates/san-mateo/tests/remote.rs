@@ -87,6 +87,8 @@ async fn grant(h: &Harness, write: bool, max_uses: Option<u64>) -> Secret {
                 expires_in_ms: DAY_MS,
                 max_uses,
                 require_purpose: false,
+                require_dpop: false,
+                dpop_jkt: None,
             },
         )
         .await
@@ -325,6 +327,8 @@ async fn grant_before_connect(h: &Harness) -> Secret {
                 expires_in_ms: DAY_MS,
                 max_uses: None,
                 require_purpose: false,
+                require_dpop: false,
+                dpop_jkt: None,
             },
         )
         .await
@@ -389,4 +393,101 @@ fn only_the_missing_integration_code_needs_a_connection() {
     )));
     assert!(!needs_connection(&Error::UnknownIntegration("crm".into())));
     assert!(!needs_connection(&Error::RefreshExhausted));
+}
+
+/// Sends each request to the San Mateo router nested under `/base`, as a
+/// host that mounts San Mateo under a prefix does.
+struct Nested(axum::Router);
+
+#[async_trait]
+impl HttpTransport for Nested {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let path = request
+            .url
+            .strip_prefix(SERVER)
+            .ok_or_else(|| TransportError::Invalid(request.url.clone()))?;
+        let mut req = Request::builder().method(request.method.as_str()).uri(path);
+        for (k, v) in &request.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let res = self
+            .0
+            .clone()
+            .oneshot(req.body(Body::from(request.body)).unwrap())
+            .await
+            .unwrap();
+        let status = res.status().as_u16();
+        let headers = res
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap().to_owned()))
+            .collect();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_remote_client_with_a_dpop_key_uses_a_bound_grant() {
+    let h = ready().await;
+    connect_crm(&h, "at-1", None, None).await;
+    let key = san_mateo::dpop::DpopKey::from_rsa_pem(
+        Secret::new(include_str!("data/test-only-rsa-pkcs8.pem")),
+        h.clock.clone(),
+        std::sync::Arc::new(san_mateo::clock::SeqEntropy::default()),
+    )
+    .unwrap();
+    let token = h
+        .san
+        .create_grant(
+            "dev",
+            GrantSpec {
+                display_name: "agent".into(),
+                end_user_id: end_user().id,
+                integrations: vec![GrantIntegration {
+                    key: "crm".into(),
+                    write: false,
+                }],
+                expires_in_ms: DAY_MS,
+                max_uses: None,
+                require_purpose: false,
+                require_dpop: false,
+                dpop_jkt: Some(key.jkt().to_owned()),
+            },
+        )
+        .await
+        .unwrap()
+        .token;
+    let app = axum::Router::new().nest("/base", san_mateo::api::router(h.san.clone()));
+    let transport: Arc<dyn HttpTransport> = Arc::new(Nested(app));
+    h.http.reply(
+        "GET",
+        &format!("{NOTES}?limit=5"),
+        HttpResponse::json(200, &json!([{"id": 1}])),
+    );
+
+    // Bearer alone does not use the grant.
+    let bare = RemoteClient::new(REMOTE, token.clone(), transport.clone()).unwrap();
+    let e = bare.call("crm", read_notes()).await.unwrap_err();
+    assert_eq!(e, Error::DpopRefused(san_mateo::policy::SENDER_NEEDS_DPOP));
+
+    // With the key, each call, the connect link and a narrowed child work.
+    let client = RemoteClient::new(REMOTE, token, transport)
+        .unwrap()
+        .with_dpop(key);
+    assert!(!format!("{client:?}").contains("PRIVATE KEY"));
+    for _ in 0..2 {
+        let reply = client.call("crm", read_notes()).await.unwrap();
+        assert_eq!(reply.status, 200);
+    }
+    assert_eq!(client.connect_link("crm").await.unwrap(), None);
+    let child = client.narrow(NarrowSpec::default()).await.unwrap();
+    assert_eq!(child.call("crm", read_notes()).await.unwrap().status, 200);
 }

@@ -1089,6 +1089,8 @@ impl SanMateo {
                             expires_in_ms: life_ms,
                             max_uses: *max_uses,
                             require_purpose: *require_purpose,
+                            require_dpop: false,
+                            dpop_jkt: None,
                         },
                     )
                     .await?;

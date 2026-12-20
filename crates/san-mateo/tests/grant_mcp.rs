@@ -78,6 +78,8 @@ async fn grant_in(h: &Harness, env: &str, integrations: &[(&str, bool)]) -> Stri
                 expires_in_ms: DAY_MS,
                 max_uses: None,
                 require_purpose: false,
+                require_dpop: false,
+                dpop_jkt: None,
             },
         )
         .await

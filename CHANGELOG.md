@@ -28,6 +28,11 @@ version change can break the API.
 
 ### Upgrade
 
+- `GrantRow`, `GrantSpec`, `NarrowSpec` and `Grant` have the new fields
+  `require_dpop` and `dpop_jkt`. Set `require_dpop: false, dpop_jkt: None`
+  in a struct literal for the old behaviour. A `Store` of your own needs
+  the new method `bind_grant_key`. The database stores add the migration
+  `20261220054626_grant_dpop`. The new error `Error::DpopRefused` gives 401.
 - An agent that asks for retries uses more of its grant budget: one call
   for each send. Give such a grant a larger `max_uses`.
 - A custom `OAUTH1` provider whose request token URL or proxy
@@ -38,6 +43,15 @@ version change can break the API.
 
 ### Added
 
+- **DPoP on grant tokens.** A grant with `"require_dpop": true` takes
+  only `Authorization: DPoP` requests with a DPoP proof (RFC 9449) of the
+  key of its holder, so a stolen token alone does not use it. Give the
+  key thumbprint (`dpop_jkt`, RFC 7638) at creation, or let the first
+  good proof bind the grant. Each holder route checks the proof, a `jti`
+  is good once, and a narrowed grant keeps DPoP. New in Rust:
+  `dpop::DpopKey`, `RemoteClient::with_dpop`, `SanMateo::grant_sender`.
+  The Verus spec proves that a DPoP grant never takes a bearer request.
+  ADR 0046.
 - **Provider catalogs in TOML.** A catalog file can now be TOML, with the
   keys of the Nango `providers.yaml` format: one table for each provider,
   `alias` and `inbound_webhook` included. A `.toml` name gives TOML, and

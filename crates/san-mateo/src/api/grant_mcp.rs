@@ -28,7 +28,7 @@ use super::mcp::{
     seg, str_arg, tool_result,
 };
 use super::mcp_protocol::{self, Envelope};
-use super::{ApiResult, grants::grant_token, router};
+use super::{ApiResult, grants::GrantHolder, router};
 use crate::caller::ERROR_HEADER;
 use crate::error::Error;
 use crate::purpose::{
@@ -454,6 +454,7 @@ const INSTRUCTIONS: &str = "Call the provider APIs of one end user through a San
 /// `POST /grant/mcp`.
 pub(super) async fn post_grant_mcp(
     State(san): State<SanMateo>,
+    holder: GrantHolder,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
@@ -462,7 +463,7 @@ pub(super) async fn post_grant_mcp(
             "the Origin is not allowed".to_owned(),
         )));
     }
-    let token = grant_token(&headers)?;
+    let token = holder.0.as_str();
     // Check the token before any method, so that a wrong token gets 401.
     san.grant_view(token).await?;
     let env = match mcp_protocol::parse(&headers, &body) {

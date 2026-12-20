@@ -608,6 +608,8 @@ pub struct GrantDb {
     pub revoked_at: Option<DateTime<Utc>>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub require_purpose: bool,
+    pub require_dpop: bool,
+    pub dpop_jkt: Option<String>,
 }
 
 impl GrantDb {
@@ -627,6 +629,8 @@ impl GrantDb {
             revoked_at: r.revoked_at,
             last_used_at: r.last_used_at,
             require_purpose: r.require_purpose,
+            require_dpop: r.require_dpop,
+            dpop_jkt: r.dpop_jkt.clone(),
         })
     }
 
@@ -646,6 +650,8 @@ impl GrantDb {
             revoked_at: self.revoked_at,
             last_used_at: self.last_used_at,
             require_purpose: self.require_purpose,
+            require_dpop: self.require_dpop,
+            dpop_jkt: self.dpop_jkt,
         })
     }
 }

@@ -967,6 +967,62 @@ curl -s "$SM/grant/proxy/github/repos/acme/app/issues" \
 
 See [ADR 0023](docs/adr/0023-goal-and-intent.md).
 
+### DPoP-bound grants
+
+A grant token is a bearer token: whoever holds it can use it. A grant
+with `"require_dpop": true` takes only requests that prove a key of the
+holder (DPoP, RFC 9449). A stolen token alone is not enough.
+
+```bash
+# Bind the grant to a key now (its RFC 7638 thumbprint), or leave
+# dpop_jkt out: then the first good proof binds the grant.
+curl -s "$SM/grants" -H "Authorization: Bearer $SECRET_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"display_name": "agent", "end_user_id": "user-1",
+       "integrations": [{"key": "github", "write": false}],
+       "expires_in_ms": 3600000, "dpop_jkt": "'"$JKT"'"}'
+
+curl -s "$SM/grant/proxy/github/user" \
+  -H "Authorization: DPoP $GRANT_TOKEN" -H "DPoP: $PROOF"
+```
+
+- The proof is a JWT of type `dpop+jwt`, signed with ES256 or RS256, with
+  the public key in its `jwk` header. Its claims are `jti`, `htm` (the
+  method), `htu` (the URL with no query), `iat` and `ath` (the SHA-256 of
+  the token). A proof is good for 2 minutes and one use.
+- Each holder route checks it: `/grant`, `/grant/check`,
+  `/grant/release`, `/grant/tree`, `/grant/runway`, `/grants/narrow`,
+  `/grant/proxy` and `/grant/mcp`.
+- A child of a DPoP grant requires DPoP too. It keeps the key of its
+  parent, or takes the `dpop_jkt` of a sub-agent in the narrow request.
+- A refusal is 401 with `dpop_required`, `invalid_dpop_proof` or
+  `dpop_wrong_key`, and `WWW-Authenticate: DPoP`.
+- In Rust, `RemoteClient::with_dpop` signs each request:
+
+```rust,no_run
+use std::sync::Arc;
+use san_mateo::caller::RemoteClient;
+use san_mateo::clock::{OsEntropy, SystemClock};
+use san_mateo::dpop::DpopKey;
+use san_mateo::{HttpTransport, Secret};
+
+# fn demo(pem: String, token: String, transport: Arc<dyn HttpTransport>) -> san_mateo::Result<()> {
+let key = DpopKey::from_rsa_pem(Secret::new(pem), Arc::new(SystemClock), Arc::new(OsEntropy))?;
+println!("dpop_jkt: {}", key.jkt());
+let client = RemoteClient::new(
+    "https://sm.example.com",
+    Secret::new(token),
+    transport,
+)?
+.with_dpop(key);
+# let _ = client;
+# Ok(())
+# }
+```
+
+The in-process `GrantCaller` has no network sender, so it does not check
+DPoP. See [ADR 0046](docs/adr/0046-dpop-grant-tokens.md).
+
 ### The grant MCP server
 
 An agent can use its grant through MCP: `POST /grant/mcp` with

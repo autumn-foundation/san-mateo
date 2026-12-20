@@ -40,6 +40,7 @@ pub mod caller;
 pub mod clock;
 pub mod credentials;
 pub mod crypto;
+pub mod dpop;
 pub mod error;
 pub mod functions;
 pub mod inbound;
@@ -88,8 +89,8 @@ pub use service::{
     ConnectSession, ConnectSessionCreated, ConnectSessionInput, Connection, ConnectionHealth,
     ConnectionHealthItem, ConnectionPatch, ConnectionSummary, EnvironmentConfig, ExplainRefusal,
     ExplainedHeader, GRANT_TOKEN_PREFIX, GetOptions, Grant, GrantCreated, GrantIntegrationView,
-    GrantSpec, GrantView, HeaderSource, HealthCounts, HealthQuery, HealthState, ImportConnection,
-    InboundReply, InboundReport, Integration, IntegrationPatch, IntegrationPlan,
+    GrantPresentation, GrantSpec, GrantView, HeaderSource, HealthCounts, HealthQuery, HealthState,
+    ImportConnection, InboundReply, InboundReport, Integration, IntegrationPatch, IntegrationPlan,
     IntegrationScopeGaps, IntegrationsPlan, MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS,
     McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest, McpEndpoint, McpSignIn, McpSignInStatus,
     McpToken, McpTokenError, McpTokenRequest, NarrowSpec, NewIntegration, PlanAction, Principal,

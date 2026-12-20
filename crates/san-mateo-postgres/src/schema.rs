@@ -196,6 +196,8 @@ diesel::table! {
         revoked_at -> Nullable<Timestamptz>,
         last_used_at -> Nullable<Timestamptz>,
         require_purpose -> Bool,
+        require_dpop -> Bool,
+        dpop_jkt -> Nullable<Text>,
     }
 }
 

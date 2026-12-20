@@ -861,6 +861,131 @@ pub const fn grant_runway_ms(left: u64, charged: u64, span_ms: u64) -> u64 {
     }
 }
 
+// ------------------------------------------------------------------- DPoP
+
+/// The verdict of a DPoP proof check: the proof is good.
+pub const DPOP_ACCEPT: u8 = 0;
+/// The type, the algorithm, the key or the signature of the proof is wrong.
+pub const DPOP_NOT_SIGNED: u8 = 1;
+/// The proof names another method or another URL.
+pub const DPOP_WRONG_REQUEST: u8 = 2;
+/// The proof names another token: its `ath` is not the hash of the token.
+pub const DPOP_WRONG_TOKEN: u8 = 3;
+/// The proof is issued after `now`, by more than the clock skew.
+pub const DPOP_NOT_YET_VALID: u8 = 4;
+/// The proof is older than the limit.
+pub const DPOP_TOO_OLD: u8 = 5;
+
+/// The longest age of a DPoP proof: 2 minutes. The store keeps each
+/// `jti` this long after its `iat`.
+pub const DPOP_MAX_AGE_MS: u64 = 120_000;
+/// The clock skew that a DPoP proof can have: 30 seconds.
+pub const DPOP_SKEW_MS: u64 = 30_000;
+
+/// Checks one DPoP proof (RFC 9449) and returns a `DPOP_*` verdict.
+///
+/// `signed` is true when the type is `dpop+jwt`, the algorithm is RS256 or
+/// ES256, the header has a public key and the key checks the signature.
+/// `request_ok` compares `htm` and `htu` with the request. `token_ok`
+/// compares `ath` with the hash of the token. The caller records the `jti`
+/// until `iat_ms + max_age_ms` after an accept. The Verus spec proves that
+/// an accept needs every condition, and that no proof is accepted at or
+/// after `iat_ms + max_age_ms` (so a purged `jti` cannot come back).
+#[must_use]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the Verus spec states the check over plain values; the body must match it"
+)]
+pub const fn dpop_proof_check(
+    signed: bool,
+    request_ok: bool,
+    token_ok: bool,
+    now_ms: u64,
+    iat_ms: u64,
+    max_age_ms: u64,
+    skew_ms: u64,
+) -> u8 {
+    if !signed {
+        DPOP_NOT_SIGNED
+    } else if !request_ok {
+        DPOP_WRONG_REQUEST
+    } else if !token_ok {
+        DPOP_WRONG_TOKEN
+    } else if iat_ms > now_ms && iat_ms - now_ms > skew_ms {
+        DPOP_NOT_YET_VALID
+    } else if now_ms >= iat_ms && now_ms - iat_ms >= max_age_ms {
+        DPOP_TOO_OLD
+    } else {
+        DPOP_ACCEPT
+    }
+}
+
+/// The verdict of a sender check: the holder may use the grant.
+pub const SENDER_ALLOW: u8 = 0;
+/// The grant requires DPoP, and the request has no DPoP proof.
+pub const SENDER_NEEDS_DPOP: u8 = 1;
+/// The DPoP proof is not good.
+pub const SENDER_BAD_PROOF: u8 = 2;
+/// The DPoP proof is signed with another key than the key of the grant.
+pub const SENDER_WRONG_KEY: u8 = 3;
+/// The holder may use the grant, and the grant is bound to the key of the
+/// proof now. The caller binds it with a compare-and-swap.
+pub const SENDER_BIND: u8 = 4;
+/// The request uses the DPoP scheme, and the grant does not require DPoP.
+pub const SENDER_NOT_BOUND: u8 = 5;
+
+/// Checks the sender of one grant request and returns a `SENDER_*`
+/// verdict (ADR 0046).
+///
+/// `required` is true for a grant that requires DPoP. `bound` is true
+/// when the grant has a key thumbprint. `dpop_scheme` is true for
+/// `Authorization: DPoP`. `proof_ok` is true when a proof is present and
+/// [`dpop_proof_check`] accepts it and its `jti` is new. `key_match`
+/// compares the thumbprint of the proof key with the key of the grant.
+///
+/// The Verus spec proves that a grant that requires DPoP never allows a
+/// bearer request, that each allow of such a grant needs a good proof with
+/// the key of the grant, that a bind needs a good proof and a grant with
+/// no key, and that a grant that does not require DPoP takes bearer
+/// requests only.
+#[must_use]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the Verus spec states the check over plain values; the body must match it"
+)]
+pub const fn sender_check(
+    required: bool,
+    bound: bool,
+    dpop_scheme: bool,
+    proof_ok: bool,
+    key_match: bool,
+) -> u8 {
+    if !required {
+        if dpop_scheme {
+            SENDER_NOT_BOUND
+        } else {
+            SENDER_ALLOW
+        }
+    } else if !dpop_scheme {
+        SENDER_NEEDS_DPOP
+    } else if !proof_ok {
+        SENDER_BAD_PROOF
+    } else if !bound {
+        SENDER_BIND
+    } else if !key_match {
+        SENDER_WRONG_KEY
+    } else {
+        SENDER_ALLOW
+    }
+}
+
+/// Returns the `require_dpop` flag of a narrowed grant. A child of a grant
+/// that requires DPoP requires it too.
+#[must_use]
+pub const fn grant_narrow_dpop(parent: bool, asked: bool) -> bool {
+    parent || asked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1427,6 +1552,9 @@ mod tests {
             "grant_chain_standing",
             "grant_release_reaches",
             "grant_runway_ms",
+            "dpop_proof_check",
+            "sender_check",
+            "grant_narrow_dpop",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }
@@ -1923,6 +2051,117 @@ mod tests {
         fn expired_is_monotonic_in_time(now in 0_u64..1_000_000, later in 0_u64..1_000_000, exp in 0_u64..2_000_000, buf in 0_u64..100_000) {
             if token_expired(now, exp, buf) {
                 prop_assert!(token_expired(now.saturating_add(later), exp, buf));
+            }
+        }
+    }
+
+    #[test]
+    fn dpop_proof_check_cases() {
+        let (age, skew) = (DPOP_MAX_AGE_MS, DPOP_SKEW_MS);
+        let now = 1_000_000;
+        assert_eq!(
+            dpop_proof_check(true, true, true, now, now, age, skew),
+            DPOP_ACCEPT
+        );
+        assert_eq!(
+            dpop_proof_check(false, true, true, now, now, age, skew),
+            DPOP_NOT_SIGNED
+        );
+        assert_eq!(
+            dpop_proof_check(true, false, true, now, now, age, skew),
+            DPOP_WRONG_REQUEST
+        );
+        assert_eq!(
+            dpop_proof_check(true, true, false, now, now, age, skew),
+            DPOP_WRONG_TOKEN
+        );
+        assert_eq!(
+            dpop_proof_check(true, true, true, now, now + skew, age, skew),
+            DPOP_ACCEPT
+        );
+        assert_eq!(
+            dpop_proof_check(true, true, true, now, now + skew + 1, age, skew),
+            DPOP_NOT_YET_VALID
+        );
+        assert_eq!(
+            dpop_proof_check(true, true, true, now, now - age + 1, age, skew),
+            DPOP_ACCEPT
+        );
+        assert_eq!(
+            dpop_proof_check(true, true, true, now, now - age, age, skew),
+            DPOP_TOO_OLD
+        );
+        assert_eq!(
+            dpop_proof_check(true, true, true, u64::MAX, 0, age, skew),
+            DPOP_TOO_OLD
+        );
+    }
+
+    #[test]
+    fn sender_check_cases() {
+        assert_eq!(
+            sender_check(false, false, false, false, false),
+            SENDER_ALLOW
+        );
+        assert_eq!(
+            sender_check(false, false, true, true, false),
+            SENDER_NOT_BOUND
+        );
+        assert_eq!(
+            sender_check(true, true, false, false, false),
+            SENDER_NEEDS_DPOP
+        );
+        assert_eq!(
+            sender_check(true, true, false, true, true),
+            SENDER_NEEDS_DPOP
+        );
+        assert_eq!(
+            sender_check(true, true, true, false, true),
+            SENDER_BAD_PROOF
+        );
+        assert_eq!(sender_check(true, false, true, true, false), SENDER_BIND);
+        assert_eq!(
+            sender_check(true, true, true, true, false),
+            SENDER_WRONG_KEY
+        );
+        assert_eq!(sender_check(true, true, true, true, true), SENDER_ALLOW);
+        assert!(grant_narrow_dpop(true, false));
+        assert!(grant_narrow_dpop(false, true));
+        assert!(!grant_narrow_dpop(false, false));
+    }
+
+    proptest! {
+        #[test]
+        fn an_accepted_proof_is_younger_than_the_kept_time(
+            now in any::<u64>(), iat in any::<u64>(), age in 1_u64..1_000_000, skew in 0_u64..1_000_000
+        ) {
+            if dpop_proof_check(true, true, true, now, iat, age, skew) == DPOP_ACCEPT {
+                prop_assert!(u128::from(now) < u128::from(iat) + u128::from(age));
+                prop_assert!(u128::from(iat) <= u128::from(now) + u128::from(skew));
+            }
+        }
+
+        #[test]
+        fn a_dpop_grant_never_takes_a_bearer_request(
+            bound: bool, proof: bool, key: bool
+        ) {
+            let v = sender_check(true, bound, false, proof, key);
+            prop_assert_eq!(v, SENDER_NEEDS_DPOP);
+        }
+
+        #[test]
+        fn each_pass_of_a_dpop_grant_needs_its_key(
+            required: bool, bound: bool, scheme: bool, proof: bool, key: bool
+        ) {
+            let v = sender_check(required, bound, scheme, proof, key);
+            if required && v == SENDER_ALLOW {
+                prop_assert!(scheme && proof && bound && key);
+            }
+            if v == SENDER_BIND {
+                prop_assert!(required && scheme && proof && !bound);
+            }
+            if !required {
+                prop_assert_eq!(v == SENDER_ALLOW, !scheme);
             }
         }
     }

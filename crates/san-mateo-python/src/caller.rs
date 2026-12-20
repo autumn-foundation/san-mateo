@@ -26,6 +26,7 @@ fn narrow_spec(
     expires_in: Option<&Bound<'_, PyAny>>,
     max_uses: Option<u64>,
     require_purpose: bool,
+    (require_dpop, dpop_jkt): (bool, Option<String>),
 ) -> PyResult<NarrowSpec> {
     Ok(NarrowSpec {
         display_name,
@@ -33,6 +34,8 @@ fn narrow_spec(
         expires_in_ms: expires_in.map(millis).transpose()?,
         max_uses,
         require_purpose,
+        require_dpop,
+        dpop_jkt,
     })
 }
 
@@ -137,7 +140,11 @@ impl GrantCaller {
     ///
     /// `InvalidInput` for wrong arguments. The awaitable raises the errors
     /// of a narrow, for example `GrantRefused` for a wider child.
-    #[pyo3(signature = (*, display_name = String::new(), integrations = None, expires_in = None, max_uses = None, require_purpose = false))]
+    #[pyo3(signature = (*, display_name = String::new(), integrations = None, expires_in = None, max_uses = None, require_purpose = false, require_dpop = false, dpop_jkt = None))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the keyword arguments of the Python method"
+    )]
     fn narrow<'py>(
         &self,
         py: Python<'py>,
@@ -146,6 +153,8 @@ impl GrantCaller {
         expires_in: Option<&Bound<'py, PyAny>>,
         max_uses: Option<u64>,
         require_purpose: bool,
+        require_dpop: bool,
+        dpop_jkt: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let spec = narrow_spec(
             display_name,
@@ -153,6 +162,7 @@ impl GrantCaller {
             expires_in,
             max_uses,
             require_purpose,
+            (require_dpop, dpop_jkt),
         )?;
         let caller = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -299,7 +309,11 @@ impl RemoteClient {
     /// # Errors
     ///
     /// `InvalidInput` for wrong arguments.
-    #[pyo3(signature = (*, display_name = String::new(), integrations = None, expires_in = None, max_uses = None, require_purpose = false))]
+    #[pyo3(signature = (*, display_name = String::new(), integrations = None, expires_in = None, max_uses = None, require_purpose = false, require_dpop = false, dpop_jkt = None))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the keyword arguments of the Python method"
+    )]
     fn narrow<'py>(
         &self,
         py: Python<'py>,
@@ -308,6 +322,8 @@ impl RemoteClient {
         expires_in: Option<&Bound<'py, PyAny>>,
         max_uses: Option<u64>,
         require_purpose: bool,
+        require_dpop: bool,
+        dpop_jkt: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let spec = narrow_spec(
             display_name,
@@ -315,6 +331,7 @@ impl RemoteClient {
             expires_in,
             max_uses,
             require_purpose,
+            (require_dpop, dpop_jkt),
         )?;
         let caller = self.inner.clone();
         let url = self.url.clone();

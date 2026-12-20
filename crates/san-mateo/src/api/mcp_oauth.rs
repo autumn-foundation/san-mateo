@@ -91,7 +91,7 @@ fn protected_resource(san: &SanMateo, endpoint: McpEndpoint) -> ApiResult<axum::
         return Err(ApiError(Error::UnknownSignIn("this server".to_owned())));
     }
     let servers: Vec<String> = envs.iter().map(|e| san.mcp_issuer(e)).collect();
-    Ok(axum::Json(json!({
+    let mut body = json!({
         "resource": san.mcp_resource(endpoint),
         "authorization_servers": servers,
         "bearer_methods_supported": ["header"],
@@ -99,7 +99,12 @@ fn protected_resource(san: &SanMateo, endpoint: McpEndpoint) -> ApiResult<axum::
             McpEndpoint::Management => "San Mateo management MCP",
             McpEndpoint::Grant => "San Mateo grant MCP",
         },
-    })))
+    });
+    if endpoint == McpEndpoint::Grant {
+        // RFC 9728: a grant token can be DPoP-bound (ADR 0046).
+        body["dpop_signing_alg_values_supported"] = json!(crate::dpop::DPOP_ALGS);
+    }
+    Ok(axum::Json(body))
 }
 
 /// `GET /.well-known/oauth-protected-resource/mcp` (RFC 9728).
@@ -169,7 +174,8 @@ fn challenge(san: &SanMateo, endpoint: McpEndpoint, mut res: Response) -> Respon
             endpoint.path()
         );
         if let Ok(v) = HeaderValue::from_str(&format!("Bearer resource_metadata=\"{url}\"")) {
-            res.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+            // Append: a failed DPoP check has its own DPoP challenge.
+            res.headers_mut().append(header::WWW_AUTHENTICATE, v);
         }
     }
     res

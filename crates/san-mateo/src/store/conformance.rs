@@ -82,6 +82,7 @@ where
     grant_calls(make().await).await;
     environment_grant_calls_page_in_order(make().await).await;
     grant_purpose_round_trips(make().await).await;
+    grant_dpop_binds_once(make().await).await;
     environment_state(make().await).await;
     record_purge_removes_one_model(make().await).await;
     environments_are_isolated(make().await).await;
@@ -1902,6 +1903,8 @@ fn grant(env: &str, parent: Option<Uuid>, created: i64, max_uses: Option<u64>) -
         created_at: t(created),
         revoked_at: None,
         last_used_at: None,
+        require_dpop: false,
+        dpop_jkt: None,
     }
 }
 
@@ -2026,6 +2029,46 @@ pub async fn grant_calls(s: Arc<dyn Store>) {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+pub async fn grant_dpop_binds_once(s: Arc<dyn Store>) {
+    let e = env();
+    let bound = GrantRow {
+        require_dpop: true,
+        dpop_jkt: Some("jkt-bound".to_owned()),
+        ..grant(&e, None, 1, None)
+    };
+    let open = GrantRow {
+        require_dpop: true,
+        ..grant(&e, None, 2, None)
+    };
+    let bearer = grant(&e, None, 3, None);
+    for g in [bound.clone(), open.clone(), bearer.clone()] {
+        s.insert_grant(g).await.unwrap();
+    }
+    // Both fields round-trip.
+    assert_eq!(
+        s.get_grant(&e, bound.id).await.unwrap(),
+        Some(bound.clone())
+    );
+    assert_eq!(s.get_grant(&e, open.id).await.unwrap(), Some(open.clone()));
+    // A bound grant keeps its key. A bearer grant takes no key.
+    assert!(!s.bind_grant_key(&e, bound.id, "jkt-x").await.unwrap());
+    assert!(!s.bind_grant_key(&e, bearer.id, "jkt-x").await.unwrap());
+    let got = s.get_grant(&e, bearer.id).await.unwrap().unwrap();
+    assert_eq!(got.dpop_jkt, None);
+    // Another environment and an unknown grant change nothing.
+    assert!(!s.bind_grant_key(&env(), open.id, "jkt-x").await.unwrap());
+    assert!(!s.bind_grant_key(&e, Uuid::new_v4(), "jkt-x").await.unwrap());
+    // The first bind wins.
+    assert!(s.bind_grant_key(&e, open.id, "jkt-first").await.unwrap());
+    assert!(!s.bind_grant_key(&e, open.id, "jkt-second").await.unwrap());
+    let got = s.get_grant(&e, open.id).await.unwrap().unwrap();
+    assert_eq!(got.dpop_jkt.as_deref(), Some("jkt-first"));
+    assert_eq!(
+        s.get_grant_by_hash(&open.token_hash).await.unwrap(),
+        Some(got)
     );
 }
 
