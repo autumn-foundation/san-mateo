@@ -630,7 +630,7 @@ impl SanMateo {
         };
         let ids: Vec<Uuid> = chain.iter().map(|g| g.id).collect();
         // The hook decides after the chain and before the charge, so a
-        // refused call costs no call of the budget (ADR 0044).
+        // refused call costs no call of the budget (ADR 0047).
         let verdict = self
             .policy_verdict(PolicyCall {
                 id: log.id,
@@ -675,7 +675,7 @@ impl SanMateo {
     /// The verdict is advice. A call of another holder of the chain can use
     /// the last call between the check and the call, and the proxy decides
     /// again at each call. With a call policy hook, the check asks the hook
-    /// too, with no path (ADR 0044).
+    /// too, with no path (ADR 0047).
     ///
     /// # Errors
     ///
@@ -764,7 +764,7 @@ impl SanMateo {
 
     /// The verdict of the call policy hook for `call`: [`GRANT_ALLOW`]
     /// with no hook. The hook fails closed: an error and a time out refuse
-    /// the call (ADR 0044).
+    /// the call (ADR 0047).
     async fn policy_verdict(&self, call: PolicyCall) -> u8 {
         let Some(hook) = &self.inner.policy else {
             return GRANT_ALLOW;

@@ -1896,13 +1896,13 @@ pub const PDP_PERMIT: u8 = 0;
 pub const PDP_DENY: u8 = 1;
 /// The outside policy engine gave no decision.
 pub const PDP_ERROR: u8 = 2;
-/// The outside policy engine denies the call (ADR 0044).
+/// The outside policy engine denies the call (ADR 0047).
 pub const GRANT_POLICY_DENIED: u8 = 8;
-/// The outside policy engine gave no decision (ADR 0044).
+/// The outside policy engine gave no decision (ADR 0047).
 pub const GRANT_POLICY_UNAVAILABLE: u8 = 9;
 
 /// Turns the outcome of the call policy hook into a `GRANT_*` verdict
-/// (ADR 0044). The hook fails closed.
+/// (ADR 0047). The hook fails closed.
 pub fn policy_hook_verdict(outcome: u8) -> (r: u8)
     ensures
         (r == GRANT_ALLOW) == (outcome == PDP_PERMIT),

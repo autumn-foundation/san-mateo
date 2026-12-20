@@ -1,5 +1,5 @@
 //! The call policy hook: an outside policy engine that can refuse a grant
-//! call (ADR 0044).
+//! call (ADR 0047).
 //!
 //! The grant chain decides first. When the chain allows a call, San Mateo
 //! asks the hook before it charges the call or sends it upstream. The hook

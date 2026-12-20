@@ -1,4 +1,4 @@
-//! The call policy hook (ADR 0044): an outside policy engine that can refuse
+//! The call policy hook (ADR 0047): an outside policy engine that can refuse
 //! a grant call. Over AuthZEN and with an engine of the app, in the proxy,
 //! in the preflight check and over HTTP.
 

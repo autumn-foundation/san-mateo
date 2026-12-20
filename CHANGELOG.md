@@ -50,7 +50,7 @@ version change can break the API.
   gives `grant_policy_unavailable` (503, retryable): the hook fails
   closed. The call log names them `policy_denied` and
   `policy_unavailable`. `policy::policy_hook_verdict`, proved in Verus to
-  allow a call only on a permit. ADR 0044.
+  allow a call only on a permit. ADR 0047.
 - **Provider catalogs in TOML.** A catalog file can now be TOML, with the
   keys of the Nango `providers.yaml` format: one table for each provider,
   `alias` and `inbound_webhook` included. A `.toml` name gives TOML, and
