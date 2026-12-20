@@ -120,9 +120,9 @@ impl Jwt {
         self.claims.get(name).and_then(Value::as_str)
     }
 
-    /// A claim of any JSON type, for example the `cnf` object.
+    /// A claim of any JSON type.
     #[must_use]
-    pub fn claim_value(&self, name: &str) -> Option<&Value> {
+    pub fn claim(&self, name: &str) -> Option<&Value> {
         self.claims.get(name)
     }
 

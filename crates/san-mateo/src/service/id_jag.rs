@@ -310,7 +310,7 @@ impl SanMateo {
     /// Returns a key set from the cache or the network. An unknown `kid`
     /// fetches the set again, at most one time each
     /// [`KEY_SET_REFETCH_MS`]. The fetch follows no redirect.
-    async fn key_set(&self, uri: &str, kid: Option<&str>) -> Result<Jwks> {
+    pub(super) async fn key_set(&self, uri: &str, kid: Option<&str>) -> Result<Jwks> {
         let now = self.now();
         let cached = {
             let cache = self
@@ -563,7 +563,7 @@ impl SanMateo {
 /// proof of the request (ADR 0046). An ID-JAG with no `cnf` passes. A
 /// `cnf` needs a `jkt` member and a proof of that key.
 fn cnf_check(jwt: &Jwt, jkt: Option<&str>) -> std::result::Result<(), McpTokenError> {
-    let Some(cnf) = jwt.claim_value("cnf") else {
+    let Some(cnf) = jwt.claim("cnf") else {
         return Ok(());
     };
     match (cnf.get("jkt").and_then(serde_json::Value::as_str), jkt) {

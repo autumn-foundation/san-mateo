@@ -114,10 +114,7 @@ mod rc {
 
     pub fn rs256_public(pem: &str) -> Result<(Vec<u8>, Vec<u8>), BadKey> {
         let key = private_key(pem)?;
-        Ok((
-            key.n().as_ref().to_be_bytes_trimmed_vartime().into_vec(),
-            key.e().to_be_bytes_trimmed_vartime().into_vec(),
-        ))
+        Ok((key.n_bytes().to_vec(), key.e_bytes().to_vec()))
     }
 
     pub fn rs256_sign(pem: &str, message: &[u8]) -> Result<Vec<u8>, BadKey> {
@@ -169,8 +166,8 @@ pub fn rs256_sign(pem: &str, message: &[u8]) -> Result<Vec<u8>, BadKey> {
     backend::rs256_sign(pem, message)
 }
 
-/// Returns the public key `(n, e)` of a PEM RSA private key, both
-/// big-endian with no leading zero byte.
+/// The public key `(n, e)` of a PEM RSA private key, both big-endian with
+/// no leading zero bytes. A JWK of the key holds them as `n` and `e`.
 ///
 /// # Errors
 ///
@@ -273,6 +270,8 @@ mod tests {
                 let a = aws::rs256_sign(&pem, message).unwrap();
                 let r = rc::rs256_sign(&pem, message).unwrap();
                 assert_eq!(a, r);
+                assert_eq!(aws::rs256_public(&pem).unwrap(), (n.clone(), e.clone()));
+                assert_eq!(rc::rs256_public(&pem).unwrap(), (n.clone(), e.clone()));
                 assert!(aws::rs256_verify(&n, &e, message, &r));
                 assert!(rc::rs256_verify(&n, &e, message, &a));
                 assert!(!rc::rs256_verify(&n, &e, b"header.other", &a));
