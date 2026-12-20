@@ -6,9 +6,9 @@ use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use san_mateo::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization, Tags};
 use san_mateo::store::{
-    ApiKeyRow, ConnectSessionRow, ConnectionRow, EnvironmentStateRow, GrantCallRow, GrantRow,
-    IntegrationRow, McpAuthRequestRow, McpRefreshFamilyRow, OAuthSessionRow, RecordRow, SyncCounts,
-    SyncStateRow, SyncStatus,
+    ApiKeyRow, ConnectSessionRow, ConnectionRow, EnvironmentStateRow, GrantActor, GrantCallRow,
+    GrantRow, IntegrationRow, McpAuthRequestRow, McpRefreshFamilyRow, OAuthSessionRow, RecordRow,
+    SyncCounts, SyncStateRow, SyncStatus,
 };
 use san_mateo::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -608,6 +608,8 @@ pub struct GrantDb {
     pub revoked_at: Option<DateTime<Utc>>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub require_purpose: bool,
+    pub actor_issuer: Option<String>,
+    pub actor_subject: Option<String>,
 }
 
 impl GrantDb {
@@ -627,6 +629,8 @@ impl GrantDb {
             revoked_at: r.revoked_at,
             last_used_at: r.last_used_at,
             require_purpose: r.require_purpose,
+            actor_issuer: r.actor.as_ref().map(|a| a.issuer.clone()),
+            actor_subject: r.actor.as_ref().map(|a| a.subject.clone()),
         })
     }
 
@@ -646,6 +650,10 @@ impl GrantDb {
             revoked_at: self.revoked_at,
             last_used_at: self.last_used_at,
             require_purpose: self.require_purpose,
+            actor: match (self.actor_issuer, self.actor_subject) {
+                (Some(issuer), Some(subject)) => Some(GrantActor { issuer, subject }),
+                _ => None,
+            },
         })
     }
 }

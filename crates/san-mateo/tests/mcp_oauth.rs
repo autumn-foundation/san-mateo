@@ -224,7 +224,11 @@ async fn discovery_names_the_server_of_each_endpoint() {
     assert_eq!(m["response_types_supported"], json!(["code"]));
     assert_eq!(
         m["grant_types_supported"],
-        json!(["authorization_code", "refresh_token"])
+        json!([
+            "authorization_code",
+            "refresh_token",
+            "urn:ietf:params:oauth:grant-type:token-exchange"
+        ])
     );
     assert_eq!(m["code_challenge_methods_supported"], json!(["S256"]));
     assert_eq!(m["token_endpoint_auth_methods_supported"], json!(["none"]));
@@ -848,7 +852,11 @@ async fn the_server_metadata_lists_refresh_and_revocation() {
     .await;
     assert_eq!(
         r.body["grant_types_supported"],
-        json!(["authorization_code", "refresh_token"])
+        json!([
+            "authorization_code",
+            "refresh_token",
+            "urn:ietf:params:oauth:grant-type:token-exchange"
+        ])
     );
     assert_eq!(r.body["revocation_endpoint"], format!("{ISSUER}/revoke"));
     assert_eq!(

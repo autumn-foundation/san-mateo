@@ -861,6 +861,23 @@ pub const fn grant_runway_ms(left: u64, charged: u64, span_ms: u64) -> u64 {
     }
 }
 
+// ------------------------------------------------------------ token exchange
+
+/// Returns the access class of one integration of an exchanged grant
+/// (ADR 0045): the lowest of the parent grant, the actor and the request.
+///
+/// Each argument is a `FIT_*` class: `FIT_DROP` (not listed), `FIT_READ` or
+/// `FIT_WRITE`. A missing actor or a missing `scope` passes `FIT_WRITE`, so
+/// it limits nothing. The Verus spec proves that the result is at most each
+/// argument, so a token exchange never widens the parent grant or the trust
+/// of the actor, and that write needs write on all three sides.
+#[must_use]
+pub const fn exchange_access(parent: u8, actor: u8, asked: u8) -> u8 {
+    let pa = if parent < actor { parent } else { actor };
+    let r = if pa < asked { pa } else { asked };
+    if r > FIT_WRITE { FIT_WRITE } else { r }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1094,6 +1111,27 @@ mod tests {
             GRANT_EXHAUSTED,
         ] {
             assert_eq!(ocsf_outcome(v, true, 200), (OCSF_FAILURE, OCSF_MEDIUM));
+        }
+    }
+
+    #[test]
+    fn exchange_access_is_the_lowest_class() {
+        assert_eq!(exchange_access(FIT_WRITE, FIT_WRITE, FIT_WRITE), FIT_WRITE);
+        assert_eq!(exchange_access(FIT_WRITE, FIT_READ, FIT_WRITE), FIT_READ);
+        assert_eq!(exchange_access(FIT_READ, FIT_WRITE, FIT_WRITE), FIT_READ);
+        assert_eq!(exchange_access(FIT_WRITE, FIT_WRITE, FIT_DROP), FIT_DROP);
+        assert_eq!(exchange_access(FIT_DROP, FIT_WRITE, FIT_WRITE), FIT_DROP);
+        assert_eq!(exchange_access(u8::MAX, u8::MAX, u8::MAX), FIT_WRITE);
+    }
+
+    proptest! {
+        #[test]
+        fn exchange_access_never_widens(p in 0u8..=3, a in 0u8..=3, q in 0u8..=3) {
+            let r = exchange_access(p, a, q);
+            prop_assert!(r <= p && r <= a && r <= q && r <= FIT_WRITE);
+            if r == FIT_WRITE {
+                prop_assert!(p >= FIT_WRITE && a >= FIT_WRITE && q >= FIT_WRITE);
+            }
         }
     }
 
@@ -1427,6 +1465,7 @@ mod tests {
             "grant_chain_standing",
             "grant_release_reaches",
             "grant_runway_ms",
+            "exchange_access",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }

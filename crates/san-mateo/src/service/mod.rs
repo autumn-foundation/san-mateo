@@ -51,10 +51,15 @@ pub use id_jag::{
 };
 mod integrations;
 mod mcp_auth;
+mod workload;
 pub use mcp_auth::{
     CLIENT_DOC_TTL_MS, MAX_CLIENT_DOC_BYTES, MCP_CODE_PREFIX, MCP_CODE_TTL_MS, MCP_REFRESH_PREFIX,
     MCP_REQUEST_TTL_MS, McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest, McpEndpoint,
     McpSignIn, McpSignInStatus, McpToken, McpTokenError, McpTokenRequest,
+};
+pub use workload::{
+    ACCESS_TOKEN_TYPE, DEFAULT_EXCHANGE_TTL_MS, DEFAULT_WORKLOAD_ASSERTION_LIFE_MS, JWT_TOKEN_TYPE,
+    MAX_WORKLOAD_ASSERTION_LIFE_MS, TOKEN_EXCHANGE_GRANT, TrustedWorkload,
 };
 mod modes;
 mod plan;
@@ -120,6 +125,10 @@ pub struct EnvironmentConfig {
     /// The identity providers whose ID-JAGs the token endpoint accepts (ADR 0021). An
     /// environment with one has MCP sign-in, also with no login page.
     pub trusted_issuers: Vec<TrustedIssuer>,
+    /// The workload issuers whose assertions the token endpoint accepts,
+    /// with the JWT bearer grant and with token exchange (ADR 0045). An
+    /// environment with one has a token endpoint, also with no login page.
+    pub trusted_workloads: Vec<TrustedWorkload>,
 }
 
 impl EnvironmentConfig {
@@ -134,7 +143,17 @@ impl EnvironmentConfig {
             grant_connect_url: None,
             oauth_login_url: None,
             trusted_issuers: Vec::new(),
+            trusted_workloads: Vec::new(),
         }
+    }
+
+    /// `true` when the environment has a token endpoint: a login page, a
+    /// trusted issuer or a trusted workload issuer.
+    #[must_use]
+    pub const fn has_token_endpoint(&self) -> bool {
+        self.oauth_login_url.is_some()
+            || !self.trusted_issuers.is_empty()
+            || !self.trusted_workloads.is_empty()
     }
 }
 
@@ -727,7 +746,7 @@ impl SanMateoBuilder {
             }
             // `/oauth2/auth/{key}` and `/oauth2/requests/{id}` use these
             // names, so a sign-in issuer cannot.
-            let sign_in = env.oauth_login_url.is_some() || !env.trusted_issuers.is_empty();
+            let sign_in = env.has_token_endpoint();
             if sign_in && matches!(env.id.as_str(), "auth" | "requests") {
                 return Err(invalid(
                     "an environment with MCP sign-in cannot have the id auth or requests",
@@ -740,6 +759,7 @@ impl SanMateoBuilder {
                     return Err(invalid("a trusted issuer is listed twice"));
                 }
             }
+            TrustedWorkload::validate_all(&env.trusted_workloads)?;
             if env_by_hash
                 .insert(keys.lookup_hash(env.secret_key.expose()), i)
                 .is_some()

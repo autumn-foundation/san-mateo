@@ -299,6 +299,9 @@ impl ServerConfig {
             let issuers = s
                 .trusted_issuers()
                 .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+            let workloads = s
+                .trusted_workloads()
+                .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
             let Some(env) = config
                 .service
                 .environments
@@ -312,6 +315,8 @@ impl ServerConfig {
             };
             // The ID-JAG issuers of the file go to its environment (ADR 0021).
             env.trusted_issuers = issuers;
+            // The workload issuers of the file go there too (ADR 0045).
+            env.trusted_workloads = workloads;
         }
         Ok(config)
     }

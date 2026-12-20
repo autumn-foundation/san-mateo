@@ -182,7 +182,7 @@ fn client_error(why: impl Into<String>) -> McpTokenError {
     token_error("invalid_client", why)
 }
 
-fn grant_error(why: impl Into<String>) -> McpTokenError {
+pub(super) fn grant_error(why: impl Into<String>) -> McpTokenError {
     token_error("invalid_grant", why)
 }
 
@@ -200,7 +200,7 @@ const fn verdict_text(verdict: u8) -> &'static str {
 }
 
 /// The scope text of the integrations of a grant.
-fn integration_scopes(list: &[GrantIntegration]) -> String {
+pub(super) fn integration_scopes(list: &[GrantIntegration]) -> String {
     list.iter()
         .map(|i| {
             format!(
@@ -215,7 +215,7 @@ fn integration_scopes(list: &[GrantIntegration]) -> String {
 
 /// The integrations that the `scope` claim asks for:
 /// `integration:<key>:read` and `integration:<key>:write`.
-fn asked_integrations(scopes: &[String]) -> Vec<GrantIntegration> {
+pub(super) fn asked_integrations(scopes: &[String]) -> Vec<GrantIntegration> {
     let mut out: Vec<GrantIntegration> = Vec::new();
     for s in scopes {
         let Some(rest) = s.strip_prefix("integration:") else {
@@ -310,7 +310,7 @@ impl SanMateo {
     /// Returns a key set from the cache or the network. An unknown `kid`
     /// fetches the set again, at most one time each
     /// [`KEY_SET_REFETCH_MS`]. The fetch follows no redirect.
-    async fn key_set(&self, uri: &str, kid: Option<&str>) -> Result<Jwks> {
+    pub(super) async fn key_set(&self, uri: &str, kid: Option<&str>) -> Result<Jwks> {
         let now = self.now();
         let cached = {
             let cache = self
@@ -372,7 +372,12 @@ impl SanMateo {
     }
 
     /// Records one use of an assertion. `false` when it was used before.
-    async fn first_use(&self, parts: &[&str], exp_ms: u64, now: DateTime<Utc>) -> Result<bool> {
+    pub(super) async fn first_use(
+        &self,
+        parts: &[&str],
+        exp_ms: u64,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
         let key = self.inner.keys.lookup_hash(&parts.join("\n"));
         let exp = crate::clock::from_ms(exp_ms);
         self.inner.store.use_assertion(&key, exp, now).await
@@ -556,7 +561,7 @@ impl SanMateo {
 /// The MCP endpoint of an ID-JAG: its `resource` claim, or the `resource`
 /// parameter. When both are present they must be the same.
 impl SanMateo {
-    fn id_jag_resource(
+    pub(super) fn id_jag_resource(
         &self,
         jwt: &Jwt,
         param: Option<&str>,
