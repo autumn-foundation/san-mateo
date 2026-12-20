@@ -25,6 +25,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use super::transmitter::GrantEnd;
 use super::{Principal, SanMateo, invalid};
 use crate::call_policy::{PolicyCall, PolicyDecision};
 use crate::error::{Error, Result};
@@ -441,7 +442,14 @@ impl SanMateo {
     /// [`Error::UnknownGrant`].
     pub async fn revoke_grant(&self, env: &str, id: Uuid) -> Result<()> {
         self.environment(env)?;
+        let events = match self.inner.store.get_grant(env, id).await? {
+            Some(g) if g.revoked_at.is_none() => {
+                self.grant_end_events(env, id, GrantEnd::Owner).await?
+            }
+            _ => Vec::new(),
+        };
         if self.inner.store.revoke_grant(env, id, self.now()).await? {
+            self.emit_signals(env, &events);
             Ok(())
         } else {
             Err(Error::UnknownGrant(id.to_string()))
@@ -659,6 +667,7 @@ impl SanMateo {
             self.log_grant_call(log).await;
             return Err(Error::GrantRefused(GRANT_EXHAUSTED));
         }
+        self.signal_exhausted(&env, &ids).await?;
         request.base_url_override = None;
         let key = ConnectionKey::new(integration, &connection.connection_id);
         let result = self.proxy_charged(&env, &key, request, &ids).await;
