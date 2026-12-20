@@ -29,13 +29,16 @@ use super::{Principal, SanMateo, invalid};
 use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
 use crate::policy::{
-    GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_OTHER_END_USER, grant_check, grant_narrow_purpose,
-    purpose_check,
+    GRANT_ALLOW, GRANT_APPROVAL_DENIED, GRANT_APPROVAL_PENDING, GRANT_EXHAUSTED,
+    GRANT_OTHER_END_USER, approval_check, approval_live, approval_needed, grant_check,
+    grant_narrow_approval, grant_narrow_purpose, purpose_check,
 };
 use crate::proxy::{ProxyRequest, ProxyResponse};
 use crate::purpose::CallPurpose;
 use crate::secret::Secret;
-use crate::store::{ConnectionFilter, ConnectionRow, GrantCallRow, GrantIntegration, GrantRow};
+use crate::store::{
+    ApprovalMode, ConnectionFilter, ConnectionRow, GrantCallRow, GrantIntegration, GrantRow,
+};
 
 /// The prefix of a grant token.
 pub const GRANT_TOKEN_PREFIX: &str = "smg_";
@@ -64,6 +67,8 @@ pub struct GrantSpec {
     pub max_uses: Option<u64>,
     /// Refuse each call with no goal or no intent (ADR 0023).
     pub require_purpose: bool,
+    /// The calls that wait until a person approves them (ADR 0050).
+    pub approval: ApprovalMode,
 }
 
 /// What a child grant asks for. Each limit can only narrow the parent.
@@ -81,6 +86,9 @@ pub struct NarrowSpec {
     /// Refuse each call with no goal or no intent. A child of a grant that
     /// requires them requires them too, whatever this asks.
     pub require_purpose: bool,
+    /// The calls that wait until a person approves them. The child takes
+    /// the stricter of this mode and the mode of the parent (ADR 0050).
+    pub approval: ApprovalMode,
 }
 
 /// A grant, with no token.
@@ -100,6 +108,8 @@ pub struct Grant {
     pub expires_at: DateTime<Utc>,
     /// The grant refuses each call with no goal or no intent.
     pub require_purpose: bool,
+    /// The calls that wait until a person approves them (ADR 0050).
+    pub approval: ApprovalMode,
     /// The most calls. `None`: no limit.
     pub max_uses: Option<u64>,
     /// The calls so far.
@@ -148,6 +158,9 @@ pub struct GrantCheck {
     pub connected: Option<bool>,
     /// The fewest calls that a grant of the chain has left. `None`: no limit.
     pub calls_left: Option<u64>,
+    /// `true` when a grant of the chain holds the call until a person
+    /// approves it (ADR 0050). The verdict does not count the approval.
+    pub needs_approval: bool,
 }
 
 impl GrantCheck {
@@ -176,6 +189,7 @@ pub(super) fn to_grant(row: GrantRow) -> Grant {
         integrations: row.integrations,
         expires_at: row.expires_at,
         require_purpose: row.require_purpose,
+        approval: row.approval,
         max_uses: row.max_uses,
         uses: row.uses,
         created_at: row.created_at,
@@ -308,6 +322,7 @@ impl SanMateo {
             integrations: spec.integrations,
             expires_at,
             require_purpose: spec.require_purpose,
+            approval: spec.approval,
             max_uses: spec.max_uses,
             uses: 0,
             created_at: now,
@@ -381,6 +396,10 @@ impl SanMateo {
             integrations,
             expires_at: from_ms(expires_at_ms),
             require_purpose: grant_narrow_purpose(parent.require_purpose, spec.require_purpose),
+            approval: ApprovalMode::from_policy(grant_narrow_approval(
+                parent.approval.policy(),
+                spec.approval.policy(),
+            )),
             max_uses: (uses != u64::MAX).then_some(uses),
             uses: 0,
             created_at: now,
@@ -627,6 +646,18 @@ impl SanMateo {
             self.log_grant_call(log).await;
             return Err(Error::GrantRefused(GRANT_OTHER_END_USER));
         };
+        if chain_needs_approval(&chain, needs_write) {
+            let hash = self.approval_call_hash(integration, &request);
+            if let Err(e) = self.pass_approval(&grant, integration, hash, &log).await {
+                if let Error::GrantRefused(v) = &e {
+                    log.verdict = *v;
+                } else if matches!(e, Error::ApprovalPending(_)) {
+                    log.verdict = GRANT_APPROVAL_PENDING;
+                }
+                self.log_grant_call(log).await;
+                return Err(e);
+            }
+        }
         let ids: Vec<Uuid> = chain.iter().map(|g| g.id).collect();
         if !self.inner.store.charge_grants(&ids, now).await? {
             log.verdict = GRANT_EXHAUSTED;
@@ -688,6 +719,7 @@ impl SanMateo {
                 .iter()
                 .filter_map(|g| g.max_uses.map(|m| m.saturating_sub(g.uses)))
                 .min(),
+            needs_approval: chain_needs_approval(&chain, method_needs_write(method)),
         })
     }
 
@@ -713,6 +745,63 @@ impl SanMateo {
             .max_by_key(|c| (c.created_at, c.id)))
     }
 
+    /// The approval step of a held call. `Ok` when a live approval of the
+    /// same call let it through: the approval is used then. Otherwise the
+    /// error: [`Error::ApprovalPending`] with the live pending request or a
+    /// new one, or [`Error::GrantRefused`] with [`GRANT_APPROVAL_DENIED`].
+    async fn pass_approval(
+        &self,
+        grant: &GrantRow,
+        integration: &str,
+        hash: String,
+        log: &GrantCallRow,
+    ) -> Result<()> {
+        let env = &grant.environment;
+        let now = self.now();
+        let found = self
+            .inner
+            .store
+            .find_grant_approval(env, grant.id, &hash)
+            .await?;
+        let live = found
+            .as_ref()
+            .filter(|a| approval_live(a.used_at.is_some(), ms(now), ms(a.expires_at)));
+        let verdict = approval_check(
+            true,
+            live.is_some(),
+            live.map_or(crate::policy::APPROVAL_PENDING, |a| a.state.policy()),
+        );
+        match (verdict, live) {
+            (GRANT_ALLOW, Some(a)) => {
+                if self.inner.store.use_grant_approval(env, a.id, now).await? {
+                    return Ok(());
+                }
+                // Another call used the approval first. This call waits
+                // for a new one.
+            }
+            (GRANT_APPROVAL_PENDING, Some(a)) => {
+                return Err(Error::ApprovalPending(Box::new(self.approval_ticket(a)?)));
+            }
+            (GRANT_APPROVAL_PENDING | GRANT_ALLOW, None) => {}
+            _ => return Err(Error::GrantRefused(GRANT_APPROVAL_DENIED)),
+        }
+        let row = self
+            .new_approval(
+                grant,
+                integration,
+                &log.method,
+                &log.path,
+                hash,
+                log.goal.clone(),
+                log.intent.clone(),
+                now,
+            )
+            .await?;
+        Err(Error::ApprovalPending(Box::new(
+            self.approval_ticket(&row)?,
+        )))
+    }
+
     async fn log_grant_call(&self, row: GrantCallRow) {
         if let Err(e) = self.inner.store.insert_grant_call(row).await {
             tracing::warn!(code = e.code(), "a grant call log entry was not written");
@@ -729,6 +818,13 @@ fn same_end_user(grant: &GrantRow, connection: Option<&ConnectionRow>) -> bool {
             .as_ref()
             .is_some_and(|u| u.id == grant.end_user_id)
     })
+}
+
+/// Whether a grant of the chain holds the call until a person approves it.
+fn chain_needs_approval(chain: &[GrantRow], needs_write: bool) -> bool {
+    chain
+        .iter()
+        .any(|g| approval_needed(g.approval.policy(), needs_write))
 }
 
 /// The verdict of the chain for one call: the first refusal, root first,

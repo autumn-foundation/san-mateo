@@ -46,6 +46,7 @@
 //! integrations = [{ key = "github", write = false }]
 //! expires_in_ms = 3600000
 //! require_purpose = true
+//! approval = "writes"
 //! ```
 //!
 //! A secret never sits in the file. A `*_env` key names the environment
@@ -64,7 +65,7 @@ use crate::service::{
     DEFAULT_ID_JAG_TOKEN_TTL_MS, EndUserClaim, IntegrationPatch, NewIntegration, SanMateo,
     TrustedIssuer,
 };
-use crate::store::GrantIntegration;
+use crate::store::{ApprovalMode, GrantIntegration};
 
 /// The environment of a section with no `environment` key.
 pub const DEFAULT_ENVIRONMENT: &str = "dev";
@@ -135,6 +136,10 @@ pub struct TrustedIssuerSettings {
     /// Each grant refuses a call with no goal or no intent (ADR 0023).
     #[serde(default)]
     pub require_purpose: bool,
+    /// The calls of each grant that wait until a person approves them:
+    /// `none` (the default), `writes` or `all` (ADR 0050).
+    #[serde(default)]
+    pub approval: ApprovalMode,
 }
 
 const fn default_token_ttl_ms() -> u64 {
@@ -168,6 +173,7 @@ impl TrustedIssuerSettings {
             expires_in_ms: self.expires_in_ms,
             max_uses: self.max_uses,
             require_purpose: self.require_purpose,
+            approval: self.approval,
         };
         issuer
             .validate()
@@ -622,6 +628,7 @@ mcp_scopes = ["environment:mcp"]
 integrations = [{ key = "github", write = true }]
 max_uses = 100
 require_purpose = true
+approval = "writes"
 "#;
 
     #[test]
@@ -635,6 +642,7 @@ require_purpose = true
         assert_eq!(t.expires_in_ms, DEFAULT_ID_JAG_TOKEN_TTL_MS);
         assert_eq!(t.max_uses, Some(100));
         assert!(t.require_purpose);
+        assert_eq!(t.approval, ApprovalMode::Writes);
         assert!(t.integrations[0].write);
         let inline = "[[trusted_issuer]]
 issuer = \"https://idp\"\n\
@@ -646,6 +654,7 @@ issuer = \"https://idp\"\n\
         let t = &s.trusted_issuers().unwrap()[0];
         assert!(t.jwks.is_some());
         assert!(!t.require_purpose, "the default asks for no purpose");
+        assert_eq!(t.approval, ApprovalMode::None, "the default holds no call");
     }
 
     #[test]

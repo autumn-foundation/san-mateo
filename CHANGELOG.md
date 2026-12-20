@@ -28,6 +28,12 @@ version change can break the API.
 
 ### Upgrade
 
+- `GrantSpec`, `NarrowSpec`, `Grant`, `GrantRow`, `GrantCheck`,
+  `TrustedIssuer` and `McpApproval::Grant` have a new `approval` (or
+  `needs_approval`) field. A struct literal must set it:
+  `ApprovalMode::None` keeps the old behaviour. `ProviderCaller` has a new
+  method, `approval`. A `Store` implementation needs the six new grant
+  approval methods. Run the migrations.
 - An agent that asks for retries uses more of its grant budget: one call
   for each send. Give such a grant a larger `max_uses`.
 - A custom `OAUTH1` provider whose request token URL or proxy
@@ -38,6 +44,23 @@ version change can break the API.
 
 ### Added
 
+- **Approval-gated grants.** A grant can hold a call until a person
+  approves it: `approval` is `none` (the default), `writes` or `all` on
+  `POST /grants`, `POST /grants/narrow`, an MCP sign-in grant approval and
+  `[[san_mateo.trusted_issuer]]`. A child keeps the stricter mode. A held
+  call gives 403 `approval_pending` with `error.approval` (the request id
+  and the link to `grant_approval_url`, `SAN_MATEO_<ENV>_GRANT_APPROVAL_URL`).
+  The app decides with `POST /grant-approvals/{id}/approve` or `/deny`
+  (scope `environment:grant_approvals:write`) and lists with
+  `GET /grant-approvals`. The agent waits with `GET /grant/approvals/{id}`
+  (`?wait_ms=` long poll), then sends the same call again: it goes
+  through once. A denial gives `approval_denied`. The grant MCP server
+  opens the approval page with a URL elicitation and has a
+  `grant_approval` tool. `POST /grant/check` tells `needs_approval`. In
+  Rust: `caller::call_when_approved`, `ProviderCaller::approval`,
+  `Error::ApprovalPending` and `Error::UnknownApproval`. Five policy
+  functions with Verus proofs. Migration `20261220054540_grant_approvals`
+  in both database stores. ADR 0050.
 - **Provider catalogs in TOML.** A catalog file can now be TOML, with the
   keys of the Nango `providers.yaml` format: one table for each provider,
   `alias` and `inbound_webhook` included. A `.toml` name gives TOML, and

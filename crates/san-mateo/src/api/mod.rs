@@ -34,6 +34,7 @@ use crate::service::{
 };
 use crate::store::ConnectionFilter;
 
+mod grant_approvals;
 mod grant_mcp;
 mod grants;
 mod html;
@@ -169,6 +170,26 @@ pub const ROUTES: &[RouteSpec] = &[
     r("GET", "/grants/{id}/tree", "environment:grants:read"),
     r("GET", "/grants/{id}/runway", "environment:grants:read"),
     r("GET", "/audit/ocsf", "environment:audit:read"),
+    r(
+        "GET",
+        "/grant-approvals",
+        "environment:grant_approvals:read",
+    ),
+    r(
+        "GET",
+        "/grant-approvals/{id}",
+        "environment:grant_approvals:read",
+    ),
+    r(
+        "POST",
+        "/grant-approvals/{id}/approve",
+        "environment:grant_approvals:write",
+    ),
+    r(
+        "POST",
+        "/grant-approvals/{id}/deny",
+        "environment:grant_approvals:write",
+    ),
     open("POST", "/grants/narrow"),
     open("ANY", "/grant/proxy/{key}/{*path}"),
     open("GET", "/grant"),
@@ -176,6 +197,7 @@ pub const ROUTES: &[RouteSpec] = &[
     open("POST", "/grant/release"),
     open("GET", "/grant/tree"),
     open("GET", "/grant/runway"),
+    open("GET", "/grant/approvals/{id}"),
     open("POST", "/grant/mcp"),
     open("GET", "/.well-known/oauth-protected-resource/mcp"),
     open("GET", "/.well-known/oauth-protected-resource/grant/mcp"),
@@ -341,6 +363,7 @@ pub fn router(san: SanMateo) -> Router {
         .route("/grant/release", post(grants::release_grant))
         .route("/grant/tree", get(grants::holder_tree))
         .route("/grant/runway", get(grants::holder_runway))
+        .merge(grant_approvals::routes())
         .merge(mcp_oauth::routes(&san))
         .with_state(san)
 }
@@ -363,15 +386,11 @@ impl IntoResponse for ApiError {
         if status.is_server_error() {
             tracing::error!(code = self.0.code(), "request failed");
         }
-        let message = match &self.0 {
-            // Internal details stay in the log.
-            Error::Store(_) | Error::Internal(_) => "an internal error occurred".to_owned(),
-            other => other.to_string(),
-        };
+        // Internal details stay in the log: the body has the public message.
         (
             status,
             [(crate::caller::ERROR_HEADER, self.0.code())],
-            axum::Json(json!({"error": {"code": self.0.code(), "message": message}})),
+            axum::Json(self.0.body_json()),
         )
             .into_response()
     }

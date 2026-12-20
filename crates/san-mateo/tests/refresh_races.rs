@@ -17,10 +17,10 @@ use san_mateo::clock::OsEntropy;
 use san_mateo::credentials::OAuth2Credentials;
 use san_mateo::records::{Change, RecordQuery};
 use san_mateo::store::{
-    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
-    McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, SyncStateRow,
-    Upserted,
+    ApiKeyRow, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
+    EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision,
+    McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow,
+    RecordWrite, SyncStateRow, Upserted,
 };
 use san_mateo::transport::{HttpRequest, HttpResponse, TransportError};
 use san_mateo::{
@@ -409,6 +409,45 @@ impl Store for Flaky {
     }
     async fn charge_grants(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<bool> {
         self.inner.charge_grants(ids, at).await
+    }
+    async fn insert_grant_approval(&self, row: GrantApprovalRow) -> Result<()> {
+        self.inner.insert_grant_approval(row).await
+    }
+    async fn get_grant_approval(&self, env: &str, id: Uuid) -> Result<Option<GrantApprovalRow>> {
+        self.inner.get_grant_approval(env, id).await
+    }
+    async fn find_grant_approval(
+        &self,
+        env: &str,
+        grant_id: Uuid,
+        call_hash: &str,
+    ) -> Result<Option<GrantApprovalRow>> {
+        self.inner
+            .find_grant_approval(env, grant_id, call_hash)
+            .await
+    }
+    async fn list_grant_approvals(
+        &self,
+        env: &str,
+        state: Option<ApprovalState>,
+        limit: u32,
+    ) -> Result<Vec<GrantApprovalRow>> {
+        self.inner.list_grant_approvals(env, state, limit).await
+    }
+    async fn decide_grant_approval(
+        &self,
+        env: &str,
+        id: Uuid,
+        state: ApprovalState,
+        at: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.inner
+            .decide_grant_approval(env, id, state, at, until)
+            .await
+    }
+    async fn use_grant_approval(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+        self.inner.use_grant_approval(env, id, at).await
     }
     async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {
         self.inner.insert_grant_call(row).await

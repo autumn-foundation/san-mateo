@@ -196,6 +196,26 @@ diesel::table! {
         revoked_at -> Nullable<Timestamptz>,
         last_used_at -> Nullable<Timestamptz>,
         require_purpose -> Bool,
+        approval -> Text,
+    }
+}
+
+diesel::table! {
+    sm_grant_approvals (id) {
+        id -> Uuid,
+        environment -> Text,
+        grant_id -> Uuid,
+        integration -> Text,
+        method -> Text,
+        path -> Text,
+        call_hash -> Text,
+        goal -> Nullable<Text>,
+        intent -> Nullable<Text>,
+        state -> Text,
+        created_at -> Timestamptz,
+        expires_at -> Timestamptz,
+        decided_at -> Nullable<Timestamptz>,
+        used_at -> Nullable<Timestamptz>,
     }
 }
 
