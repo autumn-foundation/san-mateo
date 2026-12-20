@@ -967,6 +967,36 @@ curl -s "$SM/grant/proxy/github/repos/acme/app/issues" \
 
 See [ADR 0023](docs/adr/0023-goal-and-intent.md).
 
+### An outside policy engine
+
+An outside policy engine can refuse a grant call. San Mateo asks it after
+the grant allows the call, and before it charges the call or sends it.
+The built-in engine speaks the
+[OpenID AuthZEN Authorization API 1.0](https://openid.net/specs/authorization-api-1_0.html):
+one `POST` to the Access Evaluation endpoint for each call.
+
+```bash
+SAN_MATEO_AUTHZEN_URL=http://127.0.0.1:8181/access/v1/evaluation
+SAN_MATEO_AUTHZEN_TOKEN=...          # optional bearer token
+SAN_MATEO_AUTHZEN_TIMEOUT_MS=2000    # optional, default 2000
+```
+
+The request names the grant (`subject`, type `san_mateo_grant`), `read` or
+`write` (`action`, with the method), the integration (`resource`, type
+`san_mateo_integration`, with the path and the connection) and the time,
+goal and intent (`context`). `X-Request-ID` is the id of the call log
+entry. The query string, the headers and the body never go to the engine.
+
+- A deny gives `grant_policy_denied` (403). An error, a time out, or a
+  reply with no boolean `decision` gives `grant_policy_unavailable`
+  (503, retryable). The hook fails closed, and a refused call is not
+  charged.
+- `POST /grant/check` asks the engine too, with no path.
+- In Rust: `SanMateo::builder().authzen(AuthzenConfig::new(url))`, or
+  your own engine with `.call_policy(Arc<dyn CallPolicy>)`.
+
+See [ADR 0044](docs/adr/0044-call-policy-hook.md).
+
 ### The grant MCP server
 
 An agent can use its grant through MCP: `POST /grant/mcp` with

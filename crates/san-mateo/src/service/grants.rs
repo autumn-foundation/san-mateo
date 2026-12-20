@@ -26,11 +26,12 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::{Principal, SanMateo, invalid};
+use crate::call_policy::{PolicyCall, PolicyDecision};
 use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
 use crate::policy::{
-    GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_OTHER_END_USER, grant_check, grant_narrow_purpose,
-    purpose_check,
+    GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_OTHER_END_USER, PDP_DENY, PDP_ERROR, PDP_PERMIT,
+    grant_check, grant_narrow_purpose, policy_hook_verdict, purpose_check,
 };
 use crate::proxy::{ProxyRequest, ProxyResponse};
 use crate::purpose::CallPurpose;
@@ -628,6 +629,31 @@ impl SanMateo {
             return Err(Error::GrantRefused(GRANT_OTHER_END_USER));
         };
         let ids: Vec<Uuid> = chain.iter().map(|g| g.id).collect();
+        // The hook decides after the chain and before the charge, so a
+        // refused call costs no call of the budget (ADR 0044).
+        let verdict = self
+            .policy_verdict(PolicyCall {
+                id: log.id,
+                environment: env.clone(),
+                grant_id: grant.id,
+                chain: ids.clone(),
+                grant_name: grant.display_name.clone(),
+                end_user_id: grant.end_user_id.clone(),
+                integration: integration.to_owned(),
+                connection_id: connection.connection_id.clone(),
+                method: request.method.to_ascii_uppercase(),
+                path: Some(log.path.clone()),
+                write: needs_write,
+                goal: log.goal.clone(),
+                intent: log.intent.clone(),
+                at: now,
+            })
+            .await;
+        if verdict != GRANT_ALLOW {
+            log.verdict = verdict;
+            self.log_grant_call(log).await;
+            return Err(Error::GrantRefused(verdict));
+        }
         if !self.inner.store.charge_grants(&ids, now).await? {
             log.verdict = GRANT_EXHAUSTED;
             self.log_grant_call(log).await;
@@ -648,7 +674,8 @@ impl SanMateo {
     ///
     /// The verdict is advice. A call of another holder of the chain can use
     /// the last call between the check and the call, and the proxy decides
-    /// again at each call.
+    /// again at each call. With a call policy hook, the check asks the hook
+    /// too, with no path (ADR 0044).
     ///
     /// # Errors
     ///
@@ -676,6 +703,28 @@ impl SanMateo {
         );
         if verdict == GRANT_ALLOW && connection.is_none() {
             verdict = GRANT_OTHER_END_USER;
+        }
+        if verdict == GRANT_ALLOW
+            && let Some(c) = &connection
+        {
+            verdict = self
+                .policy_verdict(PolicyCall {
+                    id: self.inner.entropy.uuid(),
+                    environment: grant.environment.clone(),
+                    grant_id: grant.id,
+                    chain: chain.iter().map(|g| g.id).collect(),
+                    grant_name: grant.display_name.clone(),
+                    end_user_id: grant.end_user_id.clone(),
+                    integration: integration.to_owned(),
+                    connection_id: c.connection_id.clone(),
+                    method: method.to_ascii_uppercase(),
+                    path: None,
+                    write: method_needs_write(method),
+                    goal: purpose.goal.clone(),
+                    intent: purpose.intent.clone(),
+                    at: self.now(),
+                })
+                .await;
         }
         // `GET /grant` shows the connection state of each integration of the
         // grant. Show it here for those integrations only, so that a check
@@ -711,6 +760,34 @@ impl SanMateo {
             .into_iter()
             .filter(|c| !c.refresh_exhausted)
             .max_by_key(|c| (c.created_at, c.id)))
+    }
+
+    /// The verdict of the call policy hook for `call`: [`GRANT_ALLOW`]
+    /// with no hook. The hook fails closed: an error and a time out refuse
+    /// the call (ADR 0044).
+    async fn policy_verdict(&self, call: PolicyCall) -> u8 {
+        let Some(hook) = &self.inner.policy else {
+            return GRANT_ALLOW;
+        };
+        let decided = crate::runtime::timeout(
+            &*self.inner.runtime,
+            hook.timeout,
+            hook.policy.decide(&call),
+        )
+        .await;
+        let outcome = match decided {
+            Ok(Ok(PolicyDecision::Permit)) => PDP_PERMIT,
+            Ok(Ok(PolicyDecision::Deny)) => PDP_DENY,
+            Ok(Err(e)) => {
+                tracing::warn!(grant = %call.grant_id, error = %e, "the call policy gave no decision");
+                PDP_ERROR
+            }
+            Err(_) => {
+                tracing::warn!(grant = %call.grant_id, "the call policy timed out");
+                PDP_ERROR
+            }
+        };
+        policy_hook_verdict(outcome)
     }
 
     async fn log_grant_call(&self, row: GrantCallRow) {

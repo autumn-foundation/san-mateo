@@ -264,3 +264,43 @@ def test_the_goal_and_the_intent_reach_the_log_and_can_be_required(fake: san_mat
             await san.caller(free.token).call("acme", "GET", "/me", goal="a\nb")
 
     run(scenario)
+
+
+PDP = "https://pdp.example.com/access/v1/evaluation"
+
+
+def test_an_authzen_engine_can_refuse_a_grant_call(fake: san_mateo.FakeTransport) -> None:
+    async def scenario() -> None:
+        san = await open_san(fake, authzen_url=PDP, authzen_token="pdp-token-1")
+        made = await san.create_grant("u1", {"acme": "read"}, display_name="agent", expires_in=600)
+        caller = san.caller(made.token)
+
+        fake.reply("POST", PDP, json={"decision": False})
+        with pytest.raises(san_mateo.GrantRefused) as info:
+            await caller.call("acme", "GET", "/me", goal="plan the week", intent="read the profile")
+        assert info.value.code == "grant_policy_denied"
+        assert info.value.status == 403
+        asked = fake.requests()[-1]
+        assert asked["url"] == PDP
+        assert ("authorization", "Bearer pdp-token-1") in asked["headers"]
+        assert all(not r["url"].startswith(API) for r in fake.requests())
+
+        fake.reply("POST", PDP, json={"decision": True})
+        fake.reply("GET", f"{API}/me", json={})
+        assert (await caller.call("acme", "GET", "/me")).ok
+
+        fake.reply("POST", PDP, status=500, body=b"down")
+        with pytest.raises(san_mateo.GrantRefused) as info:
+            await caller.call("acme", "GET", "/me")
+        assert info.value.code == "grant_policy_unavailable"
+        assert info.value.status == 503
+
+        calls = await san.grant_calls(made.grant.id)
+        assert [c["verdict"] for c in calls] == [9, 0, 8]
+
+    run(scenario)
+
+
+def test_an_authzen_token_needs_a_url(fake: san_mateo.FakeTransport) -> None:
+    with pytest.raises(san_mateo.InvalidInput):
+        run(lambda: open_san(fake, authzen_token="pdp-token-1"))

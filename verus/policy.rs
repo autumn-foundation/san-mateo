@@ -1888,6 +1888,78 @@ proof fn lemma_a_call_with_no_purpose_is_never_a_success(has_status: bool, statu
 {
 }
 
+// ---------------------------------------------------------- call policy hook
+
+/// The outside policy engine permits the call.
+pub const PDP_PERMIT: u8 = 0;
+/// The outside policy engine denies the call.
+pub const PDP_DENY: u8 = 1;
+/// The outside policy engine gave no decision.
+pub const PDP_ERROR: u8 = 2;
+/// The outside policy engine denies the call (ADR 0044).
+pub const GRANT_POLICY_DENIED: u8 = 8;
+/// The outside policy engine gave no decision (ADR 0044).
+pub const GRANT_POLICY_UNAVAILABLE: u8 = 9;
+
+/// Turns the outcome of the call policy hook into a `GRANT_*` verdict
+/// (ADR 0044). The hook fails closed.
+pub fn policy_hook_verdict(outcome: u8) -> (r: u8)
+    ensures
+        (r == GRANT_ALLOW) == (outcome == PDP_PERMIT),
+        outcome == PDP_DENY ==> r == GRANT_POLICY_DENIED,
+        outcome != PDP_PERMIT && outcome != PDP_DENY ==> r == GRANT_POLICY_UNAVAILABLE,
+        r == GRANT_ALLOW || r == GRANT_POLICY_DENIED || r == GRANT_POLICY_UNAVAILABLE,
+{
+    if outcome == PDP_PERMIT {
+        GRANT_ALLOW
+    } else if outcome == PDP_DENY {
+        GRANT_POLICY_DENIED
+    } else {
+        GRANT_POLICY_UNAVAILABLE
+    }
+}
+
+/// The hook verdicts are refusals, distinct from each other and from each
+/// grant verdict that comes before them, so the call log tells them apart.
+proof fn lemma_hook_verdicts_are_new_refusals()
+    ensures
+        GRANT_POLICY_DENIED != GRANT_ALLOW,
+        GRANT_POLICY_UNAVAILABLE != GRANT_ALLOW,
+        GRANT_POLICY_DENIED != GRANT_POLICY_UNAVAILABLE,
+        GRANT_POLICY_DENIED > GRANT_NO_PURPOSE,
+        GRANT_POLICY_UNAVAILABLE > GRANT_NO_PURPOSE,
+{
+}
+
+/// Spec: the hook lets a call through.
+pub open spec fn spec_hook_allows(outcome: u8) -> bool {
+    outcome == PDP_PERMIT
+}
+
+/// Spec: a grant call goes through the chain check, then the hook.
+pub open spec fn spec_call_passes(chain_allows: bool, outcome: u8) -> bool {
+    chain_allows && spec_hook_allows(outcome)
+}
+
+/// The hook only narrows. Each call that passes is one that the grant chain
+/// allows, and a call with any outcome other than a permit never passes.
+proof fn lemma_the_hook_only_narrows(chain_allows: bool, outcome: u8)
+    ensures
+        spec_call_passes(chain_allows, outcome) ==> chain_allows,
+        outcome != PDP_PERMIT ==> !spec_call_passes(chain_allows, outcome),
+        outcome == PDP_DENY ==> !spec_call_passes(chain_allows, outcome),
+        outcome == PDP_ERROR ==> !spec_call_passes(chain_allows, outcome),
+{
+}
+
+/// A refusal of the hook is never an OCSF Success.
+proof fn lemma_a_hook_refusal_is_never_a_success(has_status: bool, status: int)
+    ensures
+        !spec_ocsf_success(GRANT_POLICY_DENIED == GRANT_ALLOW, has_status, status),
+        !spec_ocsf_success(GRANT_POLICY_UNAVAILABLE == GRANT_ALLOW, has_status, status),
+{
+}
+
 // ------------------------------------------------------------ WASM functions
 
 /// Host capability of a WASM function: calls through the proxy.
