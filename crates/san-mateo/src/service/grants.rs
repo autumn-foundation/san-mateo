@@ -35,6 +35,7 @@ use uuid::Uuid;
 
 use super::grant_rules::{GrantCall, checked_rules, narrow_rules, rules_verdict};
 use super::transmitter::GrantEnd;
+use super::txn_token::{TXN_TOKEN_HEADER, TxnCall};
 use super::{Principal, SanMateo, invalid};
 use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
@@ -601,6 +602,12 @@ impl SanMateo {
     /// and the path must pass the finer rules of each grant of the chain,
     /// and each send counts against their rate windows (ADR 0047).
     ///
+    /// For an integration that the environment lists in
+    /// [`super::TxnTokenConfig`], the call carries a signed transaction
+    /// token in the `Txn-Token` header, with the end user, the grant and
+    /// the grants above it (ADR 0045). A `Txn-Token` header of the agent
+    /// never goes upstream.
+    ///
     /// # Errors
     ///
     /// [`Error::Unauthorized`] for an unknown token, [`Error::GrantRefused`]
@@ -627,7 +634,7 @@ impl SanMateo {
             path: Some(&path),
         };
         let (connection, charges, mut log) = self
-            .admit_grant_call(&grant, integration, &call, purpose)
+            .admit_grant_call(&grant, integration, &call, purpose, Some(&mut request))
             .await?;
         request.base_url_override = None;
         let key = ConnectionKey::new(integration, &connection.connection_id);
@@ -669,7 +676,7 @@ impl SanMateo {
         let purpose = purpose.checked()?;
         let call = GrantCall::Tool { name: tool };
         let (connection, _charges, mut log) = self
-            .admit_grant_call(&grant, integration, &call, purpose)
+            .admit_grant_call(&grant, integration, &call, purpose, None)
             .await?;
         let key = ConnectionKey::new(integration, &connection.connection_id);
         let result = self.run_action(&grant.environment, &key, tool, input).await;
@@ -681,13 +688,15 @@ impl SanMateo {
     /// Checks one call against the chain of `grant` and charges it. On a
     /// refusal it writes the call log entry and gives
     /// [`Error::GrantRefused`]. Otherwise it gives the connection, the
-    /// charges for retries, and the call log entry to finish.
+    /// charges for retries, and the call log entry to finish. A proxy call
+    /// gives its `request`, which gets the transaction token (ADR 0045).
     async fn admit_grant_call(
         &self,
         grant: &GrantRow,
         integration: &str,
         call: &GrantCall<'_>,
         purpose: CallPurpose,
+        request: Option<&mut ProxyRequest>,
     ) -> Result<(ConnectionRow, Vec<GrantCharge>, GrantCallRow)> {
         let env = grant.environment.clone();
         let chain = self.grant_chain(grant).await?;
@@ -734,6 +743,31 @@ impl SanMateo {
         let Some(connection) = connection else {
             return refuse(log, GRANT_OTHER_END_USER).await;
         };
+        // Only San Mateo signs a transaction token, so the token of the agent
+        // never goes upstream (ADR 0045). The token is made before the
+        // charge, so a key that fails charges no call. A tool call sends no
+        // request of the agent, so it carries no token.
+        if let Some(request) = request {
+            request
+                .headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case(TXN_TOKEN_HEADER));
+            let txn = self.txn_token(
+                &env,
+                &chain,
+                &TxnCall {
+                    id: log.id,
+                    integration,
+                    method: &log.method,
+                    path: &log.path,
+                    write: call.needs_write(),
+                    intent: log.intent.as_deref(),
+                    at: now,
+                },
+            )?;
+            if let Some(token) = txn {
+                request.headers.push((TXN_TOKEN_HEADER.to_owned(), token));
+            }
+        }
         let charges = chain_charges(&chain, integration);
         if !self.inner.store.charge_grants(&charges, now).await? {
             // Another call took the last call or the last window slot. Say

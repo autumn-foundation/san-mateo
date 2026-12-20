@@ -91,6 +91,20 @@ version change can break the API.
   never holds more than its calls. New in Rust: `SanMateo::grant_tool`,
   `SanMateo::grant_preflight_call`, `GrantCall`, `AuthorizationDetail`.
   ADR 0047.
+- **Delegation chains that a downstream can read.** For each integration
+  that the owner lists in `EnvironmentConfig::txn_tokens` (or the
+  `[san_mateo.txn_token]` table, with the key in the variable of
+  `key_env`), a grant call carries a signed transaction token in the
+  `Txn-Token` header: `typ` `txntoken+jwt`, RS256, `sub` the end user,
+  `act` the grant of the call, `actchain` the grants above it, root
+  first, and `txn` the `metadata.uid` of the OCSF event of the call.
+  `intent = true` adds `agentic_ctx.intent`. The public keys are at the
+  open route `GET /txn-token/{env}/jwks`. A token lives at most 5
+  minutes and never past its grant chain: `policy::txn_token_expiry_ms`,
+  proved in Verus. The OCSF export adds `unmapped.san_mateo.act` and
+  `unmapped.san_mateo.actchain` to each event. New in Rust:
+  `TxnTokenConfig`, `ocsf_event_in_chain`, `ActChain` and
+  `sig::rs256_public`. ADR 0045.
 - **Provider catalogs in TOML.** A catalog file can now be TOML, with the
   keys of the Nango `providers.yaml` format: one table for each provider,
   `alias` and `inbound_webhook` included. A `.toml` name gives TOML, and
