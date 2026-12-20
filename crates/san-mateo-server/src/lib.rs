@@ -297,33 +297,56 @@ impl ServerConfig {
         };
         let mut config = config;
         config.check_keys()?;
-        if let Some(s) = &config.settings {
-            let issuers = s
-                .trusted_issuers()
-                .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
-            let Some(env) = config
-                .service
-                .environments
-                .iter_mut()
-                .find(|e| e.id == s.environment())
-            else {
-                return Err(bad(
-                    "SAN_MATEO_CONFIG",
-                    "san_mateo.environment must be in SAN_MATEO_ENVIRONMENTS",
-                ));
-            };
-            // The ID-JAG issuers of the file go to its environment (ADR 0021).
-            env.trusted_issuers = issuers;
-            // So do its transaction tokens (ADR 0045). The key comes from
-            // the variable that `key_env` names.
-            env.txn_tokens = s
-                .txn_token
-                .as_ref()
-                .map(|t| t.to_config(|name| v.get(name)))
-                .transpose()
-                .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
-        }
+        config.apply_file(&v)?;
         Ok(config)
+    }
+
+    /// Gives the environment of the config file its trusted issuers, its
+    /// transaction tokens and its SSF parts. Each key comes from the
+    /// variable that the file names.
+    fn apply_file<F: Fn(&str) -> Option<String>>(&mut self, v: &Vars<F>) -> Result<()> {
+        let Some(s) = &self.settings else {
+            return Ok(());
+        };
+        let issuers = s
+            .trusted_issuers()
+            .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+        // An `authorization_env` error names the variable, never its
+        // value.
+        let transmitters = s
+            .signal_issuers(|k| v.get(k))
+            .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+        let signal_out = s
+            .signal_transmitter
+            .as_ref()
+            .map(|t| t.to_transmitter(|k| v.get(k)))
+            .transpose()
+            .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+        let Some(env) = self
+            .service
+            .environments
+            .iter_mut()
+            .find(|e| e.id == s.environment())
+        else {
+            return Err(bad(
+                "SAN_MATEO_CONFIG",
+                "san_mateo.environment must be in SAN_MATEO_ENVIRONMENTS",
+            ));
+        };
+        // The ID-JAG issuers of the file go to its environment (ADR 0021).
+        env.trusted_issuers = issuers;
+        // So do its transaction tokens (ADR 0045). The key comes from
+        // the variable that `key_env` names.
+        env.txn_tokens = s
+            .txn_token
+            .as_ref()
+            .map(|t| t.to_config(|name| v.get(name)))
+            .transpose()
+            .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+        // The SSF transmitters of the file go there too (ADR 0044).
+        env.signal_issuers = transmitters;
+        env.signal_transmitter = signal_out;
+        Ok(())
     }
 
     /// Checks that key ids are unique and that the lookup key id names a key.

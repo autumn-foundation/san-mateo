@@ -208,6 +208,10 @@ impl SanMateo {
                 {
                     Step::GiveUp
                 }
+                Step::Retry(wait) if !grants.is_empty() => {
+                    self.signal_exhausted(env, grants).await?;
+                    Step::Retry(wait)
+                }
                 other => other,
             };
             match step {

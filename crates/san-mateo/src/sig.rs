@@ -40,6 +40,7 @@ fn rsa_size_ok(n: &[u8]) -> bool {
 mod aws {
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::rsa::KeyPair;
+    use aws_lc_rs::signature::KeyPair as _;
     use aws_lc_rs::signature::{
         ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256,
         RsaPublicKeyComponents, UnparsedPublicKey,
@@ -59,22 +60,21 @@ mod aws {
         .map_err(|_| BadKey)
     }
 
-    pub fn rs256_sign(pem: &str, message: &[u8]) -> Result<Vec<u8>, BadKey> {
-        let key = key_pair(pem)?;
-        let mut out = vec![0; key.public_modulus_len()];
-        key.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), message, &mut out)
-            .map_err(|_| BadKey)?;
-        Ok(out)
-    }
-
     pub fn rs256_public(pem: &str) -> Result<(Vec<u8>, Vec<u8>), BadKey> {
-        use aws_lc_rs::signature::KeyPair as _;
         let key = key_pair(pem)?;
         let public = key.public_key();
         Ok((
             public.modulus().big_endian_without_leading_zero().to_vec(),
             public.exponent().big_endian_without_leading_zero().to_vec(),
         ))
+    }
+
+    pub fn rs256_sign(pem: &str, message: &[u8]) -> Result<Vec<u8>, BadKey> {
+        let key = key_pair(pem)?;
+        let mut out = vec![0; key.public_modulus_len()];
+        key.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), message, &mut out)
+            .map_err(|_| BadKey)?;
+        Ok(out)
     }
 
     pub fn rs256_verify(n: &[u8], e: &[u8], message: &[u8], signature: &[u8]) -> bool {
@@ -99,6 +99,7 @@ mod rc {
     use rsa::pkcs8::DecodePrivateKey as _;
     use rsa::sha2::Sha256;
     use rsa::signature::{SignatureEncoding as _, Signer as _};
+    use rsa::traits::PublicKeyParts as _;
     use rsa::{BoxedUint, PrivateKey, PublicKey};
 
     use super::{BadKey, rsa_size_ok};
@@ -111,12 +112,8 @@ mod rc {
     }
 
     pub fn rs256_public(pem: &str) -> Result<(Vec<u8>, Vec<u8>), BadKey> {
-        use rsa::traits::PublicKeyParts as _;
-        let key = private_key(pem)?.to_public_key();
-        Ok((
-            key.n().as_ref().to_be_bytes_trimmed_vartime().to_vec(),
-            key.e().to_be_bytes_trimmed_vartime().to_vec(),
-        ))
+        let key = private_key(pem)?;
+        Ok((key.n_bytes().to_vec(), key.e_bytes().to_vec()))
     }
 
     pub fn rs256_sign(pem: &str, message: &[u8]) -> Result<Vec<u8>, BadKey> {
@@ -168,8 +165,8 @@ pub fn rs256_sign(pem: &str, message: &[u8]) -> Result<Vec<u8>, BadKey> {
     backend::rs256_sign(pem, message)
 }
 
-/// Returns the public key `(n, e)` of an RSA PEM private key, both
-/// big-endian with no leading zero byte, as a JWK holds them (RFC 7518).
+/// The public key `(n, e)` of a PEM RSA private key, both big-endian with
+/// no leading zero bytes. A JWK of the key holds them as `n` and `e`.
 ///
 /// # Errors
 ///

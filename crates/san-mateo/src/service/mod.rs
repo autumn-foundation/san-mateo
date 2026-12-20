@@ -52,10 +52,22 @@ pub use id_jag::{
 };
 mod integrations;
 mod mcp_auth;
+mod signals;
+mod transmitter;
 pub use mcp_auth::{
     CLIENT_DOC_TTL_MS, MAX_CLIENT_DOC_BYTES, MCP_CODE_PREFIX, MCP_CODE_TTL_MS, MCP_REFRESH_PREFIX,
     MCP_REQUEST_TTL_MS, McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest, McpEndpoint,
     McpSignIn, McpSignInStatus, McpToken, McpTokenError, McpTokenRequest,
+};
+pub use signals::{
+    CAEP_CREDENTIAL_CHANGE, CAEP_SESSION_REVOKED, MAX_SET_AGE_MS, REVOKING_EVENTS,
+    RISC_ACCOUNT_DISABLED, RISC_ACCOUNT_PURGED, RISC_CREDENTIAL_COMPROMISE, RISC_SESSIONS_REVOKED,
+    SET_MEDIA_TYPE, SET_SKEW_MS, SET_TYP, SSF_VERIFICATION, SignalError, SignalIssuer,
+    SignalOutcome, SignalSubject,
+};
+pub use transmitter::{
+    PUSH_DELIVERY, SIGNAL_PUSH_RETRIES, SSF_SPEC_VERSION, SignalStream, SignalTransmitter,
+    TRANSMITTED_EVENTS,
 };
 mod modes;
 mod plan;
@@ -129,6 +141,13 @@ pub struct EnvironmentConfig {
     /// The transaction tokens that grant calls carry upstream (ADR 0045).
     /// `None`: no grant call carries one.
     pub txn_tokens: Option<TxnTokenConfig>,
+    /// The transmitters whose security events `POST /ssf/{env}/push`
+    /// accepts (ADR 0044). A revoking event ends the grants of its end
+    /// user.
+    pub signal_issuers: Vec<SignalIssuer>,
+    /// The SSF transmitter (ADR 0044): it signs a SET when a grant ends
+    /// early or a connection is deleted, and pushes it to each stream.
+    pub signal_transmitter: Option<SignalTransmitter>,
 }
 
 impl EnvironmentConfig {
@@ -144,8 +163,44 @@ impl EnvironmentConfig {
             oauth_login_url: None,
             trusted_issuers: Vec::new(),
             txn_tokens: None,
+            signal_issuers: Vec::new(),
+            signal_transmitter: None,
         }
     }
+}
+
+/// Checks the parts of an environment that hold keys or trust issuers:
+/// the trusted ID-JAG issuers, the SSF transmitters and the transaction
+/// tokens.
+fn check_keys_and_issuers(env: &EnvironmentConfig) -> Result<()> {
+    if let Some(t) = &env.txn_tokens {
+        t.validate()?;
+    }
+    let mut issuers = std::collections::BTreeSet::new();
+    for t in &env.trusted_issuers {
+        t.validate()?;
+        if !issuers.insert(t.issuer.as_str()) {
+            return Err(invalid("a trusted issuer is listed twice"));
+        }
+    }
+    check_signal_issuers(&env.signal_issuers)?;
+    if let Some(t) = &env.signal_transmitter {
+        t.validate()?;
+    }
+    Ok(())
+}
+
+/// Checks the transmitters of an environment: each one valid, no issuer
+/// twice.
+fn check_signal_issuers(list: &[SignalIssuer]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for t in list {
+        t.validate()?;
+        if !seen.insert(t.issuer.as_str()) {
+            return Err(invalid("a signal issuer is listed twice"));
+        }
+    }
+    Ok(())
 }
 
 /// Returns `true` for a page of the app: an `http(s)` URL with a host, no
@@ -744,16 +799,7 @@ impl SanMateoBuilder {
                     "an environment with MCP sign-in cannot have the id auth or requests",
                 ));
             }
-            if let Some(t) = &env.txn_tokens {
-                t.validate()?;
-            }
-            let mut issuers = std::collections::BTreeSet::new();
-            for t in &env.trusted_issuers {
-                t.validate()?;
-                if !issuers.insert(t.issuer.as_str()) {
-                    return Err(invalid("a trusted issuer is listed twice"));
-                }
-            }
+            check_keys_and_issuers(env)?;
             if env_by_hash
                 .insert(keys.lookup_hash(env.secret_key.expose()), i)
                 .is_some()
