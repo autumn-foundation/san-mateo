@@ -40,6 +40,7 @@ fn rsa_size_ok(n: &[u8]) -> bool {
 mod aws {
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::rsa::KeyPair;
+    use aws_lc_rs::signature::KeyPair as _;
     use aws_lc_rs::signature::{
         ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256,
         RsaPublicKeyComponents, UnparsedPublicKey,
@@ -49,14 +50,27 @@ mod aws {
 
     use super::BadKey;
 
-    pub fn rs256_sign(pem: &str, message: &[u8]) -> Result<Vec<u8>, BadKey> {
+    fn key_pair(pem: &str) -> Result<KeyPair, BadKey> {
         let der = PrivateKeyDer::from_pem_slice(pem.trim().as_bytes()).map_err(|_| BadKey)?;
-        let key = match &der {
+        match &der {
             PrivateKeyDer::Pkcs1(k) => KeyPair::from_der(k.secret_pkcs1_der()),
             PrivateKeyDer::Pkcs8(k) => KeyPair::from_pkcs8(k.secret_pkcs8_der()),
             _ => return Err(BadKey),
         }
-        .map_err(|_| BadKey)?;
+        .map_err(|_| BadKey)
+    }
+
+    pub fn rs256_public(pem: &str) -> Result<(Vec<u8>, Vec<u8>), BadKey> {
+        let key = key_pair(pem)?;
+        let public = key.public_key();
+        Ok((
+            public.modulus().big_endian_without_leading_zero().to_vec(),
+            public.exponent().big_endian_without_leading_zero().to_vec(),
+        ))
+    }
+
+    pub fn rs256_sign(pem: &str, message: &[u8]) -> Result<Vec<u8>, BadKey> {
+        let key = key_pair(pem)?;
         let mut out = vec![0; key.public_modulus_len()];
         key.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), message, &mut out)
             .map_err(|_| BadKey)?;
@@ -85,15 +99,25 @@ mod rc {
     use rsa::pkcs8::DecodePrivateKey as _;
     use rsa::sha2::Sha256;
     use rsa::signature::{SignatureEncoding as _, Signer as _};
+    use rsa::traits::PublicKeyParts as _;
     use rsa::{BoxedUint, PrivateKey, PublicKey};
 
     use super::{BadKey, rsa_size_ok};
 
-    pub fn rs256_sign(pem: &str, message: &[u8]) -> Result<Vec<u8>, BadKey> {
+    fn private_key(pem: &str) -> Result<PrivateKey, BadKey> {
         let pem = pem.trim();
-        let key = PrivateKey::from_pkcs1_pem(pem)
+        PrivateKey::from_pkcs1_pem(pem)
             .or_else(|_| PrivateKey::from_pkcs8_pem(pem))
-            .map_err(|_| BadKey)?;
+            .map_err(|_| BadKey)
+    }
+
+    pub fn rs256_public(pem: &str) -> Result<(Vec<u8>, Vec<u8>), BadKey> {
+        let key = private_key(pem)?;
+        Ok((key.n_bytes().to_vec(), key.e_bytes().to_vec()))
+    }
+
+    pub fn rs256_sign(pem: &str, message: &[u8]) -> Result<Vec<u8>, BadKey> {
+        let key = private_key(pem)?;
         let signer = SigningKey::<Sha256>::new(key);
         let sig = signer.try_sign(message).map_err(|_| BadKey)?;
         Ok(sig.to_vec())
@@ -141,6 +165,16 @@ pub fn rs256_sign(pem: &str, message: &[u8]) -> Result<Vec<u8>, BadKey> {
     backend::rs256_sign(pem, message)
 }
 
+/// The public key `(n, e)` of a PEM RSA private key, both big-endian with
+/// no leading zero bytes. A JWK of the key holds them as `n` and `e`.
+///
+/// # Errors
+///
+/// [`BadKey`] for a key that is not an RSA PEM key.
+pub fn rs256_public(pem: &str) -> Result<(Vec<u8>, Vec<u8>), BadKey> {
+    backend::rs256_public(pem)
+}
+
 /// Checks an RS256 signature with the public key `(n, e)`, both big-endian.
 /// The modulus must have [`RSA_MIN_BITS`] to [`RSA_MAX_BITS`] bits.
 #[must_use]
@@ -175,6 +209,7 @@ mod tests {
     #[test]
     fn a_bad_pem_is_refused() {
         assert_eq!(rs256_sign("not a key", b"m"), Err(BadKey));
+        assert_eq!(rs256_public("not a key"), Err(BadKey));
         assert_eq!(
             rs256_sign(
                 "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----",
@@ -232,6 +267,8 @@ mod tests {
                 let a = aws::rs256_sign(&pem, message).unwrap();
                 let r = rc::rs256_sign(&pem, message).unwrap();
                 assert_eq!(a, r);
+                assert_eq!(aws::rs256_public(&pem).unwrap(), (n.clone(), e.clone()));
+                assert_eq!(rc::rs256_public(&pem).unwrap(), (n.clone(), e.clone()));
                 assert!(aws::rs256_verify(&n, &e, message, &r));
                 assert!(rc::rs256_verify(&n, &e, message, &a));
                 assert!(!rc::rs256_verify(&n, &e, b"header.other", &a));
