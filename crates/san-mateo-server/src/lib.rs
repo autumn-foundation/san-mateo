@@ -315,7 +315,7 @@ impl ServerConfig {
             };
             // The ID-JAG issuers of the file go to its environment (ADR 0021).
             env.trusted_issuers = issuers;
-            // The workload issuers of the file go there too (ADR 0045).
+            // The workload issuers of the file go there too (ADR 0048).
             env.trusted_workloads = workloads;
         }
         Ok(config)

@@ -1,4 +1,4 @@
-# ADR 0045: Token exchange and workload identity
+# ADR 0048: Token exchange and workload identity
 
 - Status: Accepted
 - Date: 2026-12-20

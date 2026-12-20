@@ -325,7 +325,7 @@ pub struct McpTokenRequest {
     /// `client_assertion_type`.
     pub client_assertion_type: Option<String>,
     /// `scope`: for token exchange and the workload JWT bearer grant, the
-    /// integrations or scopes to keep (ADR 0045).
+    /// integrations or scopes to keep (ADR 0048).
     pub scope: Option<String>,
     /// `subject_token`, for token exchange (RFC 8693).
     pub subject_token: Option<String>,
@@ -404,7 +404,7 @@ impl SanMateo {
 
     /// Returns `Ok` when the environment has MCP sign-in: a login page, a
     /// trusted ID-JAG issuer (ADR 0021) or a trusted workload issuer (ADR
-    /// 0045).
+    /// 0048).
     ///
     /// # Errors
     ///

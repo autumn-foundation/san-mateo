@@ -2545,7 +2545,7 @@ pub open spec fn spec_exchange_access(parent: u8, actor: u8, asked: u8) -> u8 {
 }
 
 /// Returns the access class of one integration of an exchanged grant
-/// (ADR 0045): the lowest of the parent grant, the actor and the request.
+/// (ADR 0048): the lowest of the parent grant, the actor and the request.
 pub fn exchange_access(parent: u8, actor: u8, asked: u8) -> (r: u8)
     ensures
         r == spec_exchange_access(parent, actor, asked),

@@ -1123,7 +1123,7 @@ scope=integration:github:read
   default). With `single_use` (the default) it needs a `jti`, and each
   `jti` works one time.
 
-See [ADR 0045](docs/adr/0045-token-exchange-and-workload-identity.md).
+See [ADR 0048](docs/adr/0048-token-exchange-and-workload-identity.md).
 
 A server with more than one sign-in environment lists each issuer in the
 resource metadata, in the order of the configuration. Many clients use the

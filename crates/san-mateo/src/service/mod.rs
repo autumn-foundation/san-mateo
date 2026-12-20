@@ -126,7 +126,7 @@ pub struct EnvironmentConfig {
     /// environment with one has MCP sign-in, also with no login page.
     pub trusted_issuers: Vec<TrustedIssuer>,
     /// The workload issuers whose assertions the token endpoint accepts,
-    /// with the JWT bearer grant and with token exchange (ADR 0045). An
+    /// with the JWT bearer grant and with token exchange (ADR 0048). An
     /// environment with one has a token endpoint, also with no login page.
     pub trusted_workloads: Vec<TrustedWorkload>,
 }

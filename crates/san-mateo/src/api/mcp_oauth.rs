@@ -139,7 +139,7 @@ pub(super) async fn server_metadata(
         grants.push(JWT_BEARER_GRANT);
     }
     // Token exchange of a grant token needs no client authentication: the
-    // subject token is the proof (ADR 0045).
+    // subject token is the proof (ADR 0048).
     grants.push(TOKEN_EXCHANGE_GRANT);
     if workloads && !auth_methods.contains(&"none") {
         auth_methods.push("none");

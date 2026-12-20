@@ -42,7 +42,7 @@ version change can break the API.
 
 ### Added
 
-- **Workload identity and token exchange** (ADR 0045). An environment can
+- **Workload identity and token exchange** (ADR 0048). An environment can
   trust workload issuers (`EnvironmentConfig::trusted_workloads`,
   `[[san_mateo.trusted_workload]]`): SPIRE with a SPIFFE `trust_domain`, a
   CI token service, a cloud workload token. A workload sends its assertion

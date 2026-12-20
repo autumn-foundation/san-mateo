@@ -864,7 +864,7 @@ pub const fn grant_runway_ms(left: u64, charged: u64, span_ms: u64) -> u64 {
 // ------------------------------------------------------------ token exchange
 
 /// Returns the access class of one integration of an exchanged grant
-/// (ADR 0045): the lowest of the parent grant, the actor and the request.
+/// (ADR 0048): the lowest of the parent grant, the actor and the request.
 ///
 /// Each argument is a `FIT_*` class: `FIT_DROP` (not listed), `FIT_READ` or
 /// `FIT_WRITE`. A missing actor or a missing `scope` passes `FIT_WRITE`, so

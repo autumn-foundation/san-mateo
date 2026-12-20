@@ -48,7 +48,7 @@
 //! require_purpose = true
 //! ```
 //!
-//! It can also trust a workload issuer (ADR 0045), for example SPIRE. Its
+//! It can also trust a workload issuer (ADR 0048), for example SPIRE. Its
 //! workloads then get a grant with the JWT bearer grant, or hold a child
 //! grant from a token exchange:
 //!
@@ -112,7 +112,7 @@ pub struct Settings {
     #[serde(default, rename = "trusted_issuer")]
     pub trusted_issuers: Vec<TrustedIssuerSettings>,
     /// The workload issuers whose assertions the environment accepts (ADR
-    /// 0045).
+    /// 0048).
     #[serde(default, rename = "trusted_workload")]
     pub trusted_workloads: Vec<TrustedWorkloadSettings>,
 }

@@ -1,4 +1,4 @@
-//! Workload identity and token exchange (ADR 0045): discovery, the JWT
+//! Workload identity and token exchange (ADR 0048): discovery, the JWT
 //! bearer grant with a workload assertion, RFC 8693 token exchange of a
 //! grant token with a workload actor, each check of the assertion, replay,
 //! and the actor that the owner and the holder see.

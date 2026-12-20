@@ -1,4 +1,4 @@
-//! Workload identity and token exchange (ADR 0045).
+//! Workload identity and token exchange (ADR 0048).
 //!
 //! A workload is a program with an identity of its own, for example an agent
 //! with a SPIFFE JWT-SVID from SPIRE, or a job with an OIDC token from its
@@ -487,7 +487,7 @@ impl SanMateo {
         }
     }
 
-    /// The JWT bearer grant: a workload assertion (ADR 0045) or an ID-JAG
+    /// The JWT bearer grant: a workload assertion (ADR 0048) or an ID-JAG
     /// (ADR 0021).
     ///
     /// # Errors
@@ -522,7 +522,7 @@ impl SanMateo {
                 .is_some_and(|iss| self.trusted_workloads(env).iter().any(|t| t.issuer == iss))
     }
 
-    /// The JWT bearer grant with a workload assertion (ADR 0045). No client
+    /// The JWT bearer grant with a workload assertion (ADR 0048). No client
     /// authentication.
     ///
     /// # Errors
@@ -595,7 +595,7 @@ impl SanMateo {
         Ok(Ok(token))
     }
 
-    /// Token exchange (RFC 8693, ADR 0045).
+    /// Token exchange (RFC 8693, ADR 0048).
     ///
     /// - A grant token subject, with an optional workload actor, gives a
     ///   child grant. The actor holds it.

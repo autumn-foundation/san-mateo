@@ -2350,7 +2350,7 @@ paths:
 
         With the JWT bearer grant, the `assertion` can also be a workload
         assertion of a trusted workload issuer, for example a SPIFFE
-        JWT-SVID (ADR 0045). It needs no client authentication. Its `aud`
+        JWT-SVID (ADR 0048). It needs no client authentication. Its `aud`
         holds the issuer of the environment or this token endpoint. `scope`
         (the parameter, else the claim) narrows the trust of the issuer. A
         grant from it records the workload as its `actor`.
@@ -2779,7 +2779,7 @@ components:
                   expires_at: { type: string, format: date-time }
                   last_used_at: { type: [string, "null"], format: date-time }
                   actor:
-                    description: "The workload that holds the grant (ADR 0045), or null."
+                    description: "The workload that holds the grant (ADR 0048), or null."
                     oneOf:
                       - type: "null"
                       - type: object
@@ -2888,7 +2888,7 @@ components:
         revoked_at: { type: [string, "null"], format: date-time }
         last_used_at: { type: [string, "null"], format: date-time }
         actor:
-          description: "The workload that holds the grant, from a token exchange or a workload assertion (ADR 0045). null for each other grant."
+          description: "The workload that holds the grant, from a token exchange or a workload assertion (ADR 0048). null for each other grant."
           oneOf:
             - type: "null"
             - type: object

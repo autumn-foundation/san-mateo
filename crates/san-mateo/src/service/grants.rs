@@ -113,7 +113,7 @@ pub struct Grant {
     /// The last time that a call used the grant.
     pub last_used_at: Option<DateTime<Utc>>,
     /// The workload that holds the grant, when a token exchange or a
-    /// workload assertion made it (ADR 0045).
+    /// workload assertion made it (ADR 0048).
     pub actor: Option<GrantActor>,
 }
 
