@@ -101,6 +101,14 @@ version change can break the API.
   directly, not into a `String` for each field first. The bytes do not
   change. `cargo xtask bench records_page`: instructions -12.1 %, heap
   blocks -44.0 % for each call (`docs/perf/records_page/README.md`).
+- **An inbound webhook makes no copy of the payload for its forward event.**
+  `WebhookEvent::body` writes a `forward` event from the payload in its
+  place, not from a new `Value` that `to_json` made. The bytes and the
+  signature do not change. `receive_webhook` gives the payload to its last
+  use (the last forward event or webhook handler) and copies it only for
+  the uses before that one. `cargo xtask bench webhook_receive` (a GitHub
+  `push` of 5 KiB): instructions -21.7 %, heap blocks -43.4 % for each
+  call (`docs/perf/webhook_receive/README.md`).
 
 ### Fixed
 
