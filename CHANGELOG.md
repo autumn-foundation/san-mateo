@@ -25,6 +25,18 @@ version change can break the API.
   `proxy.allowed_hosts`. This needs a catalog entry whose host is a free
   config value with no pattern. The built-in catalog and the Nango catalog
   have no such `OAUTH1` entry.
+- **A URL pattern does not fix the domain of a host value.** The
+  end-user host check said that a catalog pattern fixes the domain when it
+  rejects two bare probe hosts. A pattern for a full URL, such as
+  `^https://.*$` (the usual form of a URL value in a Nango catalog), rejects
+  them because they have no scheme, but it accepts each host. Thus an end
+  user in a connect session could set such a value to its own host. With a
+  token URL from that value, the token exchange sent the client secret
+  there; an import (`environment:connections:create`) did the same at the
+  refresh. With a proxy base URL from that value (in the Nango catalog,
+  some `API_KEY` and `BASIC` entries), the verification call and the proxy
+  went to that host. Now the check also tries the value with its domain
+  replaced by a probe host.
 
 ### Upgrade
 
@@ -35,6 +47,11 @@ version change can break the API.
   an end-user or import value for it (400 `invalid_body`). Give the value
   a pattern or an `allowed` list, add the host to `proxy.allowed_hosts`,
   or set it in the session defaults.
+- A provider whose URL takes its host from a config value with a URL
+  pattern (such as `^https://.*$`) now refuses an end-user or import value
+  on a host that is not in `proxy.allowed_hosts` (400 `invalid_body`).
+  Add the host to `proxy.allowed_hosts`, give the value a pattern that
+  fixes the domain, or set it in the session defaults.
 
 ### Added
 
