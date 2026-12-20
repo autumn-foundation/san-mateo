@@ -669,22 +669,7 @@ impl SanMateo {
         // The hook decides after the chain and before the charge, so a
         // refused call costs no call of the budget (ADR 0049).
         let verdict = self
-            .policy_verdict(PolicyCall {
-                id: log.id,
-                environment: env.clone(),
-                grant_id: grant.id,
-                chain: ids.clone(),
-                grant_name: grant.display_name.clone(),
-                end_user_id: grant.end_user_id.clone(),
-                integration: integration.to_owned(),
-                connection_id: connection.connection_id.clone(),
-                method: request.method.to_ascii_uppercase(),
-                path: Some(log.path.clone()),
-                write: needs_write,
-                goal: log.goal.clone(),
-                intent: log.intent.clone(),
-                at: now,
-            })
+            .policy_verdict(policy_call(&grant, &ids, &connection, &log, needs_write))
             .await;
         if verdict != GRANT_ALLOW {
             log.verdict = verdict;
@@ -832,6 +817,32 @@ impl SanMateo {
         if let Err(e) = self.inner.store.insert_grant_call(row).await {
             tracing::warn!(code = e.code(), "a grant call log entry was not written");
         }
+    }
+}
+
+/// The call that the policy hook decides on, for the proxy call of `log`.
+fn policy_call(
+    grant: &GrantRow,
+    chain: &[Uuid],
+    connection: &ConnectionRow,
+    log: &GrantCallRow,
+    write: bool,
+) -> PolicyCall {
+    PolicyCall {
+        id: log.id,
+        environment: grant.environment.clone(),
+        grant_id: grant.id,
+        chain: chain.to_vec(),
+        grant_name: grant.display_name.clone(),
+        end_user_id: grant.end_user_id.clone(),
+        integration: log.integration.clone(),
+        connection_id: connection.connection_id.clone(),
+        method: log.method.to_ascii_uppercase(),
+        path: Some(log.path.clone()),
+        write,
+        goal: log.goal.clone(),
+        intent: log.intent.clone(),
+        at: log.at,
     }
 }
 
