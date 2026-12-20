@@ -6,7 +6,32 @@ version change can break the API.
 
 ## Unreleased
 
+### Added
+
+- **Revocation signals (SSF receiver).** An environment can list SSF
+  transmitters (`signal_issuers`, `[[san_mateo.signal_issuer]]`). The
+  identity provider pushes Security Event Tokens to `POST /ssf/{env}/push`
+  (RFC 8935). A CAEP `session-revoked`, a CAEP `credential-change` that
+  revokes or deletes a credential, and a RISC `account-disabled`,
+  `account-purged`, `credential-compromise` or `sessions-revoked` event
+  revoke each live grant of the end user that the subject names.
+  `policy::set_check` decides each SET, and the Verus spec proves it.
+  ADR 0044.
+- **Revocation signals (SSF transmitter).** With `signal_transmitter`
+  (`[san_mateo.signal_transmitter]`), an environment signs an RS256 SET
+  when a grant is revoked, released, revoked by a security event or uses
+  its last call (CAEP `session-revoked`, also for each live grant below
+  it), and when a connection is deleted (CAEP `credential-change`). It
+  pushes each SET to its streams, with retries. The key set is at
+  `GET /ssf/{env}/jwks.json`, the metadata at
+  `GET /.well-known/ssf-configuration/ssf/{env}`. New `sig::rs256_public`.
+
 ### Security
+
+- **A revoked grant ends its MCP sign-in.** A grant sign-in refreshed to a
+  new grant after the owner revoked the current one, or after the holder
+  released it. Now that refresh revokes the sign-in and gives
+  `invalid_grant`.
 
 - **A grant retry uses the call budget.** The grant proxy charged one call
   and then sent the retries that the grant holder asked for with `Retries`
