@@ -196,6 +196,8 @@ diesel::table! {
         revoked_at -> Nullable<Timestamptz>,
         last_used_at -> Nullable<Timestamptz>,
         require_purpose -> Bool,
+        actor_issuer -> Nullable<Text>,
+        actor_subject -> Nullable<Text>,
         approval -> Text,
     }
 }

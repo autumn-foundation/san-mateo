@@ -54,11 +54,15 @@ version change can break the API.
 ### Upgrade
 
 - `GrantSpec`, `NarrowSpec`, `Grant`, `GrantRow`, `GrantCheck`,
-  `TrustedIssuer` and `McpApproval::Grant` have a new `approval` (or
+  `TrustedIssuer`, `TrustedWorkload` and `McpApproval::Grant` have a new `approval` (or
   `needs_approval`) field. A struct literal must set it:
   `ApprovalMode::None` keeps the old behaviour. `ProviderCaller` has a new
   method, `approval`. A `Store` implementation needs the six new grant
   approval methods. Run the migrations.
+- Run migration `20261220053551_grant_actor`. The server metadata of each
+  token endpoint now lists the token exchange grant. `McpToken` has a new
+  field, `issued_token_type`, and `McpTokenRequest` has the token
+  exchange fields: a struct literal of either needs them.
 - An agent that asks for retries uses more of its grant budget: one call
   for each send. Give such a grant a larger `max_uses`.
 - A custom `OAUTH1` provider whose request token URL or proxy
@@ -71,8 +75,9 @@ version change can break the API.
 
 - **Approval-gated grants.** A grant can hold a call until a person
   approves it: `approval` is `none` (the default), `writes` or `all` on
-  `POST /grants`, `POST /grants/narrow`, an MCP sign-in grant approval and
-  `[[san_mateo.trusted_issuer]]`. A child keeps the stricter mode. A held
+  `POST /grants`, `POST /grants/narrow`, an MCP sign-in grant approval,
+  `[[san_mateo.trusted_issuer]]` and `[[san_mateo.trusted_workload]]`. A
+  child keeps the stricter mode, and so does a token exchange. A held
   call gives 403 `approval_pending` with `error.approval` (the request id
   and the link to `grant_approval_url`, `SAN_MATEO_<ENV>_GRANT_APPROVAL_URL`).
   The app decides with `POST /grant-approvals/{id}/approve` or `/deny`
@@ -86,6 +91,21 @@ version change can break the API.
   `Error::ApprovalPending` and `Error::UnknownApproval`. Five policy
   functions with Verus proofs. Migration `20261220054540_grant_approvals`
   in both database stores. ADR 0050.
+- **Workload identity and token exchange** (ADR 0048). An environment can
+  trust workload issuers (`EnvironmentConfig::trusted_workloads`,
+  `[[san_mateo.trusted_workload]]`): SPIRE with a SPIFFE `trust_domain`, a
+  CI token service, a cloud workload token. A workload sends its assertion
+  to `/oauth2/{env}/token` with the JWT bearer grant (the MCP workload
+  identity federation shape, no client secret) and gets a grant or an API
+  key. The token endpoint also takes RFC 8693 token exchange: a grant
+  token as `subject_token` and a workload assertion as `actor_token` give
+  a child grant that the workload holds. Each integration of the child
+  gets the lowest access of the parent, the actor issuer and `scope`
+  (`policy::exchange_access`, with Verus proofs that an exchange never
+  widens the parent or the actor). A grant now has `actor` (`issuer`,
+  `subject`) in `GET /grants`, `GET /grants/{id}` and the grant tree.
+  Migration `20261220053551_grant_actor` (both stores) adds
+  `actor_issuer` and `actor_subject` to `sm_grants`.
 - **Delegation chains that a downstream can read.** For each integration
   that the owner lists in `EnvironmentConfig::txn_tokens` (or the
   `[san_mateo.txn_token]` table, with the key in the variable of

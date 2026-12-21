@@ -28,11 +28,14 @@ it. One approval lets one call through.
 ### The mode
 
 - `approval` on `POST /grants`, `POST /grants/narrow`, an MCP sign-in
-  approval of a grant, and `[[san_mateo.trusted_issuer]]`: `none` (the
+  approval of a grant, `[[san_mateo.trusted_issuer]]` and
+  `[[san_mateo.trusted_workload]]`: `none` (the
   default), `writes` or `all`. `writes` holds each method other than
   `GET`, `HEAD` and `OPTIONS`. `all` holds each call.
 - A child takes the stricter of the mode of its parent and the mode that
-  it asks for: `policy::grant_narrow_approval`.
+  it asks for: `policy::grant_narrow_approval`. An RFC 8693 token exchange
+  (ADR 0048) asks for the mode of the actor trust, so the child keeps the
+  stricter of the subject grant and the actor trust.
 - The proxy holds a call when a grant of the chain holds it:
   `policy::approval_needed`. The approval step comes after each other
   check of the chain and after the connection lookup, so a call that the
@@ -123,7 +126,7 @@ it. One approval lets one call through.
   `20261220054540_grant_approvals` in both database stores adds
   `sm_grants.approval` and `sm_grant_approvals`.
 - `GrantSpec`, `NarrowSpec`, `Grant`, `GrantRow`, `GrantCheck`,
-  `TrustedIssuer` and `McpApproval::Grant` have a new field, and
+  `TrustedIssuer`, `TrustedWorkload` and `McpApproval::Grant` have a new field, and
   `ProviderCaller` has a new method. Code that builds them with a struct
   literal, or implements the trait, must add it.
 - Two new `GRANT_*` verdicts: `GRANT_APPROVAL_PENDING` (14) and

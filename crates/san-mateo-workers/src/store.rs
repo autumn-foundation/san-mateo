@@ -14,9 +14,9 @@ use san_mateo::records::{
 };
 use san_mateo::store::{
     ApiKeyRow, ApprovalMode, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
-    EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision,
-    McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow,
-    RecordWrite, Store, SyncStateRow, Upserted,
+    EnvironmentStateRow, GrantActor, GrantApprovalRow, GrantCallRow, GrantRow, IntegrationRow,
+    McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow,
+    RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
 };
 use san_mateo::{Error, Result};
 use uuid::Uuid;
@@ -1802,8 +1802,10 @@ impl Store for DoStore {
                 let n = tx.execute(
                     "INSERT INTO sm_grants (id, environment, parent_id, display_name, \
                      end_user_id, token_hash, integrations, expires_at, max_uses, uses, \
-                     created_at, revoked_at, last_used_at, require_purpose, approval) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
+                     created_at, revoked_at, last_used_at, require_purpose, actor_issuer, \
+                     actor_subject, approval) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
+                     ?16, ?17) \
                      ON CONFLICT DO NOTHING",
                     params![
                         row.id.to_string(),
@@ -1820,6 +1822,8 @@ impl Store for DoStore {
                         row.revoked_at.map(us),
                         row.last_used_at.map(us),
                         row.require_purpose,
+                        row.actor.as_ref().map(|a| a.issuer.clone()),
+                        row.actor.as_ref().map(|a| a.subject.clone()),
                         row.approval.as_str(),
                     ],
                 )?;
@@ -2168,7 +2172,7 @@ impl Store for DoStore {
 
 const GRANT_COLUMNS: &str = "id, environment, parent_id, display_name, end_user_id, token_hash, \
      integrations, expires_at, max_uses, uses, created_at, revoked_at, last_used_at, \
-     require_purpose, approval";
+     require_purpose, actor_issuer, actor_subject, approval";
 
 const GRANT_APPROVAL_COLUMNS: &str = "id, environment, grant_id, integration, method, path, \
      call_hash, goal, intent, state, created_at, expires_at, decided_at, used_at";
@@ -2257,17 +2261,26 @@ fn read_grant(r: &Row<'_>) -> sql::Result<GrantRow> {
         revoked_at: get_opt_time(r, 11)?,
         last_used_at: get_opt_time(r, 12)?,
         require_purpose: r.get(13)?,
+        actor: read_actor(r.get(14)?, r.get(15)?),
         approval: {
-            let mode: String = r.get(14)?;
+            let mode: String = r.get(16)?;
             ApprovalMode::parse(&mode).ok_or_else(|| {
                 conversion(
-                    14,
+                    16,
                     Type::Text,
                     std::io::Error::other("unknown approval mode"),
                 )
             })?
         },
     })
+}
+
+/// The actor of a grant from its two columns. Both are set, or neither.
+fn read_actor(issuer: Option<String>, subject: Option<String>) -> Option<GrantActor> {
+    match (issuer, subject) {
+        (Some(issuer), Some(subject)) => Some(GrantActor { issuer, subject }),
+        _ => None,
+    }
 }
 
 const API_KEY_COLUMNS: &str =

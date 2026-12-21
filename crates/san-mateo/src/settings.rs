@@ -64,6 +64,26 @@
 //! ttl_ms = 60000
 //! intent = false
 //! integrations = [{ key = "billing", audience = "billing.acme.example" }]
+//! ```
+//!
+//! It can also trust a workload issuer (ADR 0048), for example SPIRE. Its
+//! workloads then get a grant with the JWT bearer grant, or hold a child
+//! grant from a token exchange:
+//!
+//! ```toml
+//! [san_mateo]
+//! environment = "prod"
+//!
+//! [[san_mateo.trusted_workload]]
+//! issuer = "https://spire.acme.internal"
+//! jwks_uri = "https://spire.acme.internal/keys"
+//! trust_domain = "acme.internal"
+//! subjects = ["spiffe://acme.internal/ns/agents/sa/planner"]
+//! end_user_id = "acme-agents"
+//! integrations = [{ key = "github", write = true }]
+//! single_use = false
+//! ```
+//!
 //! It can also take revocation signals from the same identity provider
 //! (ADR 0044). A CAEP or RISC event that ends the session or the account
 //! of a person then revokes the grants of that end user:
@@ -104,8 +124,8 @@ use crate::error::{Error, Result};
 use crate::secret::Secret;
 use crate::service::{
     DEFAULT_ID_JAG_TOKEN_TTL_MS, EndUserClaim, IntegrationPatch, NewIntegration, SanMateo,
-    SignalIssuer, SignalStream, SignalSubject, SignalTransmitter, TrustedIssuer, TxnTokenAudience,
-    TxnTokenConfig,
+    SignalIssuer, SignalStream, SignalSubject, SignalTransmitter, TrustedIssuer, TrustedWorkload,
+    TxnTokenAudience, TxnTokenConfig,
 };
 use crate::store::{ApprovalMode, GrantIntegration};
 
@@ -136,6 +156,10 @@ pub struct Settings {
     /// The identity providers whose ID-JAGs the environment accepts (ADR 0021).
     #[serde(default, rename = "trusted_issuer")]
     pub trusted_issuers: Vec<TrustedIssuerSettings>,
+    /// The workload issuers whose assertions the environment accepts (ADR
+    /// 0048).
+    #[serde(default, rename = "trusted_workload")]
+    pub trusted_workloads: Vec<TrustedWorkloadSettings>,
     /// The transaction tokens of grant calls (ADR 0045).
     #[serde(default)]
     pub txn_token: Option<TxnTokenSettings>,
@@ -393,6 +417,105 @@ impl SignalIssuerSettings {
     }
 }
 
+/// One trusted workload issuer. [`crate::service::TrustedWorkload`] tells
+/// what each key does.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedWorkloadSettings {
+    /// The exact `iss`.
+    pub issuer: String,
+    /// The `https` URL of its key set.
+    #[serde(default)]
+    pub jwks_uri: Option<String>,
+    /// Its key set as JSON text. Use this or `jwks_uri`.
+    #[serde(default)]
+    pub jwks: Option<String>,
+    /// The SPIFFE trust domain of each `sub`.
+    #[serde(default)]
+    pub trust_domain: Option<String>,
+    /// The exact subjects that it can name. Empty: each subject.
+    #[serde(default)]
+    pub subjects: Vec<String>,
+    /// The end user of each root grant. Default: the `sub`.
+    #[serde(default)]
+    pub end_user_id: Option<String>,
+    /// The text before the `sub` when it is the end user.
+    #[serde(default)]
+    pub end_user_prefix: String,
+    /// The most scopes of a token for `/mcp`.
+    #[serde(default)]
+    pub mcp_scopes: Vec<String>,
+    /// The most integrations of a grant.
+    #[serde(default)]
+    pub integrations: Vec<GrantIntegration>,
+    /// The life of each access token, in milliseconds. Default 1 hour.
+    #[serde(default = "default_token_ttl_ms")]
+    pub expires_in_ms: u64,
+    /// The most calls of each grant.
+    #[serde(default)]
+    pub max_uses: Option<u64>,
+    /// Each grant refuses a call with no goal or no intent (ADR 0023).
+    #[serde(default)]
+    pub require_purpose: bool,
+    /// The calls of each grant that wait for a person (ADR 0050):
+    /// `none` (the default), `writes` or `all`.
+    #[serde(default)]
+    pub approval: ApprovalMode,
+    /// The longest life of an assertion, in milliseconds. Default 10
+    /// minutes.
+    #[serde(default = "default_workload_life_ms")]
+    pub max_assertion_life_ms: u64,
+    /// Each assertion needs a `jti` and works one time. Default `true`.
+    #[serde(default = "default_true")]
+    pub single_use: bool,
+}
+
+const fn default_workload_life_ms() -> u64 {
+    crate::service::DEFAULT_WORKLOAD_ASSERTION_LIFE_MS
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl TrustedWorkloadSettings {
+    /// The issuer for [`crate::service::EnvironmentConfig::trusted_workloads`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a `jwks` text that is not JSON, and for an
+    /// issuer that [`TrustedWorkload::validate`] refuses.
+    pub fn to_workload(&self) -> Result<TrustedWorkload> {
+        let jwks = self
+            .jwks
+            .as_deref()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .transpose()
+            .map_err(|_| invalid("trusted_workload.jwks", "must be JSON text"))?;
+        let workload = TrustedWorkload {
+            issuer: self.issuer.clone(),
+            jwks_uri: self.jwks_uri.clone(),
+            jwks,
+            trust_domain: self.trust_domain.clone(),
+            subjects: self.subjects.clone(),
+            end_user_id: self.end_user_id.clone(),
+            end_user_prefix: self.end_user_prefix.clone(),
+            mcp_scopes: self.mcp_scopes.clone(),
+            integrations: self.integrations.clone(),
+            expires_in_ms: self.expires_in_ms,
+            max_uses: self.max_uses,
+            require_purpose: self.require_purpose,
+            approval: self.approval,
+            max_assertion_life_ms: self.max_assertion_life_ms,
+            single_use: self.single_use,
+        };
+        workload
+            .validate()
+            .map_err(|e| Error::Invalid(format!("san_mateo.trusted_workload: {e}")))?;
+        Ok(workload)
+    }
+}
+
 /// One trusted ID-JAG issuer. [`crate::service::TrustedIssuer`] tells what
 /// each key does.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -584,6 +707,18 @@ impl Settings {
             .collect()
     }
 
+    /// The trusted workload issuers, checked.
+    ///
+    /// # Errors
+    ///
+    /// As [`TrustedWorkloadSettings::to_workload`].
+    pub fn trusted_workloads(&self) -> Result<Vec<TrustedWorkload>> {
+        self.trusted_workloads
+            .iter()
+            .map(TrustedWorkloadSettings::to_workload)
+            .collect()
+    }
+
     /// The environment of the integrations.
     #[must_use]
     pub fn environment(&self) -> &str {
@@ -601,8 +736,10 @@ impl Settings {
     /// - a `*_env` value that is not an upper-case variable name;
     /// - a remote URL that is not `https`;
     /// - in the remote mode, `bind`, `catalog`, `client_id`,
-    ///   `client_secret_env`, `scopes`, a trusted issuer or `txn_token`,
-    ///   which the remote keeps;
+    ///   `client_secret_env`, `scopes`, a trusted issuer, a trusted workload
+    ///   or `txn_token`, which the remote keeps;
+    /// - a trusted workload that [`TrustedWorkloadSettings::to_workload`]
+    ///   refuses;
     /// - a `txn_token.key_env` that is not an upper-case variable name;
     /// - a trusted issuer that [`TrustedIssuerSettings::to_issuer`]
     ///   refuses;
@@ -637,13 +774,7 @@ impl Settings {
                 ));
             }
         }
-        let mut issuers = BTreeSet::new();
-        for t in &self.trusted_issuers {
-            t.to_issuer()?;
-            if !issuers.insert(t.issuer.as_str()) {
-                return Err(invalid("trusted_issuer.issuer", "must be unique"));
-            }
-        }
+        self.validate_token_trust()?;
         if let Some(t) = &self.txn_token
             && !is_variable(&t.key_env)
         {
@@ -679,6 +810,9 @@ impl Settings {
             if !self.trusted_issuers.is_empty() {
                 return Err(remote_only("trusted_issuer"));
             }
+            if !self.trusted_workloads.is_empty() {
+                return Err(remote_only("trusted_workload"));
+            }
             if self.txn_token.is_some() {
                 return Err(remote_only("txn_token"));
             }
@@ -701,6 +835,26 @@ impl Settings {
                 if !i.scopes.is_empty() {
                     return Err(remote_only("integration.scopes"));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the trusted ID-JAG issuers and the trusted workload issuers:
+    /// each one valid, no issuer listed twice.
+    fn validate_token_trust(&self) -> Result<()> {
+        let mut issuers = BTreeSet::new();
+        for t in &self.trusted_issuers {
+            t.to_issuer()?;
+            if !issuers.insert(t.issuer.as_str()) {
+                return Err(invalid("trusted_issuer.issuer", "must be unique"));
+            }
+        }
+        let mut workloads = BTreeSet::new();
+        for t in &self.trusted_workloads {
+            t.to_workload()?;
+            if !workloads.insert(t.issuer.as_str()) {
+                return Err(invalid("trusted_workload.issuer", "must be unique"));
             }
         }
         Ok(())
@@ -1158,6 +1312,40 @@ authorization_env = "ACME_SSF_AUTH"
             let e = Settings::from_toml_str(&text).unwrap_err().to_string();
             assert!(e.contains(why), "{why}: {e}");
         }
+    }
+
+    #[test]
+    fn a_trusted_workload_parses_with_defaults() {
+        let keys = crate::jwt::testing::SigningKey::p256("k")
+            .jwks()
+            .to_string();
+        let text = format!(
+            "[[trusted_workload]]\nissuer = \"https://spire.example.org\"\n\
+             jwks = '{keys}'\ntrust_domain = \"example.org\"\n\
+             integrations = [{{ key = \"github\", write = true }}]\n"
+        );
+        let s = Settings::from_toml_str(&text).unwrap();
+        let w = &s.trusted_workloads().unwrap()[0];
+        assert_eq!(w.trust_domain.as_deref(), Some("example.org"));
+        assert!(w.single_use, "single use by default");
+        assert_eq!(
+            w.max_assertion_life_ms,
+            crate::service::DEFAULT_WORKLOAD_ASSERTION_LIFE_MS
+        );
+        assert_eq!(w.expires_in_ms, DEFAULT_ID_JAG_TOKEN_TTL_MS);
+        assert_eq!(w.approval, ApprovalMode::None, "no call waits by default");
+        let held = Settings::from_toml_str(&format!("{text}approval = \"writes\"\n")).unwrap();
+        assert_eq!(
+            held.trusted_workloads().unwrap()[0].approval,
+            ApprovalMode::Writes
+        );
+        let twice = format!("{text}{text}");
+        assert!(Settings::from_toml_str(&twice).is_err(), "an issuer twice");
+        let remote =
+            format!("{text}[remote]\nurl = \"https://sm.example.com\"\ntoken_env = \"SM_TOKEN\"\n");
+        assert!(Settings::from_toml_str(&remote).is_err(), "remote mode");
+        let bad = text.replace("example.org\"\n", "Example.org\"\n");
+        assert!(Settings::from_toml_str(&bad).is_err(), "a bad trust domain");
     }
 
     #[test]
