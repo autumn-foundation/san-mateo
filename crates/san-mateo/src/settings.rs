@@ -48,6 +48,67 @@
 //! require_purpose = true
 //! ```
 //!
+//! A server can sign a transaction token on the grant calls to some
+//! integrations, so the upstream reads the end user, the agent and its
+//! delegation chain (ADR 0045). The key set is at
+//! `<server_url>/txn-token/<environment>/jwks`:
+//!
+//! ```toml
+//! [san_mateo]
+//! environment = "prod"
+//!
+//! [san_mateo.txn_token]
+//! key_env = "SAN_MATEO_TXN_TOKEN_KEY"
+//! kid = "txn-2026-12"
+//! ttl_ms = 60000
+//! intent = false
+//! integrations = [{ key = "billing", audience = "billing.acme.example" }]
+//! ```
+//!
+//! It can also trust a workload issuer (ADR 0048), for example SPIRE. Its
+//! workloads then get a grant with the JWT bearer grant, or hold a child
+//! grant from a token exchange:
+//!
+//! ```toml
+//! [san_mateo]
+//! environment = "prod"
+//!
+//! [[san_mateo.trusted_workload]]
+//! issuer = "https://spire.acme.internal"
+//! jwks_uri = "https://spire.acme.internal/keys"
+//! trust_domain = "acme.internal"
+//! subjects = ["spiffe://acme.internal/ns/agents/sa/planner"]
+//! end_user_id = "acme-agents"
+//! integrations = [{ key = "github", write = true }]
+//! single_use = false
+//! ```
+//!
+//! It can also take revocation signals from the same identity provider
+//! (ADR 0044). A CAEP or RISC event that ends the session or the account
+//! of a person then revokes the grants of that end user:
+//!
+//! ```toml
+//! [[san_mateo.signal_issuer]]
+//! issuer = "https://acme.okta.com"
+//! jwks_uri = "https://acme.okta.com/oauth2/v1/keys"
+//! subject = "iss_sub"
+//! end_user_prefix = "acme:"
+//! authorization_env = "ACME_SSF_AUTHORIZATION"
+//! ```
+//!
+//! An environment can also send SETs when a grant ends early or a
+//! connection is deleted (ADR 0044):
+//!
+//! ```toml
+//! [san_mateo.signal_transmitter]
+//! signing_key_env = "SAN_MATEO_SSF_SIGNING_KEY"
+//! key_id = "ssf-1"
+//!
+//! [[san_mateo.signal_transmitter.stream]]
+//! endpoint_url = "https://rp.example.com/ssf/push"
+//! authorization_env = "RP_SSF_AUTHORIZATION"
+//! ```
+//!
 //! A secret never sits in the file. A `*_env` key names the environment
 //! variable that holds it. [`SanMateo::apply_integrations`] reads it at
 //! that time.
@@ -62,7 +123,8 @@ use crate::error::{Error, Result};
 use crate::secret::Secret;
 use crate::service::{
     DEFAULT_ID_JAG_TOKEN_TTL_MS, EndUserClaim, IntegrationPatch, NewIntegration, SanMateo,
-    TrustedIssuer,
+    SignalIssuer, SignalStream, SignalSubject, SignalTransmitter, TrustedIssuer, TrustedWorkload,
+    TxnTokenAudience, TxnTokenConfig,
 };
 use crate::store::GrantIntegration;
 
@@ -80,7 +142,8 @@ pub struct Settings {
     /// that serves them itself.
     #[serde(default)]
     pub bind: Option<SocketAddr>,
-    /// A Nango-format YAML file. Its providers join the built-in catalog.
+    /// A provider catalog file. Its providers join the built-in catalog. A
+    /// `.toml` name reads TOML. Each other name reads the Nango YAML format.
     #[serde(default)]
     pub catalog: Option<PathBuf>,
     /// A hosted San Mateo that keeps the connections.
@@ -92,6 +155,359 @@ pub struct Settings {
     /// The identity providers whose ID-JAGs the environment accepts (ADR 0021).
     #[serde(default, rename = "trusted_issuer")]
     pub trusted_issuers: Vec<TrustedIssuerSettings>,
+    /// The workload issuers whose assertions the environment accepts (ADR
+    /// 0048).
+    #[serde(default, rename = "trusted_workload")]
+    pub trusted_workloads: Vec<TrustedWorkloadSettings>,
+    /// The transaction tokens of grant calls (ADR 0045).
+    #[serde(default)]
+    pub txn_token: Option<TxnTokenSettings>,
+    /// The transmitters whose security events the environment accepts
+    /// (ADR 0044).
+    #[serde(default, rename = "signal_issuer")]
+    pub signal_issuers: Vec<SignalIssuerSettings>,
+    /// The SSF transmitter of the environment (ADR 0044).
+    #[serde(default)]
+    pub signal_transmitter: Option<SignalTransmitterSettings>,
+}
+
+/// The `[san_mateo.txn_token]` table. [`TxnTokenConfig`] tells what each
+/// key does.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TxnTokenSettings {
+    /// The variable that holds the RSA private key, as PEM.
+    pub key_env: String,
+    /// The `kid` of the key.
+    pub kid: String,
+    /// The life of each token, in milliseconds. Default 1 minute.
+    #[serde(default = "default_txn_ttl_ms")]
+    pub ttl_ms: u64,
+    /// Put the intent of the call in the token.
+    #[serde(default)]
+    pub intent: bool,
+    /// The integrations whose calls get a token.
+    pub integrations: Vec<TxnTokenIntegration>,
+}
+
+/// One integration of [`TxnTokenSettings`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TxnTokenIntegration {
+    /// The integration key.
+    pub key: String,
+    /// The `aud` of its tokens.
+    pub audience: String,
+}
+
+const fn default_txn_ttl_ms() -> u64 {
+    crate::service::DEFAULT_TXN_TOKEN_TTL_MS
+}
+
+impl TxnTokenSettings {
+    /// The configuration for [`crate::service::EnvironmentConfig::txn_tokens`],
+    /// with the key that `get` gives for `key_env`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when `get` has no key, and for a configuration
+    /// that [`TxnTokenConfig::validate`] refuses. The error never holds
+    /// the key.
+    pub fn to_config(&self, get: impl Fn(&str) -> Option<String>) -> Result<TxnTokenConfig> {
+        let key = get(&self.key_env)
+            .filter(|k| !k.trim().is_empty())
+            .ok_or_else(|| invalid("txn_token.key_env", "names a variable that is not set"))?;
+        let config = TxnTokenConfig {
+            key: Secret::new(key),
+            kid: self.kid.clone(),
+            ttl_ms: self.ttl_ms,
+            intent: self.intent,
+            audiences: self
+                .integrations
+                .iter()
+                .map(|i| TxnTokenAudience {
+                    integration: i.key.clone(),
+                    audience: i.audience.clone(),
+                })
+                .collect(),
+        };
+        config
+            .validate()
+            .map_err(|e| Error::Invalid(format!("san_mateo.txn_token: {e}")))?;
+        Ok(config)
+    }
+}
+
+/// The SSF transmitter. [`crate::service::SignalTransmitter`] tells what
+/// each key does.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalTransmitterSettings {
+    /// The variable that holds the RS256 private key, as PEM.
+    pub signing_key_env: String,
+    /// The `kid` of the key.
+    pub key_id: String,
+    /// The receivers.
+    #[serde(default, rename = "stream")]
+    pub streams: Vec<SignalStreamSettings>,
+}
+
+/// One receiver of the SETs.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalStreamSettings {
+    /// The `https` push URL.
+    pub endpoint_url: String,
+    /// The `aud` of each SET. Default: `endpoint_url`.
+    #[serde(default)]
+    pub audience: Option<String>,
+    /// The variable that holds the `Authorization` header of each push.
+    #[serde(default)]
+    pub authorization_env: Option<String>,
+    /// The event types to send. Empty: each one.
+    #[serde(default)]
+    pub events: Vec<String>,
+}
+
+fn read_secret(secret: &impl Fn(&str) -> Option<String>, var: &str, key: &str) -> Result<Secret> {
+    secret(var)
+        .filter(|v| !v.is_empty())
+        .map(Secret::new)
+        .ok_or_else(|| Error::Invalid(format!("{var}: is not set (san_mateo.{key})")))
+}
+
+impl SignalTransmitterSettings {
+    /// The transmitter for
+    /// [`crate::service::EnvironmentConfig::signal_transmitter`]. `secret`
+    /// reads the `*_env` variables.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a variable that is unset or empty, and a
+    /// transmitter that [`SignalTransmitter::validate`] refuses. An error
+    /// names the variable, never its value.
+    pub fn to_transmitter(
+        &self,
+        secret: impl Fn(&str) -> Option<String>,
+    ) -> Result<SignalTransmitter> {
+        let mut streams = Vec::new();
+        for s in &self.streams {
+            let authorization = s
+                .authorization_env
+                .as_deref()
+                .map(|v| read_secret(&secret, v, "signal_transmitter.stream.authorization_env"))
+                .transpose()?;
+            streams.push(SignalStream {
+                endpoint_url: s.endpoint_url.clone(),
+                audience: s.audience.clone(),
+                authorization,
+                events: s.events.clone(),
+            });
+        }
+        let t = SignalTransmitter {
+            signing_key: read_secret(
+                &secret,
+                &self.signing_key_env,
+                "signal_transmitter.signing_key_env",
+            )?,
+            key_id: self.key_id.clone(),
+            streams,
+        };
+        t.validate()
+            .map_err(|e| Error::Invalid(format!("san_mateo.signal_transmitter: {e}")))?;
+        Ok(t)
+    }
+
+    /// Checks the variable names. The key and the streams are checked when
+    /// the variables are read.
+    fn validate(&self) -> Result<()> {
+        let names = std::iter::once(self.signing_key_env.as_str()).chain(
+            self.streams
+                .iter()
+                .filter_map(|s| s.authorization_env.as_deref()),
+        );
+        for var in names {
+            if !is_variable(var) {
+                return Err(invalid(
+                    "signal_transmitter",
+                    "each *_env value must be an upper-case variable name",
+                ));
+            }
+        }
+        if self.key_id.trim().is_empty() {
+            return Err(invalid("signal_transmitter.key_id", "must not be empty"));
+        }
+        Ok(())
+    }
+}
+
+/// One transmitter of security events. [`crate::service::SignalIssuer`]
+/// tells what each key does.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalIssuerSettings {
+    /// The exact `iss`.
+    pub issuer: String,
+    /// The `https` URL of its key set.
+    #[serde(default)]
+    pub jwks_uri: Option<String>,
+    /// Its key set as JSON text. Use this or `jwks_uri`.
+    #[serde(default)]
+    pub jwks: Option<String>,
+    /// The `aud` of its SETs. Default: the push URL of the environment.
+    #[serde(default)]
+    pub audience: Option<String>,
+    /// The subject format that names an end user: `iss_sub`, `email` or
+    /// `opaque`.
+    #[serde(default)]
+    pub subject: SignalSubject,
+    /// The `iss` of an `iss_sub` subject. Default: `issuer`.
+    #[serde(default)]
+    pub subject_issuer: Option<String>,
+    /// The text before the end user id.
+    #[serde(default)]
+    pub end_user_prefix: String,
+    /// The variable that holds the `Authorization` header of each push.
+    #[serde(default)]
+    pub authorization_env: Option<String>,
+}
+
+impl SignalIssuerSettings {
+    /// The transmitter for
+    /// [`crate::service::EnvironmentConfig::signal_issuers`]. `secret`
+    /// reads the `authorization_env` variable.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a `jwks` text that is not JSON, an
+    /// `authorization_env` variable that is unset or empty, and a
+    /// transmitter that [`SignalIssuer::validate`] refuses.
+    pub fn to_issuer(&self, secret: impl Fn(&str) -> Option<String>) -> Result<SignalIssuer> {
+        let jwks = self
+            .jwks
+            .as_deref()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .transpose()
+            .map_err(|_| invalid("signal_issuer.jwks", "must be JSON text"))?;
+        let authorization = match &self.authorization_env {
+            Some(var) => Some(Secret::new(
+                secret(var).filter(|v| !v.is_empty()).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "{var}: is not set (signal_issuer.authorization_env)"
+                    ))
+                })?,
+            )),
+            None => None,
+        };
+        let issuer = SignalIssuer {
+            issuer: self.issuer.clone(),
+            jwks_uri: self.jwks_uri.clone(),
+            jwks,
+            audience: self.audience.clone(),
+            subject: self.subject,
+            subject_issuer: self.subject_issuer.clone(),
+            end_user_prefix: self.end_user_prefix.clone(),
+            authorization,
+        };
+        issuer
+            .validate()
+            .map_err(|e| Error::Invalid(format!("san_mateo.signal_issuer: {e}")))?;
+        Ok(issuer)
+    }
+}
+
+/// One trusted workload issuer. [`crate::service::TrustedWorkload`] tells
+/// what each key does.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedWorkloadSettings {
+    /// The exact `iss`.
+    pub issuer: String,
+    /// The `https` URL of its key set.
+    #[serde(default)]
+    pub jwks_uri: Option<String>,
+    /// Its key set as JSON text. Use this or `jwks_uri`.
+    #[serde(default)]
+    pub jwks: Option<String>,
+    /// The SPIFFE trust domain of each `sub`.
+    #[serde(default)]
+    pub trust_domain: Option<String>,
+    /// The exact subjects that it can name. Empty: each subject.
+    #[serde(default)]
+    pub subjects: Vec<String>,
+    /// The end user of each root grant. Default: the `sub`.
+    #[serde(default)]
+    pub end_user_id: Option<String>,
+    /// The text before the `sub` when it is the end user.
+    #[serde(default)]
+    pub end_user_prefix: String,
+    /// The most scopes of a token for `/mcp`.
+    #[serde(default)]
+    pub mcp_scopes: Vec<String>,
+    /// The most integrations of a grant.
+    #[serde(default)]
+    pub integrations: Vec<GrantIntegration>,
+    /// The life of each access token, in milliseconds. Default 1 hour.
+    #[serde(default = "default_token_ttl_ms")]
+    pub expires_in_ms: u64,
+    /// The most calls of each grant.
+    #[serde(default)]
+    pub max_uses: Option<u64>,
+    /// Each grant refuses a call with no goal or no intent (ADR 0023).
+    #[serde(default)]
+    pub require_purpose: bool,
+    /// The longest life of an assertion, in milliseconds. Default 10
+    /// minutes.
+    #[serde(default = "default_workload_life_ms")]
+    pub max_assertion_life_ms: u64,
+    /// Each assertion needs a `jti` and works one time. Default `true`.
+    #[serde(default = "default_true")]
+    pub single_use: bool,
+}
+
+const fn default_workload_life_ms() -> u64 {
+    crate::service::DEFAULT_WORKLOAD_ASSERTION_LIFE_MS
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl TrustedWorkloadSettings {
+    /// The issuer for [`crate::service::EnvironmentConfig::trusted_workloads`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a `jwks` text that is not JSON, and for an
+    /// issuer that [`TrustedWorkload::validate`] refuses.
+    pub fn to_workload(&self) -> Result<TrustedWorkload> {
+        let jwks = self
+            .jwks
+            .as_deref()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .transpose()
+            .map_err(|_| invalid("trusted_workload.jwks", "must be JSON text"))?;
+        let workload = TrustedWorkload {
+            issuer: self.issuer.clone(),
+            jwks_uri: self.jwks_uri.clone(),
+            jwks,
+            trust_domain: self.trust_domain.clone(),
+            subjects: self.subjects.clone(),
+            end_user_id: self.end_user_id.clone(),
+            end_user_prefix: self.end_user_prefix.clone(),
+            mcp_scopes: self.mcp_scopes.clone(),
+            integrations: self.integrations.clone(),
+            expires_in_ms: self.expires_in_ms,
+            max_uses: self.max_uses,
+            require_purpose: self.require_purpose,
+            max_assertion_life_ms: self.max_assertion_life_ms,
+            single_use: self.single_use,
+        };
+        workload
+            .validate()
+            .map_err(|e| Error::Invalid(format!("san_mateo.trusted_workload: {e}")))?;
+        Ok(workload)
+    }
 }
 
 /// One trusted ID-JAG issuer. [`crate::service::TrustedIssuer`] tells what
@@ -263,6 +679,35 @@ impl Settings {
             .collect()
     }
 
+    /// The transmitters of security events, checked. `secret` reads each
+    /// `authorization_env` variable, for example
+    /// `|k| std::env::var(k).ok()`.
+    ///
+    /// # Errors
+    ///
+    /// As [`SignalIssuerSettings::to_issuer`].
+    pub fn signal_issuers(
+        &self,
+        secret: impl Fn(&str) -> Option<String>,
+    ) -> Result<Vec<SignalIssuer>> {
+        self.signal_issuers
+            .iter()
+            .map(|t| t.to_issuer(&secret))
+            .collect()
+    }
+
+    /// The trusted workload issuers, checked.
+    ///
+    /// # Errors
+    ///
+    /// As [`TrustedWorkloadSettings::to_workload`].
+    pub fn trusted_workloads(&self) -> Result<Vec<TrustedWorkload>> {
+        self.trusted_workloads
+            .iter()
+            .map(TrustedWorkloadSettings::to_workload)
+            .collect()
+    }
+
     /// The environment of the integrations.
     #[must_use]
     pub fn environment(&self) -> &str {
@@ -280,10 +725,15 @@ impl Settings {
     /// - a `*_env` value that is not an upper-case variable name;
     /// - a remote URL that is not `https`;
     /// - in the remote mode, `bind`, `catalog`, `client_id`,
-    ///   `client_secret_env`, `scopes` or a trusted issuer, which the
-    ///   remote keeps;
+    ///   `client_secret_env`, `scopes`, a trusted issuer, a trusted workload
+    ///   or `txn_token`, which the remote keeps;
+    /// - a trusted workload that [`TrustedWorkloadSettings::to_workload`]
+    ///   refuses;
+    /// - a `txn_token.key_env` that is not an upper-case variable name;
     /// - a trusted issuer that [`TrustedIssuerSettings::to_issuer`]
-    ///   refuses.
+    ///   refuses;
+    /// - a signal issuer that [`SignalIssuerSettings::to_issuer`] refuses,
+    ///   or a bad `authorization_env` name. The variable is read later.
     pub fn validate(&self) -> Result<()> {
         if let Some(env) = &self.environment
             && !is_key(env)
@@ -313,17 +763,50 @@ impl Settings {
                 ));
             }
         }
-        let mut issuers = BTreeSet::new();
-        for t in &self.trusted_issuers {
-            t.to_issuer()?;
-            if !issuers.insert(t.issuer.as_str()) {
-                return Err(invalid("trusted_issuer.issuer", "must be unique"));
+        self.validate_token_trust()?;
+        if let Some(t) = &self.txn_token
+            && !is_variable(&t.key_env)
+        {
+            return Err(invalid(
+                "txn_token.key_env",
+                "must be an upper-case variable name",
+            ));
+        }
+        let mut transmitters = BTreeSet::new();
+        for t in &self.signal_issuers {
+            if let Some(var) = &t.authorization_env
+                && !is_variable(var)
+            {
+                return Err(invalid(
+                    "signal_issuer.authorization_env",
+                    "must be an upper-case variable name",
+                ));
             }
+            // The check reads no variable: a placeholder stands in for it.
+            t.to_issuer(|_| Some("set".to_owned()))?;
+            if !transmitters.insert(t.issuer.as_str()) {
+                return Err(invalid("signal_issuer.issuer", "must be unique"));
+            }
+        }
+        if let Some(t) = &self.signal_transmitter {
+            t.validate()?;
         }
         if let Some(remote) = &self.remote {
             remote.validate()?;
+            if self.signal_transmitter.is_some() {
+                return Err(remote_only("signal_transmitter"));
+            }
             if !self.trusted_issuers.is_empty() {
                 return Err(remote_only("trusted_issuer"));
+            }
+            if !self.trusted_workloads.is_empty() {
+                return Err(remote_only("trusted_workload"));
+            }
+            if self.txn_token.is_some() {
+                return Err(remote_only("txn_token"));
+            }
+            if !self.signal_issuers.is_empty() {
+                return Err(remote_only("signal_issuer"));
             }
             if self.bind.is_some() {
                 return Err(remote_only("bind"));
@@ -341,6 +824,26 @@ impl Settings {
                 if !i.scopes.is_empty() {
                     return Err(remote_only("integration.scopes"));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the trusted ID-JAG issuers and the trusted workload issuers:
+    /// each one valid, no issuer listed twice.
+    fn validate_token_trust(&self) -> Result<()> {
+        let mut issuers = BTreeSet::new();
+        for t in &self.trusted_issuers {
+            t.to_issuer()?;
+            if !issuers.insert(t.issuer.as_str()) {
+                return Err(invalid("trusted_issuer.issuer", "must be unique"));
+            }
+        }
+        let mut workloads = BTreeSet::new();
+        for t in &self.trusted_workloads {
+            t.to_workload()?;
+            if !workloads.insert(t.issuer.as_str()) {
+                return Err(invalid("trusted_workload.issuer", "must be unique"));
             }
         }
         Ok(())
@@ -501,6 +1004,44 @@ key = "pat"
 provider = "github-pat"
 "#;
 
+    #[cfg(feature = "aws-lc")]
+    #[test]
+    fn a_txn_token_table_reads_its_key_from_the_environment() {
+        let doc = "[san_mateo]\nenvironment = \"prod\"\n\n[san_mateo.txn_token]\n\
+                   key_env = \"TXN_KEY\"\nkid = \"k1\"\nintent = true\n\
+                   integrations = [{ key = \"billing\", audience = \"billing.acme\" }]\n";
+        let s = Settings::from_document_str(doc).unwrap();
+        let t = s.txn_token.as_ref().unwrap();
+        assert_eq!(t.ttl_ms, crate::service::DEFAULT_TXN_TOKEN_TTL_MS);
+        let pem = crate::jwt::testing::rsa_pem();
+        let config = t
+            .to_config(|v| (v == "TXN_KEY").then(|| pem.clone()))
+            .unwrap();
+        assert_eq!(config.kid, "k1");
+        assert!(config.intent);
+        assert_eq!(config.audience_of("billing"), Some("billing.acme"));
+        let e = t.to_config(|_| None).unwrap_err();
+        assert!(e.to_string().contains("san_mateo.txn_token.key_env"));
+        let e = t.to_config(|_| Some("not a key".to_owned())).unwrap_err();
+        assert!(e.to_string().contains("san_mateo.txn_token"));
+        assert!(!e.to_string().contains("not a key"));
+    }
+
+    #[test]
+    fn a_txn_token_table_is_checked() {
+        let bad_var = "[san_mateo.txn_token]\nkey_env = \"lower\"\nkid = \"k\"\n\
+                       integrations = []\n";
+        let e = Settings::from_document_str(bad_var).unwrap_err();
+        assert!(e.to_string().contains("txn_token.key_env"));
+        let remote = "[san_mateo]\nremote = { url = \"https://sm.example.com\", token_env = \"T\" }\n\n\
+                      [san_mateo.txn_token]\nkey_env = \"K\"\nkid = \"k\"\nintegrations = []\n";
+        let e = Settings::from_document_str(remote).unwrap_err();
+        assert!(e.to_string().contains("txn_token"), "{e}");
+        let unknown =
+            "[san_mateo.txn_token]\nkey_env = \"K\"\nkid = \"k\"\nintegrations = []\nx = 1\n";
+        assert!(Settings::from_document_str(unknown).is_err());
+    }
+
     #[test]
     fn a_document_gives_its_san_mateo_table() {
         let doc = "[app]\nname = \"x\"\n\n[san_mateo]\nenvironment = \"prod\"\n\n\
@@ -645,6 +1186,146 @@ issuer = \"https://idp\"\n\
         let t = &s.trusted_issuers().unwrap()[0];
         assert!(t.jwks.is_some());
         assert!(!t.require_purpose, "the default asks for no purpose");
+    }
+
+    const TRANSMITTER: &str = r#"
+[[signal_issuer]]
+issuer = "https://acme.okta.com"
+jwks_uri = "https://acme.okta.com/oauth2/v1/keys"
+subject = "email"
+end_user_prefix = "acme:"
+authorization_env = "ACME_SSF_AUTH"
+"#;
+
+    #[test]
+    fn a_signal_issuer_parses_and_reads_its_secret() {
+        let s = Settings::from_toml_str(TRANSMITTER).unwrap();
+        let get = |k: &str| (k == "ACME_SSF_AUTH").then(|| "Bearer abc".to_owned());
+        let t = &s.signal_issuers(get).unwrap()[0];
+        assert_eq!(t.issuer, "https://acme.okta.com");
+        assert_eq!(t.subject, SignalSubject::Email);
+        assert_eq!(t.end_user_prefix, "acme:");
+        assert_eq!(
+            t.authorization.as_ref().map(Secret::expose),
+            Some("Bearer abc")
+        );
+        assert_eq!(t.audience, None);
+        let e = s.signal_issuers(|_| None).unwrap_err().to_string();
+        assert!(e.contains("ACME_SSF_AUTH"), "{e}");
+        assert!(!e.contains("abc"));
+        let e = s.signal_issuers(|_| Some(String::new())).unwrap_err();
+        assert!(e.to_string().contains("ACME_SSF_AUTH"));
+        let plain = Settings::from_toml_str(
+            "[[signal_issuer]]\nissuer = \"https://idp\"\njwks_uri = \"https://idp/keys\"\n",
+        )
+        .unwrap();
+        let t = &plain.signal_issuers(|_| None).unwrap()[0];
+        assert_eq!(t.subject, SignalSubject::IssSub);
+        assert!(t.authorization.is_none());
+    }
+
+    #[test]
+    fn a_signal_transmitter_reads_its_key_and_stream_secrets() {
+        let text = "[signal_transmitter]\nsigning_key_env = \"SSF_KEY\"\nkey_id = \"k1\"\n\
+                    [[signal_transmitter.stream]]\nendpoint_url = \"https://rp.example.com/ssf\"\n\
+                    authorization_env = \"RP_AUTH\"\n";
+        let s = Settings::from_toml_str(text).unwrap();
+        let t = s.signal_transmitter.as_ref().unwrap();
+        let pem = include_str!("../tests/data/test-only-rsa-pkcs1.pem");
+        let get = |k: &str| match k {
+            "SSF_KEY" => Some(pem.to_owned()),
+            "RP_AUTH" => Some("Bearer rp".to_owned()),
+            _ => None,
+        };
+        let built = t.to_transmitter(get).unwrap();
+        assert_eq!(built.key_id, "k1");
+        assert_eq!(built.streams.len(), 1);
+        assert_eq!(
+            built.streams[0].authorization.as_ref().map(Secret::expose),
+            Some("Bearer rp")
+        );
+        let e = t
+            .to_transmitter(|k| get(k).filter(|_| k != "RP_AUTH"))
+            .unwrap_err();
+        assert!(e.to_string().contains("RP_AUTH"), "{e}");
+        let e = t
+            .to_transmitter(|k| {
+                (k == "SSF_KEY")
+                    .then(|| "not a key".to_owned())
+                    .or_else(|| get(k))
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("signing_key"), "{e}");
+        assert!(!e.contains("not a key"));
+        for bad in [
+            "[signal_transmitter]\nsigning_key_env = \"lower\"\nkey_id = \"k\"\n",
+            "[signal_transmitter]\nsigning_key_env = \"K\"\nkey_id = \" \"\n",
+            "remote = { url = \"https://sm.example.com\", token_env = \"T\" }\n\
+             [signal_transmitter]\nsigning_key_env = \"K\"\nkey_id = \"k\"\n",
+        ] {
+            assert!(Settings::from_toml_str(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bad_signal_issuers_are_refused() {
+        let remote = "remote = { url = \"https://sm.example.com\", token_env = \"T\" }\n";
+        for (text, why) in [
+            (format!("{TRANSMITTER}{TRANSMITTER}"), "must be unique"),
+            (format!("{remote}{TRANSMITTER}"), "remote"),
+            (
+                "[[signal_issuer]]\nissuer = \"https://idp\"\njwks = \"not json\"\n".to_owned(),
+                "JSON",
+            ),
+            (
+                "[[signal_issuer]]\nissuer = \"https://idp\"\n".to_owned(),
+                "jwks_uri or jwks",
+            ),
+            (
+                "[[signal_issuer]]\nissuer = \"https://idp\"\n\
+                 jwks_uri = \"https://idp/keys\"\nauthorization_env = \"lower\"\n"
+                    .to_owned(),
+                "authorization_env",
+            ),
+            (
+                "[[signal_issuer]]\nissuer = \"https://idp\"\n\
+                 jwks_uri = \"https://idp/keys\"\nsubject = \"phone\"\n"
+                    .to_owned(),
+                "unknown variant",
+            ),
+        ] {
+            let e = Settings::from_toml_str(&text).unwrap_err().to_string();
+            assert!(e.contains(why), "{why}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_trusted_workload_parses_with_defaults() {
+        let keys = crate::jwt::testing::SigningKey::p256("k")
+            .jwks()
+            .to_string();
+        let text = format!(
+            "[[trusted_workload]]\nissuer = \"https://spire.example.org\"\n\
+             jwks = '{keys}'\ntrust_domain = \"example.org\"\n\
+             integrations = [{{ key = \"github\", write = true }}]\n"
+        );
+        let s = Settings::from_toml_str(&text).unwrap();
+        let w = &s.trusted_workloads().unwrap()[0];
+        assert_eq!(w.trust_domain.as_deref(), Some("example.org"));
+        assert!(w.single_use, "single use by default");
+        assert_eq!(
+            w.max_assertion_life_ms,
+            crate::service::DEFAULT_WORKLOAD_ASSERTION_LIFE_MS
+        );
+        assert_eq!(w.expires_in_ms, DEFAULT_ID_JAG_TOKEN_TTL_MS);
+        let twice = format!("{text}{text}");
+        assert!(Settings::from_toml_str(&twice).is_err(), "an issuer twice");
+        let remote =
+            format!("{text}[remote]\nurl = \"https://sm.example.com\"\ntoken_env = \"SM_TOKEN\"\n");
+        assert!(Settings::from_toml_str(&remote).is_err(), "remote mode");
+        let bad = text.replace("example.org\"\n", "Example.org\"\n");
+        assert!(Settings::from_toml_str(&bad).is_err(), "a bad trust domain");
     }
 
     #[test]

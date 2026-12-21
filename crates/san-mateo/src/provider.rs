@@ -1,4 +1,18 @@
-//! The provider catalog. It reads the Nango `providers.yaml` format.
+//! The provider catalog. It reads the Nango `providers.yaml` format, and
+//! the same schema in TOML (ADR 0043).
+//!
+//! In TOML, each provider is a table with the provider name:
+//!
+//! ```toml
+//! [acme]
+//! display_name = "Acme"
+//! auth_mode = "API_KEY"
+//! proxy = { base_url = "https://api.acme.example", headers = { authorization = "Bearer ${apiKey}" } }
+//!
+//! [acme-eu]
+//! alias = "acme"
+//! proxy = { base_url = "https://eu.acme.example" }
+//! ```
 //!
 //! San Mateo reads only the fields that it uses. It ignores other fields.
 //! An entry with `alias: base` starts from the `base` entry. Its own keys
@@ -649,9 +663,34 @@ impl Catalog {
                 .ok_or_else(|| Error::Invalid("a provider name is not text".to_owned()))?;
             raw.insert(name, v);
         }
+        Self::from_raw(&raw)
+    }
+
+    /// Reads a catalog in TOML. It has the schema of the Nango
+    /// `providers.yaml` format: one table for each provider, with the same
+    /// keys. A TOML date or time is read as its text.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the TOML does not parse, a top-level value is
+    /// not a table, an alias is unknown or makes a loop, or an entry does not
+    /// match the schema.
+    pub fn from_toml_str(text: &str) -> Result<Self> {
+        let root: toml::Table =
+            toml::from_str(text).map_err(|e| Error::Invalid(format!("catalog TOML: {e}")))?;
+        let raw = root
+            .into_iter()
+            .map(|(name, v)| (name, toml_to_yaml(v)))
+            .collect();
+        Self::from_raw(&raw)
+    }
+
+    /// Builds the catalog from the entries of the source, with their
+    /// aliases resolved.
+    fn from_raw(raw: &BTreeMap<String, serde_norway::Value>) -> Result<Self> {
         let mut providers = BTreeMap::new();
         for name in raw.keys() {
-            let merged = resolve_alias(&raw, name)?;
+            let merged = resolve_alias(raw, name)?;
             let mut p: Provider = serde_norway::from_value(merged)
                 .map_err(|e| Error::Invalid(format!("provider {name}: {e}")))?;
             p.name.clone_from(name);
@@ -660,16 +699,40 @@ impl Catalog {
         Ok(Self { providers })
     }
 
-    /// Reads a catalog file.
+    /// Reads a catalog file in YAML.
     ///
     /// # Errors
     ///
     /// Fails when the file does not read or parse.
     pub fn from_yaml_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        Self::from_yaml_str(&read_catalog_file(path.as_ref())?)
+    }
+
+    /// Reads a catalog file in TOML.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file does not read or parse.
+    pub fn from_toml_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        Self::from_toml_str(&read_catalog_file(path.as_ref())?)
+    }
+
+    /// Reads a catalog file. A `.toml` extension (in any case) gives TOML.
+    /// Each other name gives YAML, as before TOML support.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file does not read or parse.
+    pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| Error::Invalid(format!("catalog file {}: {e}", path.display())))?;
-        Self::from_yaml_str(&text)
+        let is_toml = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+        if is_toml {
+            Self::from_toml_file(path)
+        } else {
+            Self::from_yaml_file(path)
+        }
     }
 
     /// Adds the providers of `other`. A provider in `other` replaces one with
@@ -711,6 +774,31 @@ impl Catalog {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.providers.is_empty()
+    }
+}
+
+/// Reads the text of a catalog file.
+fn read_catalog_file(path: &std::path::Path) -> Result<String> {
+    std::fs::read_to_string(path)
+        .map_err(|e| Error::Invalid(format!("catalog file {}: {e}", path.display())))
+}
+
+/// Gives the YAML value of a TOML value. The two catalog formats then share
+/// one alias merge and one schema. A date or time becomes its text.
+fn toml_to_yaml(v: toml::Value) -> serde_norway::Value {
+    use serde_norway::Value;
+    match v {
+        toml::Value::String(s) => Value::String(s),
+        toml::Value::Integer(i) => Value::Number(i.into()),
+        toml::Value::Float(f) => Value::Number(f.into()),
+        toml::Value::Boolean(b) => Value::Bool(b),
+        toml::Value::Datetime(d) => Value::String(d.to_string()),
+        toml::Value::Array(items) => Value::Sequence(items.into_iter().map(toml_to_yaml).collect()),
+        toml::Value::Table(t) => Value::Mapping(
+            t.into_iter()
+                .map(|(k, v)| (Value::String(k), toml_to_yaml(v)))
+                .collect(),
+        ),
     }
 }
 
@@ -1122,5 +1210,162 @@ two-step:
         assert!(c.len() > 1_000, "{}", c.len());
         let supported = c.iter().filter(|p| p.auth_mode.is_supported()).count();
         assert!(supported * 100 / c.len() >= 80, "{supported}");
+    }
+
+    /// The catalog as a list, to compare two catalogs.
+    fn providers(c: &Catalog) -> Vec<Arc<Provider>> {
+        c.iter().cloned().collect()
+    }
+
+    /// Writes a YAML catalog as TOML text.
+    fn yaml_to_toml_text(yaml: &str) -> String {
+        let v: serde_norway::Value = serde_norway::from_str(yaml).unwrap();
+        toml::to_string(&v).unwrap()
+    }
+
+    const SAMPLE_TOML: &str = r#"
+[base]
+display_name = "Base"
+auth_mode = "OAUTH2"
+authorization_url = "https://auth.example.com/authorize"
+token_url = "https://auth.example.com/token"
+default_scopes = ["read", "write"]
+scope_separator = ","
+authorization_params = { max_age = 3600, offline = true }
+docs = 1979-05-27T07:32:00Z
+
+[base.proxy]
+base_url = "https://api.example.com"
+headers = { x-version = "2024" }
+
+[base.inbound_webhook.signature]
+header = "x-hub-signature-256"
+prefix = "sha256="
+
+[[base.inbound_webhook.routing]]
+pointer = "/installation/id"
+connection_config = "installation_id"
+
+[base.inbound_webhook.event_type]
+header = "x-github-event"
+
+[base-eu]
+alias = "base"
+display_name = "Base EU"
+proxy = { base_url = "https://eu.example.com" }
+"#;
+
+    const SAMPLE_TOML_AS_YAML: &str = "
+base:
+    display_name: Base
+    auth_mode: OAUTH2
+    authorization_url: https://auth.example.com/authorize
+    token_url: https://auth.example.com/token
+    default_scopes: [read, write]
+    scope_separator: ','
+    authorization_params:
+        max_age: 3600
+        offline: true
+    docs: '1979-05-27T07:32:00Z'
+    proxy:
+        base_url: https://api.example.com
+        headers:
+            x-version: '2024'
+    inbound_webhook:
+        signature:
+            header: x-hub-signature-256
+            prefix: sha256=
+        routing:
+            - pointer: /installation/id
+              connection_config: installation_id
+        event_type:
+            header: x-github-event
+base-eu:
+    alias: base
+    display_name: Base EU
+    proxy:
+        base_url: https://eu.example.com
+";
+
+    #[test]
+    fn toml_reads_like_the_same_yaml() {
+        let t = Catalog::from_toml_str(SAMPLE_TOML).unwrap();
+        let y = Catalog::from_yaml_str(SAMPLE_TOML_AS_YAML).unwrap();
+        assert_eq!(providers(&t), providers(&y));
+        let eu = t.require("base-eu").unwrap();
+        assert_eq!(eu.auth_mode, AuthMode::OAuth2);
+        assert_eq!(eu.base_url(), Some("https://eu.example.com"));
+        let base = t.require("base").unwrap();
+        assert_eq!(base.authorization_params["max_age"], "3600");
+        assert_eq!(base.authorization_params["offline"], "true");
+        assert_eq!(base.docs.as_deref(), Some("1979-05-27T07:32:00Z"));
+        let hook = base.inbound_webhook.clone().unwrap();
+        assert_eq!(hook.routing[0].connection_config, "installation_id");
+    }
+
+    #[test]
+    fn the_sample_catalog_reads_the_same_in_toml() {
+        let t = Catalog::from_toml_str(&yaml_to_toml_text(SAMPLE)).unwrap();
+        let y = Catalog::from_yaml_str(SAMPLE).unwrap();
+        assert_eq!(providers(&t), providers(&y));
+    }
+
+    /// Each field of the built-in catalog has a TOML form.
+    #[test]
+    fn the_builtin_catalog_reads_the_same_in_toml() {
+        let t = Catalog::from_toml_str(&yaml_to_toml_text(BUILTIN_YAML)).unwrap();
+        let y = Catalog::builtin().unwrap();
+        assert_eq!(t.len(), y.len());
+        assert_eq!(providers(&t), providers(&y));
+    }
+
+    #[test]
+    fn an_empty_toml_catalog_is_empty() {
+        assert!(Catalog::from_toml_str("").unwrap().is_empty());
+        assert!(
+            Catalog::from_toml_str("# no providers\n")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn bad_toml_catalogs() {
+        assert!(Catalog::from_toml_str("[a").is_err());
+        assert!(Catalog::from_toml_str("a = 1\n").is_err());
+        assert!(Catalog::from_toml_str("[a]\nalias = \"nope\"\n").is_err());
+        assert!(Catalog::from_toml_str("[a]\nalias = \"b\"\n[b]\nalias = \"a\"\n").is_err());
+        assert!(Catalog::from_toml_str("[a]\nauth_mode = 5\n").is_err());
+        assert!(Catalog::from_toml_file("/no/such/file.toml").is_err());
+        assert!(Catalog::from_file("/no/such/file.toml").is_err());
+        let err = Catalog::from_toml_str("[a").unwrap_err().to_string();
+        assert!(err.contains("catalog TOML"), "{err}");
+    }
+
+    #[test]
+    fn from_file_reads_toml_by_its_extension() {
+        let dir = std::env::temp_dir().join(format!("sm-catalog-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml_path = dir.join("providers.toml");
+        let upper_path = dir.join("PROVIDERS.TOML");
+        let yaml_path = dir.join("providers.yaml");
+        let other_path = dir.join("providers");
+        std::fs::write(&toml_path, SAMPLE_TOML).unwrap();
+        std::fs::write(&upper_path, SAMPLE_TOML).unwrap();
+        std::fs::write(&yaml_path, SAMPLE_TOML_AS_YAML).unwrap();
+        std::fs::write(&other_path, SAMPLE_TOML_AS_YAML).unwrap();
+        let want = providers(&Catalog::from_yaml_str(SAMPLE_TOML_AS_YAML).unwrap());
+        for path in [&toml_path, &upper_path, &yaml_path, &other_path] {
+            let got = Catalog::from_file(path).unwrap();
+            assert_eq!(providers(&got), want, "{}", path.display());
+        }
+        assert_eq!(
+            providers(&Catalog::from_toml_file(&toml_path).unwrap()),
+            want
+        );
+        // A TOML file with a YAML name fails as YAML: the name decides.
+        std::fs::write(&yaml_path, SAMPLE_TOML).unwrap();
+        assert!(Catalog::from_file(&yaml_path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

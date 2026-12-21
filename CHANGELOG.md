@@ -6,7 +6,32 @@ version change can break the API.
 
 ## Unreleased
 
+### Added
+
+- **Revocation signals (SSF receiver).** An environment can list SSF
+  transmitters (`signal_issuers`, `[[san_mateo.signal_issuer]]`). The
+  identity provider pushes Security Event Tokens to `POST /ssf/{env}/push`
+  (RFC 8935). A CAEP `session-revoked`, a CAEP `credential-change` that
+  revokes or deletes a credential, and a RISC `account-disabled`,
+  `account-purged`, `credential-compromise` or `sessions-revoked` event
+  revoke each live grant of the end user that the subject names.
+  `policy::set_check` decides each SET, and the Verus spec proves it.
+  ADR 0044.
+- **Revocation signals (SSF transmitter).** With `signal_transmitter`
+  (`[san_mateo.signal_transmitter]`), an environment signs an RS256 SET
+  when a grant is revoked, released, revoked by a security event or uses
+  its last call (CAEP `session-revoked`, also for each live grant below
+  it), and when a connection is deleted (CAEP `credential-change`). It
+  pushes each SET to its streams, with retries. The key set is at
+  `GET /ssf/{env}/jwks.json`, the metadata at
+  `GET /.well-known/ssf-configuration/ssf/{env}`. New `sig::rs256_public`.
+
 ### Security
+
+- **A revoked grant ends its MCP sign-in.** A grant sign-in refreshed to a
+  new grant after the owner revoked the current one, or after the holder
+  released it. Now that refresh revokes the sign-in and gives
+  `invalid_grant`.
 
 - **A grant retry uses the call budget.** The grant proxy charged one call
   and then sent the retries that the grant holder asked for with `Retries`
@@ -28,6 +53,10 @@ version change can break the API.
 
 ### Upgrade
 
+- Run migration `20261220053551_grant_actor`. The server metadata of each
+  token endpoint now lists the token exchange grant. `McpToken` has a new
+  field, `issued_token_type`, and `McpTokenRequest` has the token
+  exchange fields: a struct literal of either needs them.
 - An agent that asks for retries uses more of its grant budget: one call
   for each send. Give such a grant a larger `max_uses`.
 - A custom `OAUTH1` provider whose request token URL or proxy
@@ -38,6 +67,57 @@ version change can break the API.
 
 ### Added
 
+- **Call policy hook.** An outside policy engine can refuse a grant call.
+  San Mateo asks it after the grant chain allows the call and before it
+  charges the call. The built-in engine speaks the OpenID AuthZEN
+  Authorization API 1.0: `SanMateoBuilder::authzen(AuthzenConfig)`, or
+  `SAN_MATEO_AUTHZEN_URL`, `SAN_MATEO_AUTHZEN_TOKEN` and
+  `SAN_MATEO_AUTHZEN_TIMEOUT_MS` on the server. An app can give its own
+  engine with `SanMateoBuilder::call_policy` and the `CallPolicy` trait.
+  The preflight check asks the engine too. A deny gives
+  `grant_policy_denied` (403). An error or a time out (default 2 seconds)
+  gives `grant_policy_unavailable` (503, retryable): the hook fails
+  closed. The call log names them `policy_denied` and
+  `policy_unavailable`. `policy::policy_hook_verdict`, proved in Verus to
+  allow a call only on a permit. ADR 0049.
+- **Workload identity and token exchange** (ADR 0048). An environment can
+  trust workload issuers (`EnvironmentConfig::trusted_workloads`,
+  `[[san_mateo.trusted_workload]]`): SPIRE with a SPIFFE `trust_domain`, a
+  CI token service, a cloud workload token. A workload sends its assertion
+  to `/oauth2/{env}/token` with the JWT bearer grant (the MCP workload
+  identity federation shape, no client secret) and gets a grant or an API
+  key. The token endpoint also takes RFC 8693 token exchange: a grant
+  token as `subject_token` and a workload assertion as `actor_token` give
+  a child grant that the workload holds. Each integration of the child
+  gets the lowest access of the parent, the actor issuer and `scope`
+  (`policy::exchange_access`, with Verus proofs that an exchange never
+  widens the parent or the actor). A grant now has `actor` (`issuer`,
+  `subject`) in `GET /grants`, `GET /grants/{id}` and the grant tree.
+  Migration `20261220053551_grant_actor` (both stores) adds
+  `actor_issuer` and `actor_subject` to `sm_grants`.
+- **Delegation chains that a downstream can read.** For each integration
+  that the owner lists in `EnvironmentConfig::txn_tokens` (or the
+  `[san_mateo.txn_token]` table, with the key in the variable of
+  `key_env`), a grant call carries a signed transaction token in the
+  `Txn-Token` header: `typ` `txntoken+jwt`, RS256, `sub` the end user,
+  `act` the grant of the call, `actchain` the grants above it, root
+  first, and `txn` the `metadata.uid` of the OCSF event of the call.
+  `intent = true` adds `agentic_ctx.intent`. The public keys are at the
+  open route `GET /txn-token/{env}/jwks`. A token lives at most 5
+  minutes and never past its grant chain: `policy::txn_token_expiry_ms`,
+  proved in Verus. The OCSF export adds `unmapped.san_mateo.act` and
+  `unmapped.san_mateo.actchain` to each event. New in Rust:
+  `TxnTokenConfig`, `ocsf_event_in_chain`, `ActChain` and
+  `sig::rs256_public`. ADR 0045.
+- **Provider catalogs in TOML.** A catalog file can now be TOML, with the
+  keys of the Nango `providers.yaml` format: one table for each provider,
+  `alias` and `inbound_webhook` included. A `.toml` name gives TOML, and
+  each other name gives YAML as before. This holds for `catalog` in
+  `[san_mateo]`, `SAN_MATEO_PROVIDERS_FILE`, the autumn-web
+  `providers_file` and the Python `catalog` path. New in Rust:
+  `Catalog::from_toml_str`, `Catalog::from_toml_file` and
+  `Catalog::from_file`. New in Python: the `catalog_toml` keyword of
+  `SanMateo.open`. ADR 0043.
 - **Grant runway.** `GET /grants/{id}/runway` (scope
   `environment:grants:read`) tells when a grant stops: at the first
   expiry of its chain, or earlier when the calls of a grant of the chain
@@ -101,6 +181,16 @@ version change can break the API.
   directly, not into a `String` for each field first. The bytes do not
   change. `cargo xtask bench records_page`: instructions -12.1 %, heap
   blocks -44.0 % for each call (`docs/perf/records_page/README.md`).
+- **A SQLite sync state write is one statement.** `SqliteStore` and
+  `DoStore` wrote a sync state in a write transaction of five statements:
+  `BEGIN IMMEDIATE`, a check that the connection exists, a read of the
+  stored state, the upsert and `COMMIT`. Now they send one upsert. Its
+  `json_set` keeps the stored `paused`, `frequency_override_ms` and
+  `checkpoint`, as the `PgStore` upsert does. An unknown connection still
+  gives `Error::UnknownConnection`. In the ledger profile of one tick at
+  8,000 connections, statements go from 2,023 to 1,239 and write
+  transactions from 197 to 1, with the same results and the same page
+  writes. See `docs/perf/ledger/sqlite-sync-write-*`.
 - **An inbound webhook makes no copy of the payload for its forward event.**
   `WebhookEvent::body` writes a `forward` event from the payload in its
   place, not from a new `Value` that `to_json` made. The bytes and the

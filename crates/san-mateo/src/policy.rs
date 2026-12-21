@@ -580,6 +580,40 @@ pub const fn grant_narrow_purpose(parent: bool, asked: bool) -> bool {
     parent || asked
 }
 
+// ---------------------------------------------------------- call policy hook
+
+/// The outside policy engine permits the call.
+pub const PDP_PERMIT: u8 = 0;
+/// The outside policy engine denies the call.
+pub const PDP_DENY: u8 = 1;
+/// The outside policy engine gave no decision: it failed, timed out, or sent
+/// a reply that is not a decision.
+pub const PDP_ERROR: u8 = 2;
+/// The outside policy engine denies the call (ADR 0049).
+pub const GRANT_POLICY_DENIED: u8 = 8;
+/// The outside policy engine gave no decision, so the call does not go
+/// through (ADR 0049).
+pub const GRANT_POLICY_UNAVAILABLE: u8 = 9;
+
+/// Turns the outcome of the call policy hook into a `GRANT_*` verdict
+/// (ADR 0049).
+///
+/// `outcome` is a `PDP_*` value. The hook fails closed: only `PDP_PERMIT`
+/// gives `GRANT_ALLOW`. Each other value refuses the call, also a value
+/// that this function does not know. The Verus spec proves that the hook
+/// allows a call only on a permit, that a deny and an error are different
+/// refusals, and that neither is an OCSF Success.
+#[must_use]
+pub const fn policy_hook_verdict(outcome: u8) -> u8 {
+    if outcome == PDP_PERMIT {
+        GRANT_ALLOW
+    } else if outcome == PDP_DENY {
+        GRANT_POLICY_DENIED
+    } else {
+        GRANT_POLICY_UNAVAILABLE
+    }
+}
+
 // ---------------------------------------------------------------- read time
 
 /// Shortest time between two writes of the read time (`last_fetched_at`)
@@ -861,6 +895,115 @@ pub const fn grant_runway_ms(left: u64, charged: u64, span_ms: u64) -> u64 {
     }
 }
 
+// ------------------------------------------------------------ token exchange
+
+/// Returns the access class of one integration of an exchanged grant
+/// (ADR 0048): the lowest of the parent grant, the actor and the request.
+///
+/// Each argument is a `FIT_*` class: `FIT_DROP` (not listed), `FIT_READ` or
+/// `FIT_WRITE`. A missing actor or a missing `scope` passes `FIT_WRITE`, so
+/// it limits nothing. The Verus spec proves that the result is at most each
+/// argument, so a token exchange never widens the parent grant or the trust
+/// of the actor, and that write needs write on all three sides.
+#[must_use]
+pub const fn exchange_access(parent: u8, actor: u8, asked: u8) -> u8 {
+    let pa = if parent < actor { parent } else { actor };
+    let r = if pa < asked { pa } else { asked };
+    if r > FIT_WRITE { FIT_WRITE } else { r }
+}
+
+// -------------------------------------------------------- transaction token
+
+/// The longest life of a transaction token: 5 minutes (ADR 0045).
+pub const MAX_TXN_TOKEN_TTL_MS: u64 = 300_000;
+
+/// Returns the expiry of a transaction token for a grant call, in ms.
+///
+/// The token lives `ttl_ms`, at most [`MAX_TXN_TOKEN_TTL_MS`], and never
+/// past `chain_expires_at_ms`: the earliest expiry of a grant of the
+/// chain (ADR 0045).
+///
+/// The Verus spec proves that a token never outlives its grant chain,
+/// never lives longer than [`MAX_TXN_TOKEN_TTL_MS`], and is still live
+/// after `now_ms` when the chain is live and the life is not zero.
+#[must_use]
+pub const fn txn_token_expiry_ms(now_ms: u64, ttl_ms: u64, chain_expires_at_ms: u64) -> u64 {
+    let ttl = if ttl_ms > MAX_TXN_TOKEN_TTL_MS {
+        MAX_TXN_TOKEN_TTL_MS
+    } else {
+        ttl_ms
+    };
+    let wanted = if now_ms > u64::MAX - ttl {
+        u64::MAX
+    } else {
+        now_ms + ttl
+    };
+    if wanted < chain_expires_at_ms {
+        wanted
+    } else {
+        chain_expires_at_ms
+    }
+}
+
+// ---------------------------------------------------------- security events
+
+/// The verdict of a security event check: the SET is good.
+pub const SET_ACCEPT: u8 = 0;
+/// The issuer is not trusted, or the type, the key or the signature is
+/// wrong.
+pub const SET_UNTRUSTED: u8 = 1;
+/// The audience is not this receiver.
+pub const SET_WRONG_AUDIENCE: u8 = 2;
+/// The SET breaks the SET rules of SSF: it has `sub` or `exp`, or it has
+/// no `jti` or no single event.
+pub const SET_MALFORMED: u8 = 3;
+/// The SET is issued after `now`, by more than the clock skew.
+pub const SET_NOT_YET_VALID: u8 = 4;
+/// The SET is as old as the age limit, or older.
+pub const SET_TOO_OLD: u8 = 5;
+
+/// Checks one Security Event Token (RFC 8417) that a transmitter pushes
+/// to San Mateo (RFC 8935, ADR 0044) and returns a `SET_*` verdict.
+///
+/// `trusted` is true when the type, the issuer, the key and the signature
+/// are good. `audience_ok` compares `aud` with this receiver.
+/// `well_formed` is true when the SET keeps the SET rules of SSF. A SET
+/// has no `exp`, so `max_age_ms` limits its age from `iat`. The caller
+/// keeps the `jti` until `iat + max_age` after an accept.
+///
+/// The Verus spec proves that an accept needs every condition, that no
+/// SET is accepted at or after `iat + max_age` (so a dropped `jti` cannot
+/// come back), and that an accepted SET is issued at most `skew` after
+/// `now`.
+#[must_use]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the Verus spec states the check over plain values; the body must match it"
+)]
+pub const fn set_check(
+    trusted: bool,
+    audience_ok: bool,
+    well_formed: bool,
+    now_ms: u64,
+    iat_ms: u64,
+    max_age_ms: u64,
+    skew_ms: u64,
+) -> u8 {
+    if !trusted {
+        SET_UNTRUSTED
+    } else if !audience_ok {
+        SET_WRONG_AUDIENCE
+    } else if !well_formed {
+        SET_MALFORMED
+    } else if iat_ms > now_ms && iat_ms - now_ms > skew_ms {
+        SET_NOT_YET_VALID
+    } else if now_ms >= iat_ms && now_ms - iat_ms >= max_age_ms {
+        SET_TOO_OLD
+    } else {
+        SET_ACCEPT
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -992,6 +1135,42 @@ mod tests {
     }
 
     #[test]
+    fn set_checks_give_the_first_failed_rule() {
+        let (now, skew, age) = (1_000_000, 60_000, 86_400_000);
+        assert_eq!(set_check(true, true, true, now, now, age, skew), SET_ACCEPT);
+        assert_eq!(
+            set_check(false, false, false, now, now, age, skew),
+            SET_UNTRUSTED
+        );
+        assert_eq!(
+            set_check(true, false, false, now, now, age, skew),
+            SET_WRONG_AUDIENCE
+        );
+        assert_eq!(
+            set_check(true, true, false, now, now, age, skew),
+            SET_MALFORMED
+        );
+        assert_eq!(
+            set_check(true, true, true, now, now + skew, age, skew),
+            SET_ACCEPT
+        );
+        assert_eq!(
+            set_check(true, true, true, now, now + skew + 1, age, skew),
+            SET_NOT_YET_VALID
+        );
+        let old = now + age;
+        assert_eq!(
+            set_check(true, true, true, old - 1, now, age, skew),
+            SET_ACCEPT
+        );
+        assert_eq!(
+            set_check(true, true, true, old, now, age, skew),
+            SET_TOO_OLD
+        );
+        assert_eq!(set_check(true, true, true, 0, 0, 0, 0), SET_TOO_OLD);
+    }
+
+    #[test]
     fn webhook_checks() {
         use WebhookCheck::{Reject, Unverified, Verified};
         for allow in [false, true] {
@@ -1094,6 +1273,27 @@ mod tests {
             GRANT_EXHAUSTED,
         ] {
             assert_eq!(ocsf_outcome(v, true, 200), (OCSF_FAILURE, OCSF_MEDIUM));
+        }
+    }
+
+    #[test]
+    fn exchange_access_is_the_lowest_class() {
+        assert_eq!(exchange_access(FIT_WRITE, FIT_WRITE, FIT_WRITE), FIT_WRITE);
+        assert_eq!(exchange_access(FIT_WRITE, FIT_READ, FIT_WRITE), FIT_READ);
+        assert_eq!(exchange_access(FIT_READ, FIT_WRITE, FIT_WRITE), FIT_READ);
+        assert_eq!(exchange_access(FIT_WRITE, FIT_WRITE, FIT_DROP), FIT_DROP);
+        assert_eq!(exchange_access(FIT_DROP, FIT_WRITE, FIT_WRITE), FIT_DROP);
+        assert_eq!(exchange_access(u8::MAX, u8::MAX, u8::MAX), FIT_WRITE);
+    }
+
+    proptest! {
+        #[test]
+        fn exchange_access_never_widens(p in 0u8..=3, a in 0u8..=3, q in 0u8..=3) {
+            let r = exchange_access(p, a, q);
+            prop_assert!(r <= p && r <= a && r <= q && r <= FIT_WRITE);
+            if r == FIT_WRITE {
+                prop_assert!(p >= FIT_WRITE && a >= FIT_WRITE && q >= FIT_WRITE);
+            }
         }
     }
 
@@ -1283,6 +1483,19 @@ mod tests {
     }
 
     #[test]
+    fn the_policy_hook_fails_closed() {
+        assert_eq!(policy_hook_verdict(PDP_PERMIT), GRANT_ALLOW);
+        assert_eq!(policy_hook_verdict(PDP_DENY), GRANT_POLICY_DENIED);
+        assert_eq!(policy_hook_verdict(PDP_ERROR), GRANT_POLICY_UNAVAILABLE);
+        for v in 3..=u8::MAX {
+            assert_eq!(policy_hook_verdict(v), GRANT_POLICY_UNAVAILABLE, "{v}");
+        }
+        for v in [GRANT_POLICY_DENIED, GRANT_POLICY_UNAVAILABLE] {
+            assert_eq!(ocsf_outcome(v, false, 0), (OCSF_FAILURE, OCSF_MEDIUM));
+        }
+    }
+
+    #[test]
     fn assertion_verdicts_come_in_order() {
         let c = |t, a, cl, now, iat, exp| assertion_check(t, a, cl, now, iat, exp, 300, 60);
         assert_eq!(c(true, true, true, 1000, 1000, 1200), ASSERTION_ACCEPT);
@@ -1416,6 +1629,7 @@ mod tests {
             "ocsf_outcome",
             "purpose_check",
             "grant_narrow_purpose",
+            "policy_hook_verdict",
             "read_time_due",
             "pool_check_due",
             "function_grants",
@@ -1427,6 +1641,9 @@ mod tests {
             "grant_chain_standing",
             "grant_release_reaches",
             "grant_runway_ms",
+            "exchange_access",
+            "txn_token_expiry_ms",
+            "set_check",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }
@@ -1454,6 +1671,34 @@ mod tests {
         // A change in the code is still seen.
         let changed = code.replace("i += 1", "i += 2");
         assert_ne!(body(spec, "g", true), body(&changed, "g", false));
+    }
+
+    #[test]
+    fn a_txn_token_lives_its_ttl_within_the_chain() {
+        let now = 1_000_000;
+        assert_eq!(txn_token_expiry_ms(now, 60_000, u64::MAX), now + 60_000);
+        assert_eq!(txn_token_expiry_ms(now, 60_000, now + 5_000), now + 5_000);
+        assert_eq!(
+            txn_token_expiry_ms(now, u64::MAX, u64::MAX),
+            now + MAX_TXN_TOKEN_TTL_MS
+        );
+        assert_eq!(
+            txn_token_expiry_ms(u64::MAX - 1, 60_000, u64::MAX),
+            u64::MAX
+        );
+        assert_eq!(txn_token_expiry_ms(now, 60_000, now), now, "an ended chain");
+    }
+
+    proptest! {
+        #[test]
+        fn a_txn_token_never_outlives_its_chain(now: u64, ttl: u64, chain: u64) {
+            let exp = txn_token_expiry_ms(now, ttl, chain);
+            prop_assert!(exp <= chain);
+            prop_assert!(u128::from(exp) <= u128::from(now) + u128::from(MAX_TXN_TOKEN_TTL_MS));
+            if now < chain && ttl > 0 {
+                prop_assert!(exp > now);
+            }
+        }
     }
 
     #[test]
@@ -1917,6 +2162,25 @@ mod tests {
             prop_assert!(limit < ttl);
             prop_assert!(u128::from(limit) * 4 >= u128::from(ttl) * 3);
             prop_assert!(now.saturating_add(limit) <= lease_until_ms(now, ttl));
+        }
+
+        #[test]
+        fn a_set_accept_needs_every_condition(
+            trusted: bool, aud: bool, wf: bool,
+            now in 0_u64..u64::MAX / 2, iat in 0_u64..u64::MAX / 2,
+            max_age in 0_u64..10_000_000, skew in 0_u64..100_000,
+        ) {
+            let accepted = set_check(trusted, aud, wf, now, iat, max_age, skew) == SET_ACCEPT;
+            let spec = trusted && aud && wf
+                && u128::from(iat) <= u128::from(now) + u128::from(skew)
+                && u128::from(now) < u128::from(iat) + u128::from(max_age);
+            prop_assert_eq!(accepted, spec);
+        }
+
+        #[test]
+        fn a_too_old_set_stays_too_old(iat in 0_u64..1_000_000, max_age in 0_u64..1_000_000, later in 0_u64..1_000_000) {
+            let t = iat + max_age + later;
+            prop_assert_eq!(set_check(true, true, true, t, iat, max_age, 60_000), SET_TOO_OLD);
         }
 
         #[test]

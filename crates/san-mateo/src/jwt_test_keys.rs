@@ -108,3 +108,26 @@ impl SigningKey {
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig))
     }
 }
+
+/// A PKCS#8 PEM of a new RSA 2048 key, for a key that signs inside San
+/// Mateo, such as the key of the transaction tokens.
+///
+/// # Panics
+///
+/// When the key cannot be made. Tests only.
+#[must_use]
+pub fn rsa_pem() -> String {
+    use aws_lc_rs::encoding::{AsDer as _, Pkcs8V1Der};
+    let key = aws_lc_rs::rsa::KeyPair::generate(KeySize::Rsa2048).unwrap();
+    let der: Pkcs8V1Der<'_> = key.as_der().unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+    let lines: Vec<&str> = b64
+        .as_bytes()
+        .chunks(64)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        lines.join("\n")
+    )
+}

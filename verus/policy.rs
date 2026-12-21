@@ -1888,6 +1888,78 @@ proof fn lemma_a_call_with_no_purpose_is_never_a_success(has_status: bool, statu
 {
 }
 
+// ---------------------------------------------------------- call policy hook
+
+/// The outside policy engine permits the call.
+pub const PDP_PERMIT: u8 = 0;
+/// The outside policy engine denies the call.
+pub const PDP_DENY: u8 = 1;
+/// The outside policy engine gave no decision.
+pub const PDP_ERROR: u8 = 2;
+/// The outside policy engine denies the call (ADR 0049).
+pub const GRANT_POLICY_DENIED: u8 = 8;
+/// The outside policy engine gave no decision (ADR 0049).
+pub const GRANT_POLICY_UNAVAILABLE: u8 = 9;
+
+/// Turns the outcome of the call policy hook into a `GRANT_*` verdict
+/// (ADR 0049). The hook fails closed.
+pub fn policy_hook_verdict(outcome: u8) -> (r: u8)
+    ensures
+        (r == GRANT_ALLOW) == (outcome == PDP_PERMIT),
+        outcome == PDP_DENY ==> r == GRANT_POLICY_DENIED,
+        outcome != PDP_PERMIT && outcome != PDP_DENY ==> r == GRANT_POLICY_UNAVAILABLE,
+        r == GRANT_ALLOW || r == GRANT_POLICY_DENIED || r == GRANT_POLICY_UNAVAILABLE,
+{
+    if outcome == PDP_PERMIT {
+        GRANT_ALLOW
+    } else if outcome == PDP_DENY {
+        GRANT_POLICY_DENIED
+    } else {
+        GRANT_POLICY_UNAVAILABLE
+    }
+}
+
+/// The hook verdicts are refusals, distinct from each other and from each
+/// grant verdict that comes before them, so the call log tells them apart.
+proof fn lemma_hook_verdicts_are_new_refusals()
+    ensures
+        GRANT_POLICY_DENIED != GRANT_ALLOW,
+        GRANT_POLICY_UNAVAILABLE != GRANT_ALLOW,
+        GRANT_POLICY_DENIED != GRANT_POLICY_UNAVAILABLE,
+        GRANT_POLICY_DENIED > GRANT_NO_PURPOSE,
+        GRANT_POLICY_UNAVAILABLE > GRANT_NO_PURPOSE,
+{
+}
+
+/// Spec: the hook lets a call through.
+pub open spec fn spec_hook_allows(outcome: u8) -> bool {
+    outcome == PDP_PERMIT
+}
+
+/// Spec: a grant call goes through the chain check, then the hook.
+pub open spec fn spec_call_passes(chain_allows: bool, outcome: u8) -> bool {
+    chain_allows && spec_hook_allows(outcome)
+}
+
+/// The hook only narrows. Each call that passes is one that the grant chain
+/// allows, and a call with any outcome other than a permit never passes.
+proof fn lemma_the_hook_only_narrows(chain_allows: bool, outcome: u8)
+    ensures
+        spec_call_passes(chain_allows, outcome) ==> chain_allows,
+        outcome != PDP_PERMIT ==> !spec_call_passes(chain_allows, outcome),
+        outcome == PDP_DENY ==> !spec_call_passes(chain_allows, outcome),
+        outcome == PDP_ERROR ==> !spec_call_passes(chain_allows, outcome),
+{
+}
+
+/// A refusal of the hook is never an OCSF Success.
+proof fn lemma_a_hook_refusal_is_never_a_success(has_status: bool, status: int)
+    ensures
+        !spec_ocsf_success(GRANT_POLICY_DENIED == GRANT_ALLOW, has_status, status),
+        !spec_ocsf_success(GRANT_POLICY_UNAVAILABLE == GRANT_ALLOW, has_status, status),
+{
+}
+
 // ------------------------------------------------------------ WASM functions
 
 /// Host capability of a WASM function: calls through the proxy.
@@ -2532,6 +2604,265 @@ proof fn lemma_runway_faster_rate_never_later(left: u64, slow: u64, fast: u64, s
 proof fn lemma_runway_no_limit_never_ends(charged: u64, span: u64)
     ensures
         spec_runway(u64::MAX as int, charged as int, span as int) == u64::MAX as int,
+{
+}
+
+// ------------------------------------------------------------ token exchange
+
+/// Spec: the lowest of three access classes, capped at `FIT_WRITE`.
+pub open spec fn spec_exchange_access(parent: u8, actor: u8, asked: u8) -> u8 {
+    let pa = if parent < actor { parent } else { actor };
+    let r = if pa < asked { pa } else { asked };
+    if r > FIT_WRITE { FIT_WRITE } else { r }
+}
+
+/// Returns the access class of one integration of an exchanged grant
+/// (ADR 0048): the lowest of the parent grant, the actor and the request.
+pub fn exchange_access(parent: u8, actor: u8, asked: u8) -> (r: u8)
+    ensures
+        r == spec_exchange_access(parent, actor, asked),
+        r <= parent,
+        r <= actor,
+        r <= asked,
+        r <= FIT_WRITE,
+        r == FIT_WRITE ==> parent >= FIT_WRITE && actor >= FIT_WRITE && asked >= FIT_WRITE,
+        r != FIT_DROP ==> parent != FIT_DROP && actor != FIT_DROP && asked != FIT_DROP,
+{
+    let pa = if parent < actor { parent } else { actor };
+    let r = if pa < asked { pa } else { asked };
+    if r > FIT_WRITE { FIT_WRITE } else { r }
+}
+
+/// Spec: the integrations of a model as access classes.
+pub open spec fn spec_class_of(g: Map<int, bool>, k: int) -> u8 {
+    if !g.dom().contains(k) {
+        FIT_DROP
+    } else if g[k] {
+        FIT_WRITE
+    } else {
+        FIT_READ
+    }
+}
+
+/// An exchange is a narrowing by the actor and then by the request. Each
+/// call that the exchanged grant allows, the parent grant allows, and so
+/// does a grant with the trust of the actor. Thus a token exchange never
+/// widens either side.
+proof fn lemma_exchange_never_widens(
+    parent: GrantModel,
+    actor: GrantModel,
+    asked: GrantModel,
+    c: CallModel,
+    now: int,
+)
+    requires
+        actor.end_user == parent.end_user,
+        spec_model_allows(spec_narrow(spec_narrow(parent, actor), asked), c, now),
+    ensures
+        spec_model_allows(parent, c, now),
+        spec_model_allows(actor, c, now),
+{
+    lemma_narrowing_never_widens(spec_narrow(parent, actor), asked, c, now);
+    lemma_narrowing_never_widens(parent, actor, c, now);
+}
+
+/// The class that `exchange_access` gives one integration is the class of
+/// that integration in the exchanged model.
+proof fn lemma_exchange_access_is_the_model(
+    p: Map<int, bool>,
+    a: Map<int, bool>,
+    q: Map<int, bool>,
+    k: int,
+)
+    ensures
+        spec_exchange_access(spec_class_of(p, k), spec_class_of(a, k), spec_class_of(q, k))
+            == spec_class_of(spec_narrow_integrations(spec_narrow_integrations(p, a), q), k),
+{
+}
+
+// -------------------------------------------------------- transaction token
+
+/// The longest life of a transaction token: 5 minutes (ADR 0045).
+pub const MAX_TXN_TOKEN_TTL_MS: u64 = 300_000;
+
+/// Spec: the expiry of a transaction token. Its life is `ttl`, at most
+/// `MAX_TXN_TOKEN_TTL_MS`, cut at `u64::MAX` and at the chain expiry.
+pub open spec fn spec_txn_token_expiry(now: int, ttl: int, chain: int) -> int {
+    spec_min(
+        spec_min(now + spec_min(ttl, MAX_TXN_TOKEN_TTL_MS as int), u64::MAX as int),
+        chain,
+    )
+}
+
+/// Returns the expiry of a transaction token for a grant call (ADR 0045).
+pub fn txn_token_expiry_ms(now_ms: u64, ttl_ms: u64, chain_expires_at_ms: u64) -> (r: u64)
+    ensures
+        r as int == spec_txn_token_expiry(now_ms as int, ttl_ms as int, chain_expires_at_ms as int),
+{
+    let ttl = if ttl_ms > MAX_TXN_TOKEN_TTL_MS {
+        MAX_TXN_TOKEN_TTL_MS
+    } else {
+        ttl_ms
+    };
+    let wanted = if now_ms > u64::MAX - ttl {
+        u64::MAX
+    } else {
+        now_ms + ttl
+    };
+    if wanted < chain_expires_at_ms {
+        wanted
+    } else {
+        chain_expires_at_ms
+    }
+}
+
+/// A transaction token never outlives its grant chain. Thus a downstream
+/// never holds a live token of a grant that has expired.
+proof fn lemma_txn_token_never_outlives_the_chain(now: u64, ttl: u64, chain: u64)
+    ensures
+        spec_txn_token_expiry(now as int, ttl as int, chain as int) <= chain as int,
+{
+}
+
+/// A transaction token never lives longer than `MAX_TXN_TOKEN_TTL_MS`,
+/// whatever life the configuration asks for.
+proof fn lemma_txn_token_is_short(now: u64, ttl: u64, chain: u64)
+    ensures
+        spec_txn_token_expiry(now as int, ttl as int, chain as int) <= now as int
+            + MAX_TXN_TOKEN_TTL_MS as int,
+{
+}
+
+/// A transaction token of a live chain with a life that is not zero is
+/// live after `now`. Thus the proxy never sends a token that is already
+/// expired.
+proof fn lemma_txn_token_live_while_the_chain_is_live(now: u64, ttl: u64, chain: u64)
+    requires
+        now < chain,
+        0 < ttl,
+    ensures
+        spec_txn_token_expiry(now as int, ttl as int, chain as int) > now as int,
+{
+}
+
+// ---------------------------------------------------------- security events
+
+/// The verdict of a security event check: the SET is good.
+pub const SET_ACCEPT: u8 = 0;
+/// The issuer is not trusted, or the type, the key or the signature is
+/// wrong.
+pub const SET_UNTRUSTED: u8 = 1;
+/// The audience is not this receiver.
+pub const SET_WRONG_AUDIENCE: u8 = 2;
+/// The SET breaks the SET rules of SSF.
+pub const SET_MALFORMED: u8 = 3;
+/// The SET is issued after `now`, by more than the clock skew.
+pub const SET_NOT_YET_VALID: u8 = 4;
+/// The SET is as old as the age limit, or older.
+pub const SET_TOO_OLD: u8 = 5;
+
+/// Spec: a SET (RFC 8417) is accepted when it is trusted, for this
+/// receiver and well formed, is issued at most `skew` after `now`, and is
+/// younger than `max_age` (ADR 0044).
+pub open spec fn spec_set_accepts(
+    trusted: bool,
+    audience_ok: bool,
+    well_formed: bool,
+    now: int,
+    iat: int,
+    max_age: int,
+    skew: int,
+) -> bool {
+    &&& trusted
+    &&& audience_ok
+    &&& well_formed
+    &&& iat <= now + skew
+    &&& now < iat + max_age
+}
+
+/// Checks one Security Event Token and returns a `SET_*` verdict.
+pub fn set_check(
+    trusted: bool,
+    audience_ok: bool,
+    well_formed: bool,
+    now_ms: u64,
+    iat_ms: u64,
+    max_age_ms: u64,
+    skew_ms: u64,
+) -> (r: u8)
+    ensures
+        (r == SET_ACCEPT) == spec_set_accepts(
+            trusted,
+            audience_ok,
+            well_formed,
+            now_ms as int,
+            iat_ms as int,
+            max_age_ms as int,
+            skew_ms as int,
+        ),
+        r <= SET_TOO_OLD,
+        !trusted ==> r == SET_UNTRUSTED,
+{
+    if !trusted {
+        SET_UNTRUSTED
+    } else if !audience_ok {
+        SET_WRONG_AUDIENCE
+    } else if !well_formed {
+        SET_MALFORMED
+    } else if iat_ms > now_ms && iat_ms - now_ms > skew_ms {
+        SET_NOT_YET_VALID
+    } else if now_ms >= iat_ms && now_ms - iat_ms >= max_age_ms {
+        SET_TOO_OLD
+    } else {
+        SET_ACCEPT
+    }
+}
+
+/// Deny by default: a SET of an untrusted issuer, for another audience or
+/// against the SSF rules is never accepted, whatever its times.
+proof fn lemma_set_denies_by_default(
+    trusted: bool,
+    audience_ok: bool,
+    well_formed: bool,
+    now: int,
+    iat: int,
+    max_age: int,
+    skew: int,
+)
+    requires
+        !trusted || !audience_ok || !well_formed,
+    ensures
+        !spec_set_accepts(trusted, audience_ok, well_formed, now, iat, max_age, skew),
+{
+}
+
+/// Age is final: once a SET is too old, no later time accepts it. So the
+/// store can drop a used `jti` at `iat + max_age`: a replay after that
+/// time fails the age check.
+proof fn lemma_set_age_is_final(t1: int, t2: int, iat: int, max_age: int, skew: int)
+    requires
+        t1 >= iat + max_age,
+        t2 >= t1,
+    ensures
+        !spec_set_accepts(true, true, true, t1, iat, max_age, skew),
+        !spec_set_accepts(true, true, true, t2, iat, max_age, skew),
+{
+}
+
+/// An accepted SET is in its replay window: `now` is before `iat +
+/// max_age`, where the store keeps its `jti`, and its `iat` is at most
+/// `skew` after `now`.
+proof fn lemma_set_accept_is_in_the_window(
+    now: int,
+    iat: int,
+    max_age: int,
+    skew: int,
+)
+    requires
+        spec_set_accepts(true, true, true, now, iat, max_age, skew),
+    ensures
+        now < iat + max_age,
+        iat - skew <= now,
 {
 }
 

@@ -49,7 +49,7 @@ flowchart LR
     MCP[MCP server /mcp] -->|one REST call for each tool| API
     IN[Provider webhooks /webhook] --> SVC
     CONNECT[Connect page and auth flows] --> SVC
-    SVC --> CAT[Catalog: Nango-format YAML]
+    SVC --> CAT[Catalog: Nango-format YAML or TOML]
     SVC --> POL{{policy: proved with Verus}}
     SVC --> KR[KeyRing: AES-256-GCM]
     SVC --> ST[(Store)]
@@ -180,7 +180,7 @@ The server reads these variables:
 | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. See [Grants for agents](#grants-for-agents). |
 | `SAN_MATEO_<ENV>_OAUTH_LOGIN_URL` | The login page of the app for MCP sign-in. See [Sign in from an MCP client](#sign-in-from-an-mcp-client). |
 | `SAN_MATEO_<ENV>_WEBHOOK_SECRET` | Webhook signing secret. A key set with `POST /environment/webhook-signing-key/rotate` replaces it. |
-| `SAN_MATEO_PROVIDERS_FILE` | A Nango-format YAML file. It adds to the built-in catalog. |
+| `SAN_MATEO_PROVIDERS_FILE` | A provider catalog file: TOML for a `.toml` name, else Nango-format YAML. It adds to the built-in catalog. |
 | `SAN_MATEO_ALLOWED_HOSTS` | Extra hosts for `Base-Url-Override` and end-user host values, comma separated. |
 | `SAN_MATEO_ALLOW_PRIVATE_HOSTS`, `SAN_MATEO_ALLOW_PLAIN_HTTP` | Development only. Default `false`. |
 | `SAN_MATEO_BACKGROUND` | Run the refresh sweep, the sync scheduler and the session purge. Default `true`. |
@@ -359,6 +359,55 @@ san.apply_integrations(settings.environment(), &settings.integrations, |var| {
 The server reads the file of `SAN_MATEO_CONFIG` at each start.
 `SAN_MATEO_BIND` wins over `bind`, and a relative `catalog` path starts at
 the directory of the file.
+
+### Providers in TOML
+
+A provider catalog file can be TOML or the Nango `providers.yaml` format.
+A `.toml` name gives TOML. Each other name gives YAML, so Nango files work
+with no change. The TOML has the same keys: one table for each provider.
+
+```toml
+[acme]
+display_name = "Acme"
+auth_mode = "API_KEY"
+docs = "https://docs.acme.example"
+proxy = { base_url = "https://api.acme.example", headers = { authorization = "Bearer ${apiKey}" } }
+
+[acme.inbound_webhook]
+signature = { header = "x-acme-signature", prefix = "sha256=" }
+routing = [{ pointer = "/account/id", connection_config = "account_id" }]
+
+[acme-eu]
+alias = "acme"
+proxy = { base_url = "https://eu.acme.example" }
+```
+
+`catalog` in `[san_mateo]`, `SAN_MATEO_PROVIDERS_FILE`, the autumn-web
+`providers_file` and the Python `catalog` path all choose the format by
+the name. In code:
+
+```rust
+use san_mateo::Catalog;
+
+# fn demo() -> san_mateo::Result<()> {
+let extra = Catalog::from_toml_str(
+    r#"
+[acme]
+display_name = "Acme"
+auth_mode = "API_KEY"
+proxy = { base_url = "https://api.acme.example" }
+"#,
+)?;
+let catalog = Catalog::builtin()?.merge(extra);
+assert!(catalog.get("acme").is_some());
+# Ok(())
+# }
+# demo().unwrap();
+```
+
+`Catalog::from_file` chooses by the name. `from_toml_file` and
+`from_yaml_file` read one format. See
+[ADR 0043](docs/adr/0043-providers-in-toml.md).
 
 ### See the plan before you apply
 
@@ -897,7 +946,9 @@ API keys use the scopes `environment:grants:list`, `:read`, `:create` and
 An agent can tell why it makes a call: the `goal` of the user (the task,
 in the words of the user) and its `intent` (the reason for this call).
 The call log keeps both, and the OCSF export puts them in
-`api.request.data`. They never go to the provider.
+`api.request.data`. They go to the provider only in a transaction token,
+when the owner turns on `intent` (see
+[Delegation chains downstream](#delegation-chains-downstream)).
 
 ```bash
 curl -s "$SM/grant/proxy/github/repos/acme/app/issues" \
@@ -917,6 +968,69 @@ curl -s "$SM/grant/proxy/github/repos/acme/app/issues" \
   personal data. San Mateo does not redact them.
 
 See [ADR 0023](docs/adr/0023-goal-and-intent.md).
+
+### An outside policy engine
+
+An outside policy engine can refuse a grant call. San Mateo asks it after
+the grant allows the call, and before it charges the call or sends it.
+The built-in engine speaks the
+[OpenID AuthZEN Authorization API 1.0](https://openid.net/specs/authorization-api-1_0.html):
+one `POST` to the Access Evaluation endpoint for each call.
+
+```bash
+SAN_MATEO_AUTHZEN_URL=http://127.0.0.1:8181/access/v1/evaluation
+SAN_MATEO_AUTHZEN_TOKEN=...          # optional bearer token
+SAN_MATEO_AUTHZEN_TIMEOUT_MS=2000    # optional, default 2000
+```
+
+The request names the grant (`subject`, type `san_mateo_grant`), `read` or
+`write` (`action`, with the method), the integration (`resource`, type
+`san_mateo_integration`, with the path and the connection) and the time,
+goal and intent (`context`). `X-Request-ID` is the id of the call log
+entry. The query string, the headers and the body never go to the engine.
+
+- A deny gives `grant_policy_denied` (403). An error, a time out, or a
+  reply with no boolean `decision` gives `grant_policy_unavailable`
+  (503, retryable). The hook fails closed, and a refused call is not
+  charged.
+- `POST /grant/check` asks the engine too, with no path.
+- In Rust: `SanMateo::builder().authzen(AuthzenConfig::new(url))`, or
+  your own engine with `.call_policy(Arc<dyn CallPolicy>)`.
+
+See [ADR 0049](docs/adr/0049-call-policy-hook.md).
+
+### Delegation chains downstream
+
+An upstream can read who calls it: the end user, the grant of the call
+and the grants above it. For each integration that the owner names, a
+grant call carries a signed transaction token in the `Txn-Token` header
+(OAuth Transaction Tokens, with `act` and `actchain` of Transaction
+Tokens for Agents).
+
+```toml
+[san_mateo.txn_token]
+key_env = "SAN_MATEO_TXN_TOKEN_KEY"
+kid = "txn-2026-12"
+integrations = [{ key = "billing", audience = "billing.acme.example" }]
+```
+
+- The token is a JWT with `typ` `txntoken+jwt`, signed with RS256. The
+  upstream reads the keys at `GET /txn-token/{env}/jwks` and trusts the
+  issuer `<server_url>/txn-token/{env}`.
+- `sub` is the end user. `act.sub` is `urn:san-mateo:grant:<id>`, the grant
+  of the call. `actchain` holds the grants above it, root first. `tctx`
+  has the integration, the method and the path. `scope` is
+  `<integration>:read` or `<integration>:write`.
+- `txn` is the `metadata.uid` of the OCSF event of the call, so the log
+  of the upstream joins the audit export.
+- A token lives `ttl_ms` (default 1 minute, at most 5 minutes) and never
+  past the first expiry of a grant of the chain. Verus proves both.
+- `intent = true` adds `agentic_ctx.intent`. It is off by default: the
+  intent is untrusted text of the agent. The goal never goes upstream.
+- A `Txn-Token` header of the agent never goes upstream.
+
+In Rust: `EnvironmentConfig::txn_tokens` with `TxnTokenConfig`. See
+[ADR 0045](docs/adr/0045-readable-delegation-chain.md).
 
 ### The grant MCP server
 
@@ -986,7 +1100,9 @@ so the app signs in the person and approves each request.
    it). Each access token lives `expires_in_ms`, but never past the end of
    the sign-in. A refresh rotates the refresh token and removes the old
    access token. A used refresh token that comes back revokes the
-   sign-in. The client revokes a sign-in with `/oauth2/<env>/revoke`.
+   sign-in. So does a refresh after the owner, the holder or a security
+   event revoked the current grant. The client revokes a sign-in with
+   `/oauth2/<env>/revoke`.
 
 #### Enterprise sign-in with an ID-JAG
 
@@ -1025,6 +1141,108 @@ require_purpose = true      # each grant needs a goal and an intent
 An environment with only trusted issuers needs no login page. See
 [ADR 0021](docs/adr/0021-id-jag-bearer-grant.md).
 
+#### Workload identity and token exchange
+
+A workload with its own identity, such as an agent with a SPIFFE
+JWT-SVID or a CI job with an OIDC token, gets a grant with no secret. It
+sends its token to `/oauth2/<env>/token` with the JWT bearer grant (the
+MCP workload identity federation shape). List the issuer:
+
+```toml
+[san_mateo]
+environment = "prod"
+
+[[san_mateo.trusted_workload]]
+issuer = "https://spire.acme.internal"
+jwks_uri = "https://spire.acme.internal/keys"
+trust_domain = "acme.internal"   # each sub is spiffe://acme.internal/...
+subjects = ["spiffe://acme.internal/ns/agents/sa/coder"]
+end_user_id = "acme-agents"      # default: the sub
+integrations = [{ key = "github", write = true }]
+expires_in_ms = 1800000
+single_use = false               # a JWT-SVID is reused until it expires
+```
+
+An agent with a grant hands part of it to a sub-agent with RFC 8693
+token exchange. The sub-agent proves who it is with its own workload
+token:
+
+```text
+POST /oauth2/prod/token
+grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+subject_token=smg_...          (the grant of the agent)
+subject_token_type=urn:ietf:params:oauth:token-type:access_token
+actor_token=eyJ...             (the JWT-SVID of the sub-agent)
+actor_token_type=urn:ietf:params:oauth:token-type:jwt
+scope=integration:github:read
+```
+
+- The reply is a child grant token. Each integration gets the lowest
+  access of the parent grant, the trust of the actor issuer and `scope`.
+  A Verus proof shows that the child never allows a call that the parent
+  or the actor trust refuses.
+- The child records the workload as its `actor` (`issuer`, `subject`).
+  `GET /grants` and the grant tree show it.
+- With no `actor_token`, the holder narrows for itself, as with `POST
+  /grants/narrow`.
+- The assertion `aud` is the issuer of the environment or its token
+  endpoint. Its life is at most `max_assertion_life_ms` (10 minutes by
+  default). With `single_use` (the default) it needs a `jti`, and each
+  `jti` works one time.
+
+See [ADR 0048](docs/adr/0048-token-exchange-and-workload-identity.md).
+
+#### Revocation signals (SSF)
+
+The IdP can also end the grants of a person when it ends the session of
+the person. San Mateo is an SSF receiver: the IdP pushes a signed Security
+Event Token to `POST /ssf/<env>/push` (RFC 8935). List the transmitter:
+
+```toml
+[[san_mateo.signal_issuer]]
+issuer = "https://acme.okta.com"
+jwks_uri = "https://acme.okta.com/oauth2/v1/keys"
+subject = "iss_sub"         # or "email" or "opaque"
+end_user_prefix = "acme:"   # the prefix of the ID-JAG issuer
+authorization_env = "ACME_SSF_AUTHORIZATION"   # optional
+```
+
+- The SET has `typ` `secevent+jwt`, RS256 or ES256, `aud` equal to the
+  push URL (or `audience`), a `jti`, and an `iat` of less than one day
+  ago. A `jti` works one time.
+- A CAEP `session-revoked`, a CAEP `credential-change` with `change_type`
+  `revoke` or `delete`, and a RISC `account-disabled`, `account-purged`,
+  `credential-compromise` or `sessions-revoked` event revoke each live
+  grant of the end user, and the grants narrowed from them. A grant
+  sign-in of a revoked grant cannot refresh.
+- Other events, the verification event and a replay get 202 and change
+  nothing. A refused SET gets the RFC 8935 error object.
+
+San Mateo can also be the transmitter. It signs a SET when a grant ends
+early (the owner revokes it, the holder releases it, a security event
+revokes it, or it uses its last call) or when a connection is deleted,
+and pushes it to each stream:
+
+```toml
+[san_mateo.signal_transmitter]
+signing_key_env = "SAN_MATEO_SSF_SIGNING_KEY"   # RS256 PEM
+key_id = "ssf-1"
+
+[[san_mateo.signal_transmitter.stream]]
+endpoint_url = "https://rp.example.com/ssf/push"
+authorization_env = "RP_SSF_AUTHORIZATION"      # optional
+```
+
+- The issuer is `<server_url>/ssf/<env>`. The key set is at
+  `/ssf/<env>/jwks.json`, the SSF metadata at
+  `/.well-known/ssf-configuration/ssf/<env>`.
+- A grant gives a CAEP `session-revoked` with a `complex` subject: `user`
+  is the end user, `session` the grant. Each live grant below it gives one
+  too. A deleted connection gives a CAEP `credential-change` with
+  `change_type` `delete`.
+
+See [ADR 0044](docs/adr/0044-revocation-signals.md).
+
 A server with more than one sign-in environment lists each issuer in the
 resource metadata, in the order of the configuration. Many clients use the
 first one. With a `server_url` that has a path, route `/.well-known/` of
@@ -1051,6 +1269,10 @@ GET /audit/ocsf?limit=500&cursor=<next_cursor>
   a provider status of 400 or more is `Failure` with severity `Low`.
 - An event has no token, secret or query string. The goal and the intent
   of a call, when the agent sent them, are in `api.request.data`.
+- `unmapped.san_mateo.act` is the grant of the call and
+  `unmapped.san_mateo.actchain` the grants above it, root first, as in the
+  transaction token. `actchain_truncated` is `true` when a grant of the
+  chain is gone. See [ADR 0045](docs/adr/0045-readable-delegation-chain.md).
 
 See [ADR 0022](docs/adr/0022-ocsf-audit-export.md).
 
