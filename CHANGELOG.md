@@ -95,6 +95,19 @@ version change can break the API.
   never holds more than its calls. New in Rust: `SanMateo::grant_tool`,
   `SanMateo::grant_preflight_call`, `GrantCall`, `AuthorizationDetail`.
   ADR 0047.
+- **Call policy hook.** An outside policy engine can refuse a grant call.
+  San Mateo asks it after the grant chain allows the call and before it
+  charges the call. The built-in engine speaks the OpenID AuthZEN
+  Authorization API 1.0: `SanMateoBuilder::authzen(AuthzenConfig)`, or
+  `SAN_MATEO_AUTHZEN_URL`, `SAN_MATEO_AUTHZEN_TOKEN` and
+  `SAN_MATEO_AUTHZEN_TIMEOUT_MS` on the server. An app can give its own
+  engine with `SanMateoBuilder::call_policy` and the `CallPolicy` trait.
+  The preflight check asks the engine too. A deny gives
+  `grant_policy_denied` (403). An error or a time out (default 2 seconds)
+  gives `grant_policy_unavailable` (503, retryable): the hook fails
+  closed. The call log names them `policy_denied` and
+  `policy_unavailable`. `policy::policy_hook_verdict`, proved in Verus to
+  allow a call only on a permit. ADR 0049.
 - **Workload identity and token exchange** (ADR 0048). An environment can
   trust workload issuers (`EnvironmentConfig::trusted_workloads`,
   `[[san_mateo.trusted_workload]]`): SPIRE with a SPIFFE `trust_domain`, a

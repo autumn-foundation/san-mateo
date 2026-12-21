@@ -20,9 +20,9 @@ use super::{SanMateo, invalid};
 use crate::error::Result;
 use crate::policy::{
     GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_EXPIRED, GRANT_METHOD, GRANT_NO_INTEGRATION,
-    GRANT_NO_PURPOSE, GRANT_OTHER_END_USER, GRANT_PATH, GRANT_RATE_LIMITED, GRANT_READ_ONLY,
-    GRANT_REVOKED, GRANT_TOOL, OCSF_INFORMATIONAL, OCSF_LOW, OCSF_MEDIUM, OCSF_SUCCESS,
-    ocsf_outcome,
+    GRANT_NO_PURPOSE, GRANT_OTHER_END_USER, GRANT_PATH, GRANT_POLICY_DENIED,
+    GRANT_POLICY_UNAVAILABLE, GRANT_RATE_LIMITED, GRANT_READ_ONLY, GRANT_REVOKED, GRANT_TOOL,
+    OCSF_INFORMATIONAL, OCSF_LOW, OCSF_MEDIUM, OCSF_SUCCESS, ocsf_outcome,
 };
 use crate::store::{GrantCallRow, GrantRow};
 
@@ -54,6 +54,8 @@ pub const fn verdict_name(verdict: u8) -> &'static str {
         GRANT_READ_ONLY => "read_only",
         GRANT_EXHAUSTED => "exhausted",
         GRANT_NO_PURPOSE => "no_purpose",
+        GRANT_POLICY_DENIED => "policy_denied",
+        GRANT_POLICY_UNAVAILABLE => "policy_unavailable",
         GRANT_METHOD => "method",
         GRANT_PATH => "path",
         GRANT_TOOL => "tool",

@@ -126,6 +126,8 @@ const fn grant_reason(verdict: u8) -> &'static str {
         crate::policy::GRANT_PATH => "the grant does not allow this path",
         crate::policy::GRANT_TOOL => "the grant does not name this tool",
         crate::policy::GRANT_RATE_LIMITED => "no calls left in the rate window",
+        crate::policy::GRANT_POLICY_DENIED => "the call policy refused the call",
+        crate::policy::GRANT_POLICY_UNAVAILABLE => "the call policy gave no decision",
         // Another end user and a missing integration look the same, so a
         // caller cannot learn which connections exist.
         _ => "no such integration",
@@ -144,6 +146,8 @@ const fn grant_code(verdict: u8) -> &'static str {
         crate::policy::GRANT_PATH => "grant_path",
         crate::policy::GRANT_TOOL => "grant_tool",
         crate::policy::GRANT_RATE_LIMITED => "grant_rate_limited",
+        crate::policy::GRANT_POLICY_DENIED => "grant_policy_denied",
+        crate::policy::GRANT_POLICY_UNAVAILABLE => "grant_policy_unavailable",
         _ => "unknown_provider_config",
     }
 }
@@ -153,11 +157,13 @@ const fn grant_status(verdict: u8) -> u16 {
     match verdict {
         crate::policy::GRANT_REVOKED | crate::policy::GRANT_EXPIRED => 401,
         crate::policy::GRANT_READ_ONLY
+        | crate::policy::GRANT_POLICY_DENIED
         | crate::policy::GRANT_METHOD
         | crate::policy::GRANT_PATH
         | crate::policy::GRANT_TOOL => 403,
         crate::policy::GRANT_EXHAUSTED | crate::policy::GRANT_RATE_LIMITED => 429,
         crate::policy::GRANT_NO_PURPOSE => 400,
+        crate::policy::GRANT_POLICY_UNAVAILABLE => 503,
         _ => 404,
     }
 }
@@ -251,6 +257,8 @@ impl Error {
     pub const fn is_retryable(&self) -> bool {
         match self {
             Self::Upstream(_) | Self::RefreshCooldown | Self::Store(_) => true,
+            // The engine can answer at a later try. A deny is final.
+            Self::GrantRefused(v) => *v == crate::policy::GRANT_POLICY_UNAVAILABLE,
             Self::Provider { status, .. } => match status {
                 Some(s) => *s >= 500 || *s == 408 || *s == 425 || *s == 429,
                 None => true,

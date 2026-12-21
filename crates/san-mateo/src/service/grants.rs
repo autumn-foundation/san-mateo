@@ -37,11 +37,13 @@ use super::grant_rules::{GrantCall, checked_rules, narrow_rules, rules_verdict};
 use super::transmitter::GrantEnd;
 use super::txn_token::{TXN_TOKEN_HEADER, TxnCall};
 use super::{Principal, SanMateo, invalid};
+use crate::call_policy::{PolicyCall, PolicyDecision};
 use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
 use crate::policy::{
-    GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_OTHER_END_USER, GRANT_RATE_LIMITED, grant_check,
-    grant_narrow_purpose, purpose_check, rate_window_charge,
+    GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_OTHER_END_USER, GRANT_RATE_LIMITED, PDP_DENY, PDP_ERROR,
+    PDP_PERMIT, grant_check, grant_narrow_purpose, policy_hook_verdict, purpose_check,
+    rate_window_charge,
 };
 use crate::proxy::{ProxyRequest, ProxyResponse};
 use crate::purpose::CallPurpose;
@@ -770,6 +772,21 @@ impl SanMateo {
         let Some(connection) = connection else {
             return refuse(log, GRANT_OTHER_END_USER).await;
         };
+        // The hook decides after the chain and before the charge, so a
+        // refused call costs no call of the budget (ADR 0049).
+        let ids: Vec<Uuid> = chain.iter().map(|g| g.id).collect();
+        let verdict = self
+            .policy_verdict(policy_call(
+                grant,
+                &ids,
+                &connection,
+                &log,
+                call.needs_write(),
+            ))
+            .await;
+        if verdict != GRANT_ALLOW {
+            return refuse(log, verdict).await;
+        }
         // Only San Mateo signs a transaction token, so the token of the agent
         // never goes upstream (ADR 0045). The token is made before the
         // charge, so a key that fails charges no call. A tool call sends no
@@ -807,7 +824,6 @@ impl SanMateo {
             };
             return refuse(log, verdict).await;
         }
-        let ids: Vec<Uuid> = chain.iter().map(|g| g.id).collect();
         self.signal_exhausted(&env, &ids).await?;
         Ok((connection, charges, log))
     }
@@ -844,7 +860,8 @@ impl SanMateo {
     ///
     /// The verdict is advice. A call of another holder of the chain can use
     /// the last call between the check and the call, and the proxy decides
-    /// again at each call.
+    /// again at each call. With a call policy hook, the check asks the hook
+    /// too, with no path (ADR 0049).
     ///
     /// # Errors
     ///
@@ -897,6 +914,34 @@ impl SanMateo {
         if verdict == GRANT_ALLOW && connection.is_none() {
             verdict = GRANT_OTHER_END_USER;
         }
+        if verdict == GRANT_ALLOW
+            && let Some(c) = &connection
+        {
+            verdict = self
+                .policy_verdict(PolicyCall {
+                    id: self.inner.entropy.uuid(),
+                    environment: grant.environment.clone(),
+                    grant_id: grant.id,
+                    chain: chain.iter().map(|g| g.id).collect(),
+                    grant_name: grant.display_name.clone(),
+                    end_user_id: grant.end_user_id.clone(),
+                    integration: integration.to_owned(),
+                    connection_id: c.connection_id.clone(),
+                    method: match call {
+                        GrantCall::Proxy { method, .. } => method.to_ascii_uppercase(),
+                        GrantCall::Tool { .. } => TOOL_CALL_METHOD.to_owned(),
+                    },
+                    path: match call {
+                        GrantCall::Proxy { path, .. } => path.map(str::to_owned),
+                        GrantCall::Tool { name } => Some(name.to_owned()),
+                    },
+                    write: call.needs_write(),
+                    goal: purpose.goal.clone(),
+                    intent: purpose.intent.clone(),
+                    at: self.now(),
+                })
+                .await;
+        }
         // `GET /grant` shows the connection state of each integration of the
         // grant. Show it here for those integrations only, so that a check
         // tells nothing about the other connections of the end user.
@@ -934,10 +979,64 @@ impl SanMateo {
             .max_by_key(|c| (c.created_at, c.id)))
     }
 
+    /// The verdict of the call policy hook for `call`: [`GRANT_ALLOW`]
+    /// with no hook. The hook fails closed: an error and a time out refuse
+    /// the call (ADR 0049).
+    async fn policy_verdict(&self, call: PolicyCall) -> u8 {
+        let Some(hook) = &self.inner.policy else {
+            return GRANT_ALLOW;
+        };
+        let decided = crate::runtime::timeout(
+            &*self.inner.runtime,
+            hook.timeout,
+            hook.policy.decide(&call),
+        )
+        .await;
+        let outcome = match decided {
+            Ok(Ok(PolicyDecision::Permit)) => PDP_PERMIT,
+            Ok(Ok(PolicyDecision::Deny)) => PDP_DENY,
+            Ok(Err(e)) => {
+                tracing::warn!(grant = %call.grant_id, error = %e, "the call policy gave no decision");
+                PDP_ERROR
+            }
+            Err(_) => {
+                tracing::warn!(grant = %call.grant_id, "the call policy timed out");
+                PDP_ERROR
+            }
+        };
+        policy_hook_verdict(outcome)
+    }
+
     async fn log_grant_call(&self, row: GrantCallRow) {
         if let Err(e) = self.inner.store.insert_grant_call(row).await {
             tracing::warn!(code = e.code(), "a grant call log entry was not written");
         }
+    }
+}
+
+/// The call that the policy hook decides on, for the proxy call of `log`.
+fn policy_call(
+    grant: &GrantRow,
+    chain: &[Uuid],
+    connection: &ConnectionRow,
+    log: &GrantCallRow,
+    write: bool,
+) -> PolicyCall {
+    PolicyCall {
+        id: log.id,
+        environment: grant.environment.clone(),
+        grant_id: grant.id,
+        chain: chain.to_vec(),
+        grant_name: grant.display_name.clone(),
+        end_user_id: grant.end_user_id.clone(),
+        integration: log.integration.clone(),
+        connection_id: connection.connection_id.clone(),
+        method: log.method.to_ascii_uppercase(),
+        path: Some(log.path.clone()),
+        write,
+        goal: log.goal.clone(),
+        intent: log.intent.clone(),
+        at: log.at,
     }
 }
 
