@@ -182,6 +182,8 @@ class SanMateo:
         catalog_yaml: str | None = None,
         catalog_toml: str | None = None,
         grant_connect_url: str | None = None,
+        authzen_url: str | None = None,
+        authzen_token: str | None = None,
         transport: FakeTransport | None = None,
     ) -> SanMateo: ...
     @staticmethod

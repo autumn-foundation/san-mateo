@@ -20,8 +20,9 @@ use super::{SanMateo, invalid};
 use crate::error::Result;
 use crate::policy::{
     GRANT_ALLOW, GRANT_APPROVAL_DENIED, GRANT_APPROVAL_PENDING, GRANT_EXHAUSTED, GRANT_EXPIRED,
-    GRANT_NO_INTEGRATION, GRANT_NO_PURPOSE, GRANT_OTHER_END_USER, GRANT_READ_ONLY, GRANT_REVOKED,
-    OCSF_INFORMATIONAL, OCSF_LOW, OCSF_MEDIUM, OCSF_SUCCESS, ocsf_outcome,
+    GRANT_NO_INTEGRATION, GRANT_NO_PURPOSE, GRANT_OTHER_END_USER, GRANT_POLICY_DENIED,
+    GRANT_POLICY_UNAVAILABLE, GRANT_READ_ONLY, GRANT_REVOKED, OCSF_INFORMATIONAL, OCSF_LOW,
+    OCSF_MEDIUM, OCSF_SUCCESS, ocsf_outcome,
 };
 use crate::store::{GrantCallRow, GrantRow};
 
@@ -53,6 +54,8 @@ pub const fn verdict_name(verdict: u8) -> &'static str {
         GRANT_READ_ONLY => "read_only",
         GRANT_EXHAUSTED => "exhausted",
         GRANT_NO_PURPOSE => "no_purpose",
+        GRANT_POLICY_DENIED => "policy_denied",
+        GRANT_POLICY_UNAVAILABLE => "policy_unavailable",
         GRANT_APPROVAL_PENDING => "approval_pending",
         GRANT_APPROVAL_DENIED => "approval_denied",
         _ => "unknown",
@@ -418,7 +421,9 @@ mod tests {
 
     #[test]
     fn each_verdict_has_a_name() {
-        for v in (0..=GRANT_NO_PURPOSE).chain([GRANT_APPROVAL_PENDING, GRANT_APPROVAL_DENIED]) {
+        for v in
+            (0..=GRANT_POLICY_UNAVAILABLE).chain([GRANT_APPROVAL_PENDING, GRANT_APPROVAL_DENIED])
+        {
             assert_ne!(verdict_name(v), "unknown");
         }
         assert_eq!(verdict_name(200), "unknown");

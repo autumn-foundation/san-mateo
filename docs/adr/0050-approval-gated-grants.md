@@ -66,6 +66,13 @@ it. One approval lets one call through.
   and the other gets a new request. When the charge then fails, the
   approval is spent: the call needs a new one. This order never sends a
   call twice on one approval.
+- The order of the steps in the proxy: the grant chain, the call policy
+  hook (ADR 0049), the approval step, the charge. A person never decides a
+  call that the hook refuses, and a refusal of the hook wastes no
+  approval. The hook decides again on the approved call.
+- The proxy takes the hash of the call before it adds the transaction
+  token (ADR 0045), and without the `Txn-Token` header of the agent. The
+  token is new on each send, so a hash with it never matches.
 
 ### Who decides
 

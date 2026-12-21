@@ -11,6 +11,9 @@ use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::call_policy::{
+    AuthzenConfig, AuthzenPolicy, CallPolicy, DEFAULT_POLICY_TIMEOUT, PolicyHook,
+};
 use crate::clock::{Clock, Entropy, OsEntropy, SystemClock};
 use crate::credentials::Credentials;
 use crate::crypto::KeyRing;
@@ -644,6 +647,37 @@ pub struct SanMateoBuilder {
     clock: Arc<dyn Clock>,
     entropy: Arc<dyn Entropy>,
     registry: Registry,
+    policy: PolicySource,
+    policy_timeout: std::time::Duration,
+}
+
+/// Where the call policy hook of a builder comes from.
+#[derive(Default)]
+enum PolicySource {
+    /// No hook: the grant chain alone decides.
+    #[default]
+    None,
+    /// An engine of the app.
+    Custom(Arc<dyn CallPolicy>),
+    /// An AuthZEN PDP, over the transport of the service.
+    Authzen(AuthzenConfig),
+}
+
+impl PolicySource {
+    /// The hook of the service, if any. An AuthZEN hook sends through
+    /// `transport`.
+    fn hook(
+        self,
+        transport: &Arc<dyn HttpTransport>,
+        timeout: std::time::Duration,
+    ) -> Result<Option<PolicyHook>> {
+        let policy: Arc<dyn CallPolicy> = match self {
+            Self::None => return Ok(None),
+            Self::Custom(p) => p,
+            Self::Authzen(c) => Arc::new(AuthzenPolicy::new(c, transport.clone())?),
+        };
+        Ok(Some(PolicyHook { policy, timeout }))
+    }
 }
 
 impl std::fmt::Debug for SanMateoBuilder {
@@ -668,6 +702,8 @@ impl Default for SanMateoBuilder {
             clock: Arc::new(SystemClock),
             entropy: Arc::new(OsEntropy),
             registry: Registry::default(),
+            policy: PolicySource::None,
+            policy_timeout: DEFAULT_POLICY_TIMEOUT,
         }
     }
 }
@@ -784,6 +820,35 @@ impl SanMateoBuilder {
         self
     }
 
+    /// Sets an outside engine that can refuse a grant call (ADR 0049).
+    ///
+    /// San Mateo asks it after the grant chain allows a call, before it
+    /// charges the call. The hook fails closed: an error or a time out
+    /// refuses the call. It replaces a hook of [`Self::authzen`].
+    #[must_use]
+    pub fn call_policy(mut self, policy: Arc<dyn CallPolicy>) -> Self {
+        self.policy = PolicySource::Custom(policy);
+        self
+    }
+
+    /// Asks an AuthZEN Policy Decision Point about each grant call
+    /// (ADR 0049). The requests go through the transport of the service.
+    /// It replaces a hook of [`Self::call_policy`].
+    #[must_use]
+    pub fn authzen(mut self, config: AuthzenConfig) -> Self {
+        self.policy = PolicySource::Authzen(config);
+        self
+    }
+
+    /// Sets the time limit of one decision of the call policy. Default
+    /// [`DEFAULT_POLICY_TIMEOUT`], 2 seconds. A decision that takes longer
+    /// refuses the call.
+    #[must_use]
+    pub const fn call_policy_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.policy_timeout = timeout;
+        self
+    }
+
     /// Builds the service.
     ///
     /// # Errors
@@ -795,6 +860,7 @@ impl SanMateoBuilder {
     /// - a grant connect URL is not valid,
     /// - a transaction token configuration is not valid,
     /// - the server URL is not valid,
+    /// - the AuthZEN URL is not valid,
     /// - there is no runtime and no `tokio` feature,
     /// - there is no transport and no `reqwest` feature.
     pub fn build(self) -> Result<SanMateo> {
@@ -864,6 +930,7 @@ impl SanMateoBuilder {
         let transport = self
             .transport
             .ok_or_else(|| invalid("a transport is required without the reqwest feature"))?;
+        let policy = self.policy.hook(&transport, self.policy_timeout)?;
         let owner = self.entropy.uuid().to_string();
         Ok(SanMateo {
             inner: Arc::new(Inner {
@@ -887,6 +954,7 @@ impl SanMateoBuilder {
                 key_sets: std::sync::Mutex::new(HashMap::new()),
                 tasks: TaskTracker::new(),
                 owner,
+                policy,
             }),
         })
     }
@@ -924,6 +992,9 @@ pub(crate) struct Inner {
     pub(crate) tasks: TaskTracker,
     /// The lease owner id of this process.
     pub(crate) owner: String,
+    /// The call policy hook (ADR 0049). `None`: the grant chain alone
+    /// decides.
+    pub(crate) policy: Option<PolicyHook>,
 }
 
 /// The San Mateo service. A clone is cheap and shares the state.

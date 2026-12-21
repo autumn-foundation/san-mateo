@@ -130,6 +130,8 @@ const fn grant_reason(verdict: u8) -> &'static str {
         crate::policy::GRANT_READ_ONLY => "read only",
         crate::policy::GRANT_EXHAUSTED => "no calls left",
         crate::policy::GRANT_NO_PURPOSE => "the grant needs a goal and an intent",
+        crate::policy::GRANT_POLICY_DENIED => "the call policy refused the call",
+        crate::policy::GRANT_POLICY_UNAVAILABLE => "the call policy gave no decision",
         crate::policy::GRANT_APPROVAL_PENDING => "the call waits for an approval",
         crate::policy::GRANT_APPROVAL_DENIED => "a person denied the call",
         // Another end user and a missing integration look the same, so a
@@ -146,6 +148,8 @@ const fn grant_code(verdict: u8) -> &'static str {
         crate::policy::GRANT_READ_ONLY => "grant_read_only",
         crate::policy::GRANT_EXHAUSTED => "grant_exhausted",
         crate::policy::GRANT_NO_PURPOSE => "grant_no_purpose",
+        crate::policy::GRANT_POLICY_DENIED => "grant_policy_denied",
+        crate::policy::GRANT_POLICY_UNAVAILABLE => "grant_policy_unavailable",
         crate::policy::GRANT_APPROVAL_PENDING => "approval_pending",
         crate::policy::GRANT_APPROVAL_DENIED => "approval_denied",
         _ => "unknown_provider_config",
@@ -157,10 +161,12 @@ const fn grant_status(verdict: u8) -> u16 {
     match verdict {
         crate::policy::GRANT_REVOKED | crate::policy::GRANT_EXPIRED => 401,
         crate::policy::GRANT_READ_ONLY
+        | crate::policy::GRANT_POLICY_DENIED
         | crate::policy::GRANT_APPROVAL_PENDING
         | crate::policy::GRANT_APPROVAL_DENIED => 403,
         crate::policy::GRANT_EXHAUSTED => 429,
         crate::policy::GRANT_NO_PURPOSE => 400,
+        crate::policy::GRANT_POLICY_UNAVAILABLE => 503,
         _ => 404,
     }
 }
@@ -271,6 +277,8 @@ impl Error {
     pub const fn is_retryable(&self) -> bool {
         match self {
             Self::Upstream(_) | Self::RefreshCooldown | Self::Store(_) => true,
+            // The engine can answer at a later try. A deny is final.
+            Self::GrantRefused(v) => *v == crate::policy::GRANT_POLICY_UNAVAILABLE,
             Self::Provider { status, .. } => match status {
                 Some(s) => *s >= 500 || *s == 408 || *s == 425 || *s == 429,
                 None => true,

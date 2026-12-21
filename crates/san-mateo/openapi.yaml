@@ -3197,7 +3197,7 @@ components:
         status: { type: [integer, "null"] }
         verdict:
           type: string
-          enum: [allow, revoked, expired, other_end_user, no_integration, read_only, exhausted, no_purpose, approval_pending, approval_denied]
+          enum: [allow, revoked, expired, other_end_user, no_integration, read_only, exhausted, no_purpose, policy_denied, policy_unavailable, approval_pending, approval_denied]
         at: { type: string, format: date-time }
         goal: { type: [string, "null"], description: "The task of the user, as the agent tells it. Untrusted text." }
         intent: { type: [string, "null"], description: "The reason of the agent for this call. Untrusted text." }

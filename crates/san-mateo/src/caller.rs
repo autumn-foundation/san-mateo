@@ -511,6 +511,8 @@ fn remote_error(status: u16, code: &str, body: &[u8]) -> Error {
         "grant_read_only" => Error::GrantRefused(policy::GRANT_READ_ONLY),
         "grant_exhausted" => Error::GrantRefused(policy::GRANT_EXHAUSTED),
         "grant_no_purpose" => Error::GrantRefused(policy::GRANT_NO_PURPOSE),
+        "grant_policy_denied" => Error::GrantRefused(policy::GRANT_POLICY_DENIED),
+        "grant_policy_unavailable" => Error::GrantRefused(policy::GRANT_POLICY_UNAVAILABLE),
         // The proxy gives this code for a missing integration and for
         // another end user, and a grant call gets only this code.
         "unknown_provider_config" => Error::GrantRefused(policy::GRANT_NO_INTEGRATION),
@@ -556,6 +558,8 @@ mod tests {
             Error::GrantRefused(policy::GRANT_READ_ONLY),
             Error::GrantRefused(policy::GRANT_EXHAUSTED),
             Error::GrantRefused(policy::GRANT_NO_PURPOSE),
+            Error::GrantRefused(policy::GRANT_POLICY_DENIED),
+            Error::GrantRefused(policy::GRANT_POLICY_UNAVAILABLE),
             Error::GrantRefused(policy::GRANT_APPROVAL_DENIED),
             Error::ApprovalPending(Box::new(ApprovalTicket {
                 id: Uuid::from_u128(1),
@@ -645,6 +649,8 @@ mod tests {
         ("grant_read_only", "grant_read_only"),
         ("grant_exhausted", "grant_exhausted"),
         ("grant_no_purpose", "grant_no_purpose"),
+        ("grant_policy_denied", "grant_policy_denied"),
+        ("grant_policy_unavailable", "grant_policy_unavailable"),
         ("approval_denied", "approval_denied"),
         ("approval_pending", "approval_pending"),
         ("unknown_approval", "unknown_approval"),
