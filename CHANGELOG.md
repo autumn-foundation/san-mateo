@@ -159,6 +159,14 @@ version change can break the API.
   said `oversubscribed`. `POST /grant/check` gave `null`.
 ### Changed
 
+- **A grant proxy call reads its connection one time.** `grant_proxy`
+  picks the connection of the end user, then the proxy read the same row
+  from the store again. Now the proxy uses the row that the grant picked:
+  one `SELECT` less for each grant call on Postgres and SQLite. With no
+  call policy hook, the call makes no `PolicyCall`. The `grant_proxy`
+  workload (`cargo xtask bench grant_proxy`) goes from 130,349 to 121,353
+  instructions (-6.9 %) and from 188 to 162 heap blocks (-13.8 %) for each
+  call (`docs/perf/grant_proxy/README.md`).
 - **A SQLite record batch reads its records with one statement.**
   `SqliteStore` and `DoStore` read the state of each record of a save or
   delete batch with its own `SELECT`. Now one statement reads the states
