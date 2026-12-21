@@ -580,6 +580,40 @@ pub const fn grant_narrow_purpose(parent: bool, asked: bool) -> bool {
     parent || asked
 }
 
+// ---------------------------------------------------------- call policy hook
+
+/// The outside policy engine permits the call.
+pub const PDP_PERMIT: u8 = 0;
+/// The outside policy engine denies the call.
+pub const PDP_DENY: u8 = 1;
+/// The outside policy engine gave no decision: it failed, timed out, or sent
+/// a reply that is not a decision.
+pub const PDP_ERROR: u8 = 2;
+/// The outside policy engine denies the call (ADR 0049).
+pub const GRANT_POLICY_DENIED: u8 = 8;
+/// The outside policy engine gave no decision, so the call does not go
+/// through (ADR 0049).
+pub const GRANT_POLICY_UNAVAILABLE: u8 = 9;
+
+/// Turns the outcome of the call policy hook into a `GRANT_*` verdict
+/// (ADR 0049).
+///
+/// `outcome` is a `PDP_*` value. The hook fails closed: only `PDP_PERMIT`
+/// gives `GRANT_ALLOW`. Each other value refuses the call, also a value
+/// that this function does not know. The Verus spec proves that the hook
+/// allows a call only on a permit, that a deny and an error are different
+/// refusals, and that neither is an OCSF Success.
+#[must_use]
+pub const fn policy_hook_verdict(outcome: u8) -> u8 {
+    if outcome == PDP_PERMIT {
+        GRANT_ALLOW
+    } else if outcome == PDP_DENY {
+        GRANT_POLICY_DENIED
+    } else {
+        GRANT_POLICY_UNAVAILABLE
+    }
+}
+
 // ---------------------------------------------------------------- read time
 
 /// Shortest time between two writes of the read time (`last_fetched_at`)
@@ -1449,6 +1483,19 @@ mod tests {
     }
 
     #[test]
+    fn the_policy_hook_fails_closed() {
+        assert_eq!(policy_hook_verdict(PDP_PERMIT), GRANT_ALLOW);
+        assert_eq!(policy_hook_verdict(PDP_DENY), GRANT_POLICY_DENIED);
+        assert_eq!(policy_hook_verdict(PDP_ERROR), GRANT_POLICY_UNAVAILABLE);
+        for v in 3..=u8::MAX {
+            assert_eq!(policy_hook_verdict(v), GRANT_POLICY_UNAVAILABLE, "{v}");
+        }
+        for v in [GRANT_POLICY_DENIED, GRANT_POLICY_UNAVAILABLE] {
+            assert_eq!(ocsf_outcome(v, false, 0), (OCSF_FAILURE, OCSF_MEDIUM));
+        }
+    }
+
+    #[test]
     fn assertion_verdicts_come_in_order() {
         let c = |t, a, cl, now, iat, exp| assertion_check(t, a, cl, now, iat, exp, 300, 60);
         assert_eq!(c(true, true, true, 1000, 1000, 1200), ASSERTION_ACCEPT);
@@ -1582,6 +1629,7 @@ mod tests {
             "ocsf_outcome",
             "purpose_check",
             "grant_narrow_purpose",
+            "policy_hook_verdict",
             "read_time_due",
             "pool_check_due",
             "function_grants",
