@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use san_mateo::call_policy::AuthzenConfig;
 use san_mateo::service::{ConnectSessionInput, GrantSpec, ImportConnection};
 use san_mateo::settings::Applied;
 use san_mateo::store::{ConnectionFilter, GrantCallRow};
@@ -38,6 +39,8 @@ struct Options {
     catalog_yaml: Option<String>,
     catalog_toml: Option<String>,
     grant_connect_url: Option<String>,
+    /// The AuthZEN endpoint and token of a call policy (ADR 0049).
+    authzen: Option<AuthzenConfig>,
     transport: Option<Arc<san_mateo::MemoryTransport>>,
 }
 
@@ -73,6 +76,9 @@ impl Options {
             .key_ring(KeyRing::from_base64(&self.key_id, &self.key)?);
         if let Some(fake) = self.transport {
             builder = builder.transport(fake);
+        }
+        if let Some(authzen) = self.authzen {
+            builder = builder.authzen(authzen);
         }
         builder.build()
     }
@@ -121,6 +127,9 @@ impl SanMateo {
     ///   built-in catalog. `catalog` is a file: a `.toml` name reads TOML, and
     ///   each other name reads the Nango YAML format. `catalog_yaml` and
     ///   `catalog_toml` are the text of a catalog in that format.
+    /// - `authzen_url`, `authzen_token`: the AuthZEN Access Evaluation
+    ///   endpoint of a policy engine that can refuse a grant call, and its
+    ///   bearer token (ADR 0049).
     /// - `transport`: a `FakeTransport` for tests.
     ///
     /// # Errors
@@ -128,7 +137,7 @@ impl SanMateo {
     /// The awaitable raises `InvalidInput` for a wrong key or catalog, and
     /// `SanMateoError` when the store fails.
     #[staticmethod]
-    #[pyo3(signature = (*, server_url, secret_key, key, key_id = "k1".to_owned(), environment = "dev".to_owned(), sqlite = None, catalog = None, catalog_yaml = None, catalog_toml = None, grant_connect_url = None, transport = None))]
+    #[pyo3(signature = (*, server_url, secret_key, key, key_id = "k1".to_owned(), environment = "dev".to_owned(), sqlite = None, catalog = None, catalog_yaml = None, catalog_toml = None, grant_connect_url = None, authzen_url = None, authzen_token = None, transport = None))]
     #[allow(
         clippy::too_many_arguments,
         reason = "the keyword arguments of the Python method"
@@ -145,8 +154,18 @@ impl SanMateo {
         catalog_yaml: Option<String>,
         catalog_toml: Option<String>,
         grant_connect_url: Option<String>,
+        authzen_url: Option<String>,
+        authzen_token: Option<String>,
         transport: Option<&Bound<'py, FakeTransport>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let authzen = match (authzen_url, authzen_token) {
+            (Some(url), token) => Some(AuthzenConfig {
+                url,
+                token: token.map(Secret::new),
+            }),
+            (None, Some(_)) => return Err(invalid("authzen_token needs authzen_url")),
+            (None, None) => None,
+        };
         let options = Options {
             server_url,
             environment: environment.clone(),
@@ -158,6 +177,7 @@ impl SanMateo {
             catalog_yaml,
             catalog_toml,
             grant_connect_url,
+            authzen,
             transport: transport.map(|t| t.get().inner.clone()),
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -214,6 +234,7 @@ impl SanMateo {
             catalog_yaml: None,
             catalog_toml: None,
             grant_connect_url,
+            authzen: None,
             transport: transport.map(|t| t.get().inner.clone()),
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {

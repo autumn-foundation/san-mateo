@@ -439,6 +439,8 @@ fn remote_error(status: u16, code: &str, body: &[u8]) -> Error {
         "invalid_dpop_proof" => Error::DpopRefused(policy::SENDER_BAD_PROOF),
         "dpop_wrong_key" => Error::DpopRefused(policy::SENDER_WRONG_KEY),
         "dpop_not_required" => Error::DpopRefused(policy::SENDER_NOT_BOUND),
+        "grant_policy_denied" => Error::GrantRefused(policy::GRANT_POLICY_DENIED),
+        "grant_policy_unavailable" => Error::GrantRefused(policy::GRANT_POLICY_UNAVAILABLE),
         // The proxy gives this code for a missing integration and for
         // another end user, and a grant call gets only this code.
         "unknown_provider_config" => Error::GrantRefused(policy::GRANT_NO_INTEGRATION),
@@ -488,6 +490,8 @@ mod tests {
             Error::DpopRefused(policy::SENDER_BAD_PROOF),
             Error::DpopRefused(policy::SENDER_WRONG_KEY),
             Error::DpopRefused(policy::SENDER_NOT_BOUND),
+            Error::GrantRefused(policy::GRANT_POLICY_DENIED),
+            Error::GrantRefused(policy::GRANT_POLICY_UNAVAILABLE),
             Error::Forbidden(m()),
             Error::WebhookRejected,
             Error::Invalid(m()),
@@ -571,6 +575,8 @@ mod tests {
         ("invalid_dpop_proof", "invalid_dpop_proof"),
         ("dpop_wrong_key", "dpop_wrong_key"),
         ("dpop_not_required", "dpop_not_required"),
+        ("grant_policy_denied", "grant_policy_denied"),
+        ("grant_policy_unavailable", "grant_policy_unavailable"),
         ("invalid_body", "invalid_body"),
         ("missing_field", "invalid_body"),
         ("forbidden_host", "forbidden_host"),

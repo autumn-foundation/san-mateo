@@ -2,5 +2,5 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 # `..` keeps the default names. PyPI and PyO3 are product names. DPoP is
-# the name of RFC 9449.
-doc-valid-idents = ["PyPI", "PyO3", "DPoP", ".."]
+# the name of RFC 9449. OpenID AuthZEN is the name of a standard.
+doc-valid-idents = ["PyPI", "PyO3", "DPoP", "AuthZEN", "OpenID", ".."]

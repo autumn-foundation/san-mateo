@@ -36,6 +36,7 @@
 //! builder. See ADR 0028.
 
 pub mod api;
+pub mod call_policy;
 pub mod caller;
 pub mod clock;
 pub mod credentials;
