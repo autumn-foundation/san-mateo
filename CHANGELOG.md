@@ -8,6 +8,15 @@ version change can break the API.
 
 ### Added
 
+- **Integration delete impact.** `GET /integrations/{key}/delete-impact`
+  (scope `environment:integrations:delete`, MCP tool
+  `integrations_delete_impact`, `SanMateo::integration_delete_impact`)
+  tells what `DELETE /integrations/{key}` ends, with no write: the
+  connections and their end users, the registered syncs and actions,
+  and each live grant that loses the integration (`dead` when it keeps
+  no other integration, else `narrowed`). The verdict is `none`,
+  `ends_connections` or `breaks_grants`. New `policy::integration_loss`
+  and `policy::delete_impact`, proved with Verus. ADR 0051.
 - **Revocation signals (SSF receiver).** An environment can list SSF
   transmitters (`signal_issuers`, `[[san_mateo.signal_issuer]]`). The
   identity provider pushes Security Event Tokens to `POST /ssf/{env}/push`

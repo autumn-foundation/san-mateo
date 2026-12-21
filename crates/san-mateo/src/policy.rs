@@ -895,6 +895,59 @@ pub const fn grant_runway_ms(left: u64, charged: u64, span_ms: u64) -> u64 {
     }
 }
 
+// ------------------------------------------------------------ delete impact
+
+/// Delete impact: the grant does not list the integration. It loses
+/// nothing.
+pub const LOSS_NONE: u8 = 0;
+/// Delete impact: the grant lists the integration and other integrations.
+/// It loses the integration and keeps the others.
+pub const LOSS_NARROWED: u8 = 1;
+/// Delete impact: the grant lists only the integration. After the delete,
+/// the grant refuses each call.
+pub const LOSS_DEAD: u8 = 2;
+
+/// Returns what one grant loses when an integration is deleted (ADR 0051).
+/// `lists_key` tells if the grant lists the integration, and `other_keys`
+/// is the number of other integrations that the grant lists.
+///
+/// The Verus spec proves that a `LOSS_DEAD` grant refuses each call after
+/// the delete, and that a `LOSS_NONE` grant allows the same calls as
+/// before.
+#[must_use]
+pub const fn integration_loss(lists_key: bool, other_keys: u64) -> u8 {
+    if !lists_key {
+        LOSS_NONE
+    } else if other_keys > 0 {
+        LOSS_NARROWED
+    } else {
+        LOSS_DEAD
+    }
+}
+
+/// Delete impact: no connection and no live grant uses the integration.
+pub const IMPACT_NONE: u8 = 0;
+/// Delete impact: the delete ends connections, and no live grant loses.
+pub const IMPACT_ENDS: u8 = 1;
+/// Delete impact: a live grant loses the integration.
+pub const IMPACT_BREAKS: u8 = 2;
+
+/// Returns the verdict of an integration delete from the number of its
+/// `connections` and the number of live `grants` that lose it (ADR 0051).
+///
+/// The Verus spec proves that the verdict is `IMPACT_NONE` only when
+/// nothing uses the integration, and `IMPACT_BREAKS` when a grant loses.
+#[must_use]
+pub const fn delete_impact(connections: u64, grants: u64) -> u8 {
+    if grants > 0 {
+        IMPACT_BREAKS
+    } else if connections > 0 {
+        IMPACT_ENDS
+    } else {
+        IMPACT_NONE
+    }
+}
+
 // ------------------------------------------------------------ token exchange
 
 /// Returns the access class of one integration of an exchanged grant
@@ -1644,6 +1697,8 @@ mod tests {
             "exchange_access",
             "txn_token_expiry_ms",
             "set_check",
+            "integration_loss",
+            "delete_impact",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }
@@ -1671,6 +1726,34 @@ mod tests {
         // A change in the code is still seen.
         let changed = code.replace("i += 1", "i += 2");
         assert_ne!(body(spec, "g", true), body(&changed, "g", false));
+    }
+
+    #[test]
+    fn an_integration_delete_kills_a_grant_with_no_other_integration() {
+        assert_eq!(integration_loss(false, 0), LOSS_NONE);
+        assert_eq!(integration_loss(false, 3), LOSS_NONE);
+        assert_eq!(integration_loss(true, 2), LOSS_NARROWED);
+        assert_eq!(integration_loss(true, 0), LOSS_DEAD);
+    }
+
+    #[test]
+    fn a_losing_grant_makes_the_delete_break() {
+        assert_eq!(delete_impact(0, 0), IMPACT_NONE);
+        assert_eq!(delete_impact(4, 0), IMPACT_ENDS);
+        assert_eq!(delete_impact(0, 1), IMPACT_BREAKS);
+        assert_eq!(delete_impact(9, 2), IMPACT_BREAKS);
+    }
+
+    proptest! {
+        #[test]
+        fn the_delete_verdict_is_none_only_with_nothing_in_use(c: u64, g: u64, c2: u64, g2: u64) {
+            let v = delete_impact(c, g);
+            prop_assert_eq!(v == IMPACT_NONE, c == 0 && g == 0);
+            prop_assert_eq!(v == IMPACT_BREAKS, g > 0);
+            if c <= c2 && g <= g2 {
+                prop_assert!(v <= delete_impact(c2, g2));
+            }
+        }
     }
 
     #[test]

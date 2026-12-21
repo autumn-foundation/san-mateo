@@ -466,6 +466,27 @@ lack a scope of the integration. Send each of those end users a link from
 
 See [ADR 0031](docs/adr/0031-integration-scope-gaps.md).
 
+Before you delete an integration, `GET /integrations/{key}/delete-impact`
+(scope `environment:integrations:delete`, MCP tool
+`integrations_delete_impact`, or `SanMateo::integration_delete_impact`)
+tells what the delete ends. It deletes nothing. A `dead` grant lists no
+other integration and refuses each call after the delete:
+
+```json
+{ "data": {
+  "integration": "github", "provider": "github",
+  "verdict": "breaks_grants",
+  "connections": 40, "end_users": 38,
+  "syncs": ["issues"], "actions": ["create-issue"],
+  "grants": [{ "id": "…", "parent_id": null, "display_name": "triage-bot",
+    "end_user_id": "u-17", "expires_at": "2026-12-22T09:00:00Z",
+    "loss": "dead", "keeps": [], "connected": true }],
+  "grants_total": 1
+} }
+```
+
+See [ADR 0051](docs/adr/0051-integration-delete-impact.md).
+
 Which connections are about to break? `GET /health/connections` (scope
 `environment:connections:list`, MCP tool `connections_health`, or
 `SanMateo::connection_health`) gives the state of each connection, worst

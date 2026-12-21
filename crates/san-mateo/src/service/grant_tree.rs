@@ -89,13 +89,13 @@ impl GrantTree {
     }
 }
 
-fn ms(t: DateTime<Utc>) -> u64 {
+pub(super) fn ms(t: DateTime<Utc>) -> u64 {
     u64::try_from(t.timestamp_millis()).unwrap_or(0)
 }
 
 /// The own standing and the own calls left of a grant. The calls left
 /// are `u64::MAX` for a grant with no limit, also after it was used.
-fn own(row: &GrantRow, now: u64) -> (u8, u64) {
+pub(super) fn own(row: &GrantRow, now: u64) -> (u8, u64) {
     (
         grant_standing(
             row.revoked_at.is_some(),
@@ -115,7 +115,11 @@ fn limit(left: u64) -> Option<u64> {
 }
 
 /// The standing and the calls left of the chain above `row`, root first.
-fn above(by_id: &HashMap<Uuid, &GrantRow>, row: &GrantRow, now: u64) -> Result<(u8, u64)> {
+pub(super) fn above(
+    by_id: &HashMap<Uuid, &GrantRow>,
+    row: &GrantRow,
+    now: u64,
+) -> Result<(u8, u64)> {
     let mut chain = Vec::new();
     let mut next = row.parent_id;
     while let Some(id) = next {

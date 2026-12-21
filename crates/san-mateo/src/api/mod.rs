@@ -109,6 +109,11 @@ pub const ROUTES: &[RouteSpec] = &[
         "environment:integrations:delete",
     ),
     r("GET", "/integrations/{key}/scope-gaps", CONNECTIONS_LIST),
+    r(
+        "GET",
+        "/integrations/{key}/delete-impact",
+        "environment:integrations:delete",
+    ),
     r("POST", "/connect/sessions", CONNECT_SESSIONS),
     r("POST", "/connect/sessions/reconnect", CONNECT_SESSIONS),
     open("GET", "/connect/session"),
@@ -233,6 +238,10 @@ fn integration_routes() -> Router<SanMateo> {
         .route(
             "/integrations/{key}/scope-gaps",
             get(integration_scope_gaps),
+        )
+        .route(
+            "/integrations/{key}/delete-impact",
+            get(integration_delete_impact),
         )
 }
 
@@ -1004,6 +1013,48 @@ async fn integration_scope_gaps(
         "connections": g.gaps.connections,
         "unknown": g.gaps.unknown,
         "short": short,
+    } })))
+}
+
+/// `GET /integrations/{key}/delete-impact`: what a delete of the
+/// integration ends. ADR 0051.
+async fn integration_delete_impact(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(key): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    let i = san.integration_delete_impact(&env, &key).await?;
+    let verdict = match i.verdict {
+        crate::policy::IMPACT_BREAKS => "breaks_grants",
+        crate::policy::IMPACT_ENDS => "ends_connections",
+        _ => "none",
+    };
+    let grants: Vec<Value> = i
+        .grants
+        .iter()
+        .map(|g| {
+            json!({
+                "id": g.grant.id,
+                "parent_id": g.grant.parent_id,
+                "display_name": g.grant.display_name,
+                "end_user_id": g.grant.end_user_id,
+                "expires_at": g.grant.expires_at,
+                "loss": if g.loss == crate::policy::LOSS_DEAD { "dead" } else { "narrowed" },
+                "keeps": g.keeps,
+                "connected": g.connected,
+            })
+        })
+        .collect();
+    Ok(axum::Json(json!({ "data": {
+        "integration": i.integration,
+        "provider": i.provider,
+        "verdict": verdict,
+        "connections": i.connections,
+        "end_users": i.end_users,
+        "syncs": i.syncs,
+        "actions": i.actions,
+        "grants": grants,
+        "grants_total": i.grants_total,
     } })))
 }
 
