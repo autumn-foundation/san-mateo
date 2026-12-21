@@ -211,7 +211,9 @@ let san = SanMateo::builder()
     .key_ring(KeyRing::from_base64("k1", "<32 random bytes, base64>")?)
     .store(Arc::new(store))
     .build()?;
-let app: axum::Router = san_mateo::api::router(san.clone());
+// `unknown_route`: a wrong path gets the API error shape, not an empty 404.
+let app: axum::Router =
+    san_mateo::api::router(san.clone()).fallback(san_mateo::api::unknown_route);
 let background = san.start_background(Default::default());
 # let _ = (app, background);
 # Ok(())

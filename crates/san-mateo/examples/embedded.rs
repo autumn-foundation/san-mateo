@@ -199,7 +199,10 @@ async fn run(fake: MemoryTransport) -> Result<Value, BoxError> {
     let app = Router::new()
         .route("/contacts/{connection_id}", get(contacts))
         .with_state(san.clone())
-        .nest("/san-mateo", san_mateo::api::router(san.clone()));
+        .nest(
+            "/san-mateo",
+            san_mateo::api::router(san.clone()).fallback(san_mateo::api::unknown_route),
+        );
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(async move {
         axum::serve(listener, app)
