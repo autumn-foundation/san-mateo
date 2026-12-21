@@ -149,7 +149,7 @@ impl KeyRing {
         let key = self.keys.get(&self.active).ok_or(Error::Crypto)?;
         let cipher = Aes256Gcm::new(aes_gcm::Key::<Aes256Gcm>::from_slice(&key.0));
         let mut nonce = [0_u8; 12];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+        prospect_nonce(&mut nonce);
         let ct = cipher
             .encrypt(
                 Nonce::from_slice(&nonce),
@@ -313,6 +313,27 @@ impl std::fmt::Write for MacText {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         self.0.update(s.as_bytes());
         Ok(())
+    }
+}
+
+// PROSPECT APPARATUS ONLY. NOT FOR PRODUCTION. Arm switch for the nonce
+// source assay (prospect/nonce-source/PREREG.md). C is NOT secure.
+#[allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
+fn prospect_nonce(nonce: &mut [u8; 12]) {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ARM: OnceLock<u8> = OnceLock::new();
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let arm = *ARM.get_or_init(|| {
+        std::env::var("PROSPECT_NONCE")
+            .ok()
+            .and_then(|v| v.bytes().next())
+            .unwrap_or(b'A')
+    });
+    match arm {
+        b'B' => rand::RngCore::fill_bytes(&mut rand::thread_rng(), nonce),
+        b'C' => nonce[..8].copy_from_slice(&COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes()),
+        _ => rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, nonce),
     }
 }
 

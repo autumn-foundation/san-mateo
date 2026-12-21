@@ -1,0 +1,12 @@
+== A
+arm=A record=full size=1000 median_ns=56473558 seal_ns=53051 
+100.00    1.128879           9    121007           getrandom
+100.00    1.128879           9    121007           total
+== B
+arm=B record=full size=1000 median_ns=2682016 seal_ns=617 
+  0.00    0.000000           0        28           getrandom
+100.00    0.000000           0        28           total
+== C
+arm=C record=full size=1000 median_ns=2715481 seal_ns=583 
+100.00    0.000052          10         5           getrandom
+100.00    0.000052          10         5           total
