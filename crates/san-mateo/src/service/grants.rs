@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use super::transmitter::GrantEnd;
 use super::txn_token::{TXN_TOKEN_HEADER, TxnCall};
-use super::{Principal, SanMateo, invalid};
+use super::{GetOptions, Principal, SanMateo, invalid};
 use crate::call_policy::{PolicyCall, PolicyDecision};
 use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
@@ -578,8 +578,14 @@ impl SanMateo {
 
     /// The chain of `grant`, root first, `grant` last.
     pub(super) async fn grant_chain(&self, grant: &GrantRow) -> Result<Vec<GrantRow>> {
-        let mut chain = vec![grant.clone()];
+        self.grant_chain_of(grant.clone()).await
+    }
+
+    /// Does [`Self::grant_chain`], and moves `grant` into the chain: it is
+    /// the last item.
+    async fn grant_chain_of(&self, grant: GrantRow) -> Result<Vec<GrantRow>> {
         let mut next = grant.parent_id;
+        let mut chain = vec![grant];
         while let Some(id) = next {
             if chain.len() > MAX_GRANT_DEPTH {
                 return Err(Error::Internal("the grant chain is too deep".to_owned()));
@@ -587,7 +593,7 @@ impl SanMateo {
             let row = self
                 .inner
                 .store
-                .get_grant(&grant.environment, id)
+                .get_grant(&chain[0].environment, id)
                 .await?
                 .ok_or_else(|| Error::Internal(format!("grant {id} has no parent row")))?;
             next = row.parent_id;
@@ -631,14 +637,17 @@ impl SanMateo {
         let grant = self.grant_by_token(token).await?;
         let purpose = std::mem::take(&mut request.purpose).checked()?;
         let env = grant.environment.clone();
-        let chain = self.grant_chain(&grant).await?;
+        let chain = self.grant_chain_of(grant).await?;
+        let grant = chain
+            .last()
+            .ok_or_else(|| Error::Internal("the grant chain is empty".to_owned()))?;
         let needs_write = method_needs_write(&request.method);
         let path = request
             .endpoint
             .split_once('?')
             .map_or(request.endpoint.as_str(), |(p, _)| p)
             .to_owned();
-        let connection = self.grant_connection(&grant, integration).await?;
+        let connection = self.grant_connection(grant, integration).await?;
         let now = self.now();
         let mut log = GrantCallRow {
             id: self.inner.entropy.uuid(),
@@ -658,7 +667,7 @@ impl SanMateo {
             &chain,
             now,
             integration,
-            same_end_user(&grant, connection.as_ref()),
+            same_end_user(grant, connection.as_ref()),
             needs_write,
             (log.goal.is_some(), log.intent.is_some()),
         );
@@ -698,7 +707,7 @@ impl SanMateo {
         // The hook decides after the chain and before the charge, so a
         // refused call costs no call of the budget (ADR 0049).
         let verdict = self
-            .policy_verdict(policy_call(&grant, &ids, &connection, &log, needs_write))
+            .policy_verdict(|| policy_call(grant, &ids, &connection, &log, needs_write))
             .await;
         if verdict != GRANT_ALLOW {
             log.verdict = verdict;
@@ -713,7 +722,15 @@ impl SanMateo {
         self.signal_exhausted(&env, &ids).await?;
         request.base_url_override = None;
         let key = ConnectionKey::new(integration, &connection.connection_id);
-        let result = self.proxy_charged(&env, &key, request, &ids).await;
+        // The connection row is the one that the grant picked: the proxy
+        // does not read it again.
+        let result = match self
+            .connection_from_row(&env, &key, connection, GetOptions::default())
+            .await
+        {
+            Ok(conn) => self.proxy_charged(&env, &key, conn, request, &ids).await,
+            Err(e) => Err(e),
+        };
         log.status = result.as_ref().ok().map(|r| r.status);
         self.log_grant_call(log).await;
         result
@@ -760,7 +777,7 @@ impl SanMateo {
             && let Some(c) = &connection
         {
             verdict = self
-                .policy_verdict(PolicyCall {
+                .policy_verdict(|| PolicyCall {
                     id: self.inner.entropy.uuid(),
                     environment: grant.environment.clone(),
                     grant_id: grant.id,
@@ -814,13 +831,15 @@ impl SanMateo {
             .max_by_key(|c| (c.created_at, c.id)))
     }
 
-    /// The verdict of the call policy hook for `call`: [`GRANT_ALLOW`]
-    /// with no hook. The hook fails closed: an error and a time out refuse
-    /// the call (ADR 0049).
-    async fn policy_verdict(&self, call: PolicyCall) -> u8 {
+    /// The verdict of the call policy hook for the call that `call` makes:
+    /// [`GRANT_ALLOW`] with no hook. With no hook, `call` does not run. The
+    /// hook fails closed: an error and a time out refuse the call
+    /// (ADR 0049).
+    async fn policy_verdict(&self, call: impl FnOnce() -> PolicyCall) -> u8 {
         let Some(hook) = &self.inner.policy else {
             return GRANT_ALLOW;
         };
+        let call = call();
         let decided = crate::runtime::timeout(
             &*self.inner.runtime,
             hook.timeout,

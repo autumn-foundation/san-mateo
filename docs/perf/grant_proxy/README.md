@@ -39,3 +39,24 @@ Heap blocks with a grant cause (DHAT, blocks for each call):
 | `grants::policy_call`: the `PolicyCall` copy of the call, also with no hook | 10 |
 | `proxy_charged` reads the connection row again (`get_connection`) | 8 |
 | `grant_chain` copies the grant row and grows the chain | 6 |
+
+## After: one connection read, no policy call with no hook, no grant row copy
+
+- `grant_proxy` gives the connection row that `grant_connection` picked to
+  `SanMateo::connection_from_row`, and `proxy_charged` takes the open
+  connection. The proxy does not read the row from the store again. On
+  Postgres and SQLite this is one `SELECT` less for each grant call.
+- `policy_verdict` takes a closure. With no policy hook, it does not make the
+  `PolicyCall`.
+- `grant_chain_of` moves the grant row into the chain, and `grant_proxy` uses
+  the last item of the chain as the grant.
+
+| Counter | Baseline | After | Change |
+|---|---|---|---|
+| Instructions | 130,349 | 121,353 | -6.9 % |
+| Heap blocks | 188 | 162 | -13.8 % |
+| Heap bytes | 22,396 | 21,507 | -4.0 % |
+
+`GET /proxy` (`proxy_load`) on the same machine: 89,789 -> 90,502
+instructions (+0.8 %, less than the 1 % noise floor of a moved harness),
+129 -> 129 heap blocks, 14,564 -> 14,340 heap bytes.
