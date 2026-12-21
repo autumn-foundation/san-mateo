@@ -342,6 +342,7 @@ mod tests {
                 .unwrap(),
             revoked_at: None,
             last_used_at: None,
+            actor: None,
         }
     }
 

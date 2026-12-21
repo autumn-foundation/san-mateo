@@ -2914,6 +2914,79 @@ proof fn lemma_runway_no_limit_never_ends(charged: u64, span: u64)
 {
 }
 
+// ------------------------------------------------------------ token exchange
+
+/// Spec: the lowest of three access classes, capped at `FIT_WRITE`.
+pub open spec fn spec_exchange_access(parent: u8, actor: u8, asked: u8) -> u8 {
+    let pa = if parent < actor { parent } else { actor };
+    let r = if pa < asked { pa } else { asked };
+    if r > FIT_WRITE { FIT_WRITE } else { r }
+}
+
+/// Returns the access class of one integration of an exchanged grant
+/// (ADR 0048): the lowest of the parent grant, the actor and the request.
+pub fn exchange_access(parent: u8, actor: u8, asked: u8) -> (r: u8)
+    ensures
+        r == spec_exchange_access(parent, actor, asked),
+        r <= parent,
+        r <= actor,
+        r <= asked,
+        r <= FIT_WRITE,
+        r == FIT_WRITE ==> parent >= FIT_WRITE && actor >= FIT_WRITE && asked >= FIT_WRITE,
+        r != FIT_DROP ==> parent != FIT_DROP && actor != FIT_DROP && asked != FIT_DROP,
+{
+    let pa = if parent < actor { parent } else { actor };
+    let r = if pa < asked { pa } else { asked };
+    if r > FIT_WRITE { FIT_WRITE } else { r }
+}
+
+/// Spec: the integrations of a model as access classes.
+pub open spec fn spec_class_of(g: Map<int, bool>, k: int) -> u8 {
+    if !g.dom().contains(k) {
+        FIT_DROP
+    } else if g[k] {
+        FIT_WRITE
+    } else {
+        FIT_READ
+    }
+}
+
+/// An exchange is a narrowing by the actor and then by the request. Each
+/// call that the exchanged grant allows, the parent grant allows, and so
+/// does a grant with the trust of the actor. Thus a token exchange never
+/// widens either side.
+proof fn lemma_exchange_never_widens(
+    parent: GrantModel,
+    actor: GrantModel,
+    asked: GrantModel,
+    c: CallModel,
+    now: int,
+)
+    requires
+        actor.end_user == parent.end_user,
+        spec_model_allows(spec_narrow(spec_narrow(parent, actor), asked), c, now),
+    ensures
+        spec_model_allows(parent, c, now),
+        spec_model_allows(actor, c, now),
+{
+    lemma_narrowing_never_widens(spec_narrow(parent, actor), asked, c, now);
+    lemma_narrowing_never_widens(parent, actor, c, now);
+}
+
+/// The class that `exchange_access` gives one integration is the class of
+/// that integration in the exchanged model.
+proof fn lemma_exchange_access_is_the_model(
+    p: Map<int, bool>,
+    a: Map<int, bool>,
+    q: Map<int, bool>,
+    k: int,
+)
+    ensures
+        spec_exchange_access(spec_class_of(p, k), spec_class_of(a, k), spec_class_of(q, k))
+            == spec_class_of(spec_narrow_integrations(spec_narrow_integrations(p, a), q), k),
+{
+}
+
 // -------------------------------------------------------- transaction token
 
 /// The longest life of a transaction token: 5 minutes (ADR 0045).

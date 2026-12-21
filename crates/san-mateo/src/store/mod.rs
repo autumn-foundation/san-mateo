@@ -544,6 +544,20 @@ pub struct GrantRow {
     pub revoked_at: Option<DateTime<Utc>>,
     /// The last time that a call used the grant.
     pub last_used_at: Option<DateTime<Utc>>,
+    /// The workload that holds the grant, when a token exchange or a
+    /// workload assertion made it (ADR 0048). `None` for each other grant.
+    pub actor: Option<GrantActor>,
+}
+
+/// The workload that holds a grant: the `iss` and the `sub` of its
+/// assertion, for example a SPIFFE JWT-SVID (ADR 0048). The proxy does not
+/// check it. It tells the owner and downstream services who acts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GrantActor {
+    /// The `iss` of the assertion: a trusted workload issuer.
+    pub issuer: String,
+    /// The `sub` of the assertion, for example `spiffe://example.org/agent`.
+    pub subject: String,
 }
 
 /// One entry of the append-only call log of the grants. It never holds a

@@ -15,7 +15,7 @@ use super::{ApiError, ApiResult, Caller, Env, body_json, query_get, query_pairs,
 use crate::error::Error;
 use crate::service::{
     ID_JAG_PROFILE, JWT_BEARER_GRANT, McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest,
-    McpEndpoint, McpSignIn, McpTokenRequest, SanMateo,
+    McpEndpoint, McpSignIn, McpTokenRequest, SanMateo, TOKEN_EXCHANGE_GRANT,
 };
 use crate::store::GrantIntegration;
 
@@ -125,6 +125,7 @@ pub(super) async fn server_metadata(
     let issuer = san.mcp_issuer(&env);
     let login = san.has_mcp_login(&env);
     let id_jag = san.accepts_id_jag(&env);
+    let workloads = san.accepts_workloads(&env);
     let mut grants = Vec::new();
     let mut auth_methods = Vec::new();
     if login {
@@ -132,8 +133,16 @@ pub(super) async fn server_metadata(
         auth_methods.push("none");
     }
     if id_jag {
-        grants.push(JWT_BEARER_GRANT);
         auth_methods.push("private_key_jwt");
+    }
+    if id_jag || workloads {
+        grants.push(JWT_BEARER_GRANT);
+    }
+    // Token exchange of a grant token needs no client authentication: the
+    // subject token is the proof (ADR 0048).
+    grants.push(TOKEN_EXCHANGE_GRANT);
+    if workloads && !auth_methods.contains(&"none") {
+        auth_methods.push("none");
     }
     let mut body = json!({
         "issuer": issuer,
@@ -233,6 +242,13 @@ pub(super) async fn token(
         assertion: get("assertion"),
         client_assertion: get("client_assertion"),
         client_assertion_type: get("client_assertion_type"),
+        scope: get("scope"),
+        subject_token: get("subject_token"),
+        subject_token_type: get("subject_token_type"),
+        actor_token: get("actor_token"),
+        actor_token_type: get("actor_token_type"),
+        requested_token_type: get("requested_token_type"),
+        audience: get("audience"),
     };
     Ok(match san.mcp_token(&env, request).await? {
         Ok(t) => {
@@ -249,6 +265,9 @@ pub(super) async fn token(
             }
             if let Some(details) = t.authorization_details {
                 body["authorization_details"] = json!(details);
+            }
+            if let Some(kind) = t.issued_token_type {
+                body["issued_token_type"] = json!(kind);
             }
             no_store(StatusCode::OK, &body)
         }

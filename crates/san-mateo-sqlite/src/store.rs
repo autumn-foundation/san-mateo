@@ -15,7 +15,7 @@ use san_mateo::records::{
     next_write_time,
 };
 use san_mateo::store::{
-    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
+    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow, GrantActor,
     GrantCallRow, GrantCharge, GrantRow, GrantWindowRow, IntegrationRow, McpAuthDecision,
     McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow,
     RecordWrite, Store, SyncStateRow, Upserted, charge_window,
@@ -1972,8 +1972,10 @@ impl Store for SqliteStore {
                 let n = tx.execute(
                     "INSERT INTO sm_grants (id, environment, parent_id, display_name, \
                      end_user_id, token_hash, integrations, expires_at, max_uses, uses, \
-                     created_at, revoked_at, last_used_at, require_purpose) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                     created_at, revoked_at, last_used_at, require_purpose, actor_issuer, \
+                     actor_subject) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
+                     ?16) \
                      ON CONFLICT DO NOTHING",
                     params![
                         row.id.to_string(),
@@ -1990,6 +1992,8 @@ impl Store for SqliteStore {
                         row.revoked_at.map(us),
                         row.last_used_at.map(us),
                         row.require_purpose,
+                        row.actor.as_ref().map(|a| a.issuer.clone()),
+                        row.actor.as_ref().map(|a| a.subject.clone()),
                     ],
                 )?;
                 tx.commit()?;
@@ -2249,7 +2253,7 @@ impl Store for SqliteStore {
 
 const GRANT_COLUMNS: &str = "id, environment, parent_id, display_name, end_user_id, token_hash, \
      integrations, expires_at, max_uses, uses, created_at, revoked_at, last_used_at, \
-     require_purpose";
+     require_purpose, actor_issuer, actor_subject";
 
 const GRANT_CALL_COLUMNS: &str = "id, environment, grant_id, integration, connection_id, method, \
      path, status, verdict, at, goal, intent";
@@ -2313,7 +2317,16 @@ fn read_grant(r: &Row<'_>) -> rusqlite::Result<GrantRow> {
         revoked_at: get_opt_time(r, 11)?,
         last_used_at: get_opt_time(r, 12)?,
         require_purpose: r.get(13)?,
+        actor: read_actor(r.get(14)?, r.get(15)?),
     })
+}
+
+/// The actor of a grant from its two columns. Both are set, or neither.
+fn read_actor(issuer: Option<String>, subject: Option<String>) -> Option<GrantActor> {
+    match (issuer, subject) {
+        (Some(issuer), Some(subject)) => Some(GrantActor { issuer, subject }),
+        _ => None,
+    }
 }
 
 const API_KEY_COLUMNS: &str =

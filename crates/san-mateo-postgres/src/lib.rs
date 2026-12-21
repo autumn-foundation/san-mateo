@@ -117,6 +117,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/20261214120000_connection_env_list_index/up.sql"),
     ),
     (
+        "20261220053551_grant_actor",
+        include_str!("../migrations/20261220053551_grant_actor/up.sql"),
+    ),
+    (
         "20261220053945_grant_windows",
         include_str!("../migrations/20261220053945_grant_windows/up.sql"),
     ),

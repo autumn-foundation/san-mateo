@@ -2429,7 +2429,7 @@ paths:
       tags: [MCP sign-in]
       operationId: mcpToken
       security: []
-      summary: Changes an authorization code, a refresh token or an ID-JAG for tokens.
+      summary: Changes an authorization code, a refresh token, an ID-JAG, a workload assertion or a grant token for tokens.
       description: |
         With `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, the
         `assertion` is an ID-JAG of a trusted issuer (ADR 0021). The client
@@ -2440,6 +2440,26 @@ paths:
         of its issuer. The reply has `scope` and no refresh token. A bad
         ID-JAG is `invalid_grant`, a bad client assertion is
         `invalid_client`, a good ID-JAG with no access is `access_denied`.
+
+
+        With the JWT bearer grant, the `assertion` can also be a workload
+        assertion of a trusted workload issuer, for example a SPIFFE
+        JWT-SVID (ADR 0048). It needs no client authentication. Its `aud`
+        holds the issuer of the environment or this token endpoint. `scope`
+        (the parameter, else the claim) narrows the trust of the issuer. A
+        grant from it records the workload as its `actor`.
+
+
+        With `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`
+        (RFC 8693), the `subject_token` is a grant token
+        (`subject_token_type` `urn:ietf:params:oauth:token-type:access_token`)
+        or a workload assertion (`urn:ietf:params:oauth:token-type:jwt`). A
+        grant token subject gives a child grant of that grant. An optional
+        `actor_token` (type `jwt`) is a workload assertion: the child grant
+        then has that workload as its `actor`, and the trust of its issuer
+        limits the child. `scope` (`integration:<key>:read` or `:write`)
+        narrows it further. The reply has `issued_token_type`. A bad subject
+        or actor token is `invalid_request`.
 
 
         A code works one time and for 60 seconds. For `/mcp` the token is
@@ -2464,7 +2484,17 @@ paths:
                     - authorization_code
                     - refresh_token
                     - urn:ietf:params:oauth:grant-type:jwt-bearer
-                assertion: { type: string, description: "The ID-JAG. JWT bearer grant only." }
+                    - urn:ietf:params:oauth:grant-type:token-exchange
+                assertion: { type: string, description: "The ID-JAG or the workload assertion. JWT bearer grant only." }
+                scope: { type: string, description: "Token exchange and the workload JWT bearer grant: the integrations or scopes to keep, with spaces between them." }
+                subject_token: { type: string, description: "Token exchange only: a grant token or a workload assertion." }
+                subject_token_type:
+                  type: string
+                  enum: ["urn:ietf:params:oauth:token-type:access_token", "urn:ietf:params:oauth:token-type:jwt"]
+                actor_token: { type: string, description: "Token exchange only: a workload assertion. The subject must be a grant token." }
+                actor_token_type: { type: string, const: "urn:ietf:params:oauth:token-type:jwt" }
+                requested_token_type: { type: string, const: "urn:ietf:params:oauth:token-type:access_token" }
+                audience: { type: string, description: "Token exchange only: as resource." }
                 client_assertion: { type: string, description: "The private_key_jwt of the client. JWT bearer grant only." }
                 client_assertion_type: { type: string, const: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" }
                 code: { type: string, description: "authorization_code only." }
@@ -2486,6 +2516,7 @@ paths:
                   expires_in: { type: integer }
                   scope: { type: string }
                   refresh_token: { type: string }
+                  issued_token_type: { type: string, description: "Token exchange only." }
         "400":
           description: An OAuth error (RFC 6749, section 5.2).
           content:
@@ -2934,6 +2965,14 @@ components:
                         write: { type: boolean }
                   expires_at: { type: string, format: date-time }
                   last_used_at: { type: [string, "null"], format: date-time }
+                  actor:
+                    description: "The workload that holds the grant (ADR 0048), or null."
+                    oneOf:
+                      - type: "null"
+                      - type: object
+                        properties:
+                          issuer: { type: string }
+                          subject: { type: string }
                   uses: { type: integer }
                   max_uses: { type: [integer, "null"] }
                   calls_left: { type: [integer, "null"], description: The calls that the grant alone has left. Null with no limit. }
@@ -3091,6 +3130,14 @@ components:
         created_at: { type: string, format: date-time }
         revoked_at: { type: [string, "null"], format: date-time }
         last_used_at: { type: [string, "null"], format: date-time }
+        actor:
+          description: "The workload that holds the grant, from a token exchange or a workload assertion (ADR 0048). null for each other grant."
+          oneOf:
+            - type: "null"
+            - type: object
+              properties:
+                issuer: { type: string, description: "The iss of the workload assertion." }
+                subject: { type: string, description: "The sub of the workload assertion, for example a SPIFFE id." }
     GrantWithToken:
       allOf:
         - $ref: "#/components/schemas/Grant"
