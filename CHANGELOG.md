@@ -181,6 +181,16 @@ version change can break the API.
   directly, not into a `String` for each field first. The bytes do not
   change. `cargo xtask bench records_page`: instructions -12.1 %, heap
   blocks -44.0 % for each call (`docs/perf/records_page/README.md`).
+- **A SQLite sync state write is one statement.** `SqliteStore` and
+  `DoStore` wrote a sync state in a write transaction of five statements:
+  `BEGIN IMMEDIATE`, a check that the connection exists, a read of the
+  stored state, the upsert and `COMMIT`. Now they send one upsert. Its
+  `json_set` keeps the stored `paused`, `frequency_override_ms` and
+  `checkpoint`, as the `PgStore` upsert does. An unknown connection still
+  gives `Error::UnknownConnection`. In the ledger profile of one tick at
+  8,000 connections, statements go from 2,023 to 1,239 and write
+  transactions from 197 to 1, with the same results and the same page
+  writes. See `docs/perf/ledger/sqlite-sync-write-*`.
 
 ### Fixed
 
