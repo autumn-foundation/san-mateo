@@ -201,8 +201,8 @@ async fn the_service_runs_on_postgres() {
         .store(Arc::new(s.clone()))
         .key_ring(KeyRing::new("k1", [3; 32]).unwrap())
         .transport(Arc::new(http.clone()))
-        // A far-future time: the purges of the parallel conformance test
-        // (up to `t(5_000)`) do not remove the OAuth session of this test.
+        // A far-future time: the purge in the parallel conformance test does
+        // not remove the connect session and the OAuth session of this test.
         .clock(Arc::new(ManualClock::new(
             Utc.timestamp_opt(4_100_000_000, 0).unwrap(),
         )))

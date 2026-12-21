@@ -57,6 +57,7 @@ mod integrations;
 mod mcp_auth;
 mod signals;
 mod transmitter;
+mod workload;
 pub use mcp_auth::{
     CLIENT_DOC_TTL_MS, MAX_CLIENT_DOC_BYTES, MCP_CODE_PREFIX, MCP_CODE_TTL_MS, MCP_REFRESH_PREFIX,
     MCP_REQUEST_TTL_MS, McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest, McpEndpoint,
@@ -71,6 +72,10 @@ pub use signals::{
 pub use transmitter::{
     PUSH_DELIVERY, SIGNAL_PUSH_RETRIES, SSF_SPEC_VERSION, SignalStream, SignalTransmitter,
     TRANSMITTED_EVENTS,
+};
+pub use workload::{
+    ACCESS_TOKEN_TYPE, DEFAULT_EXCHANGE_TTL_MS, DEFAULT_WORKLOAD_ASSERTION_LIFE_MS, JWT_TOKEN_TYPE,
+    MAX_WORKLOAD_ASSERTION_LIFE_MS, TOKEN_EXCHANGE_GRANT, TrustedWorkload,
 };
 mod modes;
 mod plan;
@@ -141,6 +146,10 @@ pub struct EnvironmentConfig {
     /// The identity providers whose ID-JAGs the token endpoint accepts (ADR 0021). An
     /// environment with one has MCP sign-in, also with no login page.
     pub trusted_issuers: Vec<TrustedIssuer>,
+    /// The workload issuers whose assertions the token endpoint accepts,
+    /// with the JWT bearer grant and with token exchange (ADR 0048). An
+    /// environment with one has a token endpoint, also with no login page.
+    pub trusted_workloads: Vec<TrustedWorkload>,
     /// The transaction tokens that grant calls carry upstream (ADR 0045).
     /// `None`: no grant call carries one.
     pub txn_tokens: Option<TxnTokenConfig>,
@@ -165,16 +174,25 @@ impl EnvironmentConfig {
             grant_connect_url: None,
             oauth_login_url: None,
             trusted_issuers: Vec::new(),
+            trusted_workloads: Vec::new(),
             txn_tokens: None,
             signal_issuers: Vec::new(),
             signal_transmitter: None,
         }
     }
-}
 
+    /// `true` when the environment has a token endpoint: a login page, a
+    /// trusted issuer or a trusted workload issuer.
+    #[must_use]
+    pub const fn has_token_endpoint(&self) -> bool {
+        self.oauth_login_url.is_some()
+            || !self.trusted_issuers.is_empty()
+            || !self.trusted_workloads.is_empty()
+    }
+}
 /// Checks the parts of an environment that hold keys or trust issuers:
-/// the trusted ID-JAG issuers, the SSF transmitters and the transaction
-/// tokens.
+/// the trusted ID-JAG issuers, the trusted workload issuers, the SSF
+/// transmitters and the transaction tokens.
 fn check_keys_and_issuers(env: &EnvironmentConfig) -> Result<()> {
     if let Some(t) = &env.txn_tokens {
         t.validate()?;
@@ -186,6 +204,7 @@ fn check_keys_and_issuers(env: &EnvironmentConfig) -> Result<()> {
             return Err(invalid("a trusted issuer is listed twice"));
         }
     }
+    TrustedWorkload::validate_all(&env.trusted_workloads)?;
     check_signal_issuers(&env.signal_issuers)?;
     if let Some(t) = &env.signal_transmitter {
         t.validate()?;
@@ -859,7 +878,7 @@ impl SanMateoBuilder {
             }
             // `/oauth2/auth/{key}` and `/oauth2/requests/{id}` use these
             // names, so a sign-in issuer cannot.
-            let sign_in = env.oauth_login_url.is_some() || !env.trusted_issuers.is_empty();
+            let sign_in = env.has_token_endpoint();
             if sign_in && matches!(env.id.as_str(), "auth" | "requests") {
                 return Err(invalid(
                     "an environment with MCP sign-in cannot have the id auth or requests",
