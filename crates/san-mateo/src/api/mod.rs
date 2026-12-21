@@ -34,6 +34,7 @@ use crate::service::{
 };
 use crate::store::ConnectionFilter;
 
+mod dpop;
 mod grant_mcp;
 mod grants;
 mod html;
@@ -376,13 +377,31 @@ impl IntoResponse for ApiError {
             Error::Store(_) | Error::Internal(_) => "an internal error occurred".to_owned(),
             other => other.to_string(),
         };
-        (
+        let mut res = (
             status,
             [(crate::caller::ERROR_HEADER, self.0.code())],
             axum::Json(json!({"error": {"code": self.0.code(), "message": message}})),
         )
-            .into_response()
+            .into_response();
+        if let Error::DpopRefused(v) = self.0 {
+            res.headers_mut()
+                .append(header::WWW_AUTHENTICATE, dpop_challenge(v));
+        }
+        res
     }
+}
+
+/// The `WWW-Authenticate` challenge of a failed DPoP check (RFC 9449,
+/// section 7.1).
+fn dpop_challenge(verdict: u8) -> HeaderValue {
+    let error = match verdict {
+        crate::policy::SENDER_NEEDS_DPOP => "",
+        crate::policy::SENDER_BAD_PROOF => ", error=\"invalid_dpop_proof\"",
+        _ => ", error=\"invalid_token\"",
+    };
+    let algs = crate::dpop::DPOP_ALGS.join(" ");
+    HeaderValue::from_str(&format!("DPoP algs=\"{algs}\"{error}"))
+        .unwrap_or_else(|_| HeaderValue::from_static("DPoP"))
 }
 
 type ApiResult<T> = std::result::Result<T, ApiError>;
@@ -450,9 +469,19 @@ async fn principal(parts: &mut Parts, san: &SanMateo) -> ApiResult<Principal> {
     if let Some(p) = parts.extensions.get::<Principal>() {
         return Ok(p.clone());
     }
-    let key = bearer(parts)
+    let (dpop_scheme, key) = dpop::presented_token(&parts.headers)
         .ok_or_else(|| ApiError(Error::Unauthorized("a secret key is required".to_owned())))?;
-    let p = san.authorize(key).await?;
+    let proof = dpop::one_proof(&parts.headers)?;
+    let urls = dpop::request_urls(san, parts);
+    let p = san
+        .authorize_sender(&crate::service::TokenPresentation {
+            token: key,
+            dpop_scheme,
+            proof,
+            method: parts.method.as_str(),
+            urls: &urls,
+        })
+        .await?;
     parts.extensions.insert(p.clone());
     Ok(p)
 }

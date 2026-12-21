@@ -21,6 +21,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::Deserialize;
 
+use crate::dpop::{DPOP_HEADER, DpopKey};
 use crate::error::{Error, Result};
 use crate::policy;
 use crate::proxy::{ProxyRequest, ProxyResponse};
@@ -143,11 +144,15 @@ impl ProviderCaller for GrantCaller {
 
 /// A [`ProviderCaller`] for a hosted San Mateo. It sends each call to
 /// `<url>/grant/proxy/<integration><endpoint>` with the grant token.
+///
+/// With [`RemoteClient::with_dpop`], each request sends
+/// `Authorization: DPoP` and a fresh DPoP proof of the key (ADR 0046).
 #[derive(Clone)]
 pub struct RemoteClient {
     base: String,
     token: Secret,
     transport: Arc<dyn HttpTransport>,
+    dpop: Option<DpopKey>,
 }
 
 impl fmt::Debug for RemoteClient {
@@ -155,6 +160,7 @@ impl fmt::Debug for RemoteClient {
         f.debug_struct("RemoteClient")
             .field("base", &self.base)
             .field("token", &self.token)
+            .field("dpop", &self.dpop)
             .finish_non_exhaustive()
     }
 }
@@ -176,7 +182,16 @@ impl RemoteClient {
             base: url.trim_end_matches('/').to_owned(),
             token,
             transport,
+            dpop: None,
         })
+    }
+
+    /// Sends each request with a DPoP proof of `key`, for a grant that
+    /// requires DPoP. A grant narrowed through this client keeps the key.
+    #[must_use]
+    pub fn with_dpop(mut self, key: DpopKey) -> Self {
+        self.dpop = Some(key);
+        self
     }
 
     /// Makes a client from the `remote` settings. `get` reads the variable
@@ -225,11 +240,20 @@ impl RemoteClient {
         }
     }
 
-    fn bearer(&self) -> (String, String) {
-        (
-            "authorization".to_owned(),
-            format!("Bearer {}", self.token.expose()),
-        )
+    /// The headers that present the grant token for one request:
+    /// `Authorization: Bearer`, or `Authorization: DPoP` and a proof.
+    fn auth(&self, method: &str, url: &str) -> Result<Vec<(String, String)>> {
+        let token = self.token.expose();
+        Ok(match &self.dpop {
+            None => vec![("authorization".to_owned(), format!("Bearer {token}"))],
+            Some(key) => vec![
+                ("authorization".to_owned(), format!("DPoP {token}")),
+                (
+                    DPOP_HEADER.to_ascii_lowercase(),
+                    key.proof(method, url, token)?,
+                ),
+            ],
+        })
     }
 }
 
@@ -256,7 +280,8 @@ impl ProviderCaller for RemoteClient {
             ),
             &request.params,
         )?;
-        let mut headers = vec![self.bearer()];
+        let method = request.method.to_ascii_uppercase();
+        let mut headers = self.auth(&method, &url)?;
         for (k, v) in request.headers {
             let k = k.to_ascii_lowercase();
             if k == "content-type" {
@@ -274,7 +299,7 @@ impl ProviderCaller for RemoteClient {
         }
         headers.extend(request.purpose.headers());
         self.send(HttpRequest {
-            method: request.method.to_ascii_uppercase(),
+            method,
             url,
             headers,
             body: request.body,
@@ -300,15 +325,17 @@ impl ProviderCaller for RemoteClient {
             "expires_in_ms": spec.expires_in_ms,
             "max_uses": spec.max_uses,
             "require_purpose": spec.require_purpose,
+            "require_dpop": spec.require_dpop,
+            "dpop_jkt": spec.dpop_jkt,
         });
+        let url = format!("{}/grants/narrow", self.base);
+        let mut headers = self.auth("POST", &url)?;
+        headers.push(("content-type".to_owned(), "application/json".to_owned()));
         let reply = self
             .send(HttpRequest {
                 method: "POST".to_owned(),
-                url: format!("{}/grants/narrow", self.base),
-                headers: vec![
-                    self.bearer(),
-                    ("content-type".to_owned(), "application/json".to_owned()),
-                ],
+                url,
+                headers,
                 body: body.to_string().into_bytes(),
             })
             .await?;
@@ -323,6 +350,7 @@ impl ProviderCaller for RemoteClient {
             base: self.base.clone(),
             token: Secret::new(created.data.token),
             transport: self.transport.clone(),
+            dpop: self.dpop.clone(),
         }))
     }
 
@@ -346,11 +374,12 @@ impl ProviderCaller for RemoteClient {
             connected: bool,
             connect_url: Option<String>,
         }
+        let url = format!("{}/grant", self.base);
         let reply = self
             .send(HttpRequest {
                 method: "GET".to_owned(),
-                url: format!("{}/grant", self.base),
-                headers: vec![self.bearer()],
+                headers: self.auth("GET", &url)?,
+                url,
                 body: Vec::new(),
             })
             .await?;
@@ -406,6 +435,10 @@ fn remote_error(status: u16, code: &str, body: &[u8]) -> Error {
         "grant_read_only" => Error::GrantRefused(policy::GRANT_READ_ONLY),
         "grant_exhausted" => Error::GrantRefused(policy::GRANT_EXHAUSTED),
         "grant_no_purpose" => Error::GrantRefused(policy::GRANT_NO_PURPOSE),
+        "dpop_required" => Error::DpopRefused(policy::SENDER_NEEDS_DPOP),
+        "invalid_dpop_proof" => Error::DpopRefused(policy::SENDER_BAD_PROOF),
+        "dpop_wrong_key" => Error::DpopRefused(policy::SENDER_WRONG_KEY),
+        "dpop_not_required" => Error::DpopRefused(policy::SENDER_NOT_BOUND),
         "grant_policy_denied" => Error::GrantRefused(policy::GRANT_POLICY_DENIED),
         "grant_policy_unavailable" => Error::GrantRefused(policy::GRANT_POLICY_UNAVAILABLE),
         // The proxy gives this code for a missing integration and for
@@ -453,6 +486,10 @@ mod tests {
             Error::GrantRefused(policy::GRANT_READ_ONLY),
             Error::GrantRefused(policy::GRANT_EXHAUSTED),
             Error::GrantRefused(policy::GRANT_NO_PURPOSE),
+            Error::DpopRefused(policy::SENDER_NEEDS_DPOP),
+            Error::DpopRefused(policy::SENDER_BAD_PROOF),
+            Error::DpopRefused(policy::SENDER_WRONG_KEY),
+            Error::DpopRefused(policy::SENDER_NOT_BOUND),
             Error::GrantRefused(policy::GRANT_POLICY_DENIED),
             Error::GrantRefused(policy::GRANT_POLICY_UNAVAILABLE),
             Error::Forbidden(m()),
@@ -496,6 +533,7 @@ mod tests {
             | Error::UnknownGrant(_)
             | Error::UnknownSignIn(_)
             | Error::GrantRefused(_)
+            | Error::DpopRefused(_)
             | Error::Forbidden(_)
             | Error::WebhookRejected
             | Error::Invalid(_)
@@ -533,6 +571,10 @@ mod tests {
         ("grant_read_only", "grant_read_only"),
         ("grant_exhausted", "grant_exhausted"),
         ("grant_no_purpose", "grant_no_purpose"),
+        ("dpop_required", "dpop_required"),
+        ("invalid_dpop_proof", "invalid_dpop_proof"),
+        ("dpop_wrong_key", "dpop_wrong_key"),
+        ("dpop_not_required", "dpop_not_required"),
         ("grant_policy_denied", "grant_policy_denied"),
         ("grant_policy_unavailable", "grant_policy_unavailable"),
         ("invalid_body", "invalid_body"),

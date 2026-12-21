@@ -120,6 +120,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "20261220053551_grant_actor",
         include_str!("../migrations/20261220053551_grant_actor/up.sql"),
     ),
+    (
+        "20261220054626_dpop",
+        include_str!("../migrations/20261220054626_dpop/up.sql"),
+    ),
 ];
 
 /// Returns all migrations as one SQL text. Tests and tools can run it.
@@ -1881,6 +1885,23 @@ impl Store for PgStore {
             .bind::<diesel::sql_types::Timestamptz, _>(at)
             .sql(")")),
         )
+        .execute(&mut c)
+        .await
+        .map_err(db)?;
+        Ok(n > 0)
+    }
+
+    async fn bind_grant_key(&self, env: &str, id: Uuid, jkt: &str) -> Result<bool> {
+        use schema::sm_grants::dsl as g;
+        let mut c = self.conn().await?;
+        let n = diesel::update(
+            g::sm_grants
+                .filter(g::id.eq(id))
+                .filter(g::environment.eq(env))
+                .filter(g::require_dpop.eq(true))
+                .filter(g::dpop_jkt.is_null()),
+        )
+        .set(g::dpop_jkt.eq(Some(jkt)))
         .execute(&mut c)
         .await
         .map_err(db)?;

@@ -1363,7 +1363,8 @@ impl Store for SqliteStore {
                 let a = tx.execute(
                     &format!(
                         "INSERT INTO sm_mcp_refresh_families ({FAMILY_COLUMNS}) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING"
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                         ON CONFLICT DO NOTHING"
                     ),
                     params![
                         row.id.to_string(),
@@ -1376,6 +1377,7 @@ impl Store for SqliteStore {
                         us(row.created_at),
                         us(row.expires_at),
                         row.revoked_at.map(us),
+                        row.dpop_jkt,
                     ],
                 )?;
                 let b = tx.execute(
@@ -1874,8 +1876,8 @@ impl Store for SqliteStore {
             .write(move |c| {
                 c.execute(
                     "INSERT INTO sm_api_keys (id, environment, display_name, key_hash, scopes, \
-                     created_at, last_used_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-                     ON CONFLICT DO NOTHING",
+                     created_at, last_used_at, expires_at, dpop_jkt) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT DO NOTHING",
                     params![
                         row.id.to_string(),
                         row.environment,
@@ -1885,6 +1887,7 @@ impl Store for SqliteStore {
                         us(row.created_at),
                         row.last_used_at.map(us),
                         row.expires_at.map(us),
+                        row.dpop_jkt,
                     ],
                 )
             })
@@ -1967,10 +1970,10 @@ impl Store for SqliteStore {
                 let n = tx.execute(
                     "INSERT INTO sm_grants (id, environment, parent_id, display_name, \
                      end_user_id, token_hash, integrations, expires_at, max_uses, uses, \
-                     created_at, revoked_at, last_used_at, require_purpose, actor_issuer, \
-                     actor_subject) \
+                     created_at, revoked_at, last_used_at, require_purpose, require_dpop, \
+                     dpop_jkt, actor_issuer, actor_subject) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
-                     ?16) \
+                     ?16, ?17, ?18) \
                      ON CONFLICT DO NOTHING",
                     params![
                         row.id.to_string(),
@@ -1987,6 +1990,8 @@ impl Store for SqliteStore {
                         row.revoked_at.map(us),
                         row.last_used_at.map(us),
                         row.require_purpose,
+                        row.require_dpop,
+                        row.dpop_jkt,
                         row.actor.as_ref().map(|a| a.issuer.clone()),
                         row.actor.as_ref().map(|a| a.subject.clone()),
                     ],
@@ -2057,6 +2062,22 @@ impl Store for SqliteStore {
                     "UPDATE sm_grants SET revoked_at = COALESCE(revoked_at, ?3) \
                      WHERE id = ?1 AND environment = ?2",
                     params![id.to_string(), env, us(at)],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn bind_grant_key(&self, env: &str, id: Uuid, jkt: &str) -> Result<bool> {
+        let env = env.to_owned();
+        let jkt = jkt.to_owned();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sm_grants SET dpop_jkt = ?3 \
+                     WHERE id = ?1 AND environment = ?2 AND require_dpop = 1 \
+                     AND dpop_jkt IS NULL",
+                    params![id.to_string(), env, jkt],
                 )
             })
             .await?;
@@ -2189,7 +2210,7 @@ impl Store for SqliteStore {
 
 const GRANT_COLUMNS: &str = "id, environment, parent_id, display_name, end_user_id, token_hash, \
      integrations, expires_at, max_uses, uses, created_at, revoked_at, last_used_at, \
-     require_purpose, actor_issuer, actor_subject";
+     require_purpose, require_dpop, dpop_jkt, actor_issuer, actor_subject";
 
 const GRANT_CALL_COLUMNS: &str = "id, environment, grant_id, integration, connection_id, method, \
      path, status, verdict, at, goal, intent";
@@ -2253,7 +2274,9 @@ fn read_grant(r: &Row<'_>) -> rusqlite::Result<GrantRow> {
         revoked_at: get_opt_time(r, 11)?,
         last_used_at: get_opt_time(r, 12)?,
         require_purpose: r.get(13)?,
-        actor: read_actor(r.get(14)?, r.get(15)?),
+        require_dpop: r.get(14)?,
+        dpop_jkt: r.get(15)?,
+        actor: read_actor(r.get(16)?, r.get(17)?),
     })
 }
 
@@ -2265,8 +2288,8 @@ fn read_actor(issuer: Option<String>, subject: Option<String>) -> Option<GrantAc
     }
 }
 
-const API_KEY_COLUMNS: &str =
-    "id, environment, display_name, key_hash, scopes, created_at, last_used_at, expires_at";
+const API_KEY_COLUMNS: &str = "id, environment, display_name, key_hash, scopes, created_at, last_used_at, expires_at, \
+     dpop_jkt";
 
 fn read_api_key(r: &Row<'_>) -> rusqlite::Result<ApiKeyRow> {
     Ok(ApiKeyRow {
@@ -2278,6 +2301,7 @@ fn read_api_key(r: &Row<'_>) -> rusqlite::Result<ApiKeyRow> {
         created_at: get_time(r, 5)?,
         last_used_at: get_opt_time(r, 6)?,
         expires_at: get_opt_time(r, 7)?,
+        dpop_jkt: r.get(8)?,
     })
 }
 
@@ -2308,7 +2332,7 @@ fn read_mcp_auth(r: &Row<'_>) -> rusqlite::Result<McpAuthRequestRow> {
 }
 
 const FAMILY_COLUMNS: &str = "id, environment, client_id, client_name, resource, approval, \
-     access_id, created_at, expires_at, revoked_at";
+     access_id, created_at, expires_at, revoked_at, dpop_jkt";
 
 fn read_family(r: &Row<'_>) -> rusqlite::Result<McpRefreshFamilyRow> {
     let access: Option<String> = r.get(6)?;
@@ -2323,6 +2347,7 @@ fn read_family(r: &Row<'_>) -> rusqlite::Result<McpRefreshFamilyRow> {
         created_at: get_time(r, 7)?,
         expires_at: get_time(r, 8)?,
         revoked_at: get_opt_time(r, 9)?,
+        dpop_jkt: r.get(10)?,
     })
 }
 

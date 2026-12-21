@@ -77,6 +77,8 @@ async fn grant(h: &Harness, write: bool) -> (uuid::Uuid, String) {
                 expires_in_ms: 86_400_000,
                 max_uses: Some(5),
                 require_purpose: false,
+                require_dpop: false,
+                dpop_jkt: None,
             },
         )
         .await

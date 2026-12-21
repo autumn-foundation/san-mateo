@@ -23,12 +23,13 @@ use axum::response::Response;
 use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 
+use super::grants::{GrantHolder, SenderChecked};
 use super::mcp::{
     MAX_TOOL_REPLY, PROTOCOL_VERSIONS, RpcError, bad_params, opt_str, origin_allowed, rpc_error,
     seg, str_arg, tool_result,
 };
 use super::mcp_protocol::{self, Envelope};
-use super::{ApiResult, grants::grant_token, router};
+use super::{ApiResult, router};
 use crate::caller::ERROR_HEADER;
 use crate::error::Error;
 use crate::purpose::{
@@ -146,6 +147,8 @@ struct Reply {
     body: Value,
 }
 
+/// Sends the inner request of a tool. Call it only after the
+/// [`GrantHolder`] check of the outer request with the same token.
 async fn run(san: &SanMateo, token: &str, call: Call) -> Result<Reply, RpcError> {
     let mut builder = Request::builder()
         .method(call.method.as_str())
@@ -168,9 +171,12 @@ async fn run(san: &SanMateo, token: &str, call: Call) -> Result<Reply, RpcError>
             Body::from(v.to_string())
         }
     };
-    let req = builder
+    let mut req = builder
         .body(body)
         .map_err(|_| bad_params("the arguments do not make a valid request"))?;
+    // The outer request passed the DPoP check (ADR 0046). The inner
+    // request has no proof of its own, so it carries the mark.
+    req.extensions_mut().insert(SenderChecked(token.to_owned()));
     let reply = router(san.clone())
         .oneshot(req)
         .await
@@ -454,6 +460,7 @@ const INSTRUCTIONS: &str = "Call the provider APIs of one end user through a San
 /// `POST /grant/mcp`.
 pub(super) async fn post_grant_mcp(
     State(san): State<SanMateo>,
+    holder: GrantHolder,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
@@ -462,7 +469,7 @@ pub(super) async fn post_grant_mcp(
             "the Origin is not allowed".to_owned(),
         )));
     }
-    let token = grant_token(&headers)?;
+    let token = holder.0.as_str();
     // Check the token before any method, so that a wrong token gets 401.
     san.grant_view(token).await?;
     let env = match mcp_protocol::parse(&headers, &body) {

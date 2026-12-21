@@ -881,3 +881,86 @@ async fn a_workload_assertion_as_the_subject_is_the_jwt_bearer_grant() {
         )
     );
 }
+
+/// A DPoP proof of `key` for the token endpoint of `dev`.
+fn token_proof(f: &Fixture, key: &SigningKey, jti: &str) -> String {
+    key.sign(
+        &json!({"typ": "dpop+jwt", "jwk": key.jwk()}),
+        &json!({"jti": jti, "htm": "POST", "htu": format!("{DEV}/token"),
+                "iat": now(&f.h).timestamp()}),
+    )
+}
+
+/// A token exchange of a grant token with a DPoP proof.
+async fn dpop_exchange(f: &Fixture, subject: &str, proof: &str) -> (StatusCode, Value) {
+    let body = form(&[
+        ("grant_type", TOKEN_EXCHANGE_GRANT),
+        ("subject_token", subject),
+        ("subject_token_type", ACCESS_TOKEN_TYPE),
+    ]);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/oauth2/dev/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("dpop", proof)
+        .body(Body::from(body))
+        .unwrap();
+    let res = san_mateo::api::router(f.h.san.clone())
+        .oneshot(req)
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn a_dpop_bound_subject_grant_needs_its_key_to_be_exchanged() {
+    let f = fixture().await;
+    let agent = SigningKey::p256("agent");
+    let jkt = san_mateo::jwt::PublicJwk::from_value(&agent.jwk())
+        .unwrap()
+        .thumbprint()
+        .to_owned();
+    let body = json!({
+        "display_name": "orchestrator",
+        "end_user_id": "user-1",
+        "integrations": [{"key": "crm", "write": true}],
+        "expires_in_ms": DAY_MS,
+        "dpop_jkt": jkt,
+    })
+    .to_string();
+    let (status, v) = http(&f.h, "POST", "/grants", Some(AUTH), &body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let parent = v["data"]["token"].as_str().unwrap().to_owned();
+
+    // A stolen bound token does not become an unbound child.
+    let r = exchange(&f, "dev", &parent, None, &[]).await;
+    assert_eq!(error_of(&r).0, "invalid_dpop_proof");
+    let thief = SigningKey::p256("thief");
+    let r = dpop_exchange(&f, &parent, &token_proof(&f, &thief, "x1")).await;
+    assert_eq!(error_of(&r).0, "invalid_dpop_proof");
+
+    // The holder with the key gets a child bound to the same key.
+    let r = dpop_exchange(&f, &parent, &token_proof(&f, &agent, "x2")).await;
+    assert_eq!(r.0, StatusCode::OK, "{}", r.1);
+    assert_eq!(r.1["token_type"], "DPoP");
+    let id = r.1["access_token"].as_str().unwrap();
+    let (status, _) = http(&f.h, "GET", "/grant", Some(id), "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "a bearer request fails");
+    let child =
+        f.h.san
+            .list_grants("dev")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|g| g.parent_id.is_some())
+            .unwrap();
+    assert!(child.require_dpop);
+    assert_eq!(child.dpop_jkt.as_deref(), Some(jkt.as_str()));
+}

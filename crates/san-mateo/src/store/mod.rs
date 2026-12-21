@@ -291,6 +291,9 @@ pub struct ApiKeyRow {
     pub last_used_at: Option<DateTime<Utc>>,
     /// The key works only before this time. `None`: no expiry.
     pub expires_at: Option<DateTime<Utc>>,
+    /// The JWK SHA-256 thumbprint of the key that the key is bound to with
+    /// DPoP (ADR 0046). Each request with the key needs a proof of it.
+    pub dpop_jkt: Option<String>,
 }
 
 /// A pending sign-in of an MCP client (ADR 0018). The store keeps only the
@@ -359,6 +362,9 @@ pub struct McpRefreshFamilyRow {
     pub expires_at: DateTime<Utc>,
     /// The time of the revocation. A revoked family stays revoked.
     pub revoked_at: Option<DateTime<Utc>>,
+    /// The DPoP key thumbprint of the sign-in (ADR 0046). A refresh needs a
+    /// proof of the same key.
+    pub dpop_jkt: Option<String>,
 }
 
 /// The result of [`Store::rotate_mcp_refresh_token`].
@@ -428,6 +434,12 @@ pub struct GrantRow {
     pub revoked_at: Option<DateTime<Utc>>,
     /// The last time that a call used the grant.
     pub last_used_at: Option<DateTime<Utc>>,
+    /// The grant takes only DPoP requests (ADR 0046).
+    pub require_dpop: bool,
+    /// The JWK SHA-256 thumbprint of the key of the holder. `None` with
+    /// `require_dpop`: the first good proof binds the grant. Once set, it
+    /// never changes.
+    pub dpop_jkt: Option<String>,
     /// The workload that holds the grant, when a token exchange or a
     /// workload assertion made it (ADR 0048). `None` for each other grant.
     pub actor: Option<GrantActor>,
@@ -835,6 +847,11 @@ pub trait Store: Send + Sync + 'static {
     /// Revokes a grant. A second revocation keeps the first time. Returns
     /// `false` when the grant does not exist.
     async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool>;
+    /// Binds a grant that requires DPoP and has no key to the key
+    /// thumbprint `jkt` (ADR 0046). Returns `false`, and changes nothing,
+    /// when the grant does not exist, does not require DPoP or already has
+    /// a key: the first bind wins.
+    async fn bind_grant_key(&self, env: &str, id: Uuid, jkt: &str) -> Result<bool>;
     /// Counts one call against each grant of `ids`, in one transaction.
     /// Each grant must exist, must not be revoked, and must have a call
     /// left. Otherwise nothing changes and the result is `false`.
