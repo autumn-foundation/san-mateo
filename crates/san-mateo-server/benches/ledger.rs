@@ -1457,6 +1457,53 @@ fn connection_writes(profile: &Profile) -> u64 {
         .sum()
 }
 
+/// The statements of the tick for its sync runs.
+struct TickWork {
+    /// All statements of the tick, with no `PRAGMA` (SQLite sends
+    /// `PRAGMA foreign_keys=1` for each store operation).
+    statements: u64,
+    /// The checks that a connection exists before a write: the SQLite
+    /// `SELECT 1 FROM sm_connections WHERE id = ?1`, and the Postgres lock
+    /// of the connection row (`FOR KEY SHARE`). In the tick, only a sync
+    /// state write can send one.
+    connection_checks: u64,
+    /// The transactions (`BEGIN`).
+    transactions: u64,
+    /// The sync runs: one lease for each run.
+    runs: u64,
+}
+
+/// Counts the statements, the connection checks, the transactions and the
+/// sync runs of the tick in a profile, in the SQL text of both stores.
+fn tick_work(profile: &Profile) -> TickWork {
+    let mut work = TickWork {
+        statements: 0,
+        connection_checks: 0,
+        transactions: 0,
+        runs: 0,
+    };
+    for (sql, s) in profile {
+        let t = sql.replace('"', "").to_lowercase();
+        if t.starts_with("pragma") {
+            continue;
+        }
+        work.statements += s.calls;
+        if t.starts_with("insert into sm_leases") {
+            work.runs += s.calls;
+        }
+        if t.starts_with("begin") {
+            work.transactions += s.calls;
+        }
+        if t.starts_with("select 1 from sm_connections where id")
+            || (t.starts_with("select sm_connections.id from sm_connections")
+                && t.contains("for key share"))
+        {
+            work.connection_checks += s.calls;
+        }
+    }
+    work
+}
+
 /// Counts the scheduler reads in a profile. It reads the SQL text of both
 /// stores (SQLite text, and diesel text with quoted names).
 fn tick_reads(profile: &Profile) -> TickReads {
@@ -1489,6 +1536,7 @@ fn tick_reads(profile: &Profile) -> TickReads {
 /// The counters of one run that the checks in `main` use.
 struct Counts {
     reads: TickReads,
+    work: TickWork,
     proxy_writes: u64,
     record_stmts: u64,
     record_reads: u64,
@@ -1519,6 +1567,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     };
     let tick_m = measure(probe, || tick(&san)).await;
     let reads = tick_reads(&tick_m.profile);
+    let work = tick_work(&tick_m.profile);
     // The tick changed the state of the due syncs: measure the status after
     // it, in the same way on each run.
     let status_m = measure(probe, || sync_status(&san)).await;
@@ -1570,6 +1619,13 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         out,
         "\nscheduler reads: connection lists {} (full rows {}), integration reads {}",
         reads.connection_lists, reads.full_row_lists, reads.integration_reads
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "tick statements (no PRAGMA): {}; connection checks: {}; transactions: {} \
+         (for {} sync runs)",
+        work.statements, work.connection_checks, work.transactions, work.runs
     )
     .unwrap();
     out.push('\n');
@@ -1635,6 +1691,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     .unwrap();
     let counts = Counts {
         reads,
+        work,
         proxy_writes,
         record_stmts,
         record_reads,
@@ -1712,12 +1769,32 @@ async fn main() {
             let (report, counts) = run_one(&probe, size).await;
             let Counts {
                 reads,
+                work,
                 proxy_writes,
                 record_stmts,
                 record_reads,
                 restores,
                 hook_cost,
             } = counts;
+            // Write the profile before the checks: a failed check also shows
+            // the profile.
+            let file = args.out.join(format!("{}-{size}.txt", probe.name()));
+            std::fs::write(&file, &report).unwrap();
+            println!("{report}");
+            println!("wrote {}", file.display());
+            // In both stores, a sync state write is one upsert: no
+            // transaction, no check of the connection and no read before
+            // it. The foreign key refuses an unknown connection.
+            assert_eq!(
+                work.connection_checks, 0,
+                "the tick checked a connection before a sync state write"
+            );
+            assert!(
+                work.transactions <= 1,
+                "the tick started {} transactions for {} sync runs",
+                work.transactions,
+                work.runs
+            );
             // Each store reads the states of the records of a batch with one
             // statement, not one statement for each record.
             assert!(
@@ -1780,10 +1857,6 @@ async fn main() {
                     "the proxy wrote the read time {proxy_writes} times for 20 connections"
                 );
             }
-            let file = args.out.join(format!("{}-{size}.txt", probe.name()));
-            std::fs::write(&file, &report).unwrap();
-            println!("{report}");
-            println!("wrote {}", file.display());
         }
     }
 }

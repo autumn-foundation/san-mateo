@@ -155,6 +155,64 @@ async fn build_uses_the_tls_key_exchange() {
 }
 
 #[test]
+fn the_authzen_hook_comes_from_the_environment() {
+    let c = ServerConfig::from_env(env(&base())).unwrap();
+    assert!(c.authzen.is_none());
+    assert_eq!(c.authzen_timeout, Duration::from_secs(2));
+    let mut e = base();
+    e.extend([
+        (
+            "SAN_MATEO_AUTHZEN_URL",
+            "https://pdp.example.com/access/v1/evaluation",
+        ),
+        ("SAN_MATEO_AUTHZEN_TOKEN", "pdp-token-1"),
+        ("SAN_MATEO_AUTHZEN_TIMEOUT_MS", "750"),
+    ]);
+    let c = ServerConfig::from_env(env(&e)).unwrap();
+    let authzen = c.authzen.clone().unwrap();
+    assert_eq!(authzen.url, "https://pdp.example.com/access/v1/evaluation");
+    assert_eq!(
+        authzen.token.as_ref().map(Secret::expose),
+        Some("pdp-token-1")
+    );
+    assert_eq!(c.authzen_timeout, Duration::from_millis(750));
+    assert!(!format!("{c:?}").contains("pdp-token-1"));
+    for (pairs, var) in [
+        (
+            vec![("SAN_MATEO_AUTHZEN_URL", "ftp://pdp")],
+            "SAN_MATEO_AUTHZEN_URL",
+        ),
+        (
+            vec![("SAN_MATEO_AUTHZEN_TOKEN", "t")],
+            "SAN_MATEO_AUTHZEN_TOKEN",
+        ),
+        (
+            vec![("SAN_MATEO_AUTHZEN_TIMEOUT_MS", "0")],
+            "SAN_MATEO_AUTHZEN_TIMEOUT_MS",
+        ),
+    ] {
+        let mut e = base();
+        e.extend(pairs);
+        let err = ServerConfig::from_env(env(&e)).unwrap_err().to_string();
+        assert!(err.contains(var), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn build_sets_the_authzen_hook() {
+    let mut e = base();
+    e.push((
+        "SAN_MATEO_AUTHZEN_URL",
+        "http://127.0.0.1:9/access/v1/evaluation",
+    ));
+    assert!(
+        build(&ServerConfig::from_env(env(&e)).unwrap())
+            .await
+            .is_ok()
+    );
+}
+
+#[test]
 fn errors_name_the_variable() {
     let cases: Vec<(Vec<(&str, &str)>, &str)> = vec![
         (
@@ -589,6 +647,28 @@ async fn a_toml_providers_file_adds_to_the_catalog() {
         san.get_integration("dev", "y").await.unwrap().provider,
         "toml-extra"
     );
+}
+
+#[tokio::test]
+async fn the_config_file_signs_transaction_tokens() {
+    let path = temp_file(
+        "txn",
+        "[san_mateo]\n\n[san_mateo.txn_token]\nkey_env = \"SM_TXN_KEY\"\nkid = \"t1\"\n\
+         integrations = [{ key = \"billing\", audience = \"billing.acme\" }]\n",
+    );
+    let pem = include_str!("../../san-mateo/tests/data/test-only-rsa-pkcs8.pem");
+    let mut e = base();
+    e.push(("SAN_MATEO_CONFIG", path.as_str()));
+    let missing = ServerConfig::from_env(env(&e)).unwrap_err().to_string();
+    assert!(missing.contains("txn_token.key_env"), "{missing}");
+    e.push(("SM_TXN_KEY", pem));
+    let c = ServerConfig::from_env(env(&e)).unwrap();
+    let txn = c.service.environments[0].txn_tokens.as_ref().unwrap();
+    assert_eq!(txn.kid, "t1");
+    assert_eq!(txn.audience_of("billing"), Some("billing.acme"));
+    let san = build(&c).await.unwrap();
+    let keys = san.txn_token_jwks("dev").unwrap().unwrap();
+    assert_eq!(keys["keys"][0]["kid"], "t1");
 }
 
 #[tokio::test]

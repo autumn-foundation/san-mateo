@@ -946,7 +946,9 @@ API keys use the scopes `environment:grants:list`, `:read`, `:create` and
 An agent can tell why it makes a call: the `goal` of the user (the task,
 in the words of the user) and its `intent` (the reason for this call).
 The call log keeps both, and the OCSF export puts them in
-`api.request.data`. They never go to the provider.
+`api.request.data`. They go to the provider only in a transaction token,
+when the owner turns on `intent` (see
+[Delegation chains downstream](#delegation-chains-downstream)).
 
 ```bash
 curl -s "$SM/grant/proxy/github/repos/acme/app/issues" \
@@ -966,6 +968,69 @@ curl -s "$SM/grant/proxy/github/repos/acme/app/issues" \
   personal data. San Mateo does not redact them.
 
 See [ADR 0023](docs/adr/0023-goal-and-intent.md).
+
+### An outside policy engine
+
+An outside policy engine can refuse a grant call. San Mateo asks it after
+the grant allows the call, and before it charges the call or sends it.
+The built-in engine speaks the
+[OpenID AuthZEN Authorization API 1.0](https://openid.net/specs/authorization-api-1_0.html):
+one `POST` to the Access Evaluation endpoint for each call.
+
+```bash
+SAN_MATEO_AUTHZEN_URL=http://127.0.0.1:8181/access/v1/evaluation
+SAN_MATEO_AUTHZEN_TOKEN=...          # optional bearer token
+SAN_MATEO_AUTHZEN_TIMEOUT_MS=2000    # optional, default 2000
+```
+
+The request names the grant (`subject`, type `san_mateo_grant`), `read` or
+`write` (`action`, with the method), the integration (`resource`, type
+`san_mateo_integration`, with the path and the connection) and the time,
+goal and intent (`context`). `X-Request-ID` is the id of the call log
+entry. The query string, the headers and the body never go to the engine.
+
+- A deny gives `grant_policy_denied` (403). An error, a time out, or a
+  reply with no boolean `decision` gives `grant_policy_unavailable`
+  (503, retryable). The hook fails closed, and a refused call is not
+  charged.
+- `POST /grant/check` asks the engine too, with no path.
+- In Rust: `SanMateo::builder().authzen(AuthzenConfig::new(url))`, or
+  your own engine with `.call_policy(Arc<dyn CallPolicy>)`.
+
+See [ADR 0049](docs/adr/0049-call-policy-hook.md).
+
+### Delegation chains downstream
+
+An upstream can read who calls it: the end user, the grant of the call
+and the grants above it. For each integration that the owner names, a
+grant call carries a signed transaction token in the `Txn-Token` header
+(OAuth Transaction Tokens, with `act` and `actchain` of Transaction
+Tokens for Agents).
+
+```toml
+[san_mateo.txn_token]
+key_env = "SAN_MATEO_TXN_TOKEN_KEY"
+kid = "txn-2026-12"
+integrations = [{ key = "billing", audience = "billing.acme.example" }]
+```
+
+- The token is a JWT with `typ` `txntoken+jwt`, signed with RS256. The
+  upstream reads the keys at `GET /txn-token/{env}/jwks` and trusts the
+  issuer `<server_url>/txn-token/{env}`.
+- `sub` is the end user. `act.sub` is `urn:san-mateo:grant:<id>`, the grant
+  of the call. `actchain` holds the grants above it, root first. `tctx`
+  has the integration, the method and the path. `scope` is
+  `<integration>:read` or `<integration>:write`.
+- `txn` is the `metadata.uid` of the OCSF event of the call, so the log
+  of the upstream joins the audit export.
+- A token lives `ttl_ms` (default 1 minute, at most 5 minutes) and never
+  past the first expiry of a grant of the chain. Verus proves both.
+- `intent = true` adds `agentic_ctx.intent`. It is off by default: the
+  intent is untrusted text of the agent. The goal never goes upstream.
+- A `Txn-Token` header of the agent never goes upstream.
+
+In Rust: `EnvironmentConfig::txn_tokens` with `TxnTokenConfig`. See
+[ADR 0045](docs/adr/0045-readable-delegation-chain.md).
 
 ### The grant MCP server
 
@@ -1076,6 +1141,57 @@ require_purpose = true      # each grant needs a goal and an intent
 An environment with only trusted issuers needs no login page. See
 [ADR 0021](docs/adr/0021-id-jag-bearer-grant.md).
 
+#### Workload identity and token exchange
+
+A workload with its own identity, such as an agent with a SPIFFE
+JWT-SVID or a CI job with an OIDC token, gets a grant with no secret. It
+sends its token to `/oauth2/<env>/token` with the JWT bearer grant (the
+MCP workload identity federation shape). List the issuer:
+
+```toml
+[san_mateo]
+environment = "prod"
+
+[[san_mateo.trusted_workload]]
+issuer = "https://spire.acme.internal"
+jwks_uri = "https://spire.acme.internal/keys"
+trust_domain = "acme.internal"   # each sub is spiffe://acme.internal/...
+subjects = ["spiffe://acme.internal/ns/agents/sa/coder"]
+end_user_id = "acme-agents"      # default: the sub
+integrations = [{ key = "github", write = true }]
+expires_in_ms = 1800000
+single_use = false               # a JWT-SVID is reused until it expires
+```
+
+An agent with a grant hands part of it to a sub-agent with RFC 8693
+token exchange. The sub-agent proves who it is with its own workload
+token:
+
+```text
+POST /oauth2/prod/token
+grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+subject_token=smg_...          (the grant of the agent)
+subject_token_type=urn:ietf:params:oauth:token-type:access_token
+actor_token=eyJ...             (the JWT-SVID of the sub-agent)
+actor_token_type=urn:ietf:params:oauth:token-type:jwt
+scope=integration:github:read
+```
+
+- The reply is a child grant token. Each integration gets the lowest
+  access of the parent grant, the trust of the actor issuer and `scope`.
+  A Verus proof shows that the child never allows a call that the parent
+  or the actor trust refuses.
+- The child records the workload as its `actor` (`issuer`, `subject`).
+  `GET /grants` and the grant tree show it.
+- With no `actor_token`, the holder narrows for itself, as with `POST
+  /grants/narrow`.
+- The assertion `aud` is the issuer of the environment or its token
+  endpoint. Its life is at most `max_assertion_life_ms` (10 minutes by
+  default). With `single_use` (the default) it needs a `jti`, and each
+  `jti` works one time.
+
+See [ADR 0048](docs/adr/0048-token-exchange-and-workload-identity.md).
+
 #### Revocation signals (SSF)
 
 The IdP can also end the grants of a person when it ends the session of
@@ -1153,6 +1269,10 @@ GET /audit/ocsf?limit=500&cursor=<next_cursor>
   a provider status of 400 or more is `Failure` with severity `Low`.
 - An event has no token, secret or query string. The goal and the intent
   of a call, when the agent sent them, are in `api.request.data`.
+- `unmapped.san_mateo.act` is the grant of the call and
+  `unmapped.san_mateo.actchain` the grants above it, root first, as in the
+  transaction token. `actchain_truncated` is `true` when a grant of the
+  chain is gone. See [ADR 0045](docs/adr/0045-readable-delegation-chain.md).
 
 See [ADR 0022](docs/adr/0022-ocsf-audit-export.md).
 
