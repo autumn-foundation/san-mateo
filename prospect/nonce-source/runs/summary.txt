@@ -1,0 +1,24 @@
+== prospect/nonce-source/runs/full.txt
+A1: n=15 median=2.731 ms min=2.581 max=2.991 seal_ns median=823
+A2: n=15 median=2.689 ms min=2.583 max=2.929 seal_ns median=835
+B: n=15 median=2.482 ms min=2.359 max=2.602 seal_ns median=606
+C: n=15 median=2.459 ms min=2.327 max=2.809 seal_ns median=604
+A1 vs A2: 1.57 %
+cut B vs A(all): 8.19 %
+cut C vs A(all): 9.02 %
+== prospect/nonce-source/runs/tiny.txt
+A1: n=15 median=1.707 ms min=1.656 max=1.942 seal_ns median=821
+A2: n=15 median=1.691 ms min=1.670 max=1.839 seal_ns median=808
+B: n=15 median=1.428 ms min=1.417 max=1.560 seal_ns median=603
+C: n=15 median=1.447 ms min=1.387 max=2.187 seal_ns median=603
+A1 vs A2: 0.97 %
+cut B vs A(all): 15.73 %
+cut C vs A(all): 14.64 %
+== prospect/nonce-source/runs/sqlite-full-exploratory.txt
+A1: n=15 median=10.329 ms min=9.551 max=11.009 seal_ns median=842
+A2: n=15 median=10.279 ms min=9.575 max=11.333 seal_ns median=839
+B: n=15 median=9.931 ms min=9.248 max=10.892 seal_ns median=614
+C: n=15 median=10.037 ms min=9.591 max=10.726 seal_ns median=609
+A1 vs A2: 0.49 %
+cut B vs A(all): 3.57 %
+cut C vs A(all): 2.54 %
