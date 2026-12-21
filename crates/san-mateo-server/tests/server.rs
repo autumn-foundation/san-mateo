@@ -305,6 +305,29 @@ async fn the_app_serves_the_api() {
     );
 }
 
+/// The server answers a path that no route has with the API error shape,
+/// so an integrator sees the code and a hint, not an empty 404.
+#[tokio::test]
+async fn the_app_answers_an_unknown_path_with_the_error_shape() {
+    let c = ServerConfig::from_env(env(&base())).unwrap();
+    let san = build(&c).await.unwrap();
+    let res = app(san)
+        .oneshot(
+            Request::get("/connections/")
+                .header("authorization", "Bearer sk_dev_0123456789abcdef")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["code"], "unknown_route");
+}
+
 #[tokio::test]
 async fn a_providers_file_adds_to_the_catalog() {
     let dir = std::env::temp_dir().join(format!("sm-test-{}", std::process::id()));
