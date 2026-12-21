@@ -37,7 +37,9 @@ use crate::policy::{
 use crate::proxy::{ProxyRequest, ProxyResponse};
 use crate::purpose::CallPurpose;
 use crate::secret::Secret;
-use crate::store::{ConnectionFilter, ConnectionRow, GrantCallRow, GrantIntegration, GrantRow};
+use crate::store::{
+    ConnectionFilter, ConnectionRow, GrantActor, GrantCallRow, GrantIntegration, GrantRow,
+};
 
 /// The prefix of a grant token.
 pub const GRANT_TOKEN_PREFIX: &str = "smg_";
@@ -130,6 +132,9 @@ pub struct Grant {
     /// The key thumbprint of the holder. `None` with `require_dpop`: the
     /// first good proof binds it.
     pub dpop_jkt: Option<String>,
+    /// The workload that holds the grant, when a token exchange or a
+    /// workload assertion made it (ADR 0048).
+    pub actor: Option<GrantActor>,
 }
 
 /// What the holder of a grant sees: the grant, and for each integration
@@ -203,6 +208,7 @@ pub(super) fn to_grant(row: GrantRow) -> Grant {
         last_used_at: row.last_used_at,
         require_dpop: row.require_dpop,
         dpop_jkt: row.dpop_jkt,
+        actor: row.actor,
     }
 }
 
@@ -319,6 +325,16 @@ impl SanMateo {
     /// list, [`Error::UnknownIntegration`] for an integration that does not
     /// exist.
     pub async fn create_grant(&self, env: &str, spec: GrantSpec) -> Result<GrantCreated> {
+        self.create_grant_with(env, spec, None).await
+    }
+
+    /// Adds a root grant that `actor` holds. See [`Self::create_grant`].
+    pub(super) async fn create_grant_with(
+        &self,
+        env: &str,
+        spec: GrantSpec,
+        actor: Option<GrantActor>,
+    ) -> Result<GrantCreated> {
         self.environment(env)?;
         check_name(&spec.display_name)?;
         if spec.end_user_id.is_empty() {
@@ -355,6 +371,7 @@ impl SanMateo {
             last_used_at: None,
             require_dpop: spec.require_dpop || spec.dpop_jkt.is_some(),
             dpop_jkt: spec.dpop_jkt,
+            actor,
         })
         .await
     }
@@ -371,6 +388,17 @@ impl SanMateo {
     /// a bad request or a chain that is too deep.
     pub async fn narrow_grant(&self, token: &str, spec: NarrowSpec) -> Result<GrantCreated> {
         let parent = self.grant_by_token(token).await?;
+        self.narrow_from(parent, spec, None).await
+    }
+
+    /// Narrows `parent` into a child grant that `actor` holds. See
+    /// [`Self::narrow_grant`].
+    pub(super) async fn narrow_from(
+        &self,
+        parent: GrantRow,
+        spec: NarrowSpec,
+        actor: Option<GrantActor>,
+    ) -> Result<GrantCreated> {
         let chain = self.grant_chain(&parent).await?;
         if chain.len() >= MAX_GRANT_DEPTH {
             return Err(invalid("the grant chain is too deep"));
@@ -442,6 +470,7 @@ impl SanMateo {
             last_used_at: None,
             require_dpop,
             dpop_jkt,
+            actor,
         })
         .await
     }

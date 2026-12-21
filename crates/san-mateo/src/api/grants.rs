@@ -46,6 +46,7 @@ fn grant_json(g: &Grant) -> Value {
         "last_used_at": g.last_used_at.map(rfc3339),
         "require_dpop": g.require_dpop,
         "dpop_jkt": g.dpop_jkt,
+        "actor": g.actor,
     })
 }
 
@@ -376,6 +377,7 @@ fn tree_json(t: &GrantTree) -> Value {
                 "integrations": g.integrations,
                 "expires_at": rfc3339(g.expires_at),
                 "last_used_at": g.last_used_at.map(rfc3339),
+                "actor": g.actor,
                 "uses": g.uses,
                 "max_uses": g.max_uses,
                 "calls_left": n.calls_left,

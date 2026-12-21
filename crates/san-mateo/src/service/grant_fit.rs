@@ -237,6 +237,7 @@ mod tests {
             last_used_at: None,
             require_dpop: false,
             dpop_jkt: None,
+            actor: None,
         }
     }
 

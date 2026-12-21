@@ -200,6 +200,8 @@ diesel::table! {
         require_purpose -> Bool,
         require_dpop -> Bool,
         dpop_jkt -> Nullable<Text>,
+        actor_issuer -> Nullable<Text>,
+        actor_subject -> Nullable<Text>,
     }
 }
 

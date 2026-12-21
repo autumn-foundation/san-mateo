@@ -21,7 +21,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
+    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow, GrantActor,
     GrantCallRow, GrantIntegration, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
     McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordWrite, Store, SyncCounts,
     SyncStateRow, SyncStatus,
@@ -84,6 +84,7 @@ where
     grant_purpose_round_trips(make().await).await;
     grant_dpop_binds_once(make().await).await;
     dpop_keys_round_trip(make().await).await;
+    grant_actor_round_trips(make().await).await;
     environment_state(make().await).await;
     record_purge_removes_one_model(make().await).await;
     environments_are_isolated(make().await).await;
@@ -1906,6 +1907,7 @@ fn grant(env: &str, parent: Option<Uuid>, created: i64, max_uses: Option<u64>) -
         last_used_at: None,
         require_dpop: false,
         dpop_jkt: None,
+        actor: None,
     }
 }
 
@@ -2104,6 +2106,39 @@ pub async fn dpop_keys_round_trip(s: Arc<dyn Store>) {
         panic!("the first rotation rotates");
     };
     assert_eq!(got.dpop_jkt.as_deref(), Some("jkt-family"));
+}
+
+pub async fn grant_actor_round_trips(s: Arc<dyn Store>) {
+    let e = env();
+    let root = GrantRow {
+        actor: Some(GrantActor {
+            issuer: "https://spire.example.org".to_owned(),
+            subject: "spiffe://example.org/ns/agents/sa/planner 週".to_owned(),
+        }),
+        ..grant(&e, None, 1, None)
+    };
+    s.insert_grant(root.clone()).await.unwrap();
+    assert_eq!(s.get_grant(&e, root.id).await.unwrap(), Some(root.clone()));
+    assert_eq!(
+        s.get_grant_by_hash(&root.token_hash).await.unwrap(),
+        Some(root.clone())
+    );
+    let child = GrantRow {
+        actor: Some(GrantActor {
+            issuer: "https://spire.example.org".to_owned(),
+            subject: "spiffe://example.org/ns/agents/sa/coder".to_owned(),
+        }),
+        ..grant(&e, Some(root.id), 2, None)
+    };
+    s.insert_grant(child.clone()).await.unwrap();
+    let plain = grant(&e, None, 3, None);
+    s.insert_grant(plain.clone()).await.unwrap();
+    let listed = s.list_grants(&e).await.unwrap();
+    assert_eq!(listed, vec![root, child, plain.clone()]);
+    assert_eq!(
+        s.get_grant(&e, plain.id).await.unwrap().unwrap().actor,
+        None
+    );
 }
 
 pub async fn grant_purpose_round_trips(s: Arc<dyn Store>) {

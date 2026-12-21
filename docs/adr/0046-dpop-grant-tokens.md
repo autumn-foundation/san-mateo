@@ -95,6 +95,11 @@ Identity working group (SEP-1932), and MCP SDKs ship it.
   rotated, and a sender without the key is a thief. A bearer sign-in with
   a proof gets a bound access token, and its refresh token stays a bearer
   token (RFC 9449, section 5).
+- **Token exchange (ADR 0048).** A proof at the token endpoint binds the
+  token of a workload assertion or of a token exchange too. A subject
+  grant that requires DPoP needs a proof of its key, else the exchange is
+  `invalid_dpop_proof`, so a stolen bound token does not become an
+  unbound child. The child is bound to the key of the proof.
 - **ID-JAG `cnf`.** An ID-JAG with `cnf.jkt` (ADR 0021) needs a proof of
   that key at the token endpoint. A `cnf` with no `jkt` is refused. The
   new token is bound to the key.

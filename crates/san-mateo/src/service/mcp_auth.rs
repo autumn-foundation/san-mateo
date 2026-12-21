@@ -297,13 +297,17 @@ pub struct McpToken {
     /// The DPoP key thumbprint that the access token is bound to (ADR
     /// 0046). The token type is then `DPoP`, else `Bearer`.
     pub dpop_jkt: Option<String>,
+    /// The `issued_token_type` of a token exchange reply (RFC 8693).
+    /// `None` for each other grant type.
+    pub issued_token_type: Option<&'static str>,
 }
 
 /// The parameters of a token request, as the client sent them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpTokenRequest {
-    /// `grant_type`: `authorization_code`, `refresh_token`, or the JWT
-    /// bearer grant with an ID-JAG.
+    /// `grant_type`: `authorization_code`, `refresh_token`, the JWT
+    /// bearer grant with an ID-JAG or a workload assertion, or token
+    /// exchange.
     pub grant_type: Option<String>,
     /// `code`.
     pub code: Option<String>,
@@ -329,6 +333,21 @@ pub struct McpTokenRequest {
     /// The URLs of the token endpoint that a proof can name, each
     /// normalized with [`crate::dpop::normalize_htu`].
     pub dpop_urls: Vec<String>,
+    /// `scope`: for token exchange and the workload JWT bearer grant, the
+    /// integrations or scopes to keep (ADR 0048).
+    pub scope: Option<String>,
+    /// `subject_token`, for token exchange (RFC 8693).
+    pub subject_token: Option<String>,
+    /// `subject_token_type`.
+    pub subject_token_type: Option<String>,
+    /// `actor_token`: a workload assertion.
+    pub actor_token: Option<String>,
+    /// `actor_token_type`.
+    pub actor_token_type: Option<String>,
+    /// `requested_token_type`.
+    pub requested_token_type: Option<String>,
+    /// `audience`: as `resource`.
+    pub audience: Option<String>,
 }
 
 /// Returns `true` for a PKCE value: 43 to 128 characters of
@@ -379,7 +398,7 @@ impl SanMateo {
             .config
             .environments
             .iter()
-            .filter(|e| e.oauth_login_url.is_some() || !e.trusted_issuers.is_empty())
+            .filter(|e| e.has_token_endpoint())
             .map(|e| e.id.clone())
             .collect()
     }
@@ -392,14 +411,15 @@ impl SanMateo {
             .ok_or_else(|| Error::UnknownSignIn(env.to_owned()))
     }
 
-    /// Returns `Ok` when the environment has MCP sign-in: a login page, or
-    /// a trusted ID-JAG issuer (ADR 0021).
+    /// Returns `Ok` when the environment has MCP sign-in: a login page, a
+    /// trusted ID-JAG issuer (ADR 0021) or a trusted workload issuer (ADR
+    /// 0048).
     ///
     /// # Errors
     ///
     /// [`Error::UnknownSignIn`] otherwise.
     pub fn require_mcp_sign_in(&self, env: &str) -> Result<()> {
-        if self.accepts_id_jag(env) {
+        if self.accepts_id_jag(env) || self.accepts_workloads(env) {
             return Ok(());
         }
         self.login_page(env).map(|_| ())
@@ -791,12 +811,16 @@ impl SanMateo {
             Some("authorization_code") => {}
             Some("refresh_token") => return self.mcp_refresh(env, request, jkt).await,
             Some(super::id_jag::JWT_BEARER_GRANT) => {
-                return self.id_jag_token(env, request, jkt).await;
+                return self.jwt_bearer(env, request, jkt).await;
+            }
+            Some(super::workload::TOKEN_EXCHANGE_GRANT) => {
+                return self.token_exchange(env, request, jkt).await;
             }
             _ => {
                 return Ok(Err(token_error(
                     "unsupported_grant_type",
-                    "only authorization_code, refresh_token and the JWT bearer grant are supported",
+                    "only authorization_code, refresh_token, the JWT bearer grant and \
+                     token exchange are supported",
                 )));
             }
         }
@@ -1155,6 +1179,25 @@ impl SanMateo {
         now: DateTime<Utc>,
         jkt: Option<&str>,
     ) -> Result<McpToken> {
+        self.mint_as(env, client_name, approval, life_ms, now, None, jkt)
+            .await
+    }
+
+    /// As [`Self::mint`]. A grant records `actor` as its holder.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one argument for each part of the token"
+    )]
+    pub(super) async fn mint_as(
+        &self,
+        env: &str,
+        client_name: &str,
+        approval: &McpApproval,
+        life_ms: u64,
+        now: DateTime<Utc>,
+        actor: Option<crate::store::GrantActor>,
+        jkt: Option<&str>,
+    ) -> Result<McpToken> {
         match approval {
             McpApproval::Mcp { scopes, .. } => {
                 let ttl = i64::try_from(life_ms).unwrap_or(i64::MAX);
@@ -1187,6 +1230,7 @@ impl SanMateo {
                     scope: Some(scopes.join(" ")),
                     refresh_token: None,
                     dpop_jkt: jkt.map(str::to_owned),
+                    issued_token_type: None,
                 })
             }
             McpApproval::Grant {
@@ -1197,10 +1241,10 @@ impl SanMateo {
                 ..
             } => {
                 let created = self
-                    .create_grant(
+                    .create_grant_with(
                         env,
                         GrantSpec {
-                            display_name: client_name.to_owned(),
+                            display_name: cut(client_name, 255),
                             end_user_id: end_user_id.clone(),
                             integrations: integrations.clone(),
                             expires_in_ms: life_ms,
@@ -1209,6 +1253,7 @@ impl SanMateo {
                             require_dpop: jkt.is_some(),
                             dpop_jkt: jkt.map(str::to_owned),
                         },
+                        actor,
                     )
                     .await?;
                 Ok(McpToken {
@@ -1218,6 +1263,7 @@ impl SanMateo {
                     scope: None,
                     refresh_token: None,
                     dpop_jkt: jkt.map(str::to_owned),
+                    issued_token_type: None,
                 })
             }
         }

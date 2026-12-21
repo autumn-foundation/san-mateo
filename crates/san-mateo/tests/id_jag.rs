@@ -21,7 +21,7 @@ use san_mateo::provider::Catalog;
 use san_mateo::proxy::ProxySettings;
 use san_mateo::service::{
     CLIENT_ASSERTION_TYPE, EndUserClaim, EnvironmentConfig, JWT_BEARER_GRANT, SanMateo,
-    TrustedIssuer,
+    TOKEN_EXCHANGE_GRANT, TrustedIssuer,
 };
 use san_mateo::store::{GrantIntegration, MemoryStore};
 use san_mateo::transport::{HttpResponse, MemoryTransport};
@@ -284,7 +284,12 @@ async fn metadata_lists_the_grant_profile() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         dev["grant_types_supported"],
-        json!(["authorization_code", "refresh_token", JWT_BEARER_GRANT])
+        json!([
+            "authorization_code",
+            "refresh_token",
+            JWT_BEARER_GRANT,
+            TOKEN_EXCHANGE_GRANT
+        ])
     );
     assert_eq!(
         dev["token_endpoint_auth_methods_supported"],
@@ -310,7 +315,10 @@ async fn metadata_lists_the_grant_profile() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(corp["issuer"], json!(CORP));
-    assert_eq!(corp["grant_types_supported"], json!([JWT_BEARER_GRANT]));
+    assert_eq!(
+        corp["grant_types_supported"],
+        json!([JWT_BEARER_GRANT, TOKEN_EXCHANGE_GRANT])
+    );
     assert_eq!(corp["response_types_supported"], json!([]));
     assert!(corp.get("authorization_endpoint").is_none());
     assert!(corp.get("revocation_endpoint").is_none());

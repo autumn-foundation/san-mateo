@@ -6,9 +6,9 @@ use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use san_mateo::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization, Tags};
 use san_mateo::store::{
-    ApiKeyRow, ConnectSessionRow, ConnectionRow, EnvironmentStateRow, GrantCallRow, GrantRow,
-    IntegrationRow, McpAuthRequestRow, McpRefreshFamilyRow, OAuthSessionRow, RecordRow, SyncCounts,
-    SyncStateRow, SyncStatus,
+    ApiKeyRow, ConnectSessionRow, ConnectionRow, EnvironmentStateRow, GrantActor, GrantCallRow,
+    GrantRow, IntegrationRow, McpAuthRequestRow, McpRefreshFamilyRow, OAuthSessionRow, RecordRow,
+    SyncCounts, SyncStateRow, SyncStatus,
 };
 use san_mateo::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -616,6 +616,8 @@ pub struct GrantDb {
     pub require_purpose: bool,
     pub require_dpop: bool,
     pub dpop_jkt: Option<String>,
+    pub actor_issuer: Option<String>,
+    pub actor_subject: Option<String>,
 }
 
 impl GrantDb {
@@ -637,6 +639,8 @@ impl GrantDb {
             require_purpose: r.require_purpose,
             require_dpop: r.require_dpop,
             dpop_jkt: r.dpop_jkt.clone(),
+            actor_issuer: r.actor.as_ref().map(|a| a.issuer.clone()),
+            actor_subject: r.actor.as_ref().map(|a| a.subject.clone()),
         })
     }
 
@@ -658,6 +662,10 @@ impl GrantDb {
             require_purpose: self.require_purpose,
             require_dpop: self.require_dpop,
             dpop_jkt: self.dpop_jkt,
+            actor: match (self.actor_issuer, self.actor_subject) {
+                (Some(issuer), Some(subject)) => Some(GrantActor { issuer, subject }),
+                _ => None,
+            },
         })
     }
 }

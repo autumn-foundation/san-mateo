@@ -63,6 +63,10 @@ version change can break the API.
   `dpop_urls`. Set `None` (or an empty `Vec`) for the old behaviour.
   `SanMateo::authorize` refuses an API key from a DPoP sign-in: use
   `SanMateo::authorize_sender` with the proof.
+- Run migration `20261220053551_grant_actor`. The server metadata of each
+  token endpoint now lists the token exchange grant. `McpToken` has a new
+  field, `issued_token_type`, and `McpTokenRequest` has the token
+  exchange fields: a struct literal of either needs them.
 - An agent that asks for retries uses more of its grant budget: one call
   for each send. Give such a grant a larger `max_uses`.
 - A custom `OAUTH1` provider whose request token URL or proxy
@@ -90,6 +94,21 @@ version change can break the API.
   of its key, else the sign-in is revoked. An ID-JAG with `cnf.jkt` now
   works with a proof of that key, where it was refused before. New in
   Rust: `SanMateo::authorize_sender` and `TokenPresentation`. ADR 0046.
+- **Workload identity and token exchange** (ADR 0048). An environment can
+  trust workload issuers (`EnvironmentConfig::trusted_workloads`,
+  `[[san_mateo.trusted_workload]]`): SPIRE with a SPIFFE `trust_domain`, a
+  CI token service, a cloud workload token. A workload sends its assertion
+  to `/oauth2/{env}/token` with the JWT bearer grant (the MCP workload
+  identity federation shape, no client secret) and gets a grant or an API
+  key. The token endpoint also takes RFC 8693 token exchange: a grant
+  token as `subject_token` and a workload assertion as `actor_token` give
+  a child grant that the workload holds. Each integration of the child
+  gets the lowest access of the parent, the actor issuer and `scope`
+  (`policy::exchange_access`, with Verus proofs that an exchange never
+  widens the parent or the actor). A grant now has `actor` (`issuer`,
+  `subject`) in `GET /grants`, `GET /grants/{id}` and the grant tree.
+  Migration `20261220053551_grant_actor` (both stores) adds
+  `actor_issuer` and `actor_subject` to `sm_grants`.
 - **Delegation chains that a downstream can read.** For each integration
   that the owner lists in `EnvironmentConfig::txn_tokens` (or the
   `[san_mateo.txn_token]` table, with the key in the variable of

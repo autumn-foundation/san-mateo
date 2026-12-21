@@ -182,7 +182,7 @@ fn client_error(why: impl Into<String>) -> McpTokenError {
     token_error("invalid_client", why)
 }
 
-fn grant_error(why: impl Into<String>) -> McpTokenError {
+pub(super) fn grant_error(why: impl Into<String>) -> McpTokenError {
     token_error("invalid_grant", why)
 }
 
@@ -200,7 +200,7 @@ const fn verdict_text(verdict: u8) -> &'static str {
 }
 
 /// The scope text of the integrations of a grant.
-fn integration_scopes(list: &[GrantIntegration]) -> String {
+pub(super) fn integration_scopes(list: &[GrantIntegration]) -> String {
     list.iter()
         .map(|i| {
             format!(
@@ -215,7 +215,7 @@ fn integration_scopes(list: &[GrantIntegration]) -> String {
 
 /// The integrations that the `scope` claim asks for:
 /// `integration:<key>:read` and `integration:<key>:write`.
-fn asked_integrations(scopes: &[String]) -> Vec<GrantIntegration> {
+pub(super) fn asked_integrations(scopes: &[String]) -> Vec<GrantIntegration> {
     let mut out: Vec<GrantIntegration> = Vec::new();
     for s in scopes {
         let Some(rest) = s.strip_prefix("integration:") else {
@@ -581,7 +581,7 @@ fn cnf_check(jwt: &Jwt, jkt: Option<&str>) -> std::result::Result<(), McpTokenEr
 /// The MCP endpoint of an ID-JAG: its `resource` claim, or the `resource`
 /// parameter. When both are present they must be the same.
 impl SanMateo {
-    fn id_jag_resource(
+    pub(super) fn id_jag_resource(
         &self,
         jwt: &Jwt,
         param: Option<&str>,
