@@ -1637,7 +1637,7 @@ async fn main() {
                 record_reads,
                 restores,
                 hook_cost,
-                key_reads: _,
+                key_reads,
             } = counts;
             // Write the profile before the checks: a failed check also shows
             // the profile.
@@ -1657,6 +1657,14 @@ async fn main() {
                 "the tick started {} transactions for {} sync runs",
                 work.transactions,
                 work.runs
+            );
+            // The fixture sets no webhook URL: no event goes out, and no
+            // event reads the rotated webhook signing key.
+            assert_eq!(
+                key_reads,
+                0,
+                "{} read the webhook signing key for events that go nowhere",
+                probe.name()
             );
             // Each store reads the states of the records of a batch with one
             // statement, not one statement for each record.
