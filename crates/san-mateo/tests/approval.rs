@@ -473,6 +473,8 @@ async fn grant_caller(h: &Harness) -> GrantCaller {
                 max_uses: None,
                 require_purpose: false,
                 approval: ApprovalMode::Writes,
+                require_dpop: false,
+                dpop_jkt: None,
             },
         )
         .await

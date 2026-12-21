@@ -94,7 +94,9 @@ it. One approval lets one call through.
   own grant. `?wait_ms=` (at most 25 seconds) is a long poll: the server
   reads the request again every 500 ms through `Runtime`, so it works on
   a Worker too. A request of another grant and an unknown id give the
-  same 404 `unknown_approval`.
+  same 404 `unknown_approval`. The token passes the DPoP sender check
+  (ADR 0046), as on each other holder route. The proof header of the
+  agent never goes into the hash of the call: it is new on each send.
 - `ProviderCaller::approval` reads it from each caller, and
   `caller::call_when_approved` makes the parked call: it calls, waits with
   long polls up to a time that the agent gives, and sends the same call

@@ -83,6 +83,8 @@ async fn grant_with(h: &Harness, write: bool, approval: ApprovalMode) -> (uuid::
                 max_uses: Some(5),
                 require_purpose: false,
                 approval,
+                require_dpop: false,
+                dpop_jkt: None,
             },
         )
         .await

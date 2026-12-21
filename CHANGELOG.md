@@ -59,6 +59,16 @@ version change can break the API.
   `ApprovalMode::None` keeps the old behaviour. `ProviderCaller` has a new
   method, `approval`. A `Store` implementation needs the six new grant
   approval methods. Run the migrations.
+- `GrantRow`, `GrantSpec`, `NarrowSpec` and `Grant` have the new fields
+  `require_dpop` and `dpop_jkt`. Set `require_dpop: false, dpop_jkt: None`
+  in a struct literal for the old behaviour. A `Store` of your own needs
+  the new method `bind_grant_key`. The database stores add the migration
+  `20261220054626_dpop`. The new error `Error::DpopRefused` gives 401.
+- `ApiKeyRow` and `McpRefreshFamilyRow` have the new field `dpop_jkt`,
+  `McpToken` has `dpop_jkt`, and `McpTokenRequest` has `dpop_proof` and
+  `dpop_urls`. Set `None` (or an empty `Vec`) for the old behaviour.
+  `SanMateo::authorize` refuses an API key from a DPoP sign-in: use
+  `SanMateo::authorize_sender` with the proof.
 - Run migration `20261220053551_grant_actor`. The server metadata of each
   token endpoint now lists the token exchange grant. `McpToken` has a new
   field, `issued_token_type`, and `McpTokenRequest` has the token
@@ -91,6 +101,23 @@ version change can break the API.
   `Error::ApprovalPending` and `Error::UnknownApproval`. Five policy
   functions with Verus proofs. Migration `20261220054540_grant_approvals`
   in both database stores. ADR 0050.
+- **DPoP on grant tokens.** A grant with `"require_dpop": true` takes
+  only `Authorization: DPoP` requests with a DPoP proof (RFC 9449) of the
+  key of its holder, so a stolen token alone does not use it. Give the
+  key thumbprint (`dpop_jkt`, RFC 7638) at creation, or let the first
+  good proof bind the grant. Each holder route checks the proof, a `jti`
+  is good once, and a narrowed grant keeps DPoP. New in Rust:
+  `dpop::DpopKey`, `RemoteClient::with_dpop`, `SanMateo::grant_sender`.
+  The Verus spec proves that a DPoP grant never takes a bearer request.
+  ADR 0046.
+- **DPoP on MCP sign-in tokens.** `POST /oauth2/{env}/token` takes a
+  `DPoP` proof. The new access token (an API key for `/mcp`, a grant for
+  `/grant/mcp`) and the refresh token are bound to the key of the client,
+  and the reply has `token_type` `DPoP`. A bound API key takes only DPoP
+  requests with a proof of its key. A bound refresh token needs a proof
+  of its key, else the sign-in is revoked. An ID-JAG with `cnf.jkt` now
+  works with a proof of that key, where it was refused before. New in
+  Rust: `SanMateo::authorize_sender` and `TokenPresentation`. ADR 0046.
 - **Call policy hook.** An outside policy engine can refuse a grant call.
   San Mateo asks it after the grant chain allows the call and before it
   charges the call. The built-in engine speaks the OpenID AuthZEN
@@ -205,6 +232,16 @@ version change can break the API.
   directly, not into a `String` for each field first. The bytes do not
   change. `cargo xtask bench records_page`: instructions -12.1 %, heap
   blocks -44.0 % for each call (`docs/perf/records_page/README.md`).
+- **A SQLite sync state write is one statement.** `SqliteStore` and
+  `DoStore` wrote a sync state in a write transaction of five statements:
+  `BEGIN IMMEDIATE`, a check that the connection exists, a read of the
+  stored state, the upsert and `COMMIT`. Now they send one upsert. Its
+  `json_set` keeps the stored `paused`, `frequency_override_ms` and
+  `checkpoint`, as the `PgStore` upsert does. An unknown connection still
+  gives `Error::UnknownConnection`. In the ledger profile of one tick at
+  8,000 connections, statements go from 2,023 to 1,239 and write
+  transactions from 197 to 1, with the same results and the same page
+  writes. See `docs/perf/ledger/sqlite-sync-write-*`.
 
 ### Fixed
 

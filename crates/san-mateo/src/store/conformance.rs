@@ -82,6 +82,8 @@ where
     grant_calls(make().await).await;
     environment_grant_calls_page_in_order(make().await).await;
     grant_purpose_round_trips(make().await).await;
+    grant_dpop_binds_once(make().await).await;
+    dpop_keys_round_trip(make().await).await;
     grant_actor_round_trips(make().await).await;
     grant_approval_mode_round_trips(make().await).await;
     grant_approvals(make().await).await;
@@ -1500,6 +1502,8 @@ pub async fn writes_for_an_unknown_connection_fail(s: Arc<dyn Store>) {
         );
         unknown(s.put_sync_state(sync_state(conn, "s")).await);
         unknown(s.set_sync_paused(sync_state(conn, "s")).await);
+        unknown(s.set_sync_frequency(sync_state(conn, "s")).await);
+        unknown(s.set_sync_checkpoint(sync_state(conn, "s")).await);
         let q = RecordQuery {
             model: "m".to_owned(),
             limit: 10,
@@ -1906,6 +1910,8 @@ fn grant(env: &str, parent: Option<Uuid>, created: i64, max_uses: Option<u64>) -
         created_at: t(created),
         revoked_at: None,
         last_used_at: None,
+        require_dpop: false,
+        dpop_jkt: None,
         actor: None,
     }
 }
@@ -2032,6 +2038,79 @@ pub async fn grant_calls(s: Arc<dyn Store>) {
             .unwrap()
             .is_empty()
     );
+}
+
+pub async fn grant_dpop_binds_once(s: Arc<dyn Store>) {
+    let e = env();
+    let bound = GrantRow {
+        require_dpop: true,
+        dpop_jkt: Some("jkt-bound".to_owned()),
+        ..grant(&e, None, 1, None)
+    };
+    let open = GrantRow {
+        require_dpop: true,
+        ..grant(&e, None, 2, None)
+    };
+    let bearer = grant(&e, None, 3, None);
+    for g in [bound.clone(), open.clone(), bearer.clone()] {
+        s.insert_grant(g).await.unwrap();
+    }
+    // Both fields round-trip.
+    assert_eq!(
+        s.get_grant(&e, bound.id).await.unwrap(),
+        Some(bound.clone())
+    );
+    assert_eq!(s.get_grant(&e, open.id).await.unwrap(), Some(open.clone()));
+    // A bound grant keeps its key. A bearer grant takes no key.
+    assert!(!s.bind_grant_key(&e, bound.id, "jkt-x").await.unwrap());
+    assert!(!s.bind_grant_key(&e, bearer.id, "jkt-x").await.unwrap());
+    let got = s.get_grant(&e, bearer.id).await.unwrap().unwrap();
+    assert_eq!(got.dpop_jkt, None);
+    // Another environment and an unknown grant change nothing.
+    assert!(!s.bind_grant_key(&env(), open.id, "jkt-x").await.unwrap());
+    assert!(!s.bind_grant_key(&e, Uuid::new_v4(), "jkt-x").await.unwrap());
+    // The first bind wins.
+    assert!(s.bind_grant_key(&e, open.id, "jkt-first").await.unwrap());
+    assert!(!s.bind_grant_key(&e, open.id, "jkt-second").await.unwrap());
+    let got = s.get_grant(&e, open.id).await.unwrap().unwrap();
+    assert_eq!(got.dpop_jkt.as_deref(), Some("jkt-first"));
+    assert_eq!(
+        s.get_grant_by_hash(&open.token_hash).await.unwrap(),
+        Some(got)
+    );
+}
+
+pub async fn dpop_keys_round_trip(s: Arc<dyn Store>) {
+    let e = env();
+    let bound = ApiKeyRow {
+        dpop_jkt: Some("jkt-key".to_owned()),
+        ..api_key(&e, "bound", 1)
+    };
+    s.insert_api_key(bound.clone()).await.unwrap();
+    assert_eq!(
+        s.get_api_key_by_hash(&bound.key_hash).await.unwrap(),
+        Some(bound.clone())
+    );
+    let plain = api_key(&e, "plain", 2);
+    s.insert_api_key(plain.clone()).await.unwrap();
+    assert_eq!(s.list_api_keys(&e).await.unwrap(), vec![bound, plain]);
+
+    let f = McpRefreshFamilyRow {
+        dpop_jkt: Some("jkt-family".to_owned()),
+        ..family(&e, 1, 1_000)
+    };
+    let first = refresh_hash();
+    s.insert_mcp_refresh_family(f.clone(), &first)
+        .await
+        .unwrap();
+    let McpRefreshRotation::Rotated(got) = s
+        .rotate_mcp_refresh_token(&e, &first, &refresh_hash(), t(5))
+        .await
+        .unwrap()
+    else {
+        panic!("the first rotation rotates");
+    };
+    assert_eq!(got.dpop_jkt.as_deref(), Some("jkt-family"));
 }
 
 pub async fn grant_actor_round_trips(s: Arc<dyn Store>) {
@@ -2377,6 +2456,7 @@ fn api_key(env: &str, name: &str, created: i64) -> ApiKeyRow {
         created_at: t(created),
         last_used_at: None,
         expires_at: None,
+        dpop_jkt: None,
     }
 }
 
@@ -2426,6 +2506,7 @@ fn family(env: &str, created: i64, life: i64) -> McpRefreshFamilyRow {
         created_at: t(created),
         expires_at: t(created + life),
         revoked_at: None,
+        dpop_jkt: None,
     }
 }
 

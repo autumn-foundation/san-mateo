@@ -339,6 +339,8 @@ mod tests {
             expires_at: Utc.timestamp_opt(expires_s, 0).unwrap(),
             require_purpose: false,
             approval: crate::store::ApprovalMode::None,
+            require_dpop: false,
+            dpop_jkt: None,
             max_uses: None,
             uses: 0,
             created_at: Utc

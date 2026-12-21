@@ -91,6 +91,8 @@ async fn grant_token(h: &Harness) -> String {
                 max_uses: None,
                 require_purpose: false,
                 approval: san_mateo::store::ApprovalMode::None,
+                require_dpop: false,
+                dpop_jkt: None,
             },
         )
         .await

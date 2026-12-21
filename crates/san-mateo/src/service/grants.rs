@@ -74,6 +74,12 @@ pub struct GrantSpec {
     pub require_purpose: bool,
     /// The calls that wait until a person approves them (ADR 0050).
     pub approval: ApprovalMode,
+    /// Take only DPoP requests (ADR 0046). With no `dpop_jkt`, the first
+    /// good proof binds the grant to its key.
+    pub require_dpop: bool,
+    /// The JWK SHA-256 thumbprint (RFC 7638) of the key of the holder. It
+    /// implies `require_dpop`.
+    pub dpop_jkt: Option<String>,
 }
 
 /// What a child grant asks for. Each limit can only narrow the parent.
@@ -94,6 +100,13 @@ pub struct NarrowSpec {
     /// The calls that wait until a person approves them. The child takes
     /// the stricter of this mode and the mode of the parent (ADR 0050).
     pub approval: ApprovalMode,
+    /// Take only DPoP requests. A child of a grant that requires DPoP
+    /// requires it too, whatever this asks.
+    pub require_dpop: bool,
+    /// The key thumbprint of the holder of the child, for example a
+    /// sub-agent with its own key. It implies `require_dpop`. `None`: the
+    /// key of the parent.
+    pub dpop_jkt: Option<String>,
 }
 
 /// A grant, with no token.
@@ -125,6 +138,11 @@ pub struct Grant {
     pub revoked_at: Option<DateTime<Utc>>,
     /// The last time that a call used the grant.
     pub last_used_at: Option<DateTime<Utc>>,
+    /// The grant takes only DPoP requests (ADR 0046).
+    pub require_dpop: bool,
+    /// The key thumbprint of the holder. `None` with `require_dpop`: the
+    /// first good proof binds it.
+    pub dpop_jkt: Option<String>,
     /// The workload that holds the grant, when a token exchange or a
     /// workload assertion made it (ADR 0048).
     pub actor: Option<GrantActor>,
@@ -203,6 +221,8 @@ pub(super) fn to_grant(row: GrantRow) -> Grant {
         created_at: row.created_at,
         revoked_at: row.revoked_at,
         last_used_at: row.last_used_at,
+        require_dpop: row.require_dpop,
+        dpop_jkt: row.dpop_jkt,
         actor: row.actor,
     }
 }
@@ -238,6 +258,21 @@ pub(super) fn check_ttl(ms: u64) -> Result<()> {
         return Err(invalid("expires_in_ms must be 1 to 31622400000"));
     }
     Ok(())
+}
+
+/// Checks a key thumbprint: base64url of a SHA-256 digest, 43 characters.
+pub(super) fn check_jkt(jkt: &str) -> Result<()> {
+    let ok = jkt.len() == 43
+        && jkt
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(
+            "dpop_jkt must be a JWK SHA-256 thumbprint: 43 base64url characters",
+        ))
+    }
 }
 
 pub(super) fn check_integrations(list: &[GrantIntegration]) -> Result<()> {
@@ -322,6 +357,9 @@ impl SanMateo {
         }
         check_ttl(spec.expires_in_ms)?;
         check_integrations(&spec.integrations)?;
+        if let Some(jkt) = &spec.dpop_jkt {
+            check_jkt(jkt)?;
+        }
         for i in &spec.integrations {
             self.inner
                 .store
@@ -347,6 +385,8 @@ impl SanMateo {
             created_at: now,
             revoked_at: None,
             last_used_at: None,
+            require_dpop: spec.require_dpop || spec.dpop_jkt.is_some(),
+            dpop_jkt: spec.dpop_jkt,
             actor,
         })
         .await
@@ -404,6 +444,18 @@ impl SanMateo {
         if integrations.is_empty() {
             return Err(invalid("the parent grant lists none of these integrations"));
         }
+        if let Some(jkt) = &spec.dpop_jkt {
+            check_jkt(jkt)?;
+        }
+        let require_dpop = crate::policy::grant_narrow_dpop(
+            parent.require_dpop,
+            spec.require_dpop || spec.dpop_jkt.is_some(),
+        );
+        let dpop_jkt = if require_dpop {
+            spec.dpop_jkt.clone().or_else(|| parent.dpop_jkt.clone())
+        } else {
+            None
+        };
         let asked_expiry = match spec.expires_in_ms {
             Some(ttl) => {
                 check_ttl(ttl)?;
@@ -436,6 +488,8 @@ impl SanMateo {
             created_at: now,
             revoked_at: None,
             last_used_at: None,
+            require_dpop,
+            dpop_jkt,
             actor,
         })
         .await

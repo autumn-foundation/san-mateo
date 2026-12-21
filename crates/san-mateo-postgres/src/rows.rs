@@ -410,6 +410,7 @@ pub struct ApiKeyDb {
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
+    pub dpop_jkt: Option<String>,
 }
 
 impl ApiKeyDb {
@@ -423,6 +424,7 @@ impl ApiKeyDb {
             created_at: r.created_at,
             last_used_at: r.last_used_at,
             expires_at: r.expires_at,
+            dpop_jkt: r.dpop_jkt.clone(),
         })
     }
 
@@ -436,6 +438,7 @@ impl ApiKeyDb {
             created_at: self.created_at,
             last_used_at: self.last_used_at,
             expires_at: self.expires_at,
+            dpop_jkt: self.dpop_jkt,
         })
     }
 }
@@ -521,6 +524,7 @@ pub struct McpRefreshFamilyDb {
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+    pub dpop_jkt: Option<String>,
 }
 
 impl McpRefreshFamilyDb {
@@ -536,6 +540,7 @@ impl McpRefreshFamilyDb {
             created_at: r.created_at,
             expires_at: r.expires_at,
             revoked_at: r.revoked_at,
+            dpop_jkt: r.dpop_jkt,
         }
     }
 
@@ -551,6 +556,7 @@ impl McpRefreshFamilyDb {
             created_at: self.created_at,
             expires_at: self.expires_at,
             revoked_at: self.revoked_at,
+            dpop_jkt: self.dpop_jkt,
         }
     }
 }
@@ -608,6 +614,8 @@ pub struct GrantDb {
     pub revoked_at: Option<DateTime<Utc>>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub require_purpose: bool,
+    pub require_dpop: bool,
+    pub dpop_jkt: Option<String>,
     pub actor_issuer: Option<String>,
     pub actor_subject: Option<String>,
     pub approval: String,
@@ -630,6 +638,8 @@ impl GrantDb {
             revoked_at: r.revoked_at,
             last_used_at: r.last_used_at,
             require_purpose: r.require_purpose,
+            require_dpop: r.require_dpop,
+            dpop_jkt: r.dpop_jkt.clone(),
             actor_issuer: r.actor.as_ref().map(|a| a.issuer.clone()),
             actor_subject: r.actor.as_ref().map(|a| a.subject.clone()),
             approval: r.approval.as_str().to_owned(),
@@ -652,6 +662,8 @@ impl GrantDb {
             revoked_at: self.revoked_at,
             last_used_at: self.last_used_at,
             require_purpose: self.require_purpose,
+            require_dpop: self.require_dpop,
+            dpop_jkt: self.dpop_jkt,
             actor: match (self.actor_issuer, self.actor_subject) {
                 (Some(issuer), Some(subject)) => Some(GrantActor { issuer, subject }),
                 _ => None,

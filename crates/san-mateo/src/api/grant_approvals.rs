@@ -6,11 +6,10 @@
 
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::HeaderMap;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::grants::grant_token;
+use super::grants::GrantHolder;
 use super::{ApiError, ApiResult, Env, invalid, query_get, query_pairs};
 use crate::error::Error;
 use crate::service::{ApprovalStatus, GrantApproval, MAX_GRANT_APPROVALS, SanMateo};
@@ -120,14 +119,15 @@ async fn decide(
 }
 
 /// `GET /grant/approvals/{id}`: the holder reads a request of its own grant.
-/// `wait_ms` (at most 25000) waits while the request is pending.
+/// `wait_ms` (at most 25000) waits while the request is pending. The token
+/// passes the DPoP sender check of [`GrantHolder`] (ADR 0046).
 pub(super) async fn holder_approval(
     State(san): State<SanMateo>,
-    headers: HeaderMap,
+    holder: GrantHolder,
     Path(id): Path<String>,
     RawQuery(q): RawQuery,
 ) -> ApiResult<axum::Json<Value>> {
-    let token = grant_token(&headers)?;
+    let token = holder.0.as_str();
     let pairs = query_pairs(q.as_deref());
     only_known(&pairs, &["wait_ms"])?;
     let wait = match query_get(&pairs, "wait_ms") {

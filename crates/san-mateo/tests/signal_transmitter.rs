@@ -115,6 +115,8 @@ fn spec(end_user: &str, max_uses: Option<u64>) -> GrantSpec {
         max_uses,
         require_purpose: false,
         approval: san_mateo::store::ApprovalMode::None,
+        require_dpop: false,
+        dpop_jkt: None,
     }
 }
 

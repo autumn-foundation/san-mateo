@@ -749,34 +749,49 @@ fn write_record(
     Ok(change)
 }
 
-/// Adds a sync state, or changes the stored one with `merge`. Returns
-/// `false` when the connection does not exist.
-fn write_sync_state(
-    c: &mut Connection,
-    row: &SyncStateRow,
-    merge: impl FnOnce(SyncData) -> SyncData,
-) -> rusqlite::Result<bool> {
-    let tx = write_tx(c)?;
-    let conn = row.connection.to_string();
-    if !connection_exists(&tx, row.connection)? {
-        return Ok(false);
-    }
-    let stored: Option<SyncData> = tx
-        .query_row(
-            "SELECT data FROM sm_sync_states WHERE connection = ?1 AND sync_name = ?2",
-            params![conn, row.sync_name],
-            |r| get_json(r, 0),
-        )
-        .optional()?;
-    let data = stored.map_or_else(|| SyncData::of(row), merge);
-    let text = serde_json::to_string(&data).map_err(|e| conversion(0, Type::Text, e))?;
-    tx.execute(
-        "INSERT INTO sm_sync_states (connection, sync_name, data) VALUES (?1, ?2, ?3) \
-         ON CONFLICT (connection, sync_name) DO UPDATE SET data = excluded.data",
-        params![conn, row.sync_name, text],
+/// The change of a stored sync state at the end of a run: the new state,
+/// with the stored `paused`, `frequency_override_ms` and `checkpoint`. These
+/// fields have their own writes. The same as in the Postgres store. A row
+/// from before `frequency_override_ms` and `checkpoint` has no key for them:
+/// `json(NULL)` is NULL, and `json_set` writes a JSON `null` for it.
+const SYNC_STATE_RUN: &str = "json_set(excluded.data, \
+     '$.paused', json(COALESCE(sm_sync_states.data -> '$.paused', 'false')), \
+     '$.frequency_override_ms', json(sm_sync_states.data -> '$.frequency_override_ms'), \
+     '$.checkpoint', json(sm_sync_states.data -> '$.checkpoint'))";
+
+/// The change of a stored sync state for a pause: only `paused`.
+const SYNC_STATE_PAUSED: &str =
+    "json_set(sm_sync_states.data, '$.paused', json(excluded.data -> '$.paused'))";
+
+/// The change of a stored sync state for a frequency: only
+/// `frequency_override_ms`.
+const SYNC_STATE_FREQUENCY: &str = "json_set(sm_sync_states.data, \
+     '$.frequency_override_ms', json(excluded.data -> '$.frequency_override_ms'))";
+
+/// The change of a stored sync state for a checkpoint: only `checkpoint`.
+const SYNC_STATE_CHECKPOINT: &str =
+    "json_set(sm_sync_states.data, '$.checkpoint', json(excluded.data -> '$.checkpoint'))";
+
+/// Adds a sync state, or changes the stored one with `update` (one of the
+/// `SYNC_STATE_*` expressions). Returns `false` when the connection does not
+/// exist.
+///
+/// It is one statement, so it needs no transaction: no read of the stored
+/// state and no check of the connection before the write.
+fn write_sync_state(c: &Connection, row: &SyncStateRow, update: &str) -> rusqlite::Result<bool> {
+    let text =
+        serde_json::to_string(&SyncData::of(row)).map_err(|e| conversion(0, Type::Text, e))?;
+    // `WHERE` in the `SELECT` also removes the parse ambiguity of an upsert
+    // after `INSERT ... SELECT`.
+    let n = c.execute(
+        &format!(
+            "INSERT INTO sm_sync_states (connection, sync_name, data) \
+             SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM sm_connections WHERE id = ?1) \
+             ON CONFLICT (connection, sync_name) DO UPDATE SET data = {update}"
+        ),
+        params![row.connection.to_string(), row.sync_name, text],
     )?;
-    tx.commit()?;
-    Ok(true)
+    Ok(n == 1)
 }
 
 #[async_trait]
@@ -1348,7 +1363,8 @@ impl Store for SqliteStore {
                 let a = tx.execute(
                     &format!(
                         "INSERT INTO sm_mcp_refresh_families ({FAMILY_COLUMNS}) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING"
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                         ON CONFLICT DO NOTHING"
                     ),
                     params![
                         row.id.to_string(),
@@ -1361,6 +1377,7 @@ impl Store for SqliteStore {
                         us(row.created_at),
                         us(row.expires_at),
                         row.revoked_at.map(us),
+                        row.dpop_jkt,
                     ],
                 )?;
                 let b = tx.execute(
@@ -1748,12 +1765,7 @@ impl Store for SqliteStore {
             .write(move |c| {
                 // `paused`, `frequency_override_ms` and `checkpoint` have
                 // their own writes: keep the stored values.
-                write_sync_state(c, &row, |old| SyncData {
-                    paused: old.paused,
-                    frequency_override_ms: old.frequency_override_ms,
-                    checkpoint: old.checkpoint,
-                    ..SyncData::of(&row)
-                })
+                write_sync_state(c, &row, SYNC_STATE_RUN)
             })
             .await?;
         if written {
@@ -1766,10 +1778,7 @@ impl Store for SqliteStore {
     async fn set_sync_paused(&self, row: SyncStateRow) -> Result<()> {
         let id = row.connection;
         let written = self
-            .write(move |c| {
-                let paused = row.paused;
-                write_sync_state(c, &row, |old| SyncData { paused, ..old })
-            })
+            .write(move |c| write_sync_state(c, &row, SYNC_STATE_PAUSED))
             .await?;
         if written {
             Ok(())
@@ -1781,13 +1790,7 @@ impl Store for SqliteStore {
     async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
         let id = row.connection;
         let written = self
-            .write(move |c| {
-                let f = row.frequency_override_ms;
-                write_sync_state(c, &row, |old| SyncData {
-                    frequency_override_ms: f,
-                    ..old
-                })
-            })
+            .write(move |c| write_sync_state(c, &row, SYNC_STATE_FREQUENCY))
             .await?;
         if written {
             Ok(())
@@ -1799,13 +1802,7 @@ impl Store for SqliteStore {
     async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()> {
         let id = row.connection;
         let written = self
-            .write(move |c| {
-                let cp = row.checkpoint.clone();
-                write_sync_state(c, &row, |old| SyncData {
-                    checkpoint: cp,
-                    ..old
-                })
-            })
+            .write(move |c| write_sync_state(c, &row, SYNC_STATE_CHECKPOINT))
             .await?;
         if written {
             Ok(())
@@ -1879,8 +1876,8 @@ impl Store for SqliteStore {
             .write(move |c| {
                 c.execute(
                     "INSERT INTO sm_api_keys (id, environment, display_name, key_hash, scopes, \
-                     created_at, last_used_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-                     ON CONFLICT DO NOTHING",
+                     created_at, last_used_at, expires_at, dpop_jkt) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT DO NOTHING",
                     params![
                         row.id.to_string(),
                         row.environment,
@@ -1890,6 +1887,7 @@ impl Store for SqliteStore {
                         us(row.created_at),
                         row.last_used_at.map(us),
                         row.expires_at.map(us),
+                        row.dpop_jkt,
                     ],
                 )
             })
@@ -1972,10 +1970,10 @@ impl Store for SqliteStore {
                 let n = tx.execute(
                     "INSERT INTO sm_grants (id, environment, parent_id, display_name, \
                      end_user_id, token_hash, integrations, expires_at, max_uses, uses, \
-                     created_at, revoked_at, last_used_at, require_purpose, actor_issuer, \
-                     actor_subject, approval) \
+                     created_at, revoked_at, last_used_at, require_purpose, require_dpop, \
+                     dpop_jkt, actor_issuer, actor_subject, approval) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
-                     ?16, ?17) \
+                     ?16, ?17, ?18, ?19) \
                      ON CONFLICT DO NOTHING",
                     params![
                         row.id.to_string(),
@@ -1992,6 +1990,8 @@ impl Store for SqliteStore {
                         row.revoked_at.map(us),
                         row.last_used_at.map(us),
                         row.require_purpose,
+                        row.require_dpop,
+                        row.dpop_jkt,
                         row.actor.as_ref().map(|a| a.issuer.clone()),
                         row.actor.as_ref().map(|a| a.subject.clone()),
                         row.approval.as_str(),
@@ -2063,6 +2063,22 @@ impl Store for SqliteStore {
                     "UPDATE sm_grants SET revoked_at = COALESCE(revoked_at, ?3) \
                      WHERE id = ?1 AND environment = ?2",
                     params![id.to_string(), env, us(at)],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn bind_grant_key(&self, env: &str, id: Uuid, jkt: &str) -> Result<bool> {
+        let env = env.to_owned();
+        let jkt = jkt.to_owned();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sm_grants SET dpop_jkt = ?3 \
+                     WHERE id = ?1 AND environment = ?2 AND require_dpop = 1 \
+                     AND dpop_jkt IS NULL",
+                    params![id.to_string(), env, jkt],
                 )
             })
             .await?;
@@ -2342,7 +2358,7 @@ impl Store for SqliteStore {
 
 const GRANT_COLUMNS: &str = "id, environment, parent_id, display_name, end_user_id, token_hash, \
      integrations, expires_at, max_uses, uses, created_at, revoked_at, last_used_at, \
-     require_purpose, actor_issuer, actor_subject, approval";
+     require_purpose, require_dpop, dpop_jkt, actor_issuer, actor_subject, approval";
 
 const GRANT_APPROVAL_COLUMNS: &str = "id, environment, grant_id, integration, method, path, \
      call_hash, goal, intent, state, created_at, expires_at, decided_at, used_at";
@@ -2435,12 +2451,14 @@ fn read_grant(r: &Row<'_>) -> rusqlite::Result<GrantRow> {
         revoked_at: get_opt_time(r, 11)?,
         last_used_at: get_opt_time(r, 12)?,
         require_purpose: r.get(13)?,
-        actor: read_actor(r.get(14)?, r.get(15)?),
+        require_dpop: r.get(14)?,
+        dpop_jkt: r.get(15)?,
+        actor: read_actor(r.get(16)?, r.get(17)?),
         approval: {
-            let mode: String = r.get(16)?;
+            let mode: String = r.get(18)?;
             ApprovalMode::parse(&mode).ok_or_else(|| {
                 conversion(
-                    16,
+                    18,
                     Type::Text,
                     std::io::Error::other("unknown approval mode"),
                 )
@@ -2457,8 +2475,8 @@ fn read_actor(issuer: Option<String>, subject: Option<String>) -> Option<GrantAc
     }
 }
 
-const API_KEY_COLUMNS: &str =
-    "id, environment, display_name, key_hash, scopes, created_at, last_used_at, expires_at";
+const API_KEY_COLUMNS: &str = "id, environment, display_name, key_hash, scopes, created_at, last_used_at, expires_at, \
+     dpop_jkt";
 
 fn read_api_key(r: &Row<'_>) -> rusqlite::Result<ApiKeyRow> {
     Ok(ApiKeyRow {
@@ -2470,6 +2488,7 @@ fn read_api_key(r: &Row<'_>) -> rusqlite::Result<ApiKeyRow> {
         created_at: get_time(r, 5)?,
         last_used_at: get_opt_time(r, 6)?,
         expires_at: get_opt_time(r, 7)?,
+        dpop_jkt: r.get(8)?,
     })
 }
 
@@ -2500,7 +2519,7 @@ fn read_mcp_auth(r: &Row<'_>) -> rusqlite::Result<McpAuthRequestRow> {
 }
 
 const FAMILY_COLUMNS: &str = "id, environment, client_id, client_name, resource, approval, \
-     access_id, created_at, expires_at, revoked_at";
+     access_id, created_at, expires_at, revoked_at, dpop_jkt";
 
 fn read_family(r: &Row<'_>) -> rusqlite::Result<McpRefreshFamilyRow> {
     let access: Option<String> = r.get(6)?;
@@ -2515,6 +2534,7 @@ fn read_family(r: &Row<'_>) -> rusqlite::Result<McpRefreshFamilyRow> {
         created_at: get_time(r, 7)?,
         expires_at: get_time(r, 8)?,
         revoked_at: get_opt_time(r, 9)?,
+        dpop_jkt: r.get(10)?,
     })
 }
 
