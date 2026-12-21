@@ -92,6 +92,19 @@ fn env() -> String {
     format!("env-{}", Uuid::new_v4().simple())
 }
 
+/// Returns a far-future instant in a window of 100,000 seconds that is
+/// almost always new for each call.
+///
+/// A test that reads rows of all environments in a time range uses it. The
+/// rows of earlier runs on the same database are then not in its range.
+/// The maximum is below 2^53 microseconds: a store can keep the instant as
+/// microseconds in a 2^53 integer.
+fn far_window() -> DateTime<Utc> {
+    let slot = i64::try_from(Uuid::new_v4().as_u128() % 40_000).unwrap();
+    Utc.timestamp_opt(4_200_000_000 + slot * 100_000, 0)
+        .unwrap()
+}
+
 fn t(secs: i64) -> DateTime<Utc> {
     Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap()
 }
@@ -715,8 +728,9 @@ pub async fn integration_delete_cascades(s: Arc<dyn Store>) {
 
 pub async fn expiring_connections(s: Arc<dyn Store>) {
     let e = env();
-    // Use far-future instants, so rows of other tests do not interfere.
-    let base = Utc.timestamp_opt(4_000_000_000, 0).unwrap();
+    // A far-future window of this run only, so rows of other tests and of
+    // earlier runs do not interfere.
+    let base = far_window();
     let mut soon = connection(&e, "gh", "soon");
     soon.credentials_expires_at = Some(base + Duration::seconds(10));
     let mut sooner = connection(&e, "gh", "sooner");
@@ -732,7 +746,11 @@ pub async fn expiring_connections(s: Arc<dyn Store>) {
         s.upsert_connection(r).await.unwrap();
     }
     let got: Vec<String> = s
-        .connections_expiring_before(base + Duration::seconds(60), None, 1_000)
+        .connections_expiring_before(
+            base + Duration::seconds(60),
+            Some((base, Uuid::nil())),
+            1_000,
+        )
         .await
         .unwrap()
         .into_iter()
@@ -749,8 +767,9 @@ pub async fn expiring_connections(s: Arc<dyn Store>) {
 
 pub async fn expiring_connections_page_with_a_cursor(s: Arc<dyn Store>) {
     let e = env();
-    // Far-future instants, so rows of other tests do not interfere.
-    let base = Utc.timestamp_opt(4_010_000_000, 0).unwrap();
+    // A far-future window of this run only, so rows of other tests and of
+    // earlier runs do not interfere.
+    let base = far_window();
     let mut ids = Vec::new();
     for (i, secs) in [5, 5, 7, 9].into_iter().enumerate() {
         let mut r = connection(&e, "gh", &format!("c{i}"));
