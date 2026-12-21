@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadInOut, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -147,12 +147,12 @@ impl KeyRing {
     /// Fails only when the cipher fails.
     pub fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<String> {
         let key = self.keys.get(&self.active).ok_or(Error::Crypto)?;
-        let cipher = Aes256Gcm::new(aes_gcm::Key::<Aes256Gcm>::from_slice(&key.0));
+        let cipher = Aes256Gcm::new(&key.0.into());
         let mut nonce = [0_u8; 12];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
         let ct = cipher
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg: plaintext,
                     aad,
@@ -207,9 +207,9 @@ impl KeyRing {
         if nonce_len != nonce_bytes.len() {
             return Err(Error::Crypto);
         }
-        let cipher = Aes256Gcm::new(aes_gcm::Key::<Aes256Gcm>::from_slice(&key.0));
+        let cipher = Aes256Gcm::new(&key.0.into());
         cipher
-            .decrypt_in_place(Nonce::from_slice(&nonce_bytes), aad, &mut buf)
+            .decrypt_in_place(&Nonce::from(nonce_bytes), aad, &mut buf)
             .map_err(|_| Error::Crypto)?;
         Ok(buf)
     }
@@ -271,7 +271,9 @@ impl KeyRing {
             .finalize()
             .into_bytes()
             .into();
-        KeyedHasher(<Hmac<Sha256> as Mac>::new_from_slice(&key).unwrap_or_else(|_| unreachable!()))
+        KeyedHasher(
+            <Hmac<Sha256> as KeyInit>::new_from_slice(&key).unwrap_or_else(|_| unreachable!()),
+        )
     }
 }
 
@@ -319,12 +321,12 @@ impl std::fmt::Write for MacText {
 /// The HMAC with the lookup key that comes from `base`, with no data yet.
 fn lookup_mac(base: &[u8; 32]) -> Hmac<Sha256> {
     let lookup_key = hmac(base, b"san-mateo/lookup/v1");
-    <Hmac<Sha256> as Mac>::new_from_slice(&lookup_key).unwrap_or_else(|_| unreachable!())
+    <Hmac<Sha256> as KeyInit>::new_from_slice(&lookup_key).unwrap_or_else(|_| unreachable!())
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
     // HMAC accepts a key of any length.
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).unwrap_or_else(|_| unreachable!());
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).unwrap_or_else(|_| unreachable!());
     mac.update(data);
     mac.finalize().into_bytes().into()
 }
@@ -640,8 +642,11 @@ mod tests {
         if nonce.len() != 12 {
             return Err(Error::Crypto);
         }
-        Aes256Gcm::new(aes_gcm::Key::<Aes256Gcm>::from_slice(&key.0))
-            .decrypt(Nonce::from_slice(&nonce), Payload { msg: &ct, aad })
+        Aes256Gcm::new(&key.0.into())
+            .decrypt(
+                &Nonce::try_from(nonce.as_slice()).map_err(|_| Error::Crypto)?,
+                Payload { msg: &ct, aad },
+            )
             .map_err(|_| Error::Crypto)
     }
 

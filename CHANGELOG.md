@@ -159,6 +159,14 @@ version change can break the API.
   said `oversubscribed`. `POST /grant/check` gave `null`.
 ### Changed
 
+- **The core uses the 0.11 generation of the RustCrypto hashes and AEAD.**
+  `hmac` 0.13, `sha1` 0.11, `sha2` 0.11 and `aes-gcm` 0.11, with no
+  default features that the core does not use. These crates are not in
+  the public API, and sealed values, lookup hashes and webhook signatures
+  have the same bytes (`tests/stored_formats.rs`). The core was the only
+  crate on the old generation, so the graph had each crate two times. The
+  duplicate crates (`cargo xtask deps`) go from 7 to 2 for the WebAssembly
+  core, from 13 to 7 for the server and from 43 to 32 for the workspace.
 - **A SQLite record batch reads its records with one statement.**
   `SqliteStore` and `DoStore` read the state of each record of a save or
   delete batch with its own `SELECT`. Now one statement reads the states

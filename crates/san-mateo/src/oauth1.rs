@@ -4,7 +4,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use sha1::Sha1;
 use url::Url;
@@ -101,7 +101,7 @@ impl Signer<'_> {
             OAuth1SignatureMethod::HmacSha1 => {
                 let base = base_string(method, url, form, &self.protocol_params())?;
                 // HMAC accepts a key of any length.
-                let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(key.as_bytes())
+                let mut mac = <Hmac<Sha1> as KeyInit>::new_from_slice(key.as_bytes())
                     .unwrap_or_else(|_| unreachable!());
                 mac.update(base.as_bytes());
                 STANDARD.encode(mac.finalize().into_bytes())
