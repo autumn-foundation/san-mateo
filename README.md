@@ -1111,6 +1111,57 @@ require_purpose = true      # each grant needs a goal and an intent
 An environment with only trusted issuers needs no login page. See
 [ADR 0021](docs/adr/0021-id-jag-bearer-grant.md).
 
+#### Workload identity and token exchange
+
+A workload with its own identity, such as an agent with a SPIFFE
+JWT-SVID or a CI job with an OIDC token, gets a grant with no secret. It
+sends its token to `/oauth2/<env>/token` with the JWT bearer grant (the
+MCP workload identity federation shape). List the issuer:
+
+```toml
+[san_mateo]
+environment = "prod"
+
+[[san_mateo.trusted_workload]]
+issuer = "https://spire.acme.internal"
+jwks_uri = "https://spire.acme.internal/keys"
+trust_domain = "acme.internal"   # each sub is spiffe://acme.internal/...
+subjects = ["spiffe://acme.internal/ns/agents/sa/coder"]
+end_user_id = "acme-agents"      # default: the sub
+integrations = [{ key = "github", write = true }]
+expires_in_ms = 1800000
+single_use = false               # a JWT-SVID is reused until it expires
+```
+
+An agent with a grant hands part of it to a sub-agent with RFC 8693
+token exchange. The sub-agent proves who it is with its own workload
+token:
+
+```text
+POST /oauth2/prod/token
+grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+subject_token=smg_...          (the grant of the agent)
+subject_token_type=urn:ietf:params:oauth:token-type:access_token
+actor_token=eyJ...             (the JWT-SVID of the sub-agent)
+actor_token_type=urn:ietf:params:oauth:token-type:jwt
+scope=integration:github:read
+```
+
+- The reply is a child grant token. Each integration gets the lowest
+  access of the parent grant, the trust of the actor issuer and `scope`.
+  A Verus proof shows that the child never allows a call that the parent
+  or the actor trust refuses.
+- The child records the workload as its `actor` (`issuer`, `subject`).
+  `GET /grants` and the grant tree show it.
+- With no `actor_token`, the holder narrows for itself, as with `POST
+  /grants/narrow`.
+- The assertion `aud` is the issuer of the environment or its token
+  endpoint. Its life is at most `max_assertion_life_ms` (10 minutes by
+  default). With `single_use` (the default) it needs a `jti`, and each
+  `jti` works one time.
+
+See [ADR 0048](docs/adr/0048-token-exchange-and-workload-identity.md).
+
 #### Revocation signals (SSF)
 
 The IdP can also end the grants of a person when it ends the session of
