@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::SanMateo;
+use super::id_jag::key_source_fault;
 use crate::error::{Error, Result};
-use crate::jwt::{Jwks, Jwt};
+use crate::jwt::Jwt;
 use crate::policy::{
     SET_ACCEPT, SET_MALFORMED, SET_NOT_YET_VALID, SET_TOO_OLD, SET_UNTRUSTED, SET_WRONG_AUDIENCE,
     set_check,
@@ -147,18 +148,8 @@ impl SignalIssuer {
         if self.issuer.trim().is_empty() {
             return Err(Error::Invalid("a signal issuer needs an issuer".to_owned()));
         }
-        match (&self.jwks_uri, &self.jwks) {
-            (Some(uri), None) => {
-                if !url::Url::parse(uri).is_ok_and(|u| u.scheme() == "https") {
-                    return Err(bad("jwks_uri must be an https URL"));
-                }
-            }
-            (None, Some(set)) => {
-                if !Jwks::from_value(set).is_ok_and(|k| !k.is_empty()) {
-                    return Err(bad("jwks has no RS256 or ES256 signing key"));
-                }
-            }
-            _ => return Err(bad("set jwks_uri or jwks, not both")),
+        if let Some(why) = key_source_fault(self.jwks_uri.as_deref(), self.jwks.as_ref()) {
+            return Err(bad(why));
         }
         if self
             .audience
@@ -379,11 +370,13 @@ impl SanMateo {
                 )));
             }
         }
-        let keys = match (&issuer.jwks, &issuer.jwks_uri) {
-            (Some(set), _) => Jwks::from_value(set),
-            (None, Some(uri)) => self.key_set(uri, jwt.header_str("kid")).await,
-            (None, None) => Ok(Jwks::default()),
-        };
+        let keys = self
+            .issuer_keys(
+                issuer.jwks.as_ref(),
+                issuer.jwks_uri.as_deref(),
+                jwt.header_str("kid"),
+            )
+            .await;
         let trusted = jwt.header_str("typ") == Some(SET_TYP) && keys.is_ok_and(|k| k.verify(&jwt));
         let audience = issuer
             .audience
