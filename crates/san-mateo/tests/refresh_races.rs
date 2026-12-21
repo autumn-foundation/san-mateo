@@ -407,6 +407,9 @@ impl Store for Flaky {
     async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
         self.inner.revoke_grant(env, id, at).await
     }
+    async fn bind_grant_key(&self, env: &str, id: Uuid, jkt: &str) -> Result<bool> {
+        self.inner.bind_grant_key(env, id, jkt).await
+    }
     async fn charge_grants(&self, charges: &[GrantCharge], at: DateTime<Utc>) -> Result<bool> {
         self.inner.charge_grants(charges, at).await
     }

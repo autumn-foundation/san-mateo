@@ -291,6 +291,8 @@ mod tests {
             created_at: DateTime::<Utc>::MIN_UTC,
             revoked_at: None,
             last_used_at: None,
+            require_dpop: false,
+            dpop_jkt: None,
             actor: None,
         }
     }

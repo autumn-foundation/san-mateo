@@ -1,6 +1,7 @@
-//! Public key signatures: RS256 signing, and RS256 and ES256 checks.
+//! Public key signatures: RS256 signing and its public key, and RS256 and
+//! ES256 checks.
 //!
-//! Two backends give the same three functions (ADR 0028):
+//! Two backends give the same four functions (ADR 0028):
 //!
 //! - `aws-lc`: aws-lc-rs, a C library. Servers and desktop apps use it.
 //! - `rustcrypto`: `rsa` 0.10 and `p256`, pure Rust. A WebAssembly host,
@@ -263,6 +264,8 @@ mod tests {
         fn rs256_signatures_are_the_same_bytes_and_cross_check() {
             for size in [KeySize::Rsa2048, KeySize::Rsa3072] {
                 let (pem, n, e) = rsa_key(size);
+                assert_eq!(aws::rs256_public(&pem), Ok((n.clone(), e.clone())));
+                assert_eq!(rc::rs256_public(&pem), Ok((n.clone(), e.clone())));
                 let message = b"header.payload";
                 let a = aws::rs256_sign(&pem, message).unwrap();
                 let r = rc::rs256_sign(&pem, message).unwrap();
@@ -288,6 +291,7 @@ mod tests {
             for pem in [pkcs1, pkcs8] {
                 assert_eq!(b64.encode(aws::rs256_sign(pem, b"hello").unwrap()), want);
                 assert_eq!(b64.encode(rc::rs256_sign(pem, b"hello").unwrap()), want);
+                assert_eq!(aws::rs256_public(pem), rc::rs256_public(pem));
             }
         }
 

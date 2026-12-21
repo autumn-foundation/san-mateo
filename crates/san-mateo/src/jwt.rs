@@ -1,5 +1,5 @@
 //! Checks of signed JWTs from other parties: ID-JAGs and `private_key_jwt`
-//! client assertions (ADR 0021).
+//! client assertions (ADR 0021), and DPoP proofs (ADR 0046).
 //!
 //! This module is pure. It parses a compact JWT and a JSON Web Key Set, and
 //! checks a signature with [`crate::sig`]. Only RS256 and ES256 are accepted.
@@ -94,6 +94,12 @@ impl Jwt {
     #[must_use]
     pub fn header_str(&self, name: &str) -> Option<&str> {
         self.header.get(name).and_then(Value::as_str)
+    }
+
+    /// A field of the header, as JSON.
+    #[must_use]
+    pub fn header_value(&self, name: &str) -> Option<&Value> {
+        self.header.get(name)
     }
 
     /// `true` when the header has the field.
@@ -249,6 +255,66 @@ impl Jwk {
             Key::Rsa { n, e } => crate::sig::rs256_verify(n, e, message, signature),
             Key::P256 { point } => crate::sig::es256_verify(point, message, signature),
         }
+    }
+}
+
+/// The private members of an RSA or an EC JWK (RFC 7518).
+const PRIVATE_MEMBERS: [&str; 8] = ["d", "p", "q", "dp", "dq", "qi", "oth", "k"];
+
+/// One public signing key from JSON, such as the `jwk` header of a DPoP
+/// proof (RFC 9449), with its RFC 7638 thumbprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicJwk {
+    key: Jwk,
+    thumbprint: String,
+}
+
+impl PublicJwk {
+    /// Reads one public RSA or P-256 key. `None` for a key of another type
+    /// or use, and for a key with a private member.
+    #[must_use]
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let map = value.as_object()?;
+        if PRIVATE_MEMBERS.iter().any(|m| map.contains_key(*m)) {
+            return None;
+        }
+        let key = Jwk::read(map)?;
+        // RFC 7638: the required members only, in lexicographic order, with
+        // no white space. The base64url values are encoded again from their
+        // bytes, so that one key has one thumbprint.
+        let canonical = match &key.key {
+            Key::Rsa { n, e } => format!(
+                r#"{{"e":"{}","kty":"RSA","n":"{}"}}"#,
+                URL_SAFE_NO_PAD.encode(e),
+                URL_SAFE_NO_PAD.encode(n)
+            ),
+            Key::P256 { point } => format!(
+                r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
+                URL_SAFE_NO_PAD.encode(&point[1..33]),
+                URL_SAFE_NO_PAD.encode(&point[33..65])
+            ),
+        };
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(canonical.as_bytes());
+        Some(Self {
+            key,
+            thumbprint: URL_SAFE_NO_PAD.encode(digest),
+        })
+    }
+
+    /// The JWK SHA-256 thumbprint (RFC 7638), base64url with no padding.
+    #[must_use]
+    pub fn thumbprint(&self) -> &str {
+        &self.thumbprint
+    }
+
+    /// Checks the signature of a JWT with this key. The header `alg` must
+    /// be RS256 or ES256 and fit the key.
+    #[must_use]
+    pub fn verify(&self, jwt: &Jwt) -> bool {
+        jwt.alg().is_some_and(|alg| self.key.fits(alg))
+            && self
+                .key
+                .verify(jwt.signing_input.as_bytes(), &jwt.signature)
     }
 }
 
@@ -425,6 +491,64 @@ mod tests {
         assert!(Jwks::parse(b"{}").is_err());
         assert!(Jwks::parse(b"not json").is_err());
         assert!(Jwks::parse(&vec![b' '; MAX_JWKS_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn a_public_jwk_checks_its_own_signature_only() {
+        for key in [SigningKey::rsa("r1"), SigningKey::p256("e1")] {
+            let jwk = PublicJwk::from_value(&key.jwk()).unwrap();
+            let token = key.sign(&json!({}), &json!({"a": 1}));
+            assert!(jwk.verify(&Jwt::parse(&token).unwrap()));
+            let other = key_like(&key);
+            assert!(!jwk.verify(&Jwt::parse(&other.sign(&json!({}), &json!({}))).unwrap()));
+        }
+        // An RSA key does not check an ES256 token.
+        let r = PublicJwk::from_value(&SigningKey::rsa("r").jwk()).unwrap();
+        let e = SigningKey::p256("e").sign(&json!({}), &json!({}));
+        assert!(!r.verify(&Jwt::parse(&e).unwrap()));
+    }
+
+    fn key_like(key: &SigningKey) -> SigningKey {
+        match key {
+            SigningKey::Rsa(..) => SigningKey::rsa("x"),
+            SigningKey::P256(..) => SigningKey::p256("x"),
+        }
+    }
+
+    #[test]
+    fn a_public_jwk_refuses_private_members_and_other_types() {
+        let mut jwk = SigningKey::p256("e").jwk();
+        jwk["d"] = json!("AAAA");
+        assert!(PublicJwk::from_value(&jwk).is_none());
+        assert!(PublicJwk::from_value(&json!({"kty": "oct", "k": "c2VjcmV0"})).is_none());
+        assert!(PublicJwk::from_value(&json!("not an object")).is_none());
+    }
+
+    #[test]
+    fn the_thumbprint_is_rfc_7638() {
+        // The example key of RFC 7638, section 3.1.
+        let jwk = json!({
+            "kty": "RSA",
+            "n": "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw",
+            "e": "AQAB",
+            "alg": "RS256",
+            "kid": "2011-04-29"
+        });
+        let jwk = PublicJwk::from_value(&jwk).unwrap();
+        assert_eq!(
+            jwk.thumbprint(),
+            "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
+        );
+        // Optional members do not change it.
+        let a = SigningKey::p256("a");
+        let mut bare = a.jwk();
+        for m in ["kid", "alg"] {
+            bare.as_object_mut().unwrap().remove(m);
+        }
+        assert_eq!(
+            PublicJwk::from_value(&a.jwk()).unwrap().thumbprint(),
+            PublicJwk::from_value(&bare).unwrap().thumbprint()
+        );
     }
 
     #[test]

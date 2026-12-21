@@ -3245,4 +3245,248 @@ proof fn lemma_set_accept_is_in_the_window(
 {
 }
 
+// ------------------------------------------------------------------- DPoP
+
+/// The verdict of a DPoP proof check: the proof is good.
+pub const DPOP_ACCEPT: u8 = 0;
+/// The type, the algorithm, the key or the signature of the proof is wrong.
+pub const DPOP_NOT_SIGNED: u8 = 1;
+/// The proof names another method or another URL.
+pub const DPOP_WRONG_REQUEST: u8 = 2;
+/// The proof names another token.
+pub const DPOP_WRONG_TOKEN: u8 = 3;
+/// The proof is issued after `now`, by more than the clock skew.
+pub const DPOP_NOT_YET_VALID: u8 = 4;
+/// The proof is older than the limit.
+pub const DPOP_TOO_OLD: u8 = 5;
+
+/// Spec: a DPoP proof is accepted.
+pub open spec fn spec_dpop_accepts(
+    signed: bool,
+    request_ok: bool,
+    token_ok: bool,
+    now: int,
+    iat: int,
+    max_age: int,
+    skew: int,
+) -> bool {
+    &&& signed
+    &&& request_ok
+    &&& token_ok
+    &&& iat <= now + skew
+    &&& !(now >= iat && now - iat >= max_age)
+}
+
+/// Checks one DPoP proof (RFC 9449) and returns a `DPOP_*` verdict.
+pub fn dpop_proof_check(
+    signed: bool,
+    request_ok: bool,
+    token_ok: bool,
+    now_ms: u64,
+    iat_ms: u64,
+    max_age_ms: u64,
+    skew_ms: u64,
+) -> (r: u8)
+    ensures
+        (r == DPOP_ACCEPT) == spec_dpop_accepts(
+            signed,
+            request_ok,
+            token_ok,
+            now_ms as int,
+            iat_ms as int,
+            max_age_ms as int,
+            skew_ms as int,
+        ),
+        r <= DPOP_TOO_OLD,
+        !signed ==> r == DPOP_NOT_SIGNED,
+        r == DPOP_ACCEPT ==> (now_ms as int) < (iat_ms as int) + (max_age_ms as int),
+{
+    if !signed {
+        DPOP_NOT_SIGNED
+    } else if !request_ok {
+        DPOP_WRONG_REQUEST
+    } else if !token_ok {
+        DPOP_WRONG_TOKEN
+    } else if iat_ms > now_ms && iat_ms - now_ms > skew_ms {
+        DPOP_NOT_YET_VALID
+    } else if now_ms >= iat_ms && now_ms - iat_ms >= max_age_ms {
+        DPOP_TOO_OLD
+    } else {
+        DPOP_ACCEPT
+    }
+}
+
+/// Deny by default: a proof with a bad signature, for another request or
+/// for another token is never accepted, whatever its times.
+proof fn lemma_dpop_denies_by_default(
+    signed: bool,
+    request_ok: bool,
+    token_ok: bool,
+    now: int,
+    iat: int,
+    max_age: int,
+    skew: int,
+)
+    requires
+        !signed || !request_ok || !token_ok,
+    ensures
+        !spec_dpop_accepts(signed, request_ok, token_ok, now, iat, max_age, skew),
+{
+}
+
+/// Age is final: once a proof is too old, no later time accepts it. So the
+/// store can drop a used `jti` at `iat + max_age`: a replay after that time
+/// fails the age check.
+proof fn lemma_dpop_age_is_final(t1: int, t2: int, iat: int, max_age: int, skew: int)
+    requires
+        t1 <= t2,
+        t1 >= iat,
+        t1 - iat >= max_age,
+    ensures
+        !spec_dpop_accepts(true, true, true, t2, iat, max_age, skew),
+{
+}
+
+/// An accepted proof is younger than the time that the store keeps its
+/// `jti`.
+proof fn lemma_dpop_accept_is_inside_the_kept_time(
+    now: int,
+    iat: int,
+    max_age: int,
+    skew: int,
+)
+    requires
+        max_age >= 0,
+        spec_dpop_accepts(true, true, true, now, iat, max_age, skew),
+    ensures
+        now < iat + max_age,
+{
+}
+
+/// The verdict of a sender check: the holder may use the grant.
+pub const SENDER_ALLOW: u8 = 0;
+/// The grant requires DPoP, and the request has no DPoP proof.
+pub const SENDER_NEEDS_DPOP: u8 = 1;
+/// The DPoP proof is not good.
+pub const SENDER_BAD_PROOF: u8 = 2;
+/// The DPoP proof is signed with another key than the key of the grant.
+pub const SENDER_WRONG_KEY: u8 = 3;
+/// The holder may use the grant, and the grant is bound to the key of the
+/// proof now.
+pub const SENDER_BIND: u8 = 4;
+/// The request uses the DPoP scheme, and the grant does not require DPoP.
+pub const SENDER_NOT_BOUND: u8 = 5;
+
+/// Spec: the sender may use the grant, with no new binding.
+pub open spec fn spec_sender_allows(
+    required: bool,
+    bound: bool,
+    dpop_scheme: bool,
+    proof_ok: bool,
+    key_match: bool,
+) -> bool {
+    if required {
+        dpop_scheme && proof_ok && bound && key_match
+    } else {
+        !dpop_scheme
+    }
+}
+
+/// Spec: the sender may use the grant, and binds it to the key of the
+/// proof.
+pub open spec fn spec_sender_binds(
+    required: bool,
+    bound: bool,
+    dpop_scheme: bool,
+    proof_ok: bool,
+) -> bool {
+    required && dpop_scheme && proof_ok && !bound
+}
+
+/// Checks the sender of one grant request and returns a `SENDER_*`
+/// verdict (ADR 0046).
+pub fn sender_check(
+    required: bool,
+    bound: bool,
+    dpop_scheme: bool,
+    proof_ok: bool,
+    key_match: bool,
+) -> (r: u8)
+    ensures
+        (r == SENDER_ALLOW) == spec_sender_allows(
+            required,
+            bound,
+            dpop_scheme,
+            proof_ok,
+            key_match,
+        ),
+        (r == SENDER_BIND) == spec_sender_binds(required, bound, dpop_scheme, proof_ok),
+        r <= SENDER_NOT_BOUND,
+        required && !dpop_scheme ==> r == SENDER_NEEDS_DPOP,
+{
+    if !required {
+        if dpop_scheme {
+            SENDER_NOT_BOUND
+        } else {
+            SENDER_ALLOW
+        }
+    } else if !dpop_scheme {
+        SENDER_NEEDS_DPOP
+    } else if !proof_ok {
+        SENDER_BAD_PROOF
+    } else if !bound {
+        SENDER_BIND
+    } else if !key_match {
+        SENDER_WRONG_KEY
+    } else {
+        SENDER_ALLOW
+    }
+}
+
+/// A grant that requires DPoP never takes a bearer request: a stolen token
+/// alone does not use it.
+proof fn lemma_dpop_grant_refuses_a_bearer_token(bound: bool, proof_ok: bool, key_match: bool)
+    ensures
+        !spec_sender_allows(true, bound, false, proof_ok, key_match),
+        !spec_sender_binds(true, bound, false, proof_ok),
+{
+}
+
+/// A bound grant never takes a proof of another key, and never binds
+/// again.
+proof fn lemma_bound_grant_keeps_its_key(dpop_scheme: bool, proof_ok: bool)
+    ensures
+        !spec_sender_allows(true, true, dpop_scheme, proof_ok, false),
+        !spec_sender_binds(true, true, dpop_scheme, proof_ok),
+{
+}
+
+/// Returns the `require_dpop` flag of a narrowed grant.
+pub fn grant_narrow_dpop(parent: bool, asked: bool) -> (r: bool)
+    ensures
+        parent ==> r,
+        asked ==> r,
+        r ==> parent || asked,
+{
+    parent || asked
+}
+
+/// A narrowed grant keeps the rule: whatever the child asks, a child of a
+/// grant that requires DPoP takes no bearer request.
+proof fn lemma_narrowed_grant_keeps_dpop(
+    asked: bool,
+    bound: bool,
+    proof_ok: bool,
+    key_match: bool,
+)
+    ensures
+        !spec_sender_allows(grant_narrow_dpop_spec(true, asked), bound, false, proof_ok, key_match),
+{
+}
+
+/// Spec of [`grant_narrow_dpop`], for the lemma.
+pub open spec fn grant_narrow_dpop_spec(parent: bool, asked: bool) -> bool {
+    parent || asked
+}
+
 } // verus!

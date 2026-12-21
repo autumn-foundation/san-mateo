@@ -48,6 +48,10 @@ pub enum Error {
     /// [`crate::policy::grant_check`].
     #[error("the grant refuses the call ({})", grant_reason(*.0))]
     GrantRefused(u8),
+    /// The DPoP check of a grant request failed (ADR 0046). The value is a
+    /// `SENDER_*` verdict of [`crate::policy::sender_check`].
+    #[error("the DPoP check failed ({})", dpop_reason(*.0))]
+    DpopRefused(u8),
     /// The API key does not have the scope for the route.
     #[error("forbidden: {0}")]
     Forbidden(String),
@@ -134,6 +138,30 @@ const fn grant_reason(verdict: u8) -> &'static str {
     }
 }
 
+/// The reason text of a `SENDER_*` verdict.
+const fn dpop_reason(verdict: u8) -> &'static str {
+    match verdict {
+        crate::policy::SENDER_NEEDS_DPOP => {
+            "the grant takes only DPoP requests: send Authorization: DPoP and a DPoP proof"
+        }
+        crate::policy::SENDER_WRONG_KEY => "the proof is signed with another key than the grant",
+        crate::policy::SENDER_NOT_BOUND => {
+            "the grant does not take DPoP: send Authorization: Bearer"
+        }
+        _ => "the DPoP proof is missing, not valid, too old or used before",
+    }
+}
+
+/// The API code of a `SENDER_*` verdict.
+const fn dpop_code(verdict: u8) -> &'static str {
+    match verdict {
+        crate::policy::SENDER_NEEDS_DPOP => "dpop_required",
+        crate::policy::SENDER_WRONG_KEY => "dpop_wrong_key",
+        crate::policy::SENDER_NOT_BOUND => "dpop_not_required",
+        _ => "invalid_dpop_proof",
+    }
+}
+
 /// The API code of a `GRANT_*` verdict.
 const fn grant_code(verdict: u8) -> &'static str {
     match verdict {
@@ -191,6 +219,7 @@ impl Error {
             Self::UnknownGrant(_) => "unknown_grant",
             Self::UnknownSignIn(_) => "unknown_mcp_sign_in",
             Self::GrantRefused(v) => grant_code(*v),
+            Self::DpopRefused(v) => dpop_code(*v),
             Self::Invalid(_) => "invalid_body",
             Self::MissingField(_) => "missing_field",
             Self::UnsupportedAuthMode(_) => "unsupported_auth_mode",
@@ -215,7 +244,10 @@ impl Error {
     #[must_use]
     pub const fn status(&self) -> u16 {
         match self {
-            Self::Unauthorized(_) | Self::InvalidConnectSession | Self::WebhookRejected => 401,
+            Self::Unauthorized(_)
+            | Self::InvalidConnectSession
+            | Self::WebhookRejected
+            | Self::DpopRefused(_) => 401,
             Self::InvalidOAuthState
             | Self::Invalid(_)
             | Self::AmbiguousConnection(_)
@@ -277,6 +309,10 @@ mod tests {
         let cases: Vec<(Error, &str, u16)> = vec![
             (Error::Unauthorized("x".into()), "unauthorized", 401),
             (Error::InvalidConnectSession, "invalid_connect_session", 401),
+            (Error::DpopRefused(1), "dpop_required", 401),
+            (Error::DpopRefused(2), "invalid_dpop_proof", 401),
+            (Error::DpopRefused(3), "dpop_wrong_key", 401),
+            (Error::DpopRefused(5), "dpop_not_required", 401),
             (Error::InvalidOAuthState, "invalid_oauth_state", 400),
             (Error::UnknownProvider("x".into()), "unknown_provider", 404),
             (

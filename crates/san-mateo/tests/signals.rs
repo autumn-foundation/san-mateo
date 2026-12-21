@@ -149,6 +149,8 @@ impl Fixture {
                     expires_in_ms: HOUR_MS,
                     max_uses: None,
                     require_purpose: false,
+                    require_dpop: false,
+                    dpop_jkt: None,
                 },
             )
             .await

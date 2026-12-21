@@ -502,7 +502,8 @@ impl SanMateo {
     }
 
     /// The JWT bearer grant: a workload assertion (ADR 0048) or an ID-JAG
-    /// (ADR 0021).
+    /// (ADR 0021). `jkt` is the key of the DPoP proof of the request: the
+    /// new token is bound to it (ADR 0046).
     ///
     /// # Errors
     ///
@@ -511,11 +512,12 @@ impl SanMateo {
         &self,
         env: &str,
         request: McpTokenRequest,
+        jkt: Option<String>,
     ) -> Result<std::result::Result<McpToken, McpTokenError>> {
         if self.is_workload_assertion(env, &request) {
-            self.workload_token(env, request).await
+            self.workload_token(env, request, jkt).await
         } else {
-            self.id_jag_token(env, request).await
+            self.id_jag_token(env, request, jkt).await
         }
     }
 
@@ -546,6 +548,7 @@ impl SanMateo {
         &self,
         env: &str,
         request: McpTokenRequest,
+        jkt: Option<String>,
     ) -> Result<std::result::Result<McpToken, McpTokenError>> {
         let now = self.now();
         let w = match self
@@ -556,8 +559,13 @@ impl SanMateo {
             Err(why) => return Ok(Err(grant_error(format!("workload: {why}")))),
         };
         let scopes = scope_param(&request).or_else(|| w.jwt.scopes());
-        self.workload_root(env, &w, request.resource.as_deref(), scopes, now, false)
-            .await
+        let root = Root {
+            resource: request.resource.as_deref(),
+            scopes,
+            exchange: false,
+            jkt: jkt.as_deref(),
+        };
+        self.workload_root(env, &w, root, now).await
     }
 
     /// A root grant or an API key for a checked workload.
@@ -565,11 +573,15 @@ impl SanMateo {
         &self,
         env: &str,
         w: &Workload<'_>,
-        resource: Option<&str>,
-        scopes: Option<Vec<String>>,
+        root: Root<'_>,
         now: DateTime<Utc>,
-        exchange: bool,
     ) -> Result<std::result::Result<McpToken, McpTokenError>> {
+        let Root {
+            resource,
+            scopes,
+            exchange,
+            jkt,
+        } = root;
         let endpoint = match self.id_jag_resource(&w.jwt, resource) {
             Ok(e) => e,
             Err(e) => return Ok(Err(e)),
@@ -598,6 +610,7 @@ impl SanMateo {
                 w.trust.expires_in_ms,
                 now,
                 Some(actor),
+                jkt,
             )
             .await?;
         if let McpApproval::Grant { integrations, .. } = &approval {
@@ -623,6 +636,7 @@ impl SanMateo {
         &self,
         env: &str,
         request: McpTokenRequest,
+        jkt: Option<String>,
     ) -> Result<std::result::Result<McpToken, McpTokenError>> {
         if request
             .requested_token_type
@@ -651,7 +665,8 @@ impl SanMateo {
         let now = self.now();
         match request.subject_token_type.as_deref() {
             Some(ACCESS_TOKEN_TYPE) if subject.starts_with(GRANT_TOKEN_PREFIX) => {
-                self.exchange_grant(env, &request, subject, resource.as_deref(), now)
+                let target = (resource.as_deref(), jkt.as_deref());
+                self.exchange_grant(env, &request, subject, target, now)
                     .await
             }
             Some(JWT_TOKEN_TYPE) => {
@@ -666,15 +681,13 @@ impl SanMateo {
                         return Ok(Err(request_error(format!("subject_token: {why}"))));
                     }
                 };
-                self.workload_root(
-                    env,
-                    &w,
-                    resource.as_deref(),
-                    scope_param(&request),
-                    now,
-                    true,
-                )
-                .await
+                let root = Root {
+                    resource: resource.as_deref(),
+                    scopes: scope_param(&request),
+                    exchange: true,
+                    jkt: jkt.as_deref(),
+                };
+                self.workload_root(env, &w, root, now).await
             }
             Some(ACCESS_TOKEN_TYPE) => Ok(Err(request_error(
                 "an access token subject must be a grant token",
@@ -707,13 +720,17 @@ impl SanMateo {
             .map_err(|why| request_error(format!("actor_token: {why}")))
     }
 
-    /// Token exchange with a grant token as the subject.
+    /// Token exchange with a grant token as the subject. `target` is the
+    /// resource and the key of the DPoP proof of the request. A subject
+    /// grant that requires DPoP needs a proof of its key, so a stolen bound
+    /// token does not become an unbound child (ADR 0046). The child is
+    /// bound to the key of the proof.
     async fn exchange_grant(
         &self,
         env: &str,
         request: &McpTokenRequest,
         subject: &str,
-        resource: Option<&str>,
+        (resource, jkt): (Option<&str>, Option<&str>),
         now: DateTime<Utc>,
     ) -> Result<std::result::Result<McpToken, McpTokenError>> {
         if let Some(r) = resource
@@ -733,6 +750,9 @@ impl SanMateo {
         let Some(parent) = parent else {
             return Ok(Err(request_error("subject_token is not valid")));
         };
+        if let Err(e) = subject_key_check(&parent, jkt) {
+            return Ok(Err(e));
+        }
         let actor = match self.exchange_actor(env, request, now).await {
             Ok(a) => a,
             Err(e) => return Ok(Err(e)),
@@ -777,6 +797,8 @@ impl SanMateo {
             ),
             max_uses: actor.as_ref().and_then(|w| w.trust.max_uses),
             require_purpose: actor.as_ref().is_some_and(|w| w.trust.require_purpose),
+            require_dpop: jkt.is_some(),
+            dpop_jkt: jkt.map(str::to_owned),
         };
         let holder = actor.as_ref().map(Workload::actor);
         let created = match self.narrow_from(parent, spec, holder).await {
@@ -799,19 +821,55 @@ impl SanMateo {
                 "token exchange: a workload holds a child grant"
             );
         }
-        let left_ms = (created.grant.expires_at - now).num_milliseconds();
-        Ok(Ok(McpToken {
-            access_token: created.token,
-            expires_in: u64::try_from(left_ms).unwrap_or(0) / 1000,
-            access_id: created.grant.id,
-            scope: Some(integration_scopes(&created.grant.integrations)),
-            refresh_token: None,
-            issued_token_type: Some(ACCESS_TOKEN_TYPE),
-            authorization_details: Some(super::to_authorization_details(
-                &created.grant.integrations,
-            )),
-        }))
+        Ok(Ok(exchange_reply(created, now)))
     }
+}
+
+/// The token reply of a token exchange: the new child grant as an access
+/// token of the type [`ACCESS_TOKEN_TYPE`].
+fn exchange_reply(created: super::GrantCreated, now: DateTime<Utc>) -> McpToken {
+    let left_ms = (created.grant.expires_at - now).num_milliseconds();
+    McpToken {
+        access_token: created.token,
+        expires_in: u64::try_from(left_ms).unwrap_or(0) / 1000,
+        access_id: created.grant.id,
+        scope: Some(integration_scopes(&created.grant.integrations)),
+        refresh_token: None,
+        issued_token_type: Some(ACCESS_TOKEN_TYPE),
+        authorization_details: Some(super::to_authorization_details(&created.grant.integrations)),
+        dpop_jkt: created.grant.dpop_jkt,
+    }
+}
+
+/// Checks the DPoP key of a token exchange against its subject grant
+/// (ADR 0046). A grant that requires DPoP needs a proof, and a bound grant
+/// needs a proof of its key.
+fn subject_key_check(
+    parent: &GrantRow,
+    jkt: Option<&str>,
+) -> std::result::Result<(), McpTokenError> {
+    let wrong_key = match (&parent.dpop_jkt, jkt) {
+        (Some(bound), Some(key)) => bound != key,
+        _ => parent.require_dpop && jkt.is_none(),
+    };
+    if wrong_key {
+        Err(token_error(
+            "invalid_dpop_proof",
+            "the subject grant needs a DPoP proof of its key",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// What a workload root token is for: the resource, the scopes to keep,
+/// a token exchange (`true`) or the JWT bearer grant, and the key of the
+/// DPoP proof of the request.
+struct Root<'a> {
+    resource: Option<&'a str>,
+    scopes: Option<Vec<String>>,
+    exchange: bool,
+    jkt: Option<&'a str>,
 }
 
 #[cfg(test)]

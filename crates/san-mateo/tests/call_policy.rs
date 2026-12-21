@@ -74,6 +74,8 @@ async fn grant(h: &Harness, write: bool) -> (uuid::Uuid, String) {
                 expires_in_ms: 86_400_000,
                 max_uses: Some(5),
                 require_purpose: false,
+                require_dpop: false,
+                dpop_jkt: None,
             },
         )
         .await
@@ -443,6 +445,8 @@ async fn a_deny_refuses_a_tool_call_before_the_charge() {
                 expires_in_ms: 86_400_000,
                 max_uses: Some(5),
                 require_purpose: false,
+                require_dpop: false,
+                dpop_jkt: None,
             },
         )
         .await
