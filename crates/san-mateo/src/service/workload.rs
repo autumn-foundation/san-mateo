@@ -937,6 +937,59 @@ mod tests {
         assert_eq!(t.end_user("spiffe://example.org/a"), "acme-bot");
     }
 
+    /// Characterization of the key source rule (clone class "issuer key
+    /// source"): the exact message for each bad pair of `jwks_uri` and
+    /// `jwks`.
+    #[test]
+    fn key_source_messages_are_fixed() {
+        let set = || Some(crate::jwt::testing::SigningKey::p256("k").jwks());
+        let uri = |u: &str| Some(u.to_owned());
+        let cases = [
+            (uri("https://idp.example.com/keys"), None, None),
+            (None, set(), None),
+            (
+                uri("http://idp.example.com/keys"),
+                None,
+                Some("jwks_uri must be an https URL"),
+            ),
+            (
+                uri("not a url"),
+                None,
+                Some("jwks_uri must be an https URL"),
+            ),
+            (
+                None,
+                Some(serde_json::json!({"keys": []})),
+                Some("jwks has no RS256 or ES256 signing key"),
+            ),
+            (
+                None,
+                Some(serde_json::json!("text")),
+                Some("jwks has no RS256 or ES256 signing key"),
+            ),
+            (
+                uri("https://idp.example.com/keys"),
+                set(),
+                Some("set jwks_uri or jwks, not both"),
+            ),
+            (None, None, Some("set jwks_uri or jwks, not both")),
+        ];
+        for (jwks_uri, jwks, want) in cases {
+            let mut t = spire();
+            t.jwks_uri = jwks_uri;
+            t.jwks = jwks;
+            let got = match t.validate() {
+                Ok(()) => None,
+                Err(Error::Invalid(m)) => Some(m),
+                Err(e) => panic!("not Invalid: {e}"),
+            };
+            assert_eq!(
+                got,
+                want.map(|w| format!("trusted workload {}: {w}", t.issuer))
+            );
+        }
+    }
+
     #[test]
     fn workload_settings_are_checked() {
         assert!(spire().validate().is_ok());
