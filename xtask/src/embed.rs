@@ -252,4 +252,25 @@ mod tests {
         let doc = "```rust\n#[derive(Debug)]\nstruct A;\n```\n\n```rust,no_run\nuse a::B;\n# fn demo() {\n#\n# }\n```\n";
         assert_eq!(unpasteable(doc), (2, vec![("use a::B;".to_string(), 3)]));
     }
+
+    /// The doc tests compile what rustdoc sees. With no hidden line, a
+    /// reader of GitHub or crates.io copies the same text.
+    #[test]
+    fn each_readme_rust_block_pastes() {
+        let readme = fs::read_string(crate::repo_root().join("README.md")).unwrap();
+        let (_, bad) = unpasteable(&readme);
+        assert!(
+            bad.is_empty(),
+            "README.md: GitHub and crates.io show the `# ` lines of these rust blocks. \
+             Write the block as a full function: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn the_readme_installs_the_crate_runs_and_asks_it() {
+        let readme = fs::read_string(crate::repo_root().join("README.md")).unwrap();
+        let mut plan = plan(&readme).unwrap();
+        assert_eq!(local_install(&mut plan.steps, Path::new("/r")), 1);
+        assert!(matches!(plan.steps.last(), Some(Step::Requests(_))));
+    }
 }
