@@ -107,7 +107,12 @@ mod grant_tree;
 pub use grant_tree::{GrantTree, GrantTreeNode};
 mod grant_release;
 pub use grant_release::GrantRelease;
+mod grant_approval;
 mod grant_runway;
+pub use grant_approval::{
+    APPROVAL_USE_MS, APPROVAL_WAIT_MS, ApprovalStatus, ApprovalTicket, GrantApproval,
+    MAX_APPROVAL_POLL_MS, MAX_GRANT_APPROVALS,
+};
 mod txn_token;
 pub use grant_runway::{
     DEFAULT_RUNWAY_WINDOW_MS, GrantRunway, MAX_RUNWAY_WINDOW_MS, MIN_RUNWAY_WINDOW_MS, RunwayEnd,
@@ -140,6 +145,13 @@ pub struct EnvironmentConfig {
     /// end user before it makes a connect session. `None`: a grant gives
     /// no connect link.
     pub grant_connect_url: Option<String>,
+    /// The page of the app where a person approves or denies a grant call
+    /// that waits (ADR 0050). San Mateo adds `approval_id` and `grant_id`
+    /// to its query. The page must sign in the person, show the call, and
+    /// decide with `POST /grant-approvals/{id}/approve` or `/deny`. `None`:
+    /// a held call gives no approval link, and the app finds held calls with
+    /// `GET /grant-approvals`.
+    pub grant_approval_url: Option<String>,
     /// The login page of the app for MCP sign-in (ADR 0018). San Mateo
     /// sends the browser there with `request_id` only. The page must sign
     /// in the person, show the client, and approve or deny the request.
@@ -174,6 +186,7 @@ impl EnvironmentConfig {
             callback_url: None,
             webhooks: WebhookSettings::default(),
             grant_connect_url: None,
+            grant_approval_url: None,
             oauth_login_url: None,
             trusted_issuers: Vec::new(),
             trusted_workloads: Vec::new(),
@@ -868,15 +881,14 @@ impl SanMateoBuilder {
             if env.secret_key.is_empty() {
                 return Err(invalid("each environment needs a secret key"));
             }
-            if let Some(page) = &env.grant_connect_url
-                && !app_page_ok(page)
-            {
-                return Err(invalid("the grant connect URL is not a valid http(s) URL"));
-            }
-            if let Some(page) = &env.oauth_login_url
-                && !app_page_ok(page)
-            {
-                return Err(invalid("the OAuth login URL is not a valid http(s) URL"));
+            for (page, name) in [
+                (&env.grant_connect_url, "grant connect URL"),
+                (&env.grant_approval_url, "grant approval URL"),
+                (&env.oauth_login_url, "OAuth login URL"),
+            ] {
+                if page.as_deref().is_some_and(|p| !app_page_ok(p)) {
+                    return Err(invalid(format!("the {name} is not a valid http(s) URL")));
+                }
             }
             // `/oauth2/auth/{key}` and `/oauth2/requests/{id}` use these
             // names, so a sign-in issuer cannot.

@@ -36,7 +36,7 @@ use crate::policy::{
     FIT_WRITE, assertion_check, exchange_access,
 };
 use crate::scopes::ScopeSet;
-use crate::store::{GrantActor, GrantIntegration, GrantRow};
+use crate::store::{ApprovalMode, GrantActor, GrantIntegration, GrantRow};
 
 /// The `grant_type` of token exchange (RFC 8693).
 pub const TOKEN_EXCHANGE_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -87,6 +87,10 @@ pub struct TrustedWorkload {
     pub max_uses: Option<u64>,
     /// Each grant refuses a call with no goal or no intent (ADR 0023).
     pub require_purpose: bool,
+    /// The calls of each grant that wait until a person approves them
+    /// (ADR 0050). A token exchange keeps the stricter mode of this trust
+    /// and of the subject grant.
+    pub approval: ApprovalMode,
     /// The longest life of an assertion (`exp - iat`), in milliseconds.
     /// With no `iat`, the time to `exp`.
     pub max_assertion_life_ms: u64,
@@ -114,6 +118,7 @@ impl TrustedWorkload {
             expires_in_ms: DEFAULT_EXCHANGE_TTL_MS,
             max_uses: None,
             require_purpose: false,
+            approval: ApprovalMode::None,
             max_assertion_life_ms: DEFAULT_WORKLOAD_ASSERTION_LIFE_MS,
             single_use: true,
         }
@@ -380,8 +385,32 @@ fn workload_approval(
                 max_uses: trust.max_uses,
                 refresh_for_ms: None,
                 require_purpose: trust.require_purpose,
+                approval: trust.approval,
             })
         }
+    }
+}
+
+/// The spec of the child of a token exchange. The child takes the trust of
+/// the actor: its life, its call limit, its purpose rule and its approval
+/// mode (ADR 0050). [`SanMateo::narrow_from`] keeps the stricter rules of
+/// the parent.
+fn exchange_spec(
+    actor: Option<&Workload>,
+    integrations: Vec<GrantIntegration>,
+    jkt: Option<&str>,
+) -> NarrowSpec {
+    NarrowSpec {
+        display_name: actor
+            .map(|w| w.subject.chars().take(255).collect())
+            .unwrap_or_default(),
+        integrations: Some(integrations),
+        expires_in_ms: Some(actor.map_or(DEFAULT_EXCHANGE_TTL_MS, |w| w.trust.expires_in_ms)),
+        max_uses: actor.and_then(|w| w.trust.max_uses),
+        require_purpose: actor.is_some_and(|w| w.trust.require_purpose),
+        approval: actor.map_or(ApprovalMode::None, |w| w.trust.approval),
+        require_dpop: jkt.is_some(),
+        dpop_jkt: jkt.map(str::to_owned),
     }
 }
 
@@ -770,22 +799,7 @@ impl SanMateo {
                 "actor_token: the assertion was used before",
             )));
         }
-        let spec = NarrowSpec {
-            display_name: actor
-                .as_ref()
-                .map(|w| w.subject.chars().take(255).collect())
-                .unwrap_or_default(),
-            integrations: Some(integrations),
-            expires_in_ms: Some(
-                actor
-                    .as_ref()
-                    .map_or(DEFAULT_EXCHANGE_TTL_MS, |w| w.trust.expires_in_ms),
-            ),
-            max_uses: actor.as_ref().and_then(|w| w.trust.max_uses),
-            require_purpose: actor.as_ref().is_some_and(|w| w.trust.require_purpose),
-            require_dpop: jkt.is_some(),
-            dpop_jkt: jkt.map(str::to_owned),
-        };
+        let spec = exchange_spec(actor.as_ref(), integrations, jkt);
         let holder = actor.as_ref().map(Workload::actor);
         let created = match self.narrow_from(parent, spec, holder).await {
             Ok(c) => c,

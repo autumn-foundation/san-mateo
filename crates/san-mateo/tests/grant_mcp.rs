@@ -78,6 +78,7 @@ async fn grant_in(h: &Harness, env: &str, integrations: &[(&str, bool)]) -> Stri
                 expires_in_ms: DAY_MS,
                 max_uses: None,
                 require_purpose: false,
+                approval: san_mateo::store::ApprovalMode::None,
                 require_dpop: false,
                 dpop_jkt: None,
             },
@@ -226,7 +227,8 @@ async fn the_grant_mcp_server_lists_its_tools_and_needs_a_grant_token() {
             "grant_narrow",
             "grant_release",
             "grant_tree",
-            "grant_runway"
+            "grant_runway",
+            "grant_approval"
         ]
     );
 

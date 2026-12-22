@@ -25,7 +25,7 @@ use crate::service::{
     DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCreated, GrantRunway, GrantSpec, GrantTree, NarrowSpec,
     SanMateo, TokenPresentation, verdict_name,
 };
-use crate::store::{GrantCallRow, GrantIntegration};
+use crate::store::{ApprovalMode, GrantCallRow, GrantIntegration};
 
 /// The default number of call log rows.
 const DEFAULT_CALLS: u32 = 100;
@@ -39,6 +39,7 @@ fn grant_json(g: &Grant) -> Value {
         "integrations": g.integrations,
         "expires_at": rfc3339(g.expires_at),
         "require_purpose": g.require_purpose,
+        "approval": g.approval,
         "max_uses": g.max_uses,
         "uses": g.uses,
         "created_at": rfc3339(g.created_at),
@@ -128,6 +129,8 @@ struct CreateGrantBody {
     #[serde(default)]
     require_purpose: bool,
     #[serde(default)]
+    approval: ApprovalMode,
+    #[serde(default)]
     require_dpop: bool,
     #[serde(default)]
     dpop_jkt: Option<String>,
@@ -146,6 +149,8 @@ struct NarrowGrantBody {
     max_uses: Option<u64>,
     #[serde(default)]
     require_purpose: bool,
+    #[serde(default)]
+    approval: ApprovalMode,
     #[serde(default)]
     require_dpop: bool,
     #[serde(default)]
@@ -169,6 +174,7 @@ pub(super) async fn create_grant(
                 expires_in_ms: b.expires_in_ms,
                 max_uses: b.max_uses,
                 require_purpose: b.require_purpose,
+                approval: b.approval,
                 require_dpop: b.require_dpop,
                 dpop_jkt: b.dpop_jkt,
             },
@@ -509,6 +515,7 @@ pub(super) async fn check_grant(
         "refusal": refusal,
         "connected": check.connected,
         "calls_left": check.calls_left,
+        "needs_approval": check.needs_approval,
     }})))
 }
 
@@ -562,6 +569,7 @@ pub(super) async fn narrow_grant(
                 expires_in_ms: b.expires_in_ms,
                 max_uses: b.max_uses,
                 require_purpose: b.require_purpose,
+                approval: b.approval,
                 require_dpop: b.require_dpop,
                 dpop_jkt: b.dpop_jkt,
             },

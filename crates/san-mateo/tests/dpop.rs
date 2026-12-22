@@ -478,3 +478,36 @@ async fn a_nested_router_takes_the_url_that_the_client_used() {
     let r = send(app(), "GET", &nested, &dpop_headers(&token, p), None).await;
     assert_eq!(r.code(), "invalid_dpop_proof");
 }
+
+/// The holder route of approval-gated grants (ADR 0050) takes a grant token
+/// through the DPoP sender check, as each other holder route does. A held
+/// call of a bound grant gives a ticket, and only the key reads it.
+#[tokio::test]
+async fn the_approval_route_of_a_bound_grant_needs_its_key() {
+    let h = ready_crm().await;
+    h.http
+        .reply("POST", NOTES, HttpResponse::json(201, &json!({"id": 1})));
+    let key = SigningKey::p256("agent");
+    let (_, token) = new_grant(&h, json!({"dpop_jkt": jkt(&key), "approval": "writes"})).await;
+    let p = proof(&h, &key, "POST", &url(PROXY_PATH), &token, "a1");
+    let r = call(
+        &h,
+        "POST",
+        PROXY_PATH,
+        &dpop_headers(&token, p),
+        Some(json!({"text": "hi"})),
+    )
+    .await;
+    assert_eq!(r.code(), "approval_pending");
+    let id = r.json()["error"]["approval"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = format!("/grant/approvals/{id}");
+    let r = call(&h, "GET", &path, &bearer(&token), None).await;
+    assert_eq!(r.code(), "dpop_required");
+    let p = proof(&h, &key, "GET", &url(&path), &token, "a2");
+    let r = call(&h, "GET", &path, &dpop_headers(&token, p), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    assert_eq!(r.json()["data"]["status"], "pending");
+}

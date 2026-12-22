@@ -24,8 +24,8 @@ use crate::crypto::constant_time_eq;
 use crate::error::{Error, Result};
 use crate::scopes::ScopeSet;
 use crate::store::{
-    ApiKeyRow, GrantIntegration, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow,
-    McpRefreshRotation,
+    ApiKeyRow, ApprovalMode, GrantIntegration, McpAuthDecision, McpAuthRequestRow,
+    McpRefreshFamilyRow, McpRefreshRotation,
 };
 use crate::transport::HttpRequest;
 
@@ -217,6 +217,10 @@ pub enum McpApproval {
         /// approval.
         #[serde(default)]
         require_purpose: bool,
+        /// The calls that wait until a person approves them (ADR 0050). A
+        /// refresh keeps the mode.
+        #[serde(default)]
+        approval: ApprovalMode,
     },
 }
 
@@ -1238,6 +1242,7 @@ impl SanMateo {
                 integrations,
                 max_uses,
                 require_purpose,
+                approval,
                 ..
             } => {
                 let created = self
@@ -1250,6 +1255,7 @@ impl SanMateo {
                             expires_in_ms: life_ms,
                             max_uses: *max_uses,
                             require_purpose: *require_purpose,
+                            approval: *approval,
                             require_dpop: jkt.is_some(),
                             dpop_jkt: jkt.map(str::to_owned),
                         },

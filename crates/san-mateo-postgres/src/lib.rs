@@ -38,10 +38,10 @@ use san_mateo::records::{
     next_write_time,
 };
 use san_mateo::store::{
-    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
-    McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, Store,
-    SyncStateRow, Upserted,
+    ApiKeyRow, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
+    EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision,
+    McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow,
+    RecordWrite, Store, SyncStateRow, Upserted,
 };
 use san_mateo::{Error, Result};
 use serde_json::Value;
@@ -119,6 +119,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     (
         "20261220053551_grant_actor",
         include_str!("../migrations/20261220053551_grant_actor/up.sql"),
+    ),
+    (
+        "20261220054540_grant_approvals",
+        include_str!("../migrations/20261220054540_grant_approvals/up.sql"),
     ),
     (
         "20261220054626_dpop",
@@ -1940,6 +1944,146 @@ impl Store for PgStore {
             Err(diesel::result::Error::RollbackTransaction) => Ok(false),
             Err(e) => Err(db(e)),
         }
+    }
+
+    async fn insert_grant_approval(&self, row: GrantApprovalRow) -> Result<()> {
+        use schema::sm_grant_approvals::dsl as a;
+        use schema::sm_grants::dsl as g;
+        let value = rows::GrantApprovalDb::from_row(&row);
+        let mut c = self.conn().await?;
+        let outcome = c
+            .transaction(async |c| {
+                let found: Option<Uuid> = g::sm_grants
+                    .filter(g::id.eq(value.grant_id))
+                    .filter(g::environment.eq(&value.environment))
+                    .select(g::id)
+                    .first(c)
+                    .await
+                    .optional()?;
+                if found.is_none() {
+                    return Ok(Some(Error::UnknownGrant(value.grant_id.to_string())));
+                }
+                let n = diesel::insert_into(a::sm_grant_approvals)
+                    .values(&value)
+                    .on_conflict_do_nothing()
+                    .execute(c)
+                    .await?;
+                Ok::<_, diesel::result::Error>(
+                    (n == 0).then(|| Error::Conflict(format!("approval {} exists", value.id))),
+                )
+            })
+            .await
+            .map_err(db)?;
+        outcome.map_or(Ok(()), Err)
+    }
+
+    async fn get_grant_approval(&self, env: &str, id: Uuid) -> Result<Option<GrantApprovalRow>> {
+        use schema::sm_grant_approvals::dsl as a;
+        let mut c = self.conn().await?;
+        a::sm_grant_approvals
+            .filter(a::id.eq(id))
+            .filter(a::environment.eq(env))
+            .select(rows::GrantApprovalDb::as_select())
+            .first(&mut c)
+            .await
+            .optional()
+            .map_err(db)?
+            .map(rows::GrantApprovalDb::into_row)
+            .transpose()
+    }
+
+    async fn find_grant_approval(
+        &self,
+        env: &str,
+        grant_id: Uuid,
+        call_hash: &str,
+    ) -> Result<Option<GrantApprovalRow>> {
+        use schema::sm_grant_approvals::dsl as a;
+        let mut c = self.conn().await?;
+        a::sm_grant_approvals
+            .filter(a::environment.eq(env))
+            .filter(a::grant_id.eq(grant_id))
+            .filter(a::call_hash.eq(call_hash))
+            .order((a::created_at.desc(), a::id.desc()))
+            .select(rows::GrantApprovalDb::as_select())
+            .first(&mut c)
+            .await
+            .optional()
+            .map_err(db)?
+            .map(rows::GrantApprovalDb::into_row)
+            .transpose()
+    }
+
+    async fn list_grant_approvals(
+        &self,
+        env: &str,
+        state: Option<ApprovalState>,
+        limit: u32,
+    ) -> Result<Vec<GrantApprovalRow>> {
+        use schema::sm_grant_approvals::dsl as a;
+        let mut c = self.conn().await?;
+        let mut q = a::sm_grant_approvals
+            .filter(a::environment.eq(env))
+            .into_boxed();
+        if let Some(state) = state {
+            q = q.filter(a::state.eq(state.as_str()));
+        }
+        let rows: Vec<rows::GrantApprovalDb> = q
+            .order((a::created_at.desc(), a::id.desc()))
+            .limit(i64::from(limit))
+            .select(rows::GrantApprovalDb::as_select())
+            .load(&mut c)
+            .await
+            .map_err(db)?;
+        rows.into_iter()
+            .map(rows::GrantApprovalDb::into_row)
+            .collect()
+    }
+
+    async fn decide_grant_approval(
+        &self,
+        env: &str,
+        id: Uuid,
+        state: ApprovalState,
+        at: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<bool> {
+        use schema::sm_grant_approvals::dsl as a;
+        let mut c = self.conn().await?;
+        let n = diesel::update(
+            a::sm_grant_approvals
+                .filter(a::id.eq(id))
+                .filter(a::environment.eq(env))
+                .filter(a::state.eq(ApprovalState::Pending.as_str()))
+                .filter(a::expires_at.gt(at)),
+        )
+        .set((
+            a::state.eq(state.as_str()),
+            a::decided_at.eq(Some(at)),
+            a::expires_at.eq(until),
+        ))
+        .execute(&mut c)
+        .await
+        .map_err(db)?;
+        Ok(n > 0)
+    }
+
+    async fn use_grant_approval(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+        use schema::sm_grant_approvals::dsl as a;
+        let mut c = self.conn().await?;
+        let n = diesel::update(
+            a::sm_grant_approvals
+                .filter(a::id.eq(id))
+                .filter(a::environment.eq(env))
+                .filter(a::state.eq(ApprovalState::Approved.as_str()))
+                .filter(a::used_at.is_null())
+                .filter(a::expires_at.gt(at)),
+        )
+        .set(a::used_at.eq(Some(at)))
+        .execute(&mut c)
+        .await
+        .map_err(db)?;
+        Ok(n > 0)
     }
 
     async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {

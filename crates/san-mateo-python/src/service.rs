@@ -502,6 +502,7 @@ impl SanMateo {
             expires_in_ms: millis(expires_in)?,
             max_uses,
             require_purpose,
+            approval: san_mateo::store::ApprovalMode::None,
             require_dpop,
             dpop_jkt,
         };

@@ -178,6 +178,7 @@ The server reads these variables:
 | `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. |
 | `SAN_MATEO_<ENV>_WEBHOOK_URL`, `..._WEBHOOK_URL_SECONDARY` | Webhook URLs. |
 | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. See [Grants for agents](#grants-for-agents). |
+| `SAN_MATEO_<ENV>_GRANT_APPROVAL_URL` | The page of the app where a person approves a held grant call. See [Approval-gated grants](#approval-gated-grants). |
 | `SAN_MATEO_<ENV>_OAUTH_LOGIN_URL` | The login page of the app for MCP sign-in. See [Sign in from an MCP client](#sign-in-from-an-mcp-client). |
 | `SAN_MATEO_<ENV>_WEBHOOK_SECRET` | Webhook signing secret. A key set with `POST /environment/webhook-signing-key/rotate` replaces it. |
 | `SAN_MATEO_PROVIDERS_FILE` | A provider catalog file: TOML for a `.toml` name, else Nango-format YAML. It adds to the built-in catalog. |
@@ -931,7 +932,7 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
 - **Preflight.** `POST /grant/check` with the grant token and
   `{"integration": "github", "method": "POST"}` tells if the call would go
   through now: `allowed`, `refusal` (the error code of the proxy),
-  `connected` and `calls_left`. Nothing goes upstream, no call is charged
+  `connected`, `calls_left` and `needs_approval`. Nothing goes upstream, no call is charged
   and the call log gets no entry. See
   [ADR 0027](docs/adr/0027-grant-preflight.md).
 - **Proofs.** `verus/policy.rs` proves that a grant never reaches another
@@ -968,6 +969,68 @@ curl -s "$SM/grant/proxy/github/repos/acme/app/issues" \
   personal data. San Mateo does not redact them.
 
 See [ADR 0023](docs/adr/0023-goal-and-intent.md).
+
+### Approval-gated grants
+
+A grant can hold a call until a person approves it. Set `approval` when
+you make the grant: `none` (the default), `writes` (each method other
+than `GET`, `HEAD` and `OPTIONS`) or `all`. A child keeps the stricter
+mode of its parent. A `[[san_mateo.trusted_issuer]]` and a
+`[[san_mateo.trusted_workload]]` take `approval` too, and a token
+exchange keeps the stricter mode of the subject grant and the actor.
+
+```bash
+# The backend: a grant whose writes wait for a person.
+curl -s -X POST "$SM/grants" -H "Authorization: Bearer $SECRET_KEY" \
+  -H 'Content-Type: application/json' -d '{
+    "display_name": "billing-agent",
+    "end_user_id": "user-1",
+    "integrations": [{"key": "stripe", "write": true}],
+    "expires_in_ms": 3600000,
+    "approval": "writes"
+  }'
+# The agent: a held write gives 403 approval_pending with error.approval.
+curl -s -X POST "$SM/grant/proxy/stripe/v1/refunds" \
+  -H "Authorization: Bearer $GRANT_TOKEN" -d 'charge=ch_1'
+# The agent: wait up to 25 seconds for the decision.
+curl -s "$SM/grant/approvals/$APPROVAL_ID?wait_ms=25000" \
+  -H "Authorization: Bearer $GRANT_TOKEN"
+# The app, on its approval page: approve (or /deny).
+curl -s -X POST "$SM/grant-approvals/$APPROVAL_ID/approve" \
+  -H "Authorization: Bearer $SECRET_KEY"
+# The agent: the same call again goes through, once.
+curl -s -X POST "$SM/grant/proxy/stripe/v1/refunds" \
+  -H "Authorization: Bearer $GRANT_TOKEN" -d 'charge=ch_1'
+```
+
+- **One call.** The approval binds the whole call: the integration, the
+  method, the endpoint with its query, the headers and the body. It lets
+  one call through, in the 5 minutes after the decision. Another call
+  asks again. A held call uses no call of the budget.
+- **Time.** A person has 15 minutes to decide. A denial refuses the same
+  call (403 `approval_denied`) for 5 minutes. After that, the same call
+  asks again.
+- **The page.** Set `grant_approval_url` on the environment
+  (`SAN_MATEO_<ENV>_GRANT_APPROVAL_URL`). The ticket of a held call has
+  `approval_url`: the page with `approval_id` and `grant_id`. The page
+  signs in the person, reads `GET /grant-approvals/{id}`, and decides. An
+  app with no page lists `GET /grant-approvals?status=pending`.
+- **Scopes.** `environment:grant_approvals:read` lists and reads,
+  `environment:grant_approvals:write` decides. A grant token never
+  decides.
+- **Rust.** `caller::call_when_approved(&caller, "stripe", request, wait)`
+  waits for the person and sends the call again, from a `GrantCaller` or
+  a `RemoteClient`. `Error::ApprovalPending` carries the ticket.
+- **MCP.** The `proxy` tool of `/grant/mcp` opens the approval page with a
+  URL elicitation. The client retries the same call after the decision.
+  The `grant_approval` tool reads the request.
+- **Proofs.** Verus proves that a held call goes through only with a live
+  approval, that one approval lets one call through, that a decision is
+  final, and that a child holds each call that its parent holds.
+- **Order.** An outside policy engine decides first. A person sees only
+  the calls that the engine permits.
+
+See [ADR 0050](docs/adr/0050-approval-gated-grants.md).
 
 ### DPoP-bound grants
 
@@ -1110,7 +1173,8 @@ An agent can use its grant through MCP: `POST /grant/mcp` with
 (`GET /grant`), `proxy` (`/grant/proxy`), `grant_check`
 (`POST /grant/check`), `grant_narrow` (`POST /grants/narrow`),
 `grant_release` (`POST /grant/release`), `grant_tree`
-(`GET /grant/tree`) and `grant_runway` (`GET /grant/runway`). Each tool calls its route with the same token, so
+(`GET /grant/tree`), `grant_approval` (`GET /grant/approvals/{id}`) and
+`grant_runway` (`GET /grant/runway`). Each tool calls its route with the same token, so
 a tool can do only what the grant allows.
 
 When the end user has no connection for an integration of the grant, the

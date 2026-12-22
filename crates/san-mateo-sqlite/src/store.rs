@@ -15,10 +15,10 @@ use san_mateo::records::{
     next_write_time,
 };
 use san_mateo::store::{
-    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow, GrantActor,
-    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
-    McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, Store,
-    SyncStateRow, Upserted,
+    ApiKeyRow, ApprovalMode, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
+    EnvironmentStateRow, GrantActor, GrantApprovalRow, GrantCallRow, GrantRow, IntegrationRow,
+    McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow,
+    RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
 };
 use san_mateo::{Error, Result};
 use uuid::Uuid;
@@ -1971,9 +1971,9 @@ impl Store for SqliteStore {
                     "INSERT INTO sm_grants (id, environment, parent_id, display_name, \
                      end_user_id, token_hash, integrations, expires_at, max_uses, uses, \
                      created_at, revoked_at, last_used_at, require_purpose, require_dpop, \
-                     dpop_jkt, actor_issuer, actor_subject) \
+                     dpop_jkt, actor_issuer, actor_subject, approval) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
-                     ?16, ?17, ?18) \
+                     ?16, ?17, ?18, ?19) \
                      ON CONFLICT DO NOTHING",
                     params![
                         row.id.to_string(),
@@ -1994,6 +1994,7 @@ impl Store for SqliteStore {
                         row.dpop_jkt,
                         row.actor.as_ref().map(|a| a.issuer.clone()),
                         row.actor.as_ref().map(|a| a.subject.clone()),
+                        row.approval.as_str(),
                     ],
                 )?;
                 tx.commit()?;
@@ -2106,6 +2107,153 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn insert_grant_approval(&self, row: GrantApprovalRow) -> Result<()> {
+        let (id, grant_id) = (row.id, row.grant_id);
+        let outcome = self
+            .write(move |c| {
+                let tx = write_tx(c)?;
+                let found: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM sm_grants WHERE id = ?1 AND environment = ?2",
+                        params![row.grant_id.to_string(), row.environment],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if found.is_none() {
+                    return Ok(GrantInsert::UnknownParent);
+                }
+                let n = tx.execute(
+                    "INSERT INTO sm_grant_approvals (id, environment, grant_id, integration, \
+                     method, path, call_hash, goal, intent, state, created_at, expires_at, \
+                     decided_at, used_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                     ON CONFLICT DO NOTHING",
+                    params![
+                        row.id.to_string(),
+                        row.environment,
+                        row.grant_id.to_string(),
+                        row.integration,
+                        row.method,
+                        row.path,
+                        row.call_hash,
+                        row.goal,
+                        row.intent,
+                        row.state.as_str(),
+                        us(row.created_at),
+                        us(row.expires_at),
+                        row.decided_at.map(us),
+                        row.used_at.map(us),
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(if n == 0 {
+                    GrantInsert::Conflict
+                } else {
+                    GrantInsert::Done
+                })
+            })
+            .await?;
+        match outcome {
+            GrantInsert::Done => Ok(()),
+            GrantInsert::Conflict => Err(Error::Conflict(format!("approval {id} exists"))),
+            GrantInsert::UnknownParent => Err(Error::UnknownGrant(grant_id.to_string())),
+        }
+    }
+
+    async fn get_grant_approval(&self, env: &str, id: Uuid) -> Result<Option<GrantApprovalRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                &format!(
+                    "SELECT {GRANT_APPROVAL_COLUMNS} FROM sm_grant_approvals \
+                     WHERE id = ?1 AND environment = ?2"
+                ),
+                params![id.to_string(), env],
+                read_grant_approval,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn find_grant_approval(
+        &self,
+        env: &str,
+        grant_id: Uuid,
+        call_hash: &str,
+    ) -> Result<Option<GrantApprovalRow>> {
+        let (env, hash) = (env.to_owned(), call_hash.to_owned());
+        self.read(move |c| {
+            c.query_row(
+                &format!(
+                    "SELECT {GRANT_APPROVAL_COLUMNS} FROM sm_grant_approvals \
+                     WHERE environment = ?1 AND grant_id = ?2 AND call_hash = ?3 \
+                     ORDER BY created_at DESC, id DESC LIMIT 1"
+                ),
+                params![env, grant_id.to_string(), hash],
+                read_grant_approval,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn list_grant_approvals(
+        &self,
+        env: &str,
+        state: Option<ApprovalState>,
+        limit: u32,
+    ) -> Result<Vec<GrantApprovalRow>> {
+        let env = env.to_owned();
+        let state = state.map(ApprovalState::as_str);
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {GRANT_APPROVAL_COLUMNS} FROM sm_grant_approvals \
+                 WHERE environment = ?1 AND (?2 IS NULL OR state = ?2) \
+                 ORDER BY created_at DESC, id DESC LIMIT ?3"
+            ))?
+            .query_map(params![env, state, limit], read_grant_approval)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn decide_grant_approval(
+        &self,
+        env: &str,
+        id: Uuid,
+        state: ApprovalState,
+        at: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<bool> {
+        let env = env.to_owned();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sm_grant_approvals SET state = ?3, decided_at = ?4, expires_at = ?5 \
+                     WHERE id = ?1 AND environment = ?2 AND state = 'pending' AND expires_at > ?4",
+                    params![id.to_string(), env, state.as_str(), us(at), us(until)],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn use_grant_approval(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+        let env = env.to_owned();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sm_grant_approvals SET used_at = ?3 \
+                     WHERE id = ?1 AND environment = ?2 AND state = 'approved' \
+                     AND used_at IS NULL AND expires_at > ?3",
+                    params![id.to_string(), env, us(at)],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
     async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {
         self.write(move |c| {
             c.execute(
@@ -2210,7 +2358,36 @@ impl Store for SqliteStore {
 
 const GRANT_COLUMNS: &str = "id, environment, parent_id, display_name, end_user_id, token_hash, \
      integrations, expires_at, max_uses, uses, created_at, revoked_at, last_used_at, \
-     require_purpose, require_dpop, dpop_jkt, actor_issuer, actor_subject";
+     require_purpose, require_dpop, dpop_jkt, actor_issuer, actor_subject, approval";
+
+const GRANT_APPROVAL_COLUMNS: &str = "id, environment, grant_id, integration, method, path, \
+     call_hash, goal, intent, state, created_at, expires_at, decided_at, used_at";
+
+fn read_grant_approval(r: &Row<'_>) -> rusqlite::Result<GrantApprovalRow> {
+    let state: String = r.get(9)?;
+    Ok(GrantApprovalRow {
+        id: get_uuid(r, 0)?,
+        environment: r.get(1)?,
+        grant_id: get_uuid(r, 2)?,
+        integration: r.get(3)?,
+        method: r.get(4)?,
+        path: r.get(5)?,
+        call_hash: r.get(6)?,
+        goal: r.get(7)?,
+        intent: r.get(8)?,
+        state: ApprovalState::parse(&state).ok_or_else(|| {
+            conversion(
+                9,
+                Type::Text,
+                std::io::Error::other("unknown approval state"),
+            )
+        })?,
+        created_at: get_time(r, 10)?,
+        expires_at: get_time(r, 11)?,
+        decided_at: get_opt_time(r, 12)?,
+        used_at: get_opt_time(r, 13)?,
+    })
+}
 
 const GRANT_CALL_COLUMNS: &str = "id, environment, grant_id, integration, connection_id, method, \
      path, status, verdict, at, goal, intent";
@@ -2277,6 +2454,16 @@ fn read_grant(r: &Row<'_>) -> rusqlite::Result<GrantRow> {
         require_dpop: r.get(14)?,
         dpop_jkt: r.get(15)?,
         actor: read_actor(r.get(16)?, r.get(17)?),
+        approval: {
+            let mode: String = r.get(18)?;
+            ApprovalMode::parse(&mode).ok_or_else(|| {
+                conversion(
+                    18,
+                    Type::Text,
+                    std::io::Error::other("unknown approval mode"),
+                )
+            })?
+        },
     })
 }
 

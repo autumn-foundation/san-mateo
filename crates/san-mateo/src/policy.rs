@@ -895,6 +895,91 @@ pub const fn grant_runway_ms(left: u64, charged: u64, span_ms: u64) -> u64 {
     }
 }
 
+// ----------------------------------------------------------- grant approval
+
+/// The approval mode of a grant: no call waits for a person.
+pub const APPROVAL_NONE: u8 = 0;
+/// The approval mode of a grant: each call that can change something waits
+/// for a person.
+pub const APPROVAL_WRITES: u8 = 1;
+/// The approval mode of a grant: each call waits for a person.
+pub const APPROVAL_ALL: u8 = 2;
+
+/// The state of an approval request: nobody decided yet.
+pub const APPROVAL_PENDING: u8 = 0;
+/// The state of an approval request: a person approved the call.
+pub const APPROVAL_APPROVED: u8 = 1;
+/// The state of an approval request: a person denied the call.
+pub const APPROVAL_DENIED: u8 = 2;
+
+/// The verdict of a grant check: the call waits until a person approves it
+/// (ADR 0050).
+pub const GRANT_APPROVAL_PENDING: u8 = 14;
+/// The verdict of a grant check: a person denied the call.
+pub const GRANT_APPROVAL_DENIED: u8 = 15;
+
+/// Returns `true` when a grant with approval mode `mode` holds a call until
+/// a person approves it (ADR 0050).
+///
+/// `needs_write` is true for each method other than `GET`, `HEAD` and
+/// `OPTIONS`. A mode above [`APPROVAL_ALL`] counts as [`APPROVAL_ALL`], so
+/// a bad value holds each call. The Verus spec proves that a grant with
+/// [`APPROVAL_ALL`] holds each call, that a grant with [`APPROVAL_WRITES`]
+/// holds each write, and that a stricter mode holds each call that a
+/// weaker mode holds.
+#[must_use]
+pub const fn approval_needed(mode: u8, needs_write: bool) -> bool {
+    mode >= APPROVAL_ALL || (mode == APPROVAL_WRITES && needs_write)
+}
+
+/// Returns the approval mode of a narrowed grant: the stricter of the mode
+/// of the parent and the mode that the child asks for. The Verus spec
+/// proves that a child holds each call that its parent holds.
+#[must_use]
+pub const fn grant_narrow_approval(parent: u8, asked: u8) -> u8 {
+    if asked > parent { asked } else { parent }
+}
+
+/// Returns `true` when an approval request can still decide a call: it is
+/// not used, and its time did not end. A request that is not live does not
+/// count, and the next call makes a new one.
+#[must_use]
+pub const fn approval_live(used: bool, now_ms: u64, expires_at_ms: u64) -> bool {
+    !used && now_ms < expires_at_ms
+}
+
+/// Returns the `GRANT_*` verdict of the approval step of one call.
+///
+/// `needed` comes from [`approval_needed`] over the chain. `live` comes from
+/// [`approval_live`] for the newest request of the same call, and is false
+/// when there is no request. `state` is the `APPROVAL_*` state of that
+/// request. The Verus spec proves that a held call goes through only with a
+/// live approved request, so a denial, a pending request, a used approval
+/// and an old approval never let a call through. An unknown state counts as
+/// a denial.
+#[must_use]
+pub const fn approval_check(needed: bool, live: bool, state: u8) -> u8 {
+    if !needed {
+        GRANT_ALLOW
+    } else if !live || state == APPROVAL_PENDING {
+        GRANT_APPROVAL_PENDING
+    } else if state == APPROVAL_APPROVED {
+        GRANT_ALLOW
+    } else {
+        GRANT_APPROVAL_DENIED
+    }
+}
+
+/// Returns `true` when a person can still decide a request.
+///
+/// The request must be pending, and its time must not have ended. The Verus
+/// spec proves that a decision is final: an approved or a denied request
+/// takes no second decision.
+#[must_use]
+pub const fn approval_decidable(state: u8, now_ms: u64, expires_at_ms: u64) -> bool {
+    state == APPROVAL_PENDING && now_ms < expires_at_ms
+}
+
 // ------------------------------------------------------------ token exchange
 
 /// Returns the access class of one integration of an exchanged grant
@@ -1592,6 +1677,71 @@ mod tests {
     }
 
     #[test]
+    fn approval_rules() {
+        // The mode decides which calls wait.
+        assert!(!approval_needed(APPROVAL_NONE, true));
+        assert!(!approval_needed(APPROVAL_WRITES, false));
+        assert!(approval_needed(APPROVAL_WRITES, true));
+        assert!(approval_needed(APPROVAL_ALL, false));
+        // A bad mode holds each call.
+        assert!(approval_needed(7, false));
+        // A child takes the stricter mode.
+        assert_eq!(
+            grant_narrow_approval(APPROVAL_WRITES, APPROVAL_NONE),
+            APPROVAL_WRITES
+        );
+        assert_eq!(
+            grant_narrow_approval(APPROVAL_NONE, APPROVAL_ALL),
+            APPROVAL_ALL
+        );
+        // A request is live until it is used or its time ends.
+        assert!(approval_live(false, 9, 10));
+        assert!(!approval_live(false, 10, 10));
+        assert!(!approval_live(true, 9, 10));
+        // Only a live approved request lets a held call through.
+        assert_eq!(approval_check(false, false, APPROVAL_DENIED), GRANT_ALLOW);
+        assert_eq!(approval_check(true, true, APPROVAL_APPROVED), GRANT_ALLOW);
+        assert_eq!(
+            approval_check(true, false, APPROVAL_APPROVED),
+            GRANT_APPROVAL_PENDING
+        );
+        assert_eq!(
+            approval_check(true, true, APPROVAL_PENDING),
+            GRANT_APPROVAL_PENDING
+        );
+        assert_eq!(
+            approval_check(true, true, APPROVAL_DENIED),
+            GRANT_APPROVAL_DENIED
+        );
+        assert_eq!(approval_check(true, true, 42), GRANT_APPROVAL_DENIED);
+        // A decision is final.
+        assert!(approval_decidable(APPROVAL_PENDING, 9, 10));
+        assert!(!approval_decidable(APPROVAL_PENDING, 10, 10));
+        assert!(!approval_decidable(APPROVAL_APPROVED, 9, 10));
+        assert!(!approval_decidable(APPROVAL_DENIED, 9, 10));
+    }
+
+    proptest! {
+        #[test]
+        fn a_held_call_goes_only_with_a_live_approval(
+            mode in 0u8..5, write: bool, used: bool, now: u64, exp: u64, state in 0u8..4,
+        ) {
+            let needed = approval_needed(mode, write);
+            let live = approval_live(used, now, exp);
+            if needed && approval_check(needed, live, state) == GRANT_ALLOW {
+                prop_assert!(!used && now < exp && state == APPROVAL_APPROVED);
+            }
+        }
+
+        #[test]
+        fn a_child_holds_what_its_parent_holds(parent in 0u8..5, asked in 0u8..5, write: bool) {
+            if approval_needed(parent, write) {
+                prop_assert!(approval_needed(grant_narrow_approval(parent, asked), write));
+            }
+        }
+    }
+
+    #[test]
     fn purpose_rules() {
         assert_eq!(purpose_check(false, false, false), GRANT_ALLOW);
         assert_eq!(purpose_check(true, true, true), GRANT_ALLOW);
@@ -1766,6 +1916,11 @@ mod tests {
             "grant_chain_standing",
             "grant_release_reaches",
             "grant_runway_ms",
+            "approval_needed",
+            "grant_narrow_approval",
+            "approval_live",
+            "approval_check",
+            "approval_decidable",
             "exchange_access",
             "txn_token_expiry_ms",
             "set_check",
