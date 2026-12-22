@@ -114,3 +114,7 @@ harness = false
 [[bench]]
 name = "records_save"
 harness = false
+
+[[bench]]
+name = "grant_mcp"
+harness = false
