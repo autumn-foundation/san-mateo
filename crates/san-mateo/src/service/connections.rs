@@ -121,6 +121,14 @@ fn refreshable(c: &Credentials) -> bool {
     }
 }
 
+/// The name of the flight and of the lease of a refresh.
+fn refresh_name(env: &str, key: &ConnectionKey) -> String {
+    format!(
+        "refresh:{env}:{}:{}",
+        key.provider_config_key, key.connection_id
+    )
+}
+
 impl SanMateo {
     pub(crate) fn to_connection(row: ConnectionRow, credentials: Credentials) -> Connection {
         Connection {
@@ -368,10 +376,7 @@ impl SanMateo {
         mode: RefreshMode,
         started: DateTime<Utc>,
     ) -> Result<(ConnectionRow, Credentials)> {
-        let name = format!(
-            "refresh:{env}:{}:{}",
-            key.provider_config_key, key.connection_id
-        );
+        let name = refresh_name(env, key);
         let flight = self.flight(&name);
         let _local = flight.lock().await;
         // Another task can have refreshed while this task waited.
@@ -413,6 +418,32 @@ impl SanMateo {
             tracing::warn!(code = e.code(), "the refresh lease was not given back");
         }
         result
+    }
+
+    /// Runs `work` while no refresh of the connection can run, in this
+    /// process or in another one. Returns `None`, and does not run `work`,
+    /// when another process refreshes the connection.
+    pub(super) async fn without_refresh<T>(
+        &self,
+        env: &str,
+        key: &ConnectionKey,
+        work: impl Future<Output = Result<T>> + Send,
+    ) -> Result<Option<T>> {
+        let name = refresh_name(env, key);
+        let flight = self.flight(&name);
+        let _local = flight.lock().await;
+        let (store, owner) = (&self.inner.store, &self.inner.owner);
+        if !store
+            .try_lease(&name, owner, self.now(), self.lease_ttl_ms())
+            .await?
+        {
+            return Ok(None);
+        }
+        let result = work.await;
+        if let Err(e) = store.release_lease(&name, owner).await {
+            tracing::warn!(code = e.code(), "the refresh lease was not given back");
+        }
+        result.map(Some)
     }
 
     /// Waits while another process refreshes. Returns its result.

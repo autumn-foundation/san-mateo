@@ -92,13 +92,14 @@ pub use service::{
     ExplainedHeader, GRANT_TOKEN_PREFIX, GetOptions, Grant, GrantCreated, GrantIntegrationView,
     GrantSpec, GrantView, HeaderSource, HealthCounts, HealthQuery, HealthState, ImportConnection,
     InboundReply, InboundReport, Integration, IntegrationPatch, IntegrationPlan,
-    IntegrationScopeGaps, IntegrationsPlan, MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS,
-    McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest, McpEndpoint, McpSignIn, McpSignInStatus,
-    McpToken, McpTokenError, McpTokenRequest, NarrowSpec, NewIntegration, PlanAction, Principal,
-    ProxyExplain, PruneOutcome, RecordPage, RecordsRequest, RefreshReport, RoutedBy, SanMateo,
-    SanMateoBuilder, ScopeGaps, SecretPlan, ShortConnection, SignatureExplain, SignatureMode,
-    SyncRunReport, SyncStatusEntry, TXN_TOKEN_HEADER, TargetExplain, TokenPresentation,
-    TriggerOptions, TxnTokenAudience, TxnTokenConfig, WebhookExplain, WebhookOutcome,
+    IntegrationScopeGaps, IntegrationsPlan, KeyReport, KeyState, KeyUse, MAX_GRANT_CALLS,
+    MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest,
+    McpEndpoint, McpSignIn, McpSignInStatus, McpToken, McpTokenError, McpTokenRequest, NarrowSpec,
+    NewIntegration, PlanAction, Principal, ProxyExplain, PruneOutcome, RecordPage, RecordsRequest,
+    RefreshReport, ResealReport, RoutedBy, SanMateo, SanMateoBuilder, ScopeGaps, SecretPlan,
+    ShortConnection, SignatureExplain, SignatureMode, SyncRunReport, SyncStatusEntry,
+    TXN_TOKEN_HEADER, TargetExplain, TokenPresentation, TriggerOptions, TxnTokenAudience,
+    TxnTokenConfig, WebhookExplain, WebhookOutcome,
 };
 pub use settings::{Applied, IntegrationSettings, RemoteSettings, Settings};
 pub use store::{MemoryStore, Store};

@@ -1214,6 +1214,36 @@ pub const fn grant_narrow_dpop(parent: bool, asked: bool) -> bool {
     parent || asked
 }
 
+/// The state of an encryption key: it seals each new value.
+pub const KEY_ACTIVE: u8 = 0;
+/// The key is in the ring, is not active, and stored values need it.
+pub const KEY_IN_USE: u8 = 1;
+/// No stored value needs the key, but the lookup hashes do.
+pub const KEY_LOOKUP: u8 = 2;
+/// Nothing needs the key: the ring can drop it.
+pub const KEY_UNUSED: u8 = 3;
+/// Stored values name the key, and the ring does not hold it: they do not
+/// open.
+pub const KEY_MISSING: u8 = 4;
+
+/// Returns the `KEY_*` state of one encryption key (ADR 0052).
+///
+/// `sealed` is the number of stored values that name the key.
+#[must_use]
+pub const fn key_state(in_ring: bool, active: bool, lookup: bool, sealed: u64) -> u8 {
+    if !in_ring {
+        KEY_MISSING
+    } else if active {
+        KEY_ACTIVE
+    } else if sealed > 0 {
+        KEY_IN_USE
+    } else if lookup {
+        KEY_LOOKUP
+    } else {
+        KEY_UNUSED
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1927,6 +1957,7 @@ mod tests {
             "dpop_proof_check",
             "sender_check",
             "grant_narrow_dpop",
+            "key_state",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }
@@ -2547,6 +2578,29 @@ mod tests {
         assert!(grant_narrow_dpop(true, false));
         assert!(grant_narrow_dpop(false, true));
         assert!(!grant_narrow_dpop(false, false));
+    }
+
+    #[test]
+    fn key_state_cases() {
+        assert_eq!(key_state(true, true, true, 0), KEY_ACTIVE);
+        assert_eq!(key_state(true, true, false, 9), KEY_ACTIVE);
+        assert_eq!(key_state(true, false, false, 1), KEY_IN_USE);
+        assert_eq!(key_state(true, false, true, 1), KEY_IN_USE);
+        assert_eq!(key_state(true, false, true, 0), KEY_LOOKUP);
+        assert_eq!(key_state(true, false, false, 0), KEY_UNUSED);
+        assert_eq!(key_state(false, false, false, 1), KEY_MISSING);
+    }
+
+    proptest! {
+        #[test]
+        fn only_a_key_that_nothing_needs_is_unused(
+            ring: bool, active: bool, lookup: bool, sealed: u64
+        ) {
+            prop_assert_eq!(
+                key_state(ring, active, lookup, sealed) == KEY_UNUSED,
+                ring && !active && !lookup && sealed == 0
+            );
+        }
     }
 
     proptest! {

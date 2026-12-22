@@ -15,7 +15,7 @@ use super::{
     ApiKeyRow, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
     EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision,
     McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow,
-    RecordWrite, Store, SyncStateRow, Upserted,
+    RecordWrite, SealedChange, SealedColumn, SealedValue, Store, SyncStateRow, Upserted,
 };
 use crate::error::{Error, Result};
 use crate::records::{
@@ -78,6 +78,57 @@ impl Inner {
         self.records.retain(|(c, _, _), _| *c != id);
         self.sync_states.retain(|(c, _), _| *c != id);
         Some(row)
+    }
+}
+
+impl Inner {
+    /// Gives each value of `column` that is not empty to `f`, with its row
+    /// key, in the order of the row key.
+    fn each_sealed(&mut self, column: SealedColumn, mut f: impl FnMut(Vec<String>, &mut String)) {
+        let mut give = |row: Vec<String>, value: Option<&mut String>| {
+            if let Some(v) = value.filter(|v| !v.is_empty()) {
+                f(row, v);
+            }
+        };
+        match column {
+            SealedColumn::ClientSecret => {
+                for ((env, key), r) in &mut self.integrations {
+                    give(vec![env.clone(), key.clone()], r.client_secret.as_mut());
+                }
+            }
+            SealedColumn::InboundWebhookSecret => {
+                for ((env, key), r) in &mut self.integrations {
+                    give(vec![env.clone(), key.clone()], r.webhook_secret.as_mut());
+                }
+            }
+            SealedColumn::WebhookSigningKey => {
+                for (env, r) in &mut self.environment_states {
+                    give(vec![env.clone()], r.webhook_signing_key.as_mut());
+                }
+            }
+            SealedColumn::Credentials => {
+                for ((env, key, id), conn) in &self.by_key {
+                    let value = self.connections.get_mut(conn).map(|r| &mut r.credentials);
+                    give(vec![env.clone(), key.clone(), id.clone()], value);
+                }
+            }
+            SealedColumn::Checkpoint => {
+                for ((conn, name), r) in &mut self.sync_states {
+                    give(vec![conn.to_string(), name.clone()], r.checkpoint.as_mut());
+                }
+            }
+            SealedColumn::Record => {
+                for ((conn, model, id), r) in &mut self.records {
+                    let row = vec![conn.to_string(), model.clone(), id.to_string()];
+                    give(row, Some(&mut r.data));
+                }
+            }
+            SealedColumn::PkceVerifier => {
+                for (hash, r) in &mut self.oauth_sessions {
+                    give(vec![hash.clone()], r.code_verifier.as_mut());
+                }
+            }
+        }
     }
 }
 
@@ -1079,6 +1130,57 @@ impl Store for MemoryStore {
             .environment_states
             .insert(row.environment.clone(), row);
         Ok(())
+    }
+
+    async fn count_sealed(&self, column: SealedColumn) -> Result<Vec<(String, u64)>> {
+        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+        self.lock().each_sealed(column, |_, v| {
+            let id = crate::crypto::sealed_key_id(v).unwrap_or_default();
+            *counts.entry(id.to_owned()).or_insert(0) += 1;
+        });
+        Ok(counts.into_iter().collect())
+    }
+
+    async fn list_sealed(
+        &self,
+        column: SealedColumn,
+        skip: &str,
+        after: Option<&[String]>,
+        limit: u32,
+    ) -> Result<Vec<SealedValue>> {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut out = Vec::new();
+        self.lock().each_sealed(column, |row, v| {
+            if out.len() < limit && !v.starts_with(skip) && after.is_none_or(|a| row.as_slice() > a)
+            {
+                out.push(SealedValue {
+                    row,
+                    sealed: v.clone(),
+                });
+            }
+        });
+        Ok(out)
+    }
+
+    async fn replace_sealed(
+        &self,
+        column: SealedColumn,
+        changes: Vec<SealedChange>,
+    ) -> Result<u64> {
+        let changes: BTreeMap<_, _> = changes
+            .into_iter()
+            .map(|c| (c.row, (c.from, c.to)))
+            .collect();
+        let mut n = 0;
+        self.lock().each_sealed(column, |row, v| {
+            if let Some((from, to)) = changes.get(&row)
+                && v == from
+            {
+                v.clone_from(to);
+                n += 1;
+            }
+        });
+        Ok(n)
     }
 }
 

@@ -51,6 +51,15 @@
 //! writes nothing. The exit code is 0 when apply can run, 3 when apply
 //! would fail. See [`plan`] and ADR 0030.
 //!
+//! ## Key rotation
+//!
+//! `san-mateo keys` reads the same variables and writes each encryption key
+//! with the number of stored values that need it. It writes nothing to the
+//! database. `san-mateo reseal` seals each value of an old key again with
+//! the active key. The exit code of both is 0 when the active key seals
+//! each stored value, 3 when it does not. See [`keys`], [`reseal`] and
+//! ADR 0052.
+//!
 //! ```toml
 //! [san_mateo]
 //! environment = "dev"
@@ -76,8 +85,9 @@ use std::time::Duration;
 
 use san_mateo::call_policy::{AuthzenConfig, DEFAULT_POLICY_TIMEOUT};
 use san_mateo::{
-    BackgroundSettings, Catalog, EnvironmentConfig, Error, IntegrationsPlan, KeyExchange, KeyRing,
-    MemoryStore, ProxySettings, Result, SanMateo, Secret, Settings, Store, WebhookSettings,
+    BackgroundSettings, Catalog, EnvironmentConfig, Error, IntegrationsPlan, KeyExchange,
+    KeyReport, KeyRing, MemoryStore, ProxySettings, ResealReport, Result, SanMateo, Secret,
+    Settings, Store, WebhookSettings,
 };
 use san_mateo_postgres::PgStore;
 
@@ -697,6 +707,93 @@ pub async fn plan_exit_code(
         }
         Err(e) => {
             eprintln!("san-mateo: the plan failed: {e}");
+            1
+        }
+    }
+}
+
+/// Opens the database of `config` for a key command. It runs no migration
+/// and makes no database file.
+async fn open_for_keys(config: &ServerConfig) -> Result<SanMateo> {
+    const VAR: &str = "SAN_MATEO_DATABASE_URL";
+    let url = config.database_url.as_ref();
+    match url.map(|u| parse_store_url(u.expose())).transpose()? {
+        None | Some(StoreUrl::Sqlite(None)) => {
+            Err(bad(VAR, "a key command needs a stored database"))
+        }
+        Some(StoreUrl::Sqlite(Some(path))) if !path.exists() => {
+            Err(bad(VAR, "the SQLite file does not exist"))
+        }
+        Some(_) => open(config, false).await,
+    }
+}
+
+/// Returns the encryption keys and the number of stored values of each
+/// key. See [`SanMateo::encryption_keys`].
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when the settings name no database that exists. The
+/// errors of [`build`] other than those of apply, and store errors.
+pub async fn keys(config: &ServerConfig) -> Result<KeyReport> {
+    open_for_keys(config).await?.encryption_keys().await
+}
+
+/// Seals each stored value of an old key again, with the active key. See
+/// [`SanMateo::reseal`].
+///
+/// # Errors
+///
+/// The errors of [`keys`].
+pub async fn reseal(config: &ServerConfig) -> Result<ResealReport> {
+    open_for_keys(config).await?.reseal().await
+}
+
+/// A command on the encryption keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCommand {
+    /// `san-mateo keys`: [`keys`].
+    Keys,
+    /// `san-mateo reseal`: [`reseal`].
+    Reseal,
+}
+
+/// Runs `san-mateo keys` or `san-mateo reseal`.
+///
+/// Reads the settings with `get`, then writes the report to `out`. Returns
+/// the exit code: 0 when the active key seals each stored value, 3 when it
+/// does not, 1 when the command fails, 2 when the settings are wrong.
+pub async fn key_command_exit_code(
+    command: KeyCommand,
+    get: impl Fn(&str) -> Option<String>,
+    out: &mut impl std::io::Write,
+) -> u8 {
+    let config = match ServerConfig::from_env(get) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("san-mateo: {e}");
+            return 2;
+        }
+    };
+    let report = match command {
+        KeyCommand::Keys => keys(&config).await.map(|r| (r.to_string(), r.all_active())),
+        KeyCommand::Reseal => reseal(&config)
+            .await
+            .map(|r| (r.to_string(), r.keys.all_active())),
+    };
+    match report {
+        Ok((text, all_active)) => {
+            if writeln!(out, "{text}").is_err() {
+                return 1;
+            }
+            if all_active { 0 } else { 3 }
+        }
+        Err(e @ Error::Invalid(_)) => {
+            eprintln!("san-mateo: {e}");
+            2
+        }
+        Err(e) => {
+            eprintln!("san-mateo: the key command failed: {e}");
             1
         }
     }

@@ -24,7 +24,8 @@ use super::{
     ApiKeyRow, ApprovalMode, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
     EnvironmentStateRow, GrantActor, GrantApprovalRow, GrantCallRow, GrantIntegration, GrantRow,
     IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation,
-    OAuthSessionRow, RecordWrite, Store, SyncCounts, SyncStateRow, SyncStatus,
+    OAuthSessionRow, RecordWrite, SealedChange, SealedColumn, SealedValue, Store, SyncCounts,
+    SyncStateRow, SyncStatus,
 };
 use crate::error::Error;
 use crate::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization};
@@ -90,6 +91,7 @@ where
     environment_state(make().await).await;
     record_purge_removes_one_model(make().await).await;
     environments_are_isolated(make().await).await;
+    sealed_values(make().await).await;
 }
 
 fn env() -> String {
@@ -3016,4 +3018,196 @@ pub async fn environment_state(s: Arc<dyn Store>) {
     s.put_environment_state(row.clone()).await.unwrap();
     assert_eq!(s.get_environment_state(&e).await.unwrap(), Some(row));
     assert_eq!(s.get_environment_state(&env()).await.unwrap(), None);
+}
+
+/// Lists all values of `column` with pages of `limit` values.
+async fn all_sealed(
+    s: &Arc<dyn Store>,
+    column: SealedColumn,
+    skip: &str,
+    limit: u32,
+) -> Vec<SealedValue> {
+    let mut out: Vec<SealedValue> = Vec::new();
+    loop {
+        let after = out.last().map(|v| v.row.clone());
+        let page = s
+            .list_sealed(column, skip, after.as_deref(), limit)
+            .await
+            .unwrap();
+        assert!(page.len() <= limit as usize);
+        if page.is_empty() {
+            return out;
+        }
+        out.extend(page);
+    }
+}
+
+/// The key ids are unique: other tests can share the database.
+pub async fn sealed_values(s: Arc<dyn Store>) {
+    let e = env();
+    let id = format!("k_{}", &Uuid::new_v4().simple().to_string()[..20]);
+    let old = |n: &str| format!("sm1.{id}.{n}.x");
+    let start = format!("sm1.{id}.");
+    // `_` in a key id is not a pattern character.
+    let near = format!("sm1.{}.n.x", id.replace('_', "-"));
+
+    let mut row = integration(&e, "a");
+    row.client_secret = Some(old("cs-a"));
+    row.webhook_secret = Some(old("wh-a"));
+    s.insert_integration(row.clone()).await.unwrap();
+    let mut other = integration(&e, "b");
+    other.client_secret = Some(near.clone());
+    other.webhook_secret = None;
+    s.insert_integration(other).await.unwrap();
+    s.put_environment_state(EnvironmentStateRow {
+        environment: e.clone(),
+        webhook_signing_key: Some(old("env")),
+        updated_at: t(1),
+    })
+    .await
+    .unwrap();
+    let mut conns = Vec::new();
+    for name in ["c1", "c2", "c3"] {
+        let mut c = connection(&e, "a", name);
+        c.credentials = old(name);
+        conns.push(s.upsert_connection(c).await.unwrap().row);
+    }
+    let conn = conns[0].id;
+    let mut state = sync_state(conn, "sync");
+    state.checkpoint = Some(old("cp"));
+    s.put_sync_state(state.clone()).await.unwrap();
+    let mut empty = sync_state(conn, "no-checkpoint");
+    empty.checkpoint = None;
+    s.put_sync_state(empty).await.unwrap();
+    let mut records = Vec::new();
+    for n in ["r1", "r2", "r3", "r4", "r5"] {
+        let mut w = write(conn, n, n);
+        w.data = old(n);
+        records.push(w);
+    }
+    s.upsert_records(conn, "m", records, t(1)).await.unwrap();
+    // A pruned record has no sealed value.
+    let first = list_model(&s, conn, "m").await[0].clone();
+    let until = Cursor {
+        updated_at_us: first.updated_at.timestamp_micros(),
+        id: first.id,
+    };
+    s.prune_records(conn, "m", until, 1, t(2)).await.unwrap();
+    let hash = format!("state-{id}");
+    let mut oauth = oauth_session(&e, &hash, t(4_000_000_000));
+    oauth.code_verifier = Some(old("pkce"));
+    s.insert_oauth_session(oauth).await.unwrap();
+
+    let c = conn.to_string();
+    let want: [(SealedColumn, usize, Vec<String>); 7] = [
+        (SealedColumn::ClientSecret, 1, vec![e.clone(), "a".into()]),
+        (
+            SealedColumn::InboundWebhookSecret,
+            1,
+            vec![e.clone(), "a".into()],
+        ),
+        (SealedColumn::WebhookSigningKey, 1, vec![e.clone()]),
+        (
+            SealedColumn::Credentials,
+            3,
+            vec![e.clone(), "a".into(), "c1".into()],
+        ),
+        (SealedColumn::Checkpoint, 1, vec![c.clone(), "sync".into()]),
+        (SealedColumn::Record, 4, vec![c, "m".into()]),
+        (SealedColumn::PkceVerifier, 1, vec![hash.clone()]),
+    ];
+    for (column, n, row) in want {
+        let count = |counts: Vec<(String, u64)>, id: &str| {
+            counts
+                .into_iter()
+                .find_map(|(k, n)| (k == id).then_some(n))
+                .unwrap_or(0)
+        };
+        let counts = s.count_sealed(column).await.unwrap();
+        assert_eq!(count(counts, &id), n as u64, "{column:?}");
+
+        // Each page size gives the same values, one time each.
+        let mine = |v: &SealedValue| v.sealed.starts_with(&start);
+        let mut found = all_sealed(&s, column, "sm1.no-key.", 2).await;
+        found.retain(mine);
+        assert_eq!(found.len(), n, "{column:?}");
+        assert!(found[0].row.starts_with(&row), "{:?}", found[0].row);
+        let mut large = all_sealed(&s, column, "sm1.no-key.", 1000).await;
+        large.retain(mine);
+        assert_eq!(large, found, "{column:?}");
+        // `skip` leaves out the values of the key.
+        let skipped = all_sealed(&s, column, &start, 1000).await;
+        assert!(!skipped.iter().any(mine), "{column:?}");
+        if column == SealedColumn::ClientSecret {
+            assert!(skipped.iter().any(|v| v.sealed == near));
+        }
+
+        // A change with a stale value or an unknown row writes nothing.
+        let to = |v: &SealedValue| v.sealed.replace(&id, &format!("new-{}", &id[2..]));
+        let old_value = SealedChange {
+            row: found[0].row.clone(),
+            from: "sm1.k.stale.x".to_owned(),
+            to: "sm1.k.lost.x".to_owned(),
+        };
+        let mut gone = found[0].row.clone();
+        // The last part of a record row is a UUID.
+        *gone.last_mut().unwrap() = Uuid::nil().to_string();
+        let gone = SealedChange {
+            row: gone,
+            from: found[0].sealed.clone(),
+            to: "sm1.k.lost.x".to_owned(),
+        };
+        let none = s
+            .replace_sealed(column, vec![old_value, gone])
+            .await
+            .unwrap();
+        assert_eq!(none, 0, "{column:?}");
+        let changes = found
+            .iter()
+            .map(|v| SealedChange {
+                row: v.row.clone(),
+                from: v.sealed.clone(),
+                to: to(v),
+            })
+            .collect();
+        let written = s.replace_sealed(column, changes).await.unwrap();
+        assert_eq!(written, n as u64, "{column:?}");
+        let counts = s.count_sealed(column).await.unwrap();
+        assert_eq!(count(counts, &id), 0, "{column:?}");
+        assert_eq!(s.replace_sealed(column, vec![]).await.unwrap(), 0);
+    }
+
+    // The writes changed the sealed values only.
+    let new = |n: &str| format!("sm1.new-{}.{n}.x", &id[2..]);
+    row.client_secret = Some(new("cs-a"));
+    row.webhook_secret = Some(new("wh-a"));
+    assert_eq!(s.get_integration(&e, "a").await.unwrap(), Some(row));
+    let env_state = s.get_environment_state(&e).await.unwrap().unwrap();
+    assert_eq!(env_state.webhook_signing_key, Some(new("env")));
+    assert_eq!(env_state.updated_at, t(1));
+    for (name, before) in ["c1", "c2", "c3"].into_iter().zip(conns) {
+        let after = s.get_connection(&e, "a", name).await.unwrap().unwrap();
+        let want = ConnectionRow {
+            credentials: new(name),
+            ..before
+        };
+        assert_eq!(after, want);
+    }
+    state.checkpoint = Some(new("cp"));
+    assert_eq!(s.get_sync_state(conn, "sync").await.unwrap(), Some(state));
+    let after = list_model(&s, conn, "m").await;
+    assert_eq!(after.len(), 5);
+    for r in after {
+        if r.id == first.id {
+            assert_eq!(r.data, "");
+        } else {
+            assert_eq!(r.data, new(&r.external_id));
+            assert_eq!(
+                (r.updated_at, r.data_hash),
+                (first.updated_at, r.external_id)
+            );
+        }
+    }
+    let oauth = s.take_oauth_session(&hash).await.unwrap().unwrap();
+    assert_eq!(oauth.code_verifier, Some(new("pkce")));
 }
