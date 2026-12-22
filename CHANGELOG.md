@@ -210,6 +210,12 @@ version change can break the API.
   said `oversubscribed`. `POST /grant/check` gave `null`.
 ### Changed
 
+- **An MCP tool call does not build the REST router again.** Each tool call
+  of `POST /mcp` and `POST /grant/mcp` made all the routes of the API, used
+  one of them and dropped them. Now an API router keeps one REST router for
+  its tool calls. The first tool call makes it. A `proxy` tool call with a
+  4 KiB reply uses 48.2 % fewer instructions and 50.9 % fewer heap blocks.
+  The replies do not change. See `docs/perf/grant_mcp/`.
 - **A SQLite record batch reads its records with one statement.**
   `SqliteStore` and `DoStore` read the state of each record of a save or
   delete batch with its own `SELECT`. Now one statement reads the states
