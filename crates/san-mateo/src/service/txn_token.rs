@@ -335,6 +335,7 @@ mod tests {
             integrations: vec![GrantIntegration::new("billing", true)],
             expires_at: Utc.timestamp_opt(expires_s, 0).unwrap(),
             require_purpose: false,
+            approval: crate::store::ApprovalMode::None,
             require_dpop: false,
             dpop_jkt: None,
             max_uses: None,

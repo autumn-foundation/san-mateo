@@ -48,6 +48,14 @@ pub enum Error {
     /// [`crate::policy::grant_check`].
     #[error("the grant refuses the call ({})", grant_reason(*.0))]
     GrantRefused(u8),
+    /// A grant of the chain holds the call until a person approves it
+    /// (ADR 0050). Wait for the request of the ticket, then send the same
+    /// call again.
+    #[error("the call waits until a person approves it")]
+    ApprovalPending(Box<crate::service::ApprovalTicket>),
+    /// No approval request has this id for the grant or the environment.
+    #[error("unknown approval request: {0}")]
+    UnknownApproval(String),
     /// The DPoP check of a grant request failed (ADR 0046). The value is a
     /// `SENDER_*` verdict of [`crate::policy::sender_check`].
     #[error("the DPoP check failed ({})", dpop_reason(*.0))]
@@ -132,6 +140,8 @@ const fn grant_reason(verdict: u8) -> &'static str {
         crate::policy::GRANT_RATE_LIMITED => "no calls left in the rate window",
         crate::policy::GRANT_POLICY_DENIED => "the call policy refused the call",
         crate::policy::GRANT_POLICY_UNAVAILABLE => "the call policy gave no decision",
+        crate::policy::GRANT_APPROVAL_PENDING => "the call waits for an approval",
+        crate::policy::GRANT_APPROVAL_DENIED => "a person denied the call",
         // Another end user and a missing integration look the same, so a
         // caller cannot learn which connections exist.
         _ => "no such integration",
@@ -176,6 +186,8 @@ const fn grant_code(verdict: u8) -> &'static str {
         crate::policy::GRANT_RATE_LIMITED => "grant_rate_limited",
         crate::policy::GRANT_POLICY_DENIED => "grant_policy_denied",
         crate::policy::GRANT_POLICY_UNAVAILABLE => "grant_policy_unavailable",
+        crate::policy::GRANT_APPROVAL_PENDING => "approval_pending",
+        crate::policy::GRANT_APPROVAL_DENIED => "approval_denied",
         _ => "unknown_provider_config",
     }
 }
@@ -188,7 +200,9 @@ const fn grant_status(verdict: u8) -> u16 {
         | crate::policy::GRANT_POLICY_DENIED
         | crate::policy::GRANT_METHOD
         | crate::policy::GRANT_PATH
-        | crate::policy::GRANT_TOOL => 403,
+        | crate::policy::GRANT_TOOL
+        | crate::policy::GRANT_APPROVAL_PENDING
+        | crate::policy::GRANT_APPROVAL_DENIED => 403,
         crate::policy::GRANT_EXHAUSTED | crate::policy::GRANT_RATE_LIMITED => 429,
         crate::policy::GRANT_NO_PURPOSE => 400,
         crate::policy::GRANT_POLICY_UNAVAILABLE => 503,
@@ -219,6 +233,8 @@ impl Error {
             Self::UnknownGrant(_) => "unknown_grant",
             Self::UnknownSignIn(_) => "unknown_mcp_sign_in",
             Self::GrantRefused(v) => grant_code(*v),
+            Self::ApprovalPending(_) => "approval_pending",
+            Self::UnknownApproval(_) => "unknown_approval",
             Self::DpopRefused(v) => dpop_code(*v),
             Self::Invalid(_) => "invalid_body",
             Self::MissingField(_) => "missing_field",
@@ -254,7 +270,10 @@ impl Error {
             | Self::MissingField(_)
             | Self::UnsupportedAuthMode(_)
             | Self::Template(_) => 400,
-            Self::IntegrationNotAllowed(_) | Self::ForbiddenHost(_) | Self::Forbidden(_) => 403,
+            Self::IntegrationNotAllowed(_)
+            | Self::ForbiddenHost(_)
+            | Self::Forbidden(_)
+            | Self::ApprovalPending(_) => 403,
             // As in Nango: a failed credential check is a client error.
             Self::Provider { code, .. } if matches!(code.as_bytes(), b"connection_test_failed") => {
                 400
@@ -265,6 +284,7 @@ impl Error {
             | Self::UnknownApiKey(_)
             | Self::UnknownGrant(_)
             | Self::UnknownSignIn(_)
+            | Self::UnknownApproval(_)
             | Self::UnknownFunction(_) => 404,
             Self::GrantRefused(v) => grant_status(*v),
             Self::Conflict(_) => 409,
@@ -282,6 +302,17 @@ impl Error {
             Self::Store(_) | Self::Internal(_) => "an internal error occurred".to_owned(),
             other => other.to_string(),
         }
+    }
+
+    /// Returns the API body: `{"error": {"code", "message"}}`. A held call
+    /// adds `approval`, the ticket to wait for (ADR 0050).
+    #[must_use]
+    pub fn body_json(&self) -> serde_json::Value {
+        let mut error = serde_json::json!({"code": self.code(), "message": self.public_message()});
+        if let Self::ApprovalPending(ticket) = self {
+            error["approval"] = ticket.to_json();
+        }
+        serde_json::json!({ "error": error })
     }
 
     /// Returns `true` when a later attempt can succeed.
@@ -327,6 +358,22 @@ mod tests {
             ),
             (Error::Invalid("x".into()), "invalid_body", 400),
             (Error::UnknownSignIn("x".into()), "unknown_mcp_sign_in", 404),
+            (Error::UnknownApproval("x".into()), "unknown_approval", 404),
+            (
+                Error::GrantRefused(crate::policy::GRANT_APPROVAL_DENIED),
+                "approval_denied",
+                403,
+            ),
+            (
+                Error::ApprovalPending(Box::new(crate::service::ApprovalTicket {
+                    id: uuid::Uuid::nil(),
+                    grant_id: uuid::Uuid::nil(),
+                    expires_at: chrono::DateTime::<chrono::Utc>::MIN_UTC,
+                    approval_url: None,
+                })),
+                "approval_pending",
+                403,
+            ),
             (
                 Error::AmbiguousConnection("x".into()),
                 "ambiguous_connection",

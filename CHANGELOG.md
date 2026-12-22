@@ -66,6 +66,12 @@ version change can break the API.
   `rules`, `GrantCheck` has `window_calls_left`, `IntegrationFit` has
   the method and tool fields, and `McpToken` has
   `authorization_details`.
+- `GrantSpec`, `NarrowSpec`, `Grant`, `GrantRow`, `GrantCheck`,
+  `TrustedIssuer`, `TrustedWorkload` and `McpApproval::Grant` have a new `approval` (or
+  `needs_approval`) field. A struct literal must set it:
+  `ApprovalMode::None` keeps the old behaviour. `ProviderCaller` has a new
+  method, `approval`. A `Store` implementation needs the six new grant
+  approval methods. Run the migrations.
 - `GrantRow`, `GrantSpec`, `NarrowSpec` and `Grant` have the new fields
   `require_dpop` and `dpop_jkt`. Set `require_dpop: false, dpop_jkt: None`
   in a struct literal for the old behaviour. A `Store` of your own needs
@@ -105,6 +111,24 @@ version change can break the API.
   never holds more than its calls. New in Rust: `SanMateo::grant_tool`,
   `SanMateo::grant_preflight_call`, `GrantCall`, `AuthorizationDetail`.
   ADR 0047.
+- **Approval-gated grants.** A grant can hold a call until a person
+  approves it: `approval` is `none` (the default), `writes` or `all` on
+  `POST /grants`, `POST /grants/narrow`, an MCP sign-in grant approval,
+  `[[san_mateo.trusted_issuer]]` and `[[san_mateo.trusted_workload]]`. A
+  child keeps the stricter mode, and so does a token exchange. A held
+  call gives 403 `approval_pending` with `error.approval` (the request id
+  and the link to `grant_approval_url`, `SAN_MATEO_<ENV>_GRANT_APPROVAL_URL`).
+  The app decides with `POST /grant-approvals/{id}/approve` or `/deny`
+  (scope `environment:grant_approvals:write`) and lists with
+  `GET /grant-approvals`. The agent waits with `GET /grant/approvals/{id}`
+  (`?wait_ms=` long poll), then sends the same call again: it goes
+  through once. A denial gives `approval_denied`. The grant MCP server
+  opens the approval page with a URL elicitation and has a
+  `grant_approval` tool. `POST /grant/check` tells `needs_approval`. In
+  Rust: `caller::call_when_approved`, `ProviderCaller::approval`,
+  `Error::ApprovalPending` and `Error::UnknownApproval`. Five policy
+  functions with Verus proofs. Migration `20261220054540_grant_approvals`
+  in both database stores. ADR 0050.
 - **DPoP on grant tokens.** A grant with `"require_dpop": true` takes
   only `Authorization: DPoP` requests with a DPoP proof (RFC 9449) of the
   key of its holder, so a stolen token alone does not use it. Give the

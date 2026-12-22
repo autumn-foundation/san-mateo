@@ -2986,6 +2986,180 @@ proof fn lemma_runway_no_limit_never_ends(charged: u64, span: u64)
 {
 }
 
+// ----------------------------------------------------------- grant approval
+
+/// The approval mode of a grant: no call waits for a person.
+pub const APPROVAL_NONE: u8 = 0;
+/// The approval mode of a grant: each call that can change something waits
+/// for a person.
+pub const APPROVAL_WRITES: u8 = 1;
+/// The approval mode of a grant: each call waits for a person.
+pub const APPROVAL_ALL: u8 = 2;
+
+/// The state of an approval request: nobody decided yet.
+pub const APPROVAL_PENDING: u8 = 0;
+/// The state of an approval request: a person approved the call.
+pub const APPROVAL_APPROVED: u8 = 1;
+/// The state of an approval request: a person denied the call.
+pub const APPROVAL_DENIED: u8 = 2;
+
+/// The verdict of a grant check: the call waits until a person approves it.
+pub const GRANT_APPROVAL_PENDING: u8 = 14;
+/// The verdict of a grant check: a person denied the call.
+pub const GRANT_APPROVAL_DENIED: u8 = 15;
+
+/// Spec: a grant with approval mode `mode` holds the call.
+pub open spec fn spec_approval_needed(mode: u8, needs_write: bool) -> bool {
+    mode >= APPROVAL_ALL || (mode == APPROVAL_WRITES && needs_write)
+}
+
+/// Returns `true` when a grant with approval mode `mode` holds a call until
+/// a person approves it (ADR 0050).
+pub fn approval_needed(mode: u8, needs_write: bool) -> (r: bool)
+    ensures
+        r == spec_approval_needed(mode, needs_write),
+        mode >= APPROVAL_ALL ==> r,
+        mode == APPROVAL_WRITES && needs_write ==> r,
+        mode == APPROVAL_NONE ==> !r,
+{
+    mode >= APPROVAL_ALL || (mode == APPROVAL_WRITES && needs_write)
+}
+
+/// Returns the approval mode of a narrowed grant.
+pub fn grant_narrow_approval(parent: u8, asked: u8) -> (r: u8)
+    ensures
+        r >= parent,
+        r >= asked,
+        r == parent || r == asked,
+{
+    if asked > parent { asked } else { parent }
+}
+
+/// Spec: an approval request can still decide a call.
+pub open spec fn spec_approval_live(used: bool, now: int, expires_at: int) -> bool {
+    !used && now < expires_at
+}
+
+/// Returns `true` when an approval request can still decide a call.
+pub fn approval_live(used: bool, now_ms: u64, expires_at_ms: u64) -> (r: bool)
+    ensures
+        r == spec_approval_live(used, now_ms as int, expires_at_ms as int),
+{
+    !used && now_ms < expires_at_ms
+}
+
+/// Spec: the approval step lets the call through.
+pub open spec fn spec_approval_allows(needed: bool, live: bool, state: u8) -> bool {
+    !needed || (live && state == APPROVAL_APPROVED)
+}
+
+/// Returns the `GRANT_*` verdict of the approval step of one call.
+pub fn approval_check(needed: bool, live: bool, state: u8) -> (r: u8)
+    ensures
+        (r == GRANT_ALLOW) == spec_approval_allows(needed, live, state),
+        r == GRANT_ALLOW || r == GRANT_APPROVAL_PENDING || r == GRANT_APPROVAL_DENIED,
+        needed && live && state == APPROVAL_DENIED ==> r == GRANT_APPROVAL_DENIED,
+{
+    if !needed {
+        GRANT_ALLOW
+    } else if !live || state == APPROVAL_PENDING {
+        GRANT_APPROVAL_PENDING
+    } else if state == APPROVAL_APPROVED {
+        GRANT_ALLOW
+    } else {
+        GRANT_APPROVAL_DENIED
+    }
+}
+
+/// Spec: a person can still decide a request.
+pub open spec fn spec_approval_decidable(state: u8, now: int, expires_at: int) -> bool {
+    state == APPROVAL_PENDING && now < expires_at
+}
+
+/// Returns `true` when a person can still decide a request.
+pub fn approval_decidable(state: u8, now_ms: u64, expires_at_ms: u64) -> (r: bool)
+    ensures
+        r == spec_approval_decidable(state, now_ms as int, expires_at_ms as int),
+        state != APPROVAL_PENDING ==> !r,
+{
+    state == APPROVAL_PENDING && now_ms < expires_at_ms
+}
+
+/// A grant with approval mode `APPROVAL_ALL` holds each call, and a grant
+/// with `APPROVAL_WRITES` holds each write.
+proof fn lemma_approval_mode_holds_its_calls(needs_write: bool)
+    ensures
+        spec_approval_needed(APPROVAL_ALL, needs_write),
+        spec_approval_needed(APPROVAL_WRITES, true),
+        !spec_approval_needed(APPROVAL_NONE, needs_write),
+{
+}
+
+/// A stricter mode holds each call that a weaker mode holds.
+proof fn lemma_approval_mode_is_monotone(weak: u8, strict: u8, needs_write: bool)
+    requires
+        weak <= strict,
+        spec_approval_needed(weak, needs_write),
+    ensures
+        spec_approval_needed(strict, needs_write),
+{
+}
+
+/// A narrowed grant holds each call that its parent holds, whatever the
+/// child asks.
+proof fn lemma_narrowed_grant_keeps_the_approval_rule(parent: u8, asked: u8, needs_write: bool)
+    requires
+        spec_approval_needed(parent, needs_write),
+    ensures
+        spec_approval_needed(if asked > parent { asked } else { parent }, needs_write),
+{
+    let child = if asked > parent { asked } else { parent };
+    lemma_approval_mode_is_monotone(parent, child, needs_write);
+}
+
+/// A held call goes through only with a live request that a person
+/// approved. A pending request, a denial, a used approval and an approval
+/// whose time ended never let it through.
+proof fn lemma_a_held_call_needs_a_live_approval(
+    used: bool,
+    now: int,
+    expires_at: int,
+    state: u8,
+)
+    requires
+        spec_approval_allows(true, spec_approval_live(used, now, expires_at), state),
+    ensures
+        !used,
+        now < expires_at,
+        state == APPROVAL_APPROVED,
+{
+}
+
+/// One approval lets one call through: once the proxy marks it used, it
+/// lets no other call through.
+proof fn lemma_an_approval_is_used_once(now: int, expires_at: int, state: u8)
+    ensures
+        !spec_approval_allows(true, spec_approval_live(true, now, expires_at), state),
+{
+}
+
+/// A decision is final: an approved or a denied request takes no second
+/// decision, so a denial never turns into an approval.
+proof fn lemma_a_decision_is_final(now: int, expires_at: int)
+    ensures
+        !spec_approval_decidable(APPROVAL_APPROVED, now, expires_at),
+        !spec_approval_decidable(APPROVAL_DENIED, now, expires_at),
+{
+}
+
+/// A held call and a denied call are never an OCSF Success.
+proof fn lemma_a_held_call_is_never_a_success(has_status: bool, status: int)
+    ensures
+        !spec_ocsf_success(GRANT_APPROVAL_PENDING == GRANT_ALLOW, has_status, status),
+        !spec_ocsf_success(GRANT_APPROVAL_DENIED == GRANT_ALLOW, has_status, status),
+{
+}
+
 // ------------------------------------------------------------ token exchange
 
 /// Spec: the lowest of three access classes, capped at `FIT_WRITE`.

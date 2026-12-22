@@ -27,7 +27,7 @@ use crate::policy::{
     ASSERTION_UNTRUSTED, ASSERTION_WRONG_AUDIENCE, ASSERTION_WRONG_CLIENT, assertion_check,
 };
 use crate::scopes::ScopeSet;
-use crate::store::GrantIntegration;
+use crate::store::{ApprovalMode, GrantIntegration};
 use crate::transport::HttpRequest;
 
 /// The `grant_type` of the JWT bearer grant (RFC 7523).
@@ -112,6 +112,9 @@ pub struct TrustedIssuer {
     /// Each grant refuses a call with no goal or no intent (ADR 0023).
     /// Default `false`.
     pub require_purpose: bool,
+    /// The calls of each grant that wait until a person approves them
+    /// (ADR 0050). Default [`ApprovalMode::None`].
+    pub approval: ApprovalMode,
 }
 
 impl TrustedIssuer {
@@ -132,6 +135,7 @@ impl TrustedIssuer {
             expires_in_ms: DEFAULT_ID_JAG_TOKEN_TTL_MS,
             max_uses: None,
             require_purpose: false,
+            approval: ApprovalMode::None,
         }
     }
 
@@ -336,6 +340,7 @@ fn id_jag_approval(
                 max_uses: issuer.max_uses,
                 refresh_for_ms: None,
                 require_purpose: issuer.require_purpose,
+                approval: issuer.approval,
             })
         }
     }
