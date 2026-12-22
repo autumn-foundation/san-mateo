@@ -2676,7 +2676,8 @@ paths:
         `revoke` or `delete`, and a RISC `account-disabled`,
         `account-purged`, `credential-compromise` or `sessions-revoked`
         event revoke each live grant of the end user that the subject
-        names. Each MCP sign-in of a revoked grant can then not refresh. A
+        names. Each MCP grant sign-in of that end user can then not
+        refresh, also when its access token was expired before the event. A
         verification event, another event and a replayed `jti` also get
         202 and change nothing. A transmitter with an `authorization`
         setting must send that `Authorization` header.
