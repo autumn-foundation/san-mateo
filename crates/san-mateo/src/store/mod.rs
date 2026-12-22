@@ -989,6 +989,23 @@ pub trait Store: Send + Sync + 'static {
     async fn get_grant_by_hash(&self, token_hash: &str) -> Result<Option<GrantRow>>;
     /// Lists the grants of an environment, sorted by creation time and id.
     async fn list_grants(&self, env: &str) -> Result<Vec<GrantRow>>;
+    /// Lists the grants of the end user `end_user_id` in `env`, sorted by
+    /// creation time and id (the order of [`Store::list_grants`]). Revoked
+    /// and expired grants are in the list. The id must be equal, byte for
+    /// byte.
+    ///
+    /// A narrowed grant has the end user of its parent, so this list has
+    /// the full delegation tree of each grant in it. The default reads all
+    /// grants of the environment. A store overrides it with a statement
+    /// that reads only the grants of the end user.
+    async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
+        Ok(self
+            .list_grants(env)
+            .await?
+            .into_iter()
+            .filter(|g| g.end_user_id == end_user_id)
+            .collect())
+    }
     /// Revokes a grant. A second revocation keeps the first time. Returns
     /// `false` when the grant does not exist.
     async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool>;

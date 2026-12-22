@@ -193,6 +193,11 @@ version change can break the API.
   stopped. The grant MCP server has a `grant_release` tool.
   `SanMateo::release_grant` and `GrantRelease` in Rust.
   `policy::grant_release_reaches`, proved in Verus. ADR 0040.
+- **`Store::list_end_user_grants`.** The grant tree, the grant runway, the
+  grant fit, a grant release and a security event read all grants of the
+  environment to find those of one end user. Now they read only the grants
+  of that end user. The method has a default that filters `list_grants`,
+  so a store of your own still compiles. No migration.
 - **`Store::list_connection_keys` and `Store::get_connections`.** The sync
   scheduler and `GET /sync/status` read only the id and the connection id
   of each connection of an integration, not the full rows. The scheduler

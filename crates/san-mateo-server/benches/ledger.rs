@@ -1613,7 +1613,6 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     )
     .unwrap();
     let counts = Counts {
-        grant_lists,
         reads,
         work,
         proxy_writes,
@@ -1621,6 +1620,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         record_reads,
         restores,
         hook_cost,
+        grant_lists,
     };
     (out, counts)
 }

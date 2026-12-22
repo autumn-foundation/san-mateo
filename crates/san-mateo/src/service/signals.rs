@@ -482,9 +482,13 @@ impl SanMateo {
     ) -> Result<u64> {
         let mut revoked = 0;
         let mut events = Vec::new();
-        for g in self.inner.store.list_grants(env).await? {
-            if g.end_user_id == end_user_id
-                && g.revoked_at.is_none()
+        let grants = self
+            .inner
+            .store
+            .list_end_user_grants(env, end_user_id)
+            .await?;
+        for g in grants {
+            if g.revoked_at.is_none()
                 && g.expires_at > now
                 && self.inner.store.revoke_grant(env, g.id, now).await?
             {

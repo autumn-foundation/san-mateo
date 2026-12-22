@@ -149,7 +149,7 @@ impl SanMateo {
     /// [`Error::UnknownGrant`]. Store errors.
     pub async fn grant_fit(&self, env: &str, id: Uuid) -> Result<GrantFit> {
         self.environment(env)?;
-        let rows = self.inner.store.list_grants(env).await?;
+        let rows = self.end_user_grants_of(env, id).await?;
         let grant = rows
             .iter()
             .find(|r| r.id == id)

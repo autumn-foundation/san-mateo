@@ -1885,6 +1885,19 @@ impl Store for DoStore {
         .await
     }
 
+    async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
+        let (env, end_user) = (env.to_owned(), end_user_id.to_owned());
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {GRANT_COLUMNS} FROM sm_grants WHERE environment = ?1 \
+                 AND end_user_id = ?2 ORDER BY created_at, id"
+            ))?
+            .query_map(params![env, end_user], read_grant)?
+            .collect()
+        })
+        .await
+    }
+
     async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
         let env = env.to_owned();
         let n = self

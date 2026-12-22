@@ -269,7 +269,7 @@ pub async fn events(
     let mut text = String::new();
     let mut sent = 0;
     for h in grants.holders.iter().step_by(HOLDERS / EVENTS).take(EVENTS) {
-        let set = idp.0.sign(
+        let token = idp.0.sign(
             &json!({"typ": "secevent+jwt"}),
             &json!({
                 "iss": IDP,
@@ -280,7 +280,11 @@ pub async fn events(
                 "events": {CAEP_SESSION_REVOKED: {}},
             }),
         );
-        let out = san.receive_signal(PROD, None, &set).await.unwrap().unwrap();
+        let out = san
+            .receive_signal(PROD, None, &token)
+            .await
+            .unwrap()
+            .unwrap();
         writeln!(text, "{out:?}").unwrap();
         sent += 1;
     }

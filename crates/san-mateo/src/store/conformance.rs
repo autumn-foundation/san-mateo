@@ -78,6 +78,7 @@ where
     mcp_refresh_revoke_and_purge(make().await).await;
     assertion_uses(make().await).await;
     grants(make().await).await;
+    end_user_grants_are_a_part_of_the_list(make().await).await;
     grant_charges_are_all_or_nothing(make().await).await;
     grant_calls(make().await).await;
     environment_grant_calls_page_in_order(make().await).await;
@@ -1914,6 +1915,56 @@ fn grant(env: &str, parent: Option<Uuid>, created: i64, max_uses: Option<u64>) -
         dpop_jkt: None,
         actor: None,
     }
+}
+
+pub async fn end_user_grants_are_a_part_of_the_list(s: Arc<dyn Store>) {
+    let (e, other) = (env(), env());
+    // Ids that differ only in case, in a space at the end or in a wildcard
+    // are different end users. The rows go in out of creation order, and
+    // two of them have the same time: the id decides.
+    let users = ["owner-1", "Owner-1", "owner-1 ", "owner-%", "", "ünï"];
+    let mut rows = Vec::new();
+    for (i, created) in [7, 3, 5, 3].into_iter().enumerate() {
+        for user in users {
+            let mut g = grant(&e, None, created, None);
+            user.clone_into(&mut g.end_user_id);
+            // Revoked and expired grants are in the list too.
+            g.revoked_at = (i == 1).then(|| t(9));
+            if i == 2 {
+                g.expires_at = t(6);
+            }
+            s.insert_grant(g.clone()).await.unwrap();
+            rows.push(g);
+        }
+    }
+    let child = grant(&e, Some(rows[0].id), 8, Some(5));
+    s.insert_grant(child).await.unwrap();
+    let elsewhere = grant(&other, None, 1, None);
+    s.insert_grant(elsewhere.clone()).await.unwrap();
+
+    let all = s.list_grants(&e).await.unwrap();
+    assert_eq!(all.len(), 25);
+    for user in users {
+        let want: Vec<GrantRow> = all
+            .iter()
+            .filter(|g| g.end_user_id == user)
+            .cloned()
+            .collect();
+        assert_eq!(want.len(), if user == "owner-1" { 5 } else { 4 });
+        assert_eq!(s.list_end_user_grants(&e, user).await.unwrap(), want);
+    }
+    assert_eq!(
+        s.list_end_user_grants(&other, "owner-1").await.unwrap(),
+        vec![elsewhere]
+    );
+    assert_eq!(
+        s.list_end_user_grants(&e, "nobody").await.unwrap(),
+        Vec::new()
+    );
+    assert_eq!(
+        s.list_end_user_grants(&env(), "owner-1").await.unwrap(),
+        Vec::new()
+    );
 }
 
 pub async fn grants(s: Arc<dyn Store>) {
