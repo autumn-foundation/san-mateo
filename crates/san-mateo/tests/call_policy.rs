@@ -19,7 +19,7 @@ use san_mateo::caller::{GrantCaller, ProviderCaller};
 use san_mateo::clock::ManualClock;
 use san_mateo::functions::Registry;
 use san_mateo::service::{GrantSpec, SanMateoBuilder};
-use san_mateo::store::GrantIntegration;
+use san_mateo::store::{ApprovalMode, GrantIntegration};
 use san_mateo::transport::{HttpResponse, HttpTransport, MemoryTransport};
 use san_mateo::{CallPurpose, Error, MemoryStore, ProxyRequest, policy};
 use serde_json::{Value, json};
@@ -63,6 +63,11 @@ fn authzen(b: SanMateoBuilder) -> SanMateoBuilder {
 
 /// A grant on crm for `user-1`, with up to 5 calls.
 async fn grant(h: &Harness, write: bool) -> (uuid::Uuid, String) {
+    grant_with(h, write, ApprovalMode::None).await
+}
+
+/// As [`grant`], with the approval mode `approval` (ADR 0050).
+async fn grant_with(h: &Harness, write: bool, approval: ApprovalMode) -> (uuid::Uuid, String) {
     let created = h
         .san
         .create_grant(
@@ -70,13 +75,11 @@ async fn grant(h: &Harness, write: bool) -> (uuid::Uuid, String) {
             GrantSpec {
                 display_name: "support-agent".to_owned(),
                 end_user_id: "user-1".to_owned(),
-                integrations: vec![GrantIntegration {
-                    key: "crm".to_owned(),
-                    write,
-                }],
+                integrations: vec![GrantIntegration::new("crm", write)],
                 expires_in_ms: 86_400_000,
                 max_uses: Some(5),
                 require_purpose: false,
+                approval,
                 require_dpop: false,
                 dpop_jkt: None,
             },
@@ -183,6 +186,56 @@ async fn a_deny_refuses_the_call_before_the_charge_and_the_upstream() {
     assert_eq!(pdp_bodies(&h)[0]["action"]["name"], "write");
     let log = h.san.grant_calls("dev", id, 10).await.unwrap();
     assert_eq!(log[0].verdict, policy::GRANT_POLICY_DENIED);
+}
+
+/// The hook decides before the approval step (ADR 0050). A person never
+/// decides a call that the hook refuses, and a refusal wastes no approval.
+#[tokio::test]
+async fn the_hook_refuses_before_a_person_is_asked() {
+    let h = hooked(authzen).await;
+    pdp_says(&h, false);
+    let (id, token) = grant_with(&h, true, ApprovalMode::Writes).await;
+    let e = h
+        .san
+        .grant_proxy(&token, "crm", ProxyRequest::new("POST", "/v3/notes"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, Error::GrantRefused(policy::GRANT_POLICY_DENIED)),
+        "{e:?}"
+    );
+    assert!(
+        h.san
+            .list_grant_approvals("dev", None, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no person is asked"
+    );
+
+    // With a permit, the call waits for the person. The approved call asks
+    // the hook again, and goes through once.
+    pdp_says(&h, true);
+    let e = h
+        .san
+        .grant_proxy(&token, "crm", ProxyRequest::new("POST", "/v3/notes"))
+        .await
+        .unwrap_err();
+    let Error::ApprovalPending(ticket) = e else {
+        panic!("{e:?}");
+    };
+    h.san
+        .decide_grant_approval("dev", ticket.id, true)
+        .await
+        .unwrap();
+    let res = h
+        .san
+        .grant_proxy(&token, "crm", ProxyRequest::new("POST", "/v3/notes"))
+        .await
+        .unwrap();
+    assert_eq!(res.status, 201);
+    assert_eq!(pdp_bodies(&h).len(), 3);
+    assert_eq!(uses(&h, id).await, 1);
 }
 
 #[tokio::test]
@@ -428,4 +481,49 @@ fn the_builder_refuses_a_bad_authzen_url() {
     .build()
     .unwrap_err();
     assert_eq!(e.code(), "invalid_body");
+}
+
+#[tokio::test]
+async fn a_deny_refuses_a_tool_call_before_the_charge() {
+    let h = hooked(authzen).await;
+    pdp_says(&h, false);
+    let created = h
+        .san
+        .create_grant(
+            "dev",
+            GrantSpec {
+                display_name: "tool-agent".to_owned(),
+                end_user_id: "user-1".to_owned(),
+                integrations: vec![GrantIntegration {
+                    tools: Some(vec!["create-note".to_owned()]),
+                    ..GrantIntegration::new("crm", true)
+                }],
+                expires_in_ms: 86_400_000,
+                max_uses: Some(5),
+                require_purpose: false,
+                approval: ApprovalMode::None,
+                require_dpop: false,
+                dpop_jkt: None,
+            },
+        )
+        .await
+        .unwrap();
+    let e = h
+        .san
+        .grant_tool(
+            created.token.expose(),
+            "crm",
+            "create-note",
+            json!({}),
+            CallPurpose::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, Error::GrantRefused(policy::GRANT_POLICY_DENIED)),
+        "{e:?}"
+    );
+    assert_eq!(uses(&h, created.grant.id).await, 0);
+    let body = &pdp_bodies(&h)[0];
+    assert_eq!(body["action"]["name"], "write");
 }

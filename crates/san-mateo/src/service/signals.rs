@@ -6,7 +6,8 @@
 //! transmitters that it trusts. When a CAEP or RISC event says that the
 //! session or the account of a person ended, San Mateo revokes each live
 //! grant of that end user. The grants narrowed from them end too, and an
-//! MCP sign-in whose current grant is revoked cannot refresh.
+//! MCP grant sign-in of that end user cannot refresh, also when its
+//! current grant was expired before the event.
 //!
 //! [`crate::policy::set_check`] decides the checks of each SET. A SET has
 //! no `exp`, so San Mateo refuses one older than [`MAX_SET_AGE_MS`] and
@@ -465,8 +466,15 @@ impl SanMateo {
         }))
     }
 
-    /// Revokes each live grant of an end user: not revoked and not
-    /// expired. Returns the number of grants that it revoked.
+    /// Revokes each grant of an end user that is not revoked. Returns the
+    /// number of them that were live: not expired. Only those give an
+    /// outgoing event.
+    ///
+    /// An expired root grant is revoked too. It can be the current grant of
+    /// an MCP sign-in, whose refresh token lives longer. The refresh gives
+    /// no new grant only when the current one is revoked (ADR 0044). A
+    /// narrowed grant has no refresh token, so an expired one stays as it
+    /// is. The live grants are first.
     async fn revoke_end_user_grants(
         &self,
         env: &str,
@@ -475,12 +483,16 @@ impl SanMateo {
     ) -> Result<u64> {
         let mut revoked = 0;
         let mut events = Vec::new();
-        for g in self.inner.store.list_grants(env).await? {
-            if g.end_user_id == end_user_id
-                && g.revoked_at.is_none()
-                && g.expires_at > now
-                && self.inner.store.revoke_grant(env, g.id, now).await?
-            {
+        let (live, expired): (Vec<_>, Vec<_>) = self
+            .inner
+            .store
+            .list_grants(env)
+            .await?
+            .into_iter()
+            .filter(|g| g.end_user_id == end_user_id && g.revoked_at.is_none())
+            .partition(|g| g.expires_at > now);
+        for g in live {
+            if self.inner.store.revoke_grant(env, g.id, now).await? {
                 revoked += 1;
                 events.push(super::transmitter::OutEvent::grant_ended(
                     g.id,
@@ -491,6 +503,9 @@ impl SanMateo {
             }
         }
         self.emit_signals(env, &events);
+        for g in expired.iter().filter(|g| g.parent_id.is_none()) {
+            self.inner.store.revoke_grant(env, g.id, now).await?;
+        }
         Ok(revoked)
     }
 }

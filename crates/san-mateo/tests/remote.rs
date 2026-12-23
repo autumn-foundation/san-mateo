@@ -80,13 +80,11 @@ async fn grant(h: &Harness, write: bool, max_uses: Option<u64>) -> Secret {
             GrantSpec {
                 display_name: "agent".into(),
                 end_user_id: end_user().id,
-                integrations: vec![GrantIntegration {
-                    key: "crm".into(),
-                    write,
-                }],
+                integrations: vec![GrantIntegration::new("crm", write)],
                 expires_in_ms: DAY_MS,
                 max_uses,
                 require_purpose: false,
+                approval: san_mateo::store::ApprovalMode::None,
                 require_dpop: false,
                 dpop_jkt: None,
             },
@@ -320,13 +318,11 @@ async fn grant_before_connect(h: &Harness) -> Secret {
             GrantSpec {
                 display_name: "agent".into(),
                 end_user_id: end_user().id,
-                integrations: vec![GrantIntegration {
-                    key: "crm".into(),
-                    write: false,
-                }],
+                integrations: vec![GrantIntegration::new("crm", false)],
                 expires_in_ms: DAY_MS,
                 max_uses: None,
                 require_purpose: false,
+                approval: san_mateo::store::ApprovalMode::None,
                 require_dpop: false,
                 dpop_jkt: None,
             },
@@ -451,13 +447,11 @@ async fn a_remote_client_with_a_dpop_key_uses_a_bound_grant() {
             GrantSpec {
                 display_name: "agent".into(),
                 end_user_id: end_user().id,
-                integrations: vec![GrantIntegration {
-                    key: "crm".into(),
-                    write: false,
-                }],
+                integrations: vec![GrantIntegration::new("crm", false)],
                 expires_in_ms: DAY_MS,
                 max_uses: None,
                 require_purpose: false,
+                approval: san_mateo::store::ApprovalMode::None,
                 require_dpop: false,
                 dpop_jkt: Some(key.jkt().to_owned()),
             },

@@ -22,6 +22,7 @@
 
 use chrono::{DateTime, Utc};
 
+use super::grant_rules::narrow_rules;
 use super::id_jag::{asked_integrations, grant_error, integration_scopes, key_source_fault};
 use super::mcp_auth::{MCP_SCOPE, token_error};
 use super::{
@@ -36,7 +37,7 @@ use crate::policy::{
     FIT_WRITE, assertion_check, exchange_access,
 };
 use crate::scopes::ScopeSet;
-use crate::store::{GrantActor, GrantIntegration, GrantRow};
+use crate::store::{ApprovalMode, GrantActor, GrantIntegration, GrantRow};
 
 /// The `grant_type` of token exchange (RFC 8693).
 pub const TOKEN_EXCHANGE_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -87,6 +88,10 @@ pub struct TrustedWorkload {
     pub max_uses: Option<u64>,
     /// Each grant refuses a call with no goal or no intent (ADR 0023).
     pub require_purpose: bool,
+    /// The calls of each grant that wait until a person approves them
+    /// (ADR 0050). A token exchange keeps the stricter mode of this trust
+    /// and of the subject grant.
+    pub approval: ApprovalMode,
     /// The longest life of an assertion (`exp - iat`), in milliseconds.
     /// With no `iat`, the time to `exp`.
     pub max_assertion_life_ms: u64,
@@ -114,6 +119,7 @@ impl TrustedWorkload {
             expires_in_ms: DEFAULT_EXCHANGE_TTL_MS,
             max_uses: None,
             require_purpose: false,
+            approval: ApprovalMode::None,
             max_assertion_life_ms: DEFAULT_WORKLOAD_ASSERTION_LIFE_MS,
             single_use: true,
         }
@@ -160,7 +166,7 @@ impl TrustedWorkload {
             }
         }
         if !self.integrations.is_empty() {
-            super::grants::check_integrations(&self.integrations)?;
+            super::grants::check_integrations(self.integrations.clone())?;
         }
         super::grants::check_ttl(self.expires_in_ms)?;
         if self.max_assertion_life_ms == 0
@@ -275,9 +281,22 @@ fn exchanged_integrations(
                 actor.map_or(FIT_WRITE, |a| a.class_of(key)),
                 asked.map_or(FIT_WRITE, |q| class_in(q, key)),
             );
-            (class != FIT_DROP).then(|| GrantIntegration {
-                key: key.to_owned(),
-                write: class == FIT_WRITE,
+            (class != FIT_DROP).then(|| {
+                // The finer rules of the parent hold, and the rules of the
+                // actor narrow them (ADR 0047).
+                let base = parent
+                    .iter()
+                    .find(|i| i.key == key)
+                    .cloned()
+                    .unwrap_or_else(|| GrantIntegration::new(key, true));
+                let mut out = match actor.and_then(|a| a.integrations.iter().find(|i| i.key == key))
+                {
+                    Some(rules) => narrow_rules(&base, rules),
+                    None => base,
+                };
+                key.clone_into(&mut out.key);
+                out.write = class == FIT_WRITE;
+                out
             })
         })
         .collect()
@@ -369,8 +388,32 @@ fn workload_approval(
                 max_uses: trust.max_uses,
                 refresh_for_ms: None,
                 require_purpose: trust.require_purpose,
+                approval: trust.approval,
             })
         }
+    }
+}
+
+/// The spec of the child of a token exchange. The child takes the trust of
+/// the actor: its life, its call limit, its purpose rule and its approval
+/// mode (ADR 0050). [`SanMateo::narrow_from`] keeps the stricter rules of
+/// the parent.
+fn exchange_spec(
+    actor: Option<&Workload>,
+    integrations: Vec<GrantIntegration>,
+    jkt: Option<&str>,
+) -> NarrowSpec {
+    NarrowSpec {
+        display_name: actor
+            .map(|w| w.subject.chars().take(255).collect())
+            .unwrap_or_default(),
+        integrations: Some(integrations),
+        expires_in_ms: Some(actor.map_or(DEFAULT_EXCHANGE_TTL_MS, |w| w.trust.expires_in_ms)),
+        max_uses: actor.and_then(|w| w.trust.max_uses),
+        require_purpose: actor.is_some_and(|w| w.trust.require_purpose),
+        approval: actor.map_or(ApprovalMode::None, |w| w.trust.approval),
+        require_dpop: jkt.is_some(),
+        dpop_jkt: jkt.map(str::to_owned),
     }
 }
 
@@ -761,22 +804,7 @@ impl SanMateo {
                 "actor_token: the assertion was used before",
             )));
         }
-        let spec = NarrowSpec {
-            display_name: actor
-                .as_ref()
-                .map(|w| w.subject.chars().take(255).collect())
-                .unwrap_or_default(),
-            integrations: Some(integrations),
-            expires_in_ms: Some(
-                actor
-                    .as_ref()
-                    .map_or(DEFAULT_EXCHANGE_TTL_MS, |w| w.trust.expires_in_ms),
-            ),
-            max_uses: actor.as_ref().and_then(|w| w.trust.max_uses),
-            require_purpose: actor.as_ref().is_some_and(|w| w.trust.require_purpose),
-            require_dpop: jkt.is_some(),
-            dpop_jkt: jkt.map(str::to_owned),
-        };
+        let spec = exchange_spec(actor.as_ref(), integrations, jkt);
         let holder = actor.as_ref().map(Workload::actor);
         let created = match self.narrow_from(parent, spec, holder).await {
             Ok(c) => c,
@@ -798,16 +826,23 @@ impl SanMateo {
                 "token exchange: a workload holds a child grant"
             );
         }
-        let left_ms = (created.grant.expires_at - now).num_milliseconds();
-        Ok(Ok(McpToken {
-            access_token: created.token,
-            expires_in: u64::try_from(left_ms).unwrap_or(0) / 1000,
-            access_id: created.grant.id,
-            scope: Some(integration_scopes(&created.grant.integrations)),
-            refresh_token: None,
-            issued_token_type: Some(ACCESS_TOKEN_TYPE),
-            dpop_jkt: created.grant.dpop_jkt,
-        }))
+        Ok(Ok(exchange_reply(created, now)))
+    }
+}
+
+/// The token reply of a token exchange: the new child grant as an access
+/// token of the type [`ACCESS_TOKEN_TYPE`].
+fn exchange_reply(created: super::GrantCreated, now: DateTime<Utc>) -> McpToken {
+    let left_ms = (created.grant.expires_at - now).num_milliseconds();
+    McpToken {
+        access_token: created.token,
+        expires_in: u64::try_from(left_ms).unwrap_or(0) / 1000,
+        access_id: created.grant.id,
+        scope: Some(integration_scopes(&created.grant.integrations)),
+        refresh_token: None,
+        issued_token_type: Some(ACCESS_TOKEN_TYPE),
+        authorization_details: Some(super::to_authorization_details(&created.grant.integrations)),
+        dpop_jkt: created.grant.dpop_jkt,
     }
 }
 
@@ -847,10 +882,7 @@ mod tests {
     use super::*;
 
     fn gi(key: &str, write: bool) -> GrantIntegration {
-        GrantIntegration {
-            key: key.to_owned(),
-            write,
-        }
+        GrantIntegration::new(key, write)
     }
 
     fn spire() -> TrustedWorkload {
@@ -914,6 +946,29 @@ mod tests {
             vec![gi("github", false), gi("slack", true)]
         );
         assert!(exchanged_integrations(&[], Some(&actor), None).is_empty());
+    }
+
+    #[test]
+    fn an_exchange_keeps_the_finer_rules_of_the_parent_and_the_actor() {
+        let s = |v: &[&str]| Some(v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>());
+        let parent = vec![GrantIntegration {
+            methods: s(&["GET", "POST"]),
+            paths: s(&["/repos/**"]),
+            ..gi("github", true)
+        }];
+        let mut actor = spire();
+        actor.integrations = vec![GrantIntegration {
+            methods: s(&["GET"]),
+            ..gi("github", true)
+        }];
+        let out = exchanged_integrations(&parent, Some(&actor), None);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].methods, s(&["GET"]));
+        assert_eq!(out[0].paths, s(&["/repos/**"]));
+        assert!(out[0].write);
+        // Without an actor, the rules of the parent hold as they are.
+        let out = exchanged_integrations(&parent, None, None);
+        assert_eq!(out[0].methods, s(&["GET", "POST"]));
     }
 
     #[test]

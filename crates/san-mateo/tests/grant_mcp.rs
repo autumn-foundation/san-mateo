@@ -70,14 +70,12 @@ async fn grant_in(h: &Harness, env: &str, integrations: &[(&str, bool)]) -> Stri
                 end_user_id: end_user().id,
                 integrations: integrations
                     .iter()
-                    .map(|(k, w)| GrantIntegration {
-                        key: (*k).into(),
-                        write: *w,
-                    })
+                    .map(|(k, w)| GrantIntegration::new(*k, *w))
                     .collect(),
                 expires_in_ms: DAY_MS,
                 max_uses: None,
                 require_purpose: false,
+                approval: san_mateo::store::ApprovalMode::None,
                 require_dpop: false,
                 dpop_jkt: None,
             },
@@ -222,11 +220,13 @@ async fn the_grant_mcp_server_lists_its_tools_and_needs_a_grant_token() {
         [
             "grant_get",
             "proxy",
+            "tool_call",
             "grant_check",
             "grant_narrow",
             "grant_release",
             "grant_tree",
-            "grant_runway"
+            "grant_runway",
+            "grant_approval"
         ]
     );
 

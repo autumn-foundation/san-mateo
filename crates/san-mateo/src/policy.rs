@@ -614,6 +614,179 @@ pub const fn policy_hook_verdict(outcome: u8) -> u8 {
     }
 }
 
+// ------------------------------------------------------------ finer grants
+
+/// The grant does not allow the HTTP method of the call (ADR 0047).
+pub const GRANT_METHOD: u8 = 10;
+/// No path pattern of the grant matches the path of the call, or the path
+/// is not in its plain form (ADR 0047).
+pub const GRANT_PATH: u8 = 11;
+/// The grant does not name the tool of the call (ADR 0047).
+pub const GRANT_TOOL: u8 = 12;
+/// The grant has used all of the calls of its rate window (ADR 0047).
+pub const GRANT_RATE_LIMITED: u8 = 13;
+
+/// Method bit: `GET`.
+pub const METHOD_GET: u16 = 1;
+/// Method bit: `HEAD`.
+pub const METHOD_HEAD: u16 = 2;
+/// Method bit: `OPTIONS`.
+pub const METHOD_OPTIONS: u16 = 4;
+/// Method bit: `POST`.
+pub const METHOD_POST: u16 = 8;
+/// Method bit: `PUT`.
+pub const METHOD_PUT: u16 = 16;
+/// Method bit: `PATCH`.
+pub const METHOD_PATCH: u16 = 32;
+/// Method bit: `DELETE`.
+pub const METHOD_DELETE: u16 = 64;
+/// Method bit: each other method. Only a grant with no method list allows
+/// it.
+pub const METHOD_OTHER: u16 = 128;
+/// The method mask of a grant with no method list: each method.
+pub const METHODS_ANY: u16 = 255;
+
+/// Checks the method and the path of one call against one integration of
+/// a grant, and returns a `GRANT_*` verdict (ADR 0047).
+///
+/// `methods` is the method mask of the integration. `method` is the bit of
+/// the method of the call: one bit, or 0 for no method. `path_ok` is true
+/// when a path pattern of the integration matches the path, or the
+/// integration has no path list. The Verus spec proves that an allowed
+/// call has its method bit in the mask and a matched path.
+#[must_use]
+pub const fn grant_detail_check(methods: u16, method: u16, path_ok: bool) -> u8 {
+    if method == 0 || methods & method != method {
+        GRANT_METHOD
+    } else if !path_ok {
+        GRANT_PATH
+    } else {
+        GRANT_ALLOW
+    }
+}
+
+/// Returns the method mask of a narrowed integration: the methods that
+/// both masks allow. The Verus spec proves that the result allows no
+/// method that the parent refuses.
+#[must_use]
+pub const fn grant_narrow_methods(parent: u16, asked: u16) -> u16 {
+    parent & asked
+}
+
+/// Path pattern segment: `*`, one segment of any text.
+pub const SEG_ONE: u128 = 0;
+/// Path pattern segment: `**`, the rest of the path, empty or not.
+pub const SEG_REST: u128 = 1;
+
+/// Returns `true` when the path pattern `pattern` matches the path `path`
+/// (ADR 0047).
+///
+/// Each element is one segment. [`SEG_ONE`] and [`SEG_REST`] are the
+/// wildcards. Each other value is the id of one literal segment, and the
+/// caller gives equal text the same id. The first [`SEG_REST`] matches the
+/// rest of the path.
+#[must_use]
+pub const fn path_glob_matches(pattern: &[u128], path: &[u128]) -> bool {
+    let mut i: usize = 0;
+    while i < pattern.len() {
+        let p = pattern[i];
+        if p == SEG_REST {
+            return true;
+        }
+        if i >= path.len() {
+            return false;
+        }
+        if p != SEG_ONE && p != path[i] {
+            return false;
+        }
+        i += 1;
+    }
+    i == path.len()
+}
+
+/// Returns `true` when the path pattern `parent` matches each path that
+/// the path pattern `child` matches. A narrowed grant keeps a child
+/// pattern only when a pattern of its parent covers it.
+///
+/// The check is by segment. A `**` covers the rest. A `*` covers a `*` and
+/// a literal. A literal covers the same literal only. The Verus spec
+/// proves that a covered pattern matches no path that its cover refuses.
+#[must_use]
+pub const fn path_glob_covers(parent: &[u128], child: &[u128]) -> bool {
+    let mut i: usize = 0;
+    while i < parent.len() {
+        let q = parent[i];
+        if q == SEG_REST {
+            return true;
+        }
+        if i >= child.len() {
+            return false;
+        }
+        let p = child[i];
+        if p == SEG_REST {
+            return false;
+        }
+        if q != SEG_ONE && q != p {
+            return false;
+        }
+        i += 1;
+    }
+    i == child.len()
+}
+
+/// Checks a tool call against one integration of a grant (ADR 0047).
+///
+/// `listed` is true when the integration names the tool. A grant with no
+/// tool list names no tool. The Verus spec proves that an allowed tool call
+/// names a listed tool.
+#[must_use]
+pub const fn tool_check(listed: bool) -> u8 {
+    if listed { GRANT_ALLOW } else { GRANT_TOOL }
+}
+
+/// Charges one call against a rate window, and returns `(allowed, start,
+/// uses)`: the verdict, and the window after the charge (ADR 0047).
+///
+/// `has_window` is false before the first call. A window starts at the
+/// first call after the last window ended, and holds `calls` calls for
+/// `window_ms` milliseconds. A clock that goes back starts a new window. A
+/// refused charge changes nothing.
+///
+/// The Verus spec proves that a window never holds more than `calls`
+/// calls, that each allowed call in a running window adds exactly one use,
+/// and that a refusal leaves the window as it is.
+#[must_use]
+pub const fn rate_window_charge(
+    now_ms: u64,
+    has_window: bool,
+    start_ms: u64,
+    uses: u64,
+    calls: u64,
+    window_ms: u64,
+) -> (bool, u64, u64) {
+    if !has_window || now_ms < start_ms || now_ms - start_ms >= window_ms {
+        if calls == 0 {
+            (false, start_ms, uses)
+        } else {
+            (true, now_ms, 1)
+        }
+    } else if uses < calls {
+        (true, start_ms, uses + 1)
+    } else {
+        (false, start_ms, uses)
+    }
+}
+
+/// Returns the method mask that the fit of a grant suggests (ADR 0047).
+///
+/// The result holds the methods of the allowed calls, of those that the
+/// grant allows. The Verus spec proves that the fit keeps the method of each counted call,
+/// and adds no method.
+#[must_use]
+pub const fn grant_fit_methods(granted: u16, used: u16) -> u16 {
+    granted & used
+}
+
 // ---------------------------------------------------------------- read time
 
 /// Shortest time between two writes of the read time (`last_fetched_at`)
@@ -893,6 +1066,91 @@ pub const fn grant_runway_ms(left: u64, charged: u64, span_ms: u64) -> u64 {
             t as u64
         }
     }
+}
+
+// ----------------------------------------------------------- grant approval
+
+/// The approval mode of a grant: no call waits for a person.
+pub const APPROVAL_NONE: u8 = 0;
+/// The approval mode of a grant: each call that can change something waits
+/// for a person.
+pub const APPROVAL_WRITES: u8 = 1;
+/// The approval mode of a grant: each call waits for a person.
+pub const APPROVAL_ALL: u8 = 2;
+
+/// The state of an approval request: nobody decided yet.
+pub const APPROVAL_PENDING: u8 = 0;
+/// The state of an approval request: a person approved the call.
+pub const APPROVAL_APPROVED: u8 = 1;
+/// The state of an approval request: a person denied the call.
+pub const APPROVAL_DENIED: u8 = 2;
+
+/// The verdict of a grant check: the call waits until a person approves it
+/// (ADR 0050).
+pub const GRANT_APPROVAL_PENDING: u8 = 14;
+/// The verdict of a grant check: a person denied the call.
+pub const GRANT_APPROVAL_DENIED: u8 = 15;
+
+/// Returns `true` when a grant with approval mode `mode` holds a call until
+/// a person approves it (ADR 0050).
+///
+/// `needs_write` is true for each method other than `GET`, `HEAD` and
+/// `OPTIONS`. A mode above [`APPROVAL_ALL`] counts as [`APPROVAL_ALL`], so
+/// a bad value holds each call. The Verus spec proves that a grant with
+/// [`APPROVAL_ALL`] holds each call, that a grant with [`APPROVAL_WRITES`]
+/// holds each write, and that a stricter mode holds each call that a
+/// weaker mode holds.
+#[must_use]
+pub const fn approval_needed(mode: u8, needs_write: bool) -> bool {
+    mode >= APPROVAL_ALL || (mode == APPROVAL_WRITES && needs_write)
+}
+
+/// Returns the approval mode of a narrowed grant: the stricter of the mode
+/// of the parent and the mode that the child asks for. The Verus spec
+/// proves that a child holds each call that its parent holds.
+#[must_use]
+pub const fn grant_narrow_approval(parent: u8, asked: u8) -> u8 {
+    if asked > parent { asked } else { parent }
+}
+
+/// Returns `true` when an approval request can still decide a call: it is
+/// not used, and its time did not end. A request that is not live does not
+/// count, and the next call makes a new one.
+#[must_use]
+pub const fn approval_live(used: bool, now_ms: u64, expires_at_ms: u64) -> bool {
+    !used && now_ms < expires_at_ms
+}
+
+/// Returns the `GRANT_*` verdict of the approval step of one call.
+///
+/// `needed` comes from [`approval_needed`] over the chain. `live` comes from
+/// [`approval_live`] for the newest request of the same call, and is false
+/// when there is no request. `state` is the `APPROVAL_*` state of that
+/// request. The Verus spec proves that a held call goes through only with a
+/// live approved request, so a denial, a pending request, a used approval
+/// and an old approval never let a call through. An unknown state counts as
+/// a denial.
+#[must_use]
+pub const fn approval_check(needed: bool, live: bool, state: u8) -> u8 {
+    if !needed {
+        GRANT_ALLOW
+    } else if !live || state == APPROVAL_PENDING {
+        GRANT_APPROVAL_PENDING
+    } else if state == APPROVAL_APPROVED {
+        GRANT_ALLOW
+    } else {
+        GRANT_APPROVAL_DENIED
+    }
+}
+
+/// Returns `true` when a person can still decide a request.
+///
+/// The request must be pending, and its time must not have ended. The Verus
+/// spec proves that a decision is final: an approved or a denied request
+/// takes no second decision.
+#[must_use]
+pub const fn approval_decidable(state: u8, now_ms: u64, expires_at_ms: u64) -> bool {
+    state == APPROVAL_PENDING && now_ms < expires_at_ms
 }
 
 // ------------------------------------------------------------ token exchange
@@ -1592,6 +1850,71 @@ mod tests {
     }
 
     #[test]
+    fn approval_rules() {
+        // The mode decides which calls wait.
+        assert!(!approval_needed(APPROVAL_NONE, true));
+        assert!(!approval_needed(APPROVAL_WRITES, false));
+        assert!(approval_needed(APPROVAL_WRITES, true));
+        assert!(approval_needed(APPROVAL_ALL, false));
+        // A bad mode holds each call.
+        assert!(approval_needed(7, false));
+        // A child takes the stricter mode.
+        assert_eq!(
+            grant_narrow_approval(APPROVAL_WRITES, APPROVAL_NONE),
+            APPROVAL_WRITES
+        );
+        assert_eq!(
+            grant_narrow_approval(APPROVAL_NONE, APPROVAL_ALL),
+            APPROVAL_ALL
+        );
+        // A request is live until it is used or its time ends.
+        assert!(approval_live(false, 9, 10));
+        assert!(!approval_live(false, 10, 10));
+        assert!(!approval_live(true, 9, 10));
+        // Only a live approved request lets a held call through.
+        assert_eq!(approval_check(false, false, APPROVAL_DENIED), GRANT_ALLOW);
+        assert_eq!(approval_check(true, true, APPROVAL_APPROVED), GRANT_ALLOW);
+        assert_eq!(
+            approval_check(true, false, APPROVAL_APPROVED),
+            GRANT_APPROVAL_PENDING
+        );
+        assert_eq!(
+            approval_check(true, true, APPROVAL_PENDING),
+            GRANT_APPROVAL_PENDING
+        );
+        assert_eq!(
+            approval_check(true, true, APPROVAL_DENIED),
+            GRANT_APPROVAL_DENIED
+        );
+        assert_eq!(approval_check(true, true, 42), GRANT_APPROVAL_DENIED);
+        // A decision is final.
+        assert!(approval_decidable(APPROVAL_PENDING, 9, 10));
+        assert!(!approval_decidable(APPROVAL_PENDING, 10, 10));
+        assert!(!approval_decidable(APPROVAL_APPROVED, 9, 10));
+        assert!(!approval_decidable(APPROVAL_DENIED, 9, 10));
+    }
+
+    proptest! {
+        #[test]
+        fn a_held_call_goes_only_with_a_live_approval(
+            mode in 0u8..5, write: bool, used: bool, now: u64, exp: u64, state in 0u8..4,
+        ) {
+            let needed = approval_needed(mode, write);
+            let live = approval_live(used, now, exp);
+            if needed && approval_check(needed, live, state) == GRANT_ALLOW {
+                prop_assert!(!used && now < exp && state == APPROVAL_APPROVED);
+            }
+        }
+
+        #[test]
+        fn a_child_holds_what_its_parent_holds(parent in 0u8..5, asked in 0u8..5, write: bool) {
+            if approval_needed(parent, write) {
+                prop_assert!(approval_needed(grant_narrow_approval(parent, asked), write));
+            }
+        }
+    }
+
+    #[test]
     fn purpose_rules() {
         assert_eq!(purpose_check(false, false, false), GRANT_ALLOW);
         assert_eq!(purpose_check(true, true, true), GRANT_ALLOW);
@@ -1766,6 +2089,18 @@ mod tests {
             "grant_chain_standing",
             "grant_release_reaches",
             "grant_runway_ms",
+            "grant_detail_check",
+            "grant_narrow_methods",
+            "path_glob_matches",
+            "path_glob_covers",
+            "tool_check",
+            "rate_window_charge",
+            "grant_fit_methods",
+            "approval_needed",
+            "grant_narrow_approval",
+            "approval_live",
+            "approval_check",
+            "approval_decidable",
             "exchange_access",
             "txn_token_expiry_ms",
             "set_check",
