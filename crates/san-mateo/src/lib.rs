@@ -36,10 +36,12 @@
 //! builder. See ADR 0028.
 
 pub mod api;
+pub mod call_policy;
 pub mod caller;
 pub mod clock;
 pub mod credentials;
 pub mod crypto;
+pub mod dpop;
 pub mod error;
 pub mod functions;
 pub mod inbound;
@@ -96,7 +98,8 @@ pub use service::{
     McpTokenRequest, NarrowSpec, NewIntegration, PlanAction, Principal, ProxyExplain, PruneOutcome,
     RecordPage, RecordsRequest, RefreshReport, RoutedBy, SanMateo, SanMateoBuilder, ScopeGaps,
     SecretPlan, ShortConnection, SignatureExplain, SignatureMode, SyncRunReport, SyncStatusEntry,
-    TargetExplain, TriggerOptions, WebhookExplain, WebhookOutcome,
+    TXN_TOKEN_HEADER, TargetExplain, TokenPresentation, TriggerOptions, TxnTokenAudience,
+    TxnTokenConfig, WebhookExplain, WebhookOutcome,
 };
 pub use settings::{Applied, IntegrationSettings, RemoteSettings, Settings};
 pub use store::{MemoryStore, Store};

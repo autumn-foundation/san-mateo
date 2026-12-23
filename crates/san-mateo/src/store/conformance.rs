@@ -21,9 +21,10 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    GrantCallRow, GrantIntegration, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
-    McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordWrite, Store, SyncCounts,
+    ApiKeyRow, ApprovalMode, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
+    EnvironmentStateRow, GrantActor, GrantApprovalRow, GrantCallRow, GrantCharge, GrantIntegration,
+    GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow,
+    McpRefreshRotation, OAuthSessionRow, RateCharge, RateWindow, RecordWrite, Store, SyncCounts,
     SyncStateRow, SyncStatus,
 };
 use crate::error::Error;
@@ -43,6 +44,7 @@ where
     connection_touch_keeps_the_version(make().await).await;
     connection_list_filters(make().await).await;
     connection_list_of_an_environment_orders_ties_by_id(make().await).await;
+    connection_list_of_an_end_user_orders_ties_by_id(make().await).await;
     connection_keys_match_the_list(make().await).await;
     connections_by_id(make().await).await;
     connection_list_by_config_value(make().await).await;
@@ -79,9 +81,15 @@ where
     assertion_uses(make().await).await;
     grants(make().await).await;
     grant_charges_are_all_or_nothing(make().await).await;
+    grant_rate_windows(make().await).await;
     grant_calls(make().await).await;
     environment_grant_calls_page_in_order(make().await).await;
     grant_purpose_round_trips(make().await).await;
+    grant_dpop_binds_once(make().await).await;
+    dpop_keys_round_trip(make().await).await;
+    grant_actor_round_trips(make().await).await;
+    grant_approval_mode_round_trips(make().await).await;
+    grant_approvals(make().await).await;
     environment_state(make().await).await;
     record_purge_removes_one_model(make().await).await;
     environments_are_isolated(make().await).await;
@@ -89,6 +97,19 @@ where
 
 fn env() -> String {
     format!("env-{}", Uuid::new_v4().simple())
+}
+
+/// Returns a far-future instant in a window of 100,000 seconds that is
+/// almost always new for each call.
+///
+/// A test that reads rows of all environments in a time range uses it. The
+/// rows of earlier runs on the same database are then not in its range.
+/// The maximum is below 2^53 microseconds: a store can keep the instant as
+/// microseconds in a 2^53 integer.
+fn far_window() -> DateTime<Utc> {
+    let slot = i64::try_from(Uuid::new_v4().as_u128() % 40_000).unwrap();
+    Utc.timestamp_opt(4_200_000_000 + slot * 100_000, 0)
+        .unwrap()
 }
 
 fn t(secs: i64) -> DateTime<Utc> {
@@ -314,6 +335,71 @@ pub async fn connection_list_filters(s: Arc<dyn Store>) {
         ids(s.list_connections(&e, &by_id).await.unwrap()),
         vec!["c2"]
     );
+}
+
+/// The list of an end user comes in the order (`created_at`, `id`).
+///
+/// With and without an integration, it has only the rows of that end user
+/// in that environment. Rows with the same time come in id order. A row
+/// with no end user or with another end user is not in the list.
+pub async fn connection_list_of_an_end_user_orders_ties_by_id(s: Arc<dyn Store>) {
+    let e = env();
+    let other = env();
+    let user = |id: &str| EndUser {
+        id: id.to_owned(),
+        ..EndUser::default()
+    };
+    let mut all = Vec::new();
+    for (n, key) in ["gh", "slack", "gh", "jira", "gh", "slack", "gh", "gh"]
+        .iter()
+        .enumerate()
+    {
+        let mut r = connection(&e, key, &format!("c{n}"));
+        // Rows at t(5) and at t(9), in a mixed order.
+        r.created_at = if n % 3 == 0 { t(9) } else { t(5) };
+        r.end_user = match n {
+            3 => None,
+            5 => Some(user("u2")),
+            _ => Some(user("u1")),
+        };
+        all.push(r);
+    }
+    let mut x = connection(&other, "gh", "c0");
+    x.created_at = t(5);
+    x.end_user = Some(user("u1"));
+    all.push(x);
+    for r in all.iter().rev() {
+        s.upsert_connection(r.clone()).await.unwrap();
+    }
+    for key in [None, Some("gh"), Some("slack"), Some("none")] {
+        let mut want: Vec<_> = all
+            .iter()
+            .filter(|r| r.environment == e)
+            .filter(|r| r.end_user.as_ref().is_some_and(|u| u.id == "u1"))
+            .filter(|r| key.is_none_or(|k| r.provider_config_key == k))
+            .map(|r| (r.created_at, r.id))
+            .collect();
+        want.sort();
+        let filter = ConnectionFilter {
+            provider_config_key: key.map(str::to_owned),
+            end_user_id: Some("u1".to_owned()),
+            ..ConnectionFilter::default()
+        };
+        let got: Vec<_> = s
+            .list_connections(&e, &filter)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.created_at, r.id))
+            .collect();
+        assert_eq!(got, want, "{key:?}");
+    }
+    // An end user with no connection: an empty list.
+    let filter = ConnectionFilter {
+        end_user_id: Some("nobody".to_owned()),
+        ..ConnectionFilter::default()
+    };
+    assert!(s.list_connections(&e, &filter).await.unwrap().is_empty());
 }
 
 /// The list of an environment with no filter comes in the order
@@ -714,8 +800,9 @@ pub async fn integration_delete_cascades(s: Arc<dyn Store>) {
 
 pub async fn expiring_connections(s: Arc<dyn Store>) {
     let e = env();
-    // Use far-future instants, so rows of other tests do not interfere.
-    let base = Utc.timestamp_opt(4_000_000_000, 0).unwrap();
+    // A far-future window of this run only, so rows of other tests and of
+    // earlier runs do not interfere.
+    let base = far_window();
     let mut soon = connection(&e, "gh", "soon");
     soon.credentials_expires_at = Some(base + Duration::seconds(10));
     let mut sooner = connection(&e, "gh", "sooner");
@@ -731,7 +818,11 @@ pub async fn expiring_connections(s: Arc<dyn Store>) {
         s.upsert_connection(r).await.unwrap();
     }
     let got: Vec<String> = s
-        .connections_expiring_before(base + Duration::seconds(60), None, 1_000)
+        .connections_expiring_before(
+            base + Duration::seconds(60),
+            Some((base, Uuid::nil())),
+            1_000,
+        )
         .await
         .unwrap()
         .into_iter()
@@ -748,8 +839,9 @@ pub async fn expiring_connections(s: Arc<dyn Store>) {
 
 pub async fn expiring_connections_page_with_a_cursor(s: Arc<dyn Store>) {
     let e = env();
-    // Far-future instants, so rows of other tests do not interfere.
-    let base = Utc.timestamp_opt(4_010_000_000, 0).unwrap();
+    // A far-future window of this run only, so rows of other tests and of
+    // earlier runs do not interfere.
+    let base = far_window();
     let mut ids = Vec::new();
     for (i, secs) in [5, 5, 7, 9].into_iter().enumerate() {
         let mut r = connection(&e, "gh", &format!("c{i}"));
@@ -1497,6 +1589,8 @@ pub async fn writes_for_an_unknown_connection_fail(s: Arc<dyn Store>) {
         );
         unknown(s.put_sync_state(sync_state(conn, "s")).await);
         unknown(s.set_sync_paused(sync_state(conn, "s")).await);
+        unknown(s.set_sync_frequency(sync_state(conn, "s")).await);
+        unknown(s.set_sync_checkpoint(sync_state(conn, "s")).await);
         let q = RecordQuery {
             model: "m".to_owned(),
             limit: 10,
@@ -1886,22 +1980,29 @@ fn grant(env: &str, parent: Option<Uuid>, created: i64, max_uses: Option<u64>) -
         end_user_id: "owner-1".to_owned(),
         token_hash: format!("grant-{}", Uuid::new_v4().simple()),
         integrations: vec![
+            GrantIntegration::new("github", false),
             GrantIntegration {
-                key: "github".to_owned(),
-                write: false,
-            },
-            GrantIntegration {
-                key: "linear".to_owned(),
-                write: true,
+                methods: Some(vec!["GET".to_owned(), "POST".to_owned()]),
+                paths: Some(vec!["/issues/**".to_owned()]),
+                tools: Some(vec!["create-issue".to_owned()]),
+                rate: Some(RateWindow {
+                    calls: 2,
+                    window_ms: 10,
+                }),
+                ..GrantIntegration::new("linear", true)
             },
         ],
         expires_at: t(10_000),
         require_purpose: false,
+        approval: ApprovalMode::None,
         max_uses,
         uses: 0,
         created_at: t(created),
         revoked_at: None,
         last_used_at: None,
+        require_dpop: false,
+        dpop_jkt: None,
+        actor: None,
     }
 }
 
@@ -1960,7 +2061,14 @@ pub async fn grant_charges_are_all_or_nothing(s: Arc<dyn Store>) {
     s.insert_grant(child.clone()).await.unwrap();
 
     // One call through the child charges both.
-    assert!(s.charge_grants(&[root.id, child.id], t(5)).await.unwrap());
+    assert!(
+        s.charge_grants(
+            &[GrantCharge::plain(root.id), GrantCharge::plain(child.id)],
+            t(5)
+        )
+        .await
+        .unwrap()
+    );
     let r = s.get_grant(&e, root.id).await.unwrap().unwrap();
     let c = s.get_grant(&e, child.id).await.unwrap().unwrap();
     assert_eq!((r.uses, c.uses), (1, 1));
@@ -1968,27 +2076,133 @@ pub async fn grant_charges_are_all_or_nothing(s: Arc<dyn Store>) {
 
     // The child is spent, so the second charge fails and the root keeps
     // its count.
-    assert!(!s.charge_grants(&[root.id, child.id], t(6)).await.unwrap());
+    assert!(
+        !s.charge_grants(
+            &[GrantCharge::plain(root.id), GrantCharge::plain(child.id)],
+            t(6)
+        )
+        .await
+        .unwrap()
+    );
     let r = s.get_grant(&e, root.id).await.unwrap().unwrap();
     assert_eq!(r.uses, 1);
     assert_eq!(r.last_used_at, Some(t(5)));
 
     // The root alone still has calls, up to its limit.
-    assert!(s.charge_grants(&[root.id], t(7)).await.unwrap());
-    assert!(s.charge_grants(&[root.id], t(8)).await.unwrap());
-    assert!(!s.charge_grants(&[root.id], t(9)).await.unwrap());
+    assert!(
+        s.charge_grants(&[GrantCharge::plain(root.id)], t(7))
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.charge_grants(&[GrantCharge::plain(root.id)], t(8))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.charge_grants(&[GrantCharge::plain(root.id)], t(9))
+            .await
+            .unwrap()
+    );
     assert_eq!(s.get_grant(&e, root.id).await.unwrap().unwrap().uses, 3);
 
     // A revoked grant takes no charge. No limit means no limit.
     let open = grant(&e, None, 3, None);
     s.insert_grant(open.clone()).await.unwrap();
     for i in 0..4 {
-        assert!(s.charge_grants(&[open.id], t(10 + i)).await.unwrap());
+        assert!(
+            s.charge_grants(&[GrantCharge::plain(open.id)], t(10 + i))
+                .await
+                .unwrap()
+        );
     }
     s.revoke_grant(&e, open.id, t(20)).await.unwrap();
-    assert!(!s.charge_grants(&[open.id], t(21)).await.unwrap());
+    assert!(
+        !s.charge_grants(&[GrantCharge::plain(open.id)], t(21))
+            .await
+            .unwrap()
+    );
     // An unknown grant takes no charge.
-    assert!(!s.charge_grants(&[Uuid::new_v4()], t(22)).await.unwrap());
+    assert!(
+        !s.charge_grants(&[GrantCharge::plain(Uuid::new_v4())], t(22))
+            .await
+            .unwrap()
+    );
+}
+
+pub async fn grant_rate_windows(s: Arc<dyn Store>) {
+    let e = env();
+    let root = grant(&e, None, 1, None);
+    let child = grant(&e, Some(root.id), 2, Some(10));
+    s.insert_grant(root.clone()).await.unwrap();
+    s.insert_grant(child.clone()).await.unwrap();
+    let window = |calls, window_ms| {
+        Some(RateCharge {
+            integration: "linear".to_owned(),
+            window: RateWindow { calls, window_ms },
+        })
+    };
+    let both = |root_calls| {
+        vec![
+            GrantCharge {
+                id: root.id,
+                rate: window(root_calls, 10_000_000),
+            },
+            GrantCharge {
+                id: child.id,
+                rate: window(2, 1_000_000),
+            },
+        ]
+    };
+    assert!(s.list_grant_windows(&[root.id]).await.unwrap().is_empty());
+    assert!(s.list_grant_windows(&[]).await.unwrap().is_empty());
+
+    // Two calls fill the window of the child. The third call fails, and
+    // charges neither grant nor the window of the root.
+    assert!(s.charge_grants(&both(5), t(100)).await.unwrap());
+    assert!(s.charge_grants(&both(5), t(400)).await.unwrap());
+    assert!(!s.charge_grants(&both(5), t(900)).await.unwrap());
+    let r = s.get_grant(&e, root.id).await.unwrap().unwrap();
+    let c = s.get_grant(&e, child.id).await.unwrap().unwrap();
+    assert_eq!((r.uses, c.uses), (2, 2));
+    let rows = s.list_grant_windows(&[root.id, child.id]).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    for w in &rows {
+        assert_eq!(w.integration, "linear");
+        assert_eq!(w.window_start, t(100));
+        assert_eq!(w.uses, 2);
+    }
+    // Each integration has its own window.
+    let other = vec![GrantCharge {
+        id: child.id,
+        rate: Some(RateCharge {
+            integration: "github".to_owned(),
+            window: RateWindow {
+                calls: 1,
+                window_ms: 1_000_000,
+            },
+        }),
+    }];
+    assert!(s.charge_grants(&other, t(901)).await.unwrap());
+    assert!(!s.charge_grants(&other, t(902)).await.unwrap());
+    assert_eq!(s.list_grant_windows(&[child.id]).await.unwrap().len(), 2);
+
+    // A new window starts when the last one ended.
+    assert!(s.charge_grants(&both(5), t(1_100)).await.unwrap());
+    let rows = s.list_grant_windows(&[child.id]).await.unwrap();
+    let linear = rows.iter().find(|w| w.integration == "linear").unwrap();
+    assert_eq!((linear.window_start, linear.uses), (t(1_100), 1));
+    // The root window ran on: 3 uses since t(100), and a limit of 3 stops it.
+    assert!(!s.charge_grants(&both(3), t(1_200)).await.unwrap());
+    let rows = s.list_grant_windows(&[root.id]).await.unwrap();
+    assert_eq!((rows[0].window_start, rows[0].uses), (t(100), 3));
+    // The windows of other grants do not show.
+    assert!(
+        s.list_grant_windows(&[Uuid::new_v4()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 pub async fn grant_calls(s: Arc<dyn Store>) {
@@ -2023,6 +2237,281 @@ pub async fn grant_calls(s: Arc<dyn Store>) {
     assert_eq!(s.list_grant_calls(&e, g.id, 10).await.unwrap().len(), 3);
     assert!(
         s.list_grant_calls(&env(), g.id, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+pub async fn grant_dpop_binds_once(s: Arc<dyn Store>) {
+    let e = env();
+    let bound = GrantRow {
+        require_dpop: true,
+        dpop_jkt: Some("jkt-bound".to_owned()),
+        ..grant(&e, None, 1, None)
+    };
+    let open = GrantRow {
+        require_dpop: true,
+        ..grant(&e, None, 2, None)
+    };
+    let bearer = grant(&e, None, 3, None);
+    for g in [bound.clone(), open.clone(), bearer.clone()] {
+        s.insert_grant(g).await.unwrap();
+    }
+    // Both fields round-trip.
+    assert_eq!(
+        s.get_grant(&e, bound.id).await.unwrap(),
+        Some(bound.clone())
+    );
+    assert_eq!(s.get_grant(&e, open.id).await.unwrap(), Some(open.clone()));
+    // A bound grant keeps its key. A bearer grant takes no key.
+    assert!(!s.bind_grant_key(&e, bound.id, "jkt-x").await.unwrap());
+    assert!(!s.bind_grant_key(&e, bearer.id, "jkt-x").await.unwrap());
+    let got = s.get_grant(&e, bearer.id).await.unwrap().unwrap();
+    assert_eq!(got.dpop_jkt, None);
+    // Another environment and an unknown grant change nothing.
+    assert!(!s.bind_grant_key(&env(), open.id, "jkt-x").await.unwrap());
+    assert!(!s.bind_grant_key(&e, Uuid::new_v4(), "jkt-x").await.unwrap());
+    // The first bind wins.
+    assert!(s.bind_grant_key(&e, open.id, "jkt-first").await.unwrap());
+    assert!(!s.bind_grant_key(&e, open.id, "jkt-second").await.unwrap());
+    let got = s.get_grant(&e, open.id).await.unwrap().unwrap();
+    assert_eq!(got.dpop_jkt.as_deref(), Some("jkt-first"));
+    assert_eq!(
+        s.get_grant_by_hash(&open.token_hash).await.unwrap(),
+        Some(got)
+    );
+}
+
+pub async fn dpop_keys_round_trip(s: Arc<dyn Store>) {
+    let e = env();
+    let bound = ApiKeyRow {
+        dpop_jkt: Some("jkt-key".to_owned()),
+        ..api_key(&e, "bound", 1)
+    };
+    s.insert_api_key(bound.clone()).await.unwrap();
+    assert_eq!(
+        s.get_api_key_by_hash(&bound.key_hash).await.unwrap(),
+        Some(bound.clone())
+    );
+    let plain = api_key(&e, "plain", 2);
+    s.insert_api_key(plain.clone()).await.unwrap();
+    assert_eq!(s.list_api_keys(&e).await.unwrap(), vec![bound, plain]);
+
+    let f = McpRefreshFamilyRow {
+        dpop_jkt: Some("jkt-family".to_owned()),
+        ..family(&e, 1, 1_000)
+    };
+    let first = refresh_hash();
+    s.insert_mcp_refresh_family(f.clone(), &first)
+        .await
+        .unwrap();
+    let McpRefreshRotation::Rotated(got) = s
+        .rotate_mcp_refresh_token(&e, &first, &refresh_hash(), t(5))
+        .await
+        .unwrap()
+    else {
+        panic!("the first rotation rotates");
+    };
+    assert_eq!(got.dpop_jkt.as_deref(), Some("jkt-family"));
+}
+
+pub async fn grant_actor_round_trips(s: Arc<dyn Store>) {
+    let e = env();
+    let root = GrantRow {
+        actor: Some(GrantActor {
+            issuer: "https://spire.example.org".to_owned(),
+            subject: "spiffe://example.org/ns/agents/sa/planner 週".to_owned(),
+        }),
+        ..grant(&e, None, 1, None)
+    };
+    s.insert_grant(root.clone()).await.unwrap();
+    assert_eq!(s.get_grant(&e, root.id).await.unwrap(), Some(root.clone()));
+    assert_eq!(
+        s.get_grant_by_hash(&root.token_hash).await.unwrap(),
+        Some(root.clone())
+    );
+    let child = GrantRow {
+        actor: Some(GrantActor {
+            issuer: "https://spire.example.org".to_owned(),
+            subject: "spiffe://example.org/ns/agents/sa/coder".to_owned(),
+        }),
+        ..grant(&e, Some(root.id), 2, None)
+    };
+    s.insert_grant(child.clone()).await.unwrap();
+    let plain = grant(&e, None, 3, None);
+    s.insert_grant(plain.clone()).await.unwrap();
+    let listed = s.list_grants(&e).await.unwrap();
+    assert_eq!(listed, vec![root, child, plain.clone()]);
+    assert_eq!(
+        s.get_grant(&e, plain.id).await.unwrap().unwrap().actor,
+        None
+    );
+}
+
+pub async fn grant_approval_mode_round_trips(s: Arc<dyn Store>) {
+    let e = env();
+    for (i, mode) in [ApprovalMode::None, ApprovalMode::Writes, ApprovalMode::All]
+        .into_iter()
+        .enumerate()
+    {
+        let g = GrantRow {
+            approval: mode,
+            ..grant(&e, None, i64::try_from(i).unwrap(), None)
+        };
+        s.insert_grant(g.clone()).await.unwrap();
+        assert_eq!(s.get_grant(&e, g.id).await.unwrap(), Some(g.clone()));
+        assert_eq!(
+            s.get_grant_by_hash(&g.token_hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .approval,
+            mode
+        );
+    }
+}
+
+fn approval(env: &str, grant_id: Uuid, hash: &str, created: i64) -> GrantApprovalRow {
+    GrantApprovalRow {
+        id: Uuid::new_v4(),
+        environment: env.to_owned(),
+        grant_id,
+        integration: "linear".to_owned(),
+        method: "POST".to_owned(),
+        path: "/issues".to_owned(),
+        call_hash: hash.to_owned(),
+        goal: Some("file the bug".to_owned()),
+        intent: None,
+        state: ApprovalState::Pending,
+        created_at: t(created),
+        expires_at: t(created + 900),
+        decided_at: None,
+        used_at: None,
+    }
+}
+
+pub async fn grant_approvals(s: Arc<dyn Store>) {
+    let e = env();
+    let g = grant(&e, None, 1, None);
+    s.insert_grant(g.clone()).await.unwrap();
+    let a = approval(&e, g.id, "h1", 10);
+    s.insert_grant_approval(a.clone()).await.unwrap();
+    assert_eq!(
+        s.get_grant_approval(&e, a.id).await.unwrap(),
+        Some(a.clone())
+    );
+    assert_eq!(s.get_grant_approval(&env(), a.id).await.unwrap(), None);
+    assert!(matches!(
+        s.insert_grant_approval(a.clone()).await,
+        Err(Error::Conflict(_))
+    ));
+    // The grant must be in the same environment.
+    let stray = approval(&env(), g.id, "h1", 10);
+    assert!(matches!(
+        s.insert_grant_approval(stray).await,
+        Err(Error::UnknownGrant(_))
+    ));
+
+    // The newest request of a call wins.
+    let newer = approval(&e, g.id, "h1", 20);
+    let other_call = approval(&e, g.id, "h2", 30);
+    s.insert_grant_approval(newer.clone()).await.unwrap();
+    s.insert_grant_approval(other_call.clone()).await.unwrap();
+    assert_eq!(
+        s.find_grant_approval(&e, g.id, "h1").await.unwrap(),
+        Some(newer.clone())
+    );
+    assert_eq!(s.find_grant_approval(&e, g.id, "h3").await.unwrap(), None);
+    assert_eq!(
+        s.find_grant_approval(&env(), g.id, "h1").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        s.find_grant_approval(&e, Uuid::new_v4(), "h1")
+            .await
+            .unwrap(),
+        None
+    );
+
+    // A decision needs a pending request whose time did not end.
+    assert!(
+        !s.decide_grant_approval(&e, a.id, ApprovalState::Approved, t(910), t(1200))
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.decide_grant_approval(&e, a.id, ApprovalState::Approved, t(100), t(400))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.decide_grant_approval(&e, a.id, ApprovalState::Denied, t(101), t(400))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.decide_grant_approval(&env(), newer.id, ApprovalState::Denied, t(101), t(400))
+            .await
+            .unwrap()
+    );
+    let decided = s.get_grant_approval(&e, a.id).await.unwrap().unwrap();
+    assert_eq!(decided.state, ApprovalState::Approved);
+    assert_eq!(decided.decided_at, Some(t(100)));
+    assert_eq!(decided.expires_at, t(400));
+    assert_eq!(decided.used_at, None);
+    assert!(
+        s.decide_grant_approval(&e, newer.id, ApprovalState::Denied, t(100), t(400))
+            .await
+            .unwrap()
+    );
+
+    // An approval is used once, before its time ends, and only when approved.
+    assert!(!s.use_grant_approval(&e, newer.id, t(150)).await.unwrap());
+    assert!(
+        !s.use_grant_approval(&e, other_call.id, t(150))
+            .await
+            .unwrap()
+    );
+    assert!(!s.use_grant_approval(&env(), a.id, t(150)).await.unwrap());
+    assert!(!s.use_grant_approval(&e, a.id, t(400)).await.unwrap());
+    assert!(s.use_grant_approval(&e, a.id, t(150)).await.unwrap());
+    assert!(!s.use_grant_approval(&e, a.id, t(151)).await.unwrap());
+    assert_eq!(
+        s.get_grant_approval(&e, a.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .used_at,
+        Some(t(150))
+    );
+
+    // The list is newest first, and filters by decision.
+    let ids = |rows: Vec<GrantApprovalRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(s.list_grant_approvals(&e, None, 10).await.unwrap()),
+        vec![other_call.id, newer.id, a.id]
+    );
+    assert_eq!(
+        ids(s.list_grant_approvals(&e, None, 2).await.unwrap()),
+        vec![other_call.id, newer.id]
+    );
+    assert_eq!(
+        ids(s
+            .list_grant_approvals(&e, Some(ApprovalState::Pending), 10)
+            .await
+            .unwrap()),
+        vec![other_call.id]
+    );
+    assert_eq!(
+        ids(s
+            .list_grant_approvals(&e, Some(ApprovalState::Denied), 10)
+            .await
+            .unwrap()),
+        vec![newer.id]
+    );
+    assert!(
+        s.list_grant_approvals(&env(), None, 10)
             .await
             .unwrap()
             .is_empty()
@@ -2170,6 +2659,7 @@ fn api_key(env: &str, name: &str, created: i64) -> ApiKeyRow {
         created_at: t(created),
         last_used_at: None,
         expires_at: None,
+        dpop_jkt: None,
     }
 }
 
@@ -2219,6 +2709,7 @@ fn family(env: &str, created: i64, life: i64) -> McpRefreshFamilyRow {
         created_at: t(created),
         expires_at: t(created + life),
         revoked_at: None,
+        dpop_jkt: None,
     }
 }
 

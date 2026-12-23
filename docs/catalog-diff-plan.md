@@ -2,7 +2,7 @@
 
 An operator sees what a new provider catalog changes for the
 integrations in use before a restart takes it, and a deploy can stop
-when a credential would go to a new host. See ADR 0050.
+when a credential would go to a new host. See ADR 0054.
 
 ## Goal
 
@@ -29,7 +29,7 @@ catalog goes live?" before it goes live.
 4. GREEN: `san_mateo_server::catalog_diff`,
    `catalog_diff_exit_code` and the `catalog-diff` argument of the
    binary.
-5. Docs: README, CHANGELOG, `docs/plan.md`, CLAUDE.md, ADR 0050.
+5. Docs: README, CHANGELOG, `docs/plan.md`, CLAUDE.md, ADR 0054.
 
 ## Out of scope
 

@@ -201,8 +201,11 @@ async fn the_service_runs_on_postgres() {
         .store(Arc::new(s.clone()))
         .key_ring(KeyRing::new("k1", [3; 32]).unwrap())
         .transport(Arc::new(http.clone()))
+        // A far-future clock: the conformance suite purges expired rows of
+        // the shared database at times near 1_700_000_000, and that purge
+        // must not drop the OAuth state of this test.
         .clock(Arc::new(ManualClock::new(
-            Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            Utc.timestamp_opt(4_100_000_000, 0).unwrap(),
         )))
         .build()
         .unwrap();

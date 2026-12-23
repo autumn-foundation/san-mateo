@@ -155,6 +155,64 @@ async fn build_uses_the_tls_key_exchange() {
 }
 
 #[test]
+fn the_authzen_hook_comes_from_the_environment() {
+    let c = ServerConfig::from_env(env(&base())).unwrap();
+    assert!(c.authzen.is_none());
+    assert_eq!(c.authzen_timeout, Duration::from_secs(2));
+    let mut e = base();
+    e.extend([
+        (
+            "SAN_MATEO_AUTHZEN_URL",
+            "https://pdp.example.com/access/v1/evaluation",
+        ),
+        ("SAN_MATEO_AUTHZEN_TOKEN", "pdp-token-1"),
+        ("SAN_MATEO_AUTHZEN_TIMEOUT_MS", "750"),
+    ]);
+    let c = ServerConfig::from_env(env(&e)).unwrap();
+    let authzen = c.authzen.clone().unwrap();
+    assert_eq!(authzen.url, "https://pdp.example.com/access/v1/evaluation");
+    assert_eq!(
+        authzen.token.as_ref().map(Secret::expose),
+        Some("pdp-token-1")
+    );
+    assert_eq!(c.authzen_timeout, Duration::from_millis(750));
+    assert!(!format!("{c:?}").contains("pdp-token-1"));
+    for (pairs, var) in [
+        (
+            vec![("SAN_MATEO_AUTHZEN_URL", "ftp://pdp")],
+            "SAN_MATEO_AUTHZEN_URL",
+        ),
+        (
+            vec![("SAN_MATEO_AUTHZEN_TOKEN", "t")],
+            "SAN_MATEO_AUTHZEN_TOKEN",
+        ),
+        (
+            vec![("SAN_MATEO_AUTHZEN_TIMEOUT_MS", "0")],
+            "SAN_MATEO_AUTHZEN_TIMEOUT_MS",
+        ),
+    ] {
+        let mut e = base();
+        e.extend(pairs);
+        let err = ServerConfig::from_env(env(&e)).unwrap_err().to_string();
+        assert!(err.contains(var), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn build_sets_the_authzen_hook() {
+    let mut e = base();
+    e.push((
+        "SAN_MATEO_AUTHZEN_URL",
+        "http://127.0.0.1:9/access/v1/evaluation",
+    ));
+    assert!(
+        build(&ServerConfig::from_env(env(&e)).unwrap())
+            .await
+            .is_ok()
+    );
+}
+
+#[test]
 fn errors_name_the_variable() {
     let cases: Vec<(Vec<(&str, &str)>, &str)> = vec![
         (
@@ -592,6 +650,28 @@ async fn a_toml_providers_file_adds_to_the_catalog() {
 }
 
 #[tokio::test]
+async fn the_config_file_signs_transaction_tokens() {
+    let path = temp_file(
+        "txn",
+        "[san_mateo]\n\n[san_mateo.txn_token]\nkey_env = \"SM_TXN_KEY\"\nkid = \"t1\"\n\
+         integrations = [{ key = \"billing\", audience = \"billing.acme\" }]\n",
+    );
+    let pem = include_str!("../../san-mateo/tests/data/test-only-rsa-pkcs8.pem");
+    let mut e = base();
+    e.push(("SAN_MATEO_CONFIG", path.as_str()));
+    let missing = ServerConfig::from_env(env(&e)).unwrap_err().to_string();
+    assert!(missing.contains("txn_token.key_env"), "{missing}");
+    e.push(("SM_TXN_KEY", pem));
+    let c = ServerConfig::from_env(env(&e)).unwrap();
+    let txn = c.service.environments[0].txn_tokens.as_ref().unwrap();
+    assert_eq!(txn.kid, "t1");
+    assert_eq!(txn.audience_of("billing"), Some("billing.acme"));
+    let san = build(&c).await.unwrap();
+    let keys = san.txn_token_jwks("dev").unwrap().unwrap();
+    assert_eq!(keys["keys"][0]["kid"], "t1");
+}
+
+#[tokio::test]
 async fn the_config_file_trusts_an_id_jag_issuer() {
     let path = temp_file(
         "issuer",
@@ -609,6 +689,58 @@ async fn the_config_file_trusts_an_id_jag_issuer() {
     assert_eq!(san.mcp_sign_in_environments(), vec!["dev".to_owned()]);
     assert!(san.accepts_id_jag("dev"));
     assert!(!san.has_mcp_login("dev"));
+}
+
+#[tokio::test]
+async fn the_config_file_takes_signals_from_a_transmitter() {
+    let path = temp_file(
+        "transmitter",
+        "[san_mateo]\n\n[[san_mateo.signal_issuer]]\nissuer = \"https://acme.okta.com\"\n\
+         jwks_uri = \"https://acme.okta.com/keys\"\nsubject = \"email\"\n\
+         authorization_env = \"ACME_SSF_AUTH\"\n",
+    );
+    let mut e = base();
+    e.push(("SAN_MATEO_CONFIG", path.as_str()));
+    // The variable is required, and the error names it.
+    let err = ServerConfig::from_env(env(&e)).unwrap_err().to_string();
+    assert!(err.contains("ACME_SSF_AUTH"), "{err}");
+    e.push(("ACME_SSF_AUTH", "Bearer ssf-secret"));
+    let c = ServerConfig::from_env(env(&e)).unwrap();
+    let t = &c.service.environments[0].signal_issuers;
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].issuer, "https://acme.okta.com");
+    assert_eq!(
+        t[0].authorization.as_ref().map(san_mateo::Secret::expose),
+        Some("Bearer ssf-secret")
+    );
+    let san = build(&c).await.unwrap();
+    assert!(san.receives_signals("dev"));
+    assert!(san.ssf_configuration("dev").is_none(), "no transmitter");
+    assert_eq!(
+        san.signal_push_url("dev"),
+        "http://localhost:3003/ssf/dev/push"
+    );
+}
+
+#[tokio::test]
+async fn the_config_file_sends_signals_with_a_key_from_the_environment() {
+    let path = temp_file(
+        "signal_out",
+        "[san_mateo]\n\n[san_mateo.signal_transmitter]\nsigning_key_env = \"SSF_KEY\"\n\
+         key_id = \"ssf-1\"\n\n[[san_mateo.signal_transmitter.stream]]\n\
+         endpoint_url = \"https://rp.example.com/ssf\"\n",
+    );
+    let mut e = base();
+    e.push(("SAN_MATEO_CONFIG", path.as_str()));
+    let err = ServerConfig::from_env(env(&e)).unwrap_err().to_string();
+    assert!(err.contains("SSF_KEY"), "{err}");
+    let pem = include_str!("../../san-mateo/tests/data/test-only-rsa-pkcs8.pem");
+    e.push(("SSF_KEY", pem));
+    let c = ServerConfig::from_env(env(&e)).unwrap();
+    let san = build(&c).await.unwrap();
+    let doc = san.ssf_configuration("dev").unwrap();
+    assert_eq!(doc["issuer"], "http://localhost:3003/ssf/dev");
+    assert_eq!(san.signal_jwks("dev").unwrap()["keys"][0]["kid"], "ssf-1");
 }
 
 #[tokio::test]
@@ -630,6 +762,27 @@ async fn an_environment_can_have_a_grant_connect_page() {
         .await
         .unwrap_err();
     assert!(e.to_string().contains("grant connect URL"), "{e}");
+}
+
+#[tokio::test]
+async fn an_environment_can_have_a_grant_approval_page() {
+    let mut e = base();
+    e.push((
+        "SAN_MATEO_DEV_GRANT_APPROVAL_URL",
+        "https://app.example.com/approve",
+    ));
+    let c = ServerConfig::from_env(env(&e)).unwrap();
+    assert_eq!(
+        c.service.environments[0].grant_approval_url.as_deref(),
+        Some("https://app.example.com/approve")
+    );
+    build(&c).await.unwrap();
+    let mut bad = base();
+    bad.push(("SAN_MATEO_DEV_GRANT_APPROVAL_URL", "not a url"));
+    let e = build(&ServerConfig::from_env(env(&bad)).unwrap())
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("grant approval URL"), "{e}");
 }
 
 #[tokio::test]

@@ -16,6 +16,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::grant_rules::{AuthorizationDetail, from_authorization_details};
 use super::grants::narrow_integrations;
 use super::mcp_auth::{ClientDoc, MCP_SCOPE, token_error};
 use super::{McpApproval, McpEndpoint, McpToken, McpTokenError, McpTokenRequest, SanMateo};
@@ -26,7 +27,7 @@ use crate::policy::{
     ASSERTION_UNTRUSTED, ASSERTION_WRONG_AUDIENCE, ASSERTION_WRONG_CLIENT, assertion_check,
 };
 use crate::scopes::ScopeSet;
-use crate::store::GrantIntegration;
+use crate::store::{ApprovalMode, GrantIntegration};
 use crate::transport::HttpRequest;
 
 /// The `grant_type` of the JWT bearer grant (RFC 7523).
@@ -111,6 +112,9 @@ pub struct TrustedIssuer {
     /// Each grant refuses a call with no goal or no intent (ADR 0023).
     /// Default `false`.
     pub require_purpose: bool,
+    /// The calls of each grant that wait until a person approves them
+    /// (ADR 0050). Default [`ApprovalMode::None`].
+    pub approval: ApprovalMode,
 }
 
 impl TrustedIssuer {
@@ -131,6 +135,7 @@ impl TrustedIssuer {
             expires_in_ms: DEFAULT_ID_JAG_TOKEN_TTL_MS,
             max_uses: None,
             require_purpose: false,
+            approval: ApprovalMode::None,
         }
     }
 
@@ -171,18 +176,62 @@ impl TrustedIssuer {
             }
         }
         if !self.integrations.is_empty() {
-            super::grants::check_integrations(&self.integrations)?;
+            super::grants::check_integrations(self.integrations.clone())?;
         }
         super::grants::check_ttl(self.expires_in_ms)?;
         Ok(())
     }
 }
 
+/// The access of an accepted ID-JAG: [`id_jag_approval`] with its claims.
+fn id_jag_access(
+    issuer: &TrustedIssuer,
+    endpoint: McpEndpoint,
+    jwt: &Jwt,
+) -> std::result::Result<McpApproval, McpTokenError> {
+    let scopes = jwt.scopes();
+    let details = id_jag_details(jwt)?;
+    let end_user = jwt.claim_str(issuer.end_user.name());
+    id_jag_approval(
+        issuer,
+        endpoint,
+        scopes.as_deref(),
+        details.as_deref(),
+        end_user,
+    )
+    .ok_or_else(|| {
+        token_error(
+            "access_denied",
+            "the ID-JAG gives no access to this resource",
+        )
+    })
+}
+
+/// The integrations that the RFC 9396 `authorization_details` claim of an
+/// ID-JAG asks for, with their rules in stored form. `None` with no claim.
+fn id_jag_details(jwt: &Jwt) -> std::result::Result<Option<Vec<GrantIntegration>>, McpTokenError> {
+    let Some(value) = jwt.claim("authorization_details") else {
+        return Ok(None);
+    };
+    let bad = |why: String| {
+        token_error(
+            "invalid_authorization_details",
+            format!("ID-JAG: authorization_details: {why}"),
+        )
+    };
+    let details: Vec<AuthorizationDetail> =
+        serde_json::from_value(value.clone()).map_err(|e| bad(e.to_string()))?;
+    let asked = from_authorization_details(&details).map_err(|e| bad(e.to_string()))?;
+    super::grants::check_integrations(asked)
+        .map(Some)
+        .map_err(|e| bad(e.to_string()))
+}
+
 fn client_error(why: impl Into<String>) -> McpTokenError {
     token_error("invalid_client", why)
 }
 
-fn grant_error(why: impl Into<String>) -> McpTokenError {
+pub(super) fn grant_error(why: impl Into<String>) -> McpTokenError {
     token_error("invalid_grant", why)
 }
 
@@ -200,7 +249,7 @@ const fn verdict_text(verdict: u8) -> &'static str {
 }
 
 /// The scope text of the integrations of a grant.
-fn integration_scopes(list: &[GrantIntegration]) -> String {
+pub(super) fn integration_scopes(list: &[GrantIntegration]) -> String {
     list.iter()
         .map(|i| {
             format!(
@@ -215,7 +264,7 @@ fn integration_scopes(list: &[GrantIntegration]) -> String {
 
 /// The integrations that the `scope` claim asks for:
 /// `integration:<key>:read` and `integration:<key>:write`.
-fn asked_integrations(scopes: &[String]) -> Vec<GrantIntegration> {
+pub(super) fn asked_integrations(scopes: &[String]) -> Vec<GrantIntegration> {
     let mut out: Vec<GrantIntegration> = Vec::new();
     for s in scopes {
         let Some(rest) = s.strip_prefix("integration:") else {
@@ -230,21 +279,20 @@ fn asked_integrations(scopes: &[String]) -> Vec<GrantIntegration> {
         };
         match out.iter_mut().find(|i| i.key == key) {
             Some(i) => i.write |= write,
-            None => out.push(GrantIntegration {
-                key: key.to_owned(),
-                write,
-            }),
+            None => out.push(GrantIntegration::new(key, write)),
         }
     }
     out
 }
 
 /// The access of an ID-JAG: the trust of its issuer, narrowed by its
-/// `scope` claim. `None` when the result gives no access.
+/// `scope` claim and then by its RFC 9396 `authorization_details` claim
+/// (ADR 0047). `None` when the result gives no access.
 fn id_jag_approval(
     issuer: &TrustedIssuer,
     endpoint: McpEndpoint,
     scopes: Option<&[String]>,
+    details: Option<&[GrantIntegration]>,
     end_user: Option<&str>,
 ) -> Option<McpApproval> {
     match endpoint {
@@ -278,6 +326,10 @@ fn id_jag_approval(
                 || issuer.integrations.clone(),
                 |asked| narrow_integrations(&issuer.integrations, &asked_integrations(asked)),
             );
+            let integrations = match details {
+                Some(asked) => narrow_integrations(&integrations, asked),
+                None => integrations,
+            };
             if integrations.is_empty() {
                 return None;
             }
@@ -288,6 +340,7 @@ fn id_jag_approval(
                 max_uses: issuer.max_uses,
                 refresh_for_ms: None,
                 require_purpose: issuer.require_purpose,
+                approval: issuer.approval,
             })
         }
     }
@@ -310,7 +363,7 @@ impl SanMateo {
     /// Returns a key set from the cache or the network. An unknown `kid`
     /// fetches the set again, at most one time each
     /// [`KEY_SET_REFETCH_MS`]. The fetch follows no redirect.
-    async fn key_set(&self, uri: &str, kid: Option<&str>) -> Result<Jwks> {
+    pub(super) async fn key_set(&self, uri: &str, kid: Option<&str>) -> Result<Jwks> {
         let now = self.now();
         let cached = {
             let cache = self
@@ -372,7 +425,12 @@ impl SanMateo {
     }
 
     /// Records one use of an assertion. `false` when it was used before.
-    async fn first_use(&self, parts: &[&str], exp_ms: u64, now: DateTime<Utc>) -> Result<bool> {
+    pub(super) async fn first_use(
+        &self,
+        parts: &[&str],
+        exp_ms: u64,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
         let key = self.inner.keys.lookup_hash(&parts.join("\n"));
         let exp = crate::clock::from_ms(exp_ms);
         self.inner.store.use_assertion(&key, exp, now).await
@@ -446,7 +504,10 @@ impl SanMateo {
         Ok(Ok((client_id, doc)))
     }
 
-    /// The JWT bearer grant with an ID-JAG (ADR 0021).
+    /// The JWT bearer grant with an ID-JAG (ADR 0021). `jkt` is the key
+    /// of the DPoP proof of the request. An ID-JAG with `cnf.jkt` needs a
+    /// proof of that key (ADR 0046). The new token is bound to the key of
+    /// the proof.
     ///
     /// # Errors
     ///
@@ -455,6 +516,7 @@ impl SanMateo {
         &self,
         env: &str,
         request: McpTokenRequest,
+        jkt: Option<String>,
     ) -> Result<std::result::Result<McpToken, McpTokenError>> {
         if !self.accepts_id_jag(env) {
             return Ok(Err(token_error(
@@ -480,10 +542,8 @@ impl SanMateo {
         else {
             return Ok(Err(grant_error(verdict_text(ASSERTION_UNTRUSTED))));
         };
-        if jwt.has_claim("cnf") {
-            return Ok(Err(grant_error(
-                "a sender-constrained ID-JAG is not supported",
-            )));
+        if let Err(e) = cnf_check(&jwt, jkt.as_deref()) {
+            return Ok(Err(e));
         }
         let (true, Some(jti), Some(iat), Some(exp)) = (
             jwt.has_claim("sub"),
@@ -528,13 +588,9 @@ impl SanMateo {
             Ok(e) => e,
             Err(e) => return Ok(Err(e)),
         };
-        let scopes = jwt.scopes();
-        let end_user = jwt.claim_str(issuer.end_user.name());
-        let Some(approval) = id_jag_approval(issuer, endpoint, scopes.as_deref(), end_user) else {
-            return Ok(Err(token_error(
-                "access_denied",
-                "the ID-JAG gives no access to this resource",
-            )));
+        let approval = match id_jag_access(issuer, endpoint, &jwt) {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(e)),
         };
         if !self
             .first_use(&["id-jag", env, &issuer.issuer, jti], exp, now)
@@ -543,9 +599,8 @@ impl SanMateo {
             return Ok(Err(grant_error("the ID-JAG was used before")));
         }
         tracing::info!(env, client = %client_id, issuer = %issuer.issuer, "ID-JAG accepted");
-        let mut token = self
-            .mint(env, &doc.client_name, &approval, issuer.expires_in_ms, now)
-            .await?;
+        let (name, life, key) = (&doc.client_name, issuer.expires_in_ms, jkt.as_deref());
+        let mut token = self.mint(env, name, &approval, life, now, key).await?;
         if let McpApproval::Grant { integrations, .. } = &approval {
             token.scope = Some(integration_scopes(integrations));
         }
@@ -553,10 +608,29 @@ impl SanMateo {
     }
 }
 
+/// Checks the `cnf` claim of an ID-JAG against `jkt`, the key of the DPoP
+/// proof of the request (ADR 0046). An ID-JAG with no `cnf` passes. A
+/// `cnf` needs a `jkt` member and a proof of that key.
+fn cnf_check(jwt: &Jwt, jkt: Option<&str>) -> std::result::Result<(), McpTokenError> {
+    let Some(cnf) = jwt.claim("cnf") else {
+        return Ok(());
+    };
+    match (cnf.get("jkt").and_then(serde_json::Value::as_str), jkt) {
+        (Some(bound), Some(key)) if bound == key => Ok(()),
+        (Some(_), None) => Err(grant_error(
+            "the ID-JAG is bound to a DPoP key: send a DPoP proof of it",
+        )),
+        (Some(_), Some(_)) => Err(grant_error(
+            "the DPoP proof is not of the key of the ID-JAG",
+        )),
+        (None, _) => Err(grant_error("cnf of the ID-JAG has no jkt")),
+    }
+}
+
 /// The MCP endpoint of an ID-JAG: its `resource` claim, or the `resource`
 /// parameter. When both are present they must be the same.
 impl SanMateo {
-    fn id_jag_resource(
+    pub(super) fn id_jag_resource(
         &self,
         jwt: &Jwt,
         param: Option<&str>,
@@ -581,10 +655,7 @@ mod tests {
     use super::*;
 
     fn gi(key: &str, write: bool) -> GrantIntegration {
-        GrantIntegration {
-            key: key.to_owned(),
-            write,
-        }
+        GrantIntegration::new(key, write)
     }
 
     fn issuer() -> TrustedIssuer {
@@ -607,7 +678,7 @@ mod tests {
     fn a_missing_scope_claim_gives_the_whole_trust() {
         let t = issuer();
         let Some(McpApproval::Mcp { scopes, .. }) =
-            id_jag_approval(&t, McpEndpoint::Management, None, None)
+            id_jag_approval(&t, McpEndpoint::Management, None, None, None)
         else {
             panic!("an approval for /mcp");
         };
@@ -616,7 +687,7 @@ mod tests {
             end_user_id,
             integrations,
             ..
-        }) = id_jag_approval(&t, McpEndpoint::Grant, None, Some("u1"))
+        }) = id_jag_approval(&t, McpEndpoint::Grant, None, None, Some("u1"))
         else {
             panic!("a grant");
         };
@@ -634,7 +705,7 @@ mod tests {
             "environment:connections:read",
         ]);
         let Some(McpApproval::Mcp { scopes, .. }) =
-            id_jag_approval(&t, McpEndpoint::Management, Some(&asked), None)
+            id_jag_approval(&t, McpEndpoint::Management, Some(&asked), None, None)
         else {
             panic!("an approval for /mcp");
         };
@@ -652,7 +723,7 @@ mod tests {
             "integration:x",
         ]);
         let Some(McpApproval::Grant { integrations, .. }) =
-            id_jag_approval(&t, McpEndpoint::Grant, Some(&asked), Some("u1"))
+            id_jag_approval(&t, McpEndpoint::Grant, Some(&asked), None, Some("u1"))
         else {
             panic!("a grant");
         };
@@ -667,16 +738,51 @@ mod tests {
     fn no_access_is_no_approval() {
         let t = issuer();
         let none = strings(&["environment:connections:read"]);
-        assert!(id_jag_approval(&t, McpEndpoint::Management, Some(&none), None).is_none());
-        assert!(id_jag_approval(&t, McpEndpoint::Grant, Some(&none), Some("u1")).is_none());
-        assert!(id_jag_approval(&t, McpEndpoint::Grant, None, None).is_none());
-        assert!(id_jag_approval(&t, McpEndpoint::Grant, None, Some("")).is_none());
+        assert!(id_jag_approval(&t, McpEndpoint::Management, Some(&none), None, None).is_none());
+        assert!(id_jag_approval(&t, McpEndpoint::Grant, Some(&none), None, Some("u1")).is_none());
+        assert!(id_jag_approval(&t, McpEndpoint::Grant, None, None, None).is_none());
+        assert!(id_jag_approval(&t, McpEndpoint::Grant, None, None, Some("")).is_none());
         let mut mcp_only = t.clone();
         mcp_only.integrations.clear();
-        assert!(id_jag_approval(&mcp_only, McpEndpoint::Grant, None, Some("u1")).is_none());
+        assert!(id_jag_approval(&mcp_only, McpEndpoint::Grant, None, None, Some("u1")).is_none());
         let mut grant_only = t;
         grant_only.mcp_scopes.clear();
-        assert!(id_jag_approval(&grant_only, McpEndpoint::Management, None, None).is_none());
+        assert!(id_jag_approval(&grant_only, McpEndpoint::Management, None, None, None).is_none());
+    }
+
+    #[test]
+    fn authorization_details_narrow_the_grant_of_an_id_jag() {
+        let mut t = issuer();
+        t.integrations = vec![GrantIntegration {
+            methods: Some(vec!["GET".to_owned(), "POST".to_owned()]),
+            ..gi("crm", true)
+        }];
+        let asked = vec![
+            GrantIntegration {
+                methods: Some(vec!["GET".to_owned()]),
+                paths: Some(vec!["/contacts/**".to_owned()]),
+                ..gi("crm", true)
+            },
+            gi("mail", true),
+        ];
+        let Some(McpApproval::Grant { integrations, .. }) =
+            id_jag_approval(&t, McpEndpoint::Grant, None, Some(&asked), Some("u1"))
+        else {
+            panic!("no grant");
+        };
+        assert_eq!(integrations.len(), 1);
+        assert_eq!(integrations[0].methods, Some(vec!["GET".to_owned()]));
+        assert_eq!(integrations[0].paths, Some(vec!["/contacts/**".to_owned()]));
+        assert!(
+            id_jag_approval(
+                &t,
+                McpEndpoint::Grant,
+                None,
+                Some(&[gi("mail", true)]),
+                Some("u1")
+            )
+            .is_none()
+        );
     }
 
     #[test]

@@ -19,6 +19,7 @@
 //! | `SAN_MATEO_<ENV>_WEBHOOK_URL`, `..._WEBHOOK_URL_SECONDARY` | Webhook URLs. |
 //! | `SAN_MATEO_<ENV>_WEBHOOK_SECRET` | Webhook signing secret. |
 //! | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. |
+//! | `SAN_MATEO_<ENV>_GRANT_APPROVAL_URL` | The page of the app where a person approves a held grant call (ADR 0050). |
 //! | `SAN_MATEO_<ENV>_OAUTH_LOGIN_URL` | The login page of the app for MCP sign-in (ADR 0018). |
 //! | `SAN_MATEO_PROVIDERS_FILE` | A provider catalog file: TOML for a `.toml` name, else Nango-format YAML. It adds to the built-in catalog. |
 //! | `SAN_MATEO_ALLOWED_HOSTS` | Extra hosts for `Base-Url-Override` and end-user host values, comma separated. |
@@ -26,6 +27,9 @@
 //! | `SAN_MATEO_BACKGROUND` | Run the refresh sweep, the sync scheduler and the session purge. Default `true`. |
 //! | `SAN_MATEO_TICK_SECS` | Seconds between background ticks. Default `30`. |
 //! | `SAN_MATEO_CONFIG` | A TOML file with a `[san_mateo]` table: integrations, `bind` and `catalog`. See below. |
+//! | `SAN_MATEO_AUTHZEN_URL` | The AuthZEN Access Evaluation endpoint of a policy engine that can refuse a grant call, for example `https://pdp.example.com/access/v1/evaluation`. See ADR 0049. |
+//! | `SAN_MATEO_AUTHZEN_TOKEN` | The bearer token for that endpoint. |
+//! | `SAN_MATEO_AUTHZEN_TIMEOUT_MS` | The time limit of one decision. Default `2000`. A slower decision refuses the call. |
 //! | `SAN_MATEO_TLS_KEY_EXCHANGE` | Outbound TLS key exchange: `prefer-post-quantum` (default), `post-quantum-only` or `cnsa2`. See ADR 0009. |
 //!
 //! ## The config file
@@ -37,7 +41,9 @@
 //! start. `SAN_MATEO_BIND` wins over `bind`. A relative `catalog` path starts
 //! at the directory of the file. The `catalog` adds to
 //! `SAN_MATEO_PROVIDERS_FILE`. A server is not a client of another server,
-//! so the file cannot have `remote`.
+//! so the file cannot have `remote`. A `[san_mateo.txn_token]` table
+//! signs a transaction token on the grant calls to its integrations (ADR
+//! 0045). Its `key_env` names the variable that holds the PEM key.
 //!
 //! `san-mateo plan` reads the same variables and writes the plan of the
 //! file to stdout: what the next start would do to each integration, and
@@ -78,6 +84,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use san_mateo::call_policy::{AuthzenConfig, DEFAULT_POLICY_TIMEOUT};
 use san_mateo::{
     BackgroundSettings, Catalog, CatalogDiff, EnvironmentConfig, Error, IntegrationsPlan,
     KeyExchange, KeyRing, MemoryStore, ProxySettings, Result, SanMateo, Secret, Settings, Store,
@@ -118,6 +125,10 @@ pub struct ServerConfig {
     pub tick_secs: u64,
     /// The key exchange of outbound TLS.
     pub tls_key_exchange: KeyExchange,
+    /// The AuthZEN policy engine that can refuse a grant call (ADR 0049).
+    pub authzen: Option<AuthzenConfig>,
+    /// The time limit of one decision of `authzen`.
+    pub authzen_timeout: Duration,
     /// The `[san_mateo]` table of `SAN_MATEO_CONFIG`. Its `catalog` path
     /// is absolute or starts at the working directory.
     pub settings: Option<Settings>,
@@ -133,6 +144,35 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
         (self.0)(name)
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
+    }
+
+    /// The AuthZEN hook and its time limit (ADR 0049).
+    fn authzen(&self) -> Result<(Option<AuthzenConfig>, Duration)> {
+        let authzen = match self.get("SAN_MATEO_AUTHZEN_URL") {
+            Some(url) => {
+                let mut c = AuthzenConfig::new(url);
+                c.token = self.get("SAN_MATEO_AUTHZEN_TOKEN").map(Secret::new);
+                c.validate()
+                    .map_err(|_| bad("SAN_MATEO_AUTHZEN_URL", "must be an http(s) URL"))?;
+                Some(c)
+            }
+            None if self.get("SAN_MATEO_AUTHZEN_TOKEN").is_some() => {
+                return Err(bad(
+                    "SAN_MATEO_AUTHZEN_TOKEN",
+                    "needs SAN_MATEO_AUTHZEN_URL",
+                ));
+            }
+            None => None,
+        };
+        let name = "SAN_MATEO_AUTHZEN_TIMEOUT_MS";
+        let timeout = self.get(name).map_or(Ok(DEFAULT_POLICY_TIMEOUT), |t| {
+            t.parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .map(Duration::from_millis)
+                .ok_or_else(|| bad(name, "must be a positive whole number"))
+        })?;
+        Ok((authzen, timeout))
     }
 
     fn required(&self, name: &str) -> Result<String> {
@@ -215,6 +255,7 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
                 let mut env = EnvironmentConfig::new(id, self.required(&format!("{p}SECRET_KEY"))?);
                 env.callback_url = self.get(&format!("{p}CALLBACK_URL"));
                 env.grant_connect_url = self.get(&format!("{p}GRANT_CONNECT_URL"));
+                env.grant_approval_url = self.get(&format!("{p}GRANT_APPROVAL_URL"));
                 env.oauth_login_url = self.get(&format!("{p}OAUTH_LOGIN_URL"));
                 env.webhooks = WebhookSettings {
                     primary_url: self.get(&format!("{p}WEBHOOK_URL")),
@@ -266,6 +307,7 @@ impl ServerConfig {
                 .filter(|n| *n > 0)
                 .ok_or_else(|| bad("SAN_MATEO_TICK_SECS", "must be a positive whole number"))
         })?;
+        let (authzen, authzen_timeout) = v.authzen()?;
         let service = san_mateo::Config {
             server_url: v
                 .get("SAN_MATEO_SERVER_URL")
@@ -301,30 +343,68 @@ impl ServerConfig {
                     )
                 })?
                 .unwrap_or_default(),
+            authzen,
+            authzen_timeout,
             settings,
             integration_secrets,
         };
         let mut config = config;
         config.check_keys()?;
-        if let Some(s) = &config.settings {
-            let issuers = s
-                .trusted_issuers()
-                .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
-            let Some(env) = config
-                .service
-                .environments
-                .iter_mut()
-                .find(|e| e.id == s.environment())
-            else {
-                return Err(bad(
-                    "SAN_MATEO_CONFIG",
-                    "san_mateo.environment must be in SAN_MATEO_ENVIRONMENTS",
-                ));
-            };
-            // The ID-JAG issuers of the file go to its environment (ADR 0021).
-            env.trusted_issuers = issuers;
-        }
+        config.apply_file(&v)?;
         Ok(config)
+    }
+
+    /// Gives the environment of the config file its trusted issuers, its
+    /// transaction tokens and its SSF parts. Each key comes from the
+    /// variable that the file names.
+    fn apply_file<F: Fn(&str) -> Option<String>>(&mut self, v: &Vars<F>) -> Result<()> {
+        let Some(s) = &self.settings else {
+            return Ok(());
+        };
+        let issuers = s
+            .trusted_issuers()
+            .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+        let workloads = s
+            .trusted_workloads()
+            .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+        // An `authorization_env` error names the variable, never its
+        // value.
+        let transmitters = s
+            .signal_issuers(|k| v.get(k))
+            .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+        let signal_out = s
+            .signal_transmitter
+            .as_ref()
+            .map(|t| t.to_transmitter(|k| v.get(k)))
+            .transpose()
+            .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+        let Some(env) = self
+            .service
+            .environments
+            .iter_mut()
+            .find(|e| e.id == s.environment())
+        else {
+            return Err(bad(
+                "SAN_MATEO_CONFIG",
+                "san_mateo.environment must be in SAN_MATEO_ENVIRONMENTS",
+            ));
+        };
+        // The ID-JAG issuers of the file go to its environment (ADR 0021).
+        env.trusted_issuers = issuers;
+        // The workload issuers of the file go there too (ADR 0048).
+        env.trusted_workloads = workloads;
+        // So do its transaction tokens (ADR 0045). The key comes from
+        // the variable that `key_env` names.
+        env.txn_tokens = s
+            .txn_token
+            .as_ref()
+            .map(|t| t.to_config(|name| v.get(name)))
+            .transpose()
+            .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+        // The SSF transmitters of the file go there too (ADR 0044).
+        env.signal_issuers = transmitters;
+        env.signal_transmitter = signal_out;
+        Ok(())
     }
 
     /// Checks that key ids are unique and that the lookup key id names a key.
@@ -528,13 +608,18 @@ async fn open(config: &ServerConfig, migrate: bool) -> Result<SanMateo> {
         }
     };
     tracing::info!(key_exchange = %config.tls_key_exchange, "outbound TLS key exchange");
-    let san = SanMateo::builder()
+    let mut builder = SanMateo::builder()
         .config(config.service.clone())
         .catalog(catalog)
         .store(store)
         .key_ring(config.key_ring()?)
         .tls_key_exchange(config.tls_key_exchange)
-        .build()?;
+        .call_policy_timeout(config.authzen_timeout);
+    if let Some(authzen) = &config.authzen {
+        tracing::info!("grant calls ask an AuthZEN policy engine");
+        builder = builder.authzen(authzen.clone());
+    }
+    let san = builder.build()?;
     Ok(san)
 }
 

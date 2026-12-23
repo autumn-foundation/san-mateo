@@ -1888,6 +1888,78 @@ proof fn lemma_a_call_with_no_purpose_is_never_a_success(has_status: bool, statu
 {
 }
 
+// ---------------------------------------------------------- call policy hook
+
+/// The outside policy engine permits the call.
+pub const PDP_PERMIT: u8 = 0;
+/// The outside policy engine denies the call.
+pub const PDP_DENY: u8 = 1;
+/// The outside policy engine gave no decision.
+pub const PDP_ERROR: u8 = 2;
+/// The outside policy engine denies the call (ADR 0049).
+pub const GRANT_POLICY_DENIED: u8 = 8;
+/// The outside policy engine gave no decision (ADR 0049).
+pub const GRANT_POLICY_UNAVAILABLE: u8 = 9;
+
+/// Turns the outcome of the call policy hook into a `GRANT_*` verdict
+/// (ADR 0049). The hook fails closed.
+pub fn policy_hook_verdict(outcome: u8) -> (r: u8)
+    ensures
+        (r == GRANT_ALLOW) == (outcome == PDP_PERMIT),
+        outcome == PDP_DENY ==> r == GRANT_POLICY_DENIED,
+        outcome != PDP_PERMIT && outcome != PDP_DENY ==> r == GRANT_POLICY_UNAVAILABLE,
+        r == GRANT_ALLOW || r == GRANT_POLICY_DENIED || r == GRANT_POLICY_UNAVAILABLE,
+{
+    if outcome == PDP_PERMIT {
+        GRANT_ALLOW
+    } else if outcome == PDP_DENY {
+        GRANT_POLICY_DENIED
+    } else {
+        GRANT_POLICY_UNAVAILABLE
+    }
+}
+
+/// The hook verdicts are refusals, distinct from each other and from each
+/// grant verdict that comes before them, so the call log tells them apart.
+proof fn lemma_hook_verdicts_are_new_refusals()
+    ensures
+        GRANT_POLICY_DENIED != GRANT_ALLOW,
+        GRANT_POLICY_UNAVAILABLE != GRANT_ALLOW,
+        GRANT_POLICY_DENIED != GRANT_POLICY_UNAVAILABLE,
+        GRANT_POLICY_DENIED > GRANT_NO_PURPOSE,
+        GRANT_POLICY_UNAVAILABLE > GRANT_NO_PURPOSE,
+{
+}
+
+/// Spec: the hook lets a call through.
+pub open spec fn spec_hook_allows(outcome: u8) -> bool {
+    outcome == PDP_PERMIT
+}
+
+/// Spec: a grant call goes through the chain check, then the hook.
+pub open spec fn spec_call_passes(chain_allows: bool, outcome: u8) -> bool {
+    chain_allows && spec_hook_allows(outcome)
+}
+
+/// The hook only narrows. Each call that passes is one that the grant chain
+/// allows, and a call with any outcome other than a permit never passes.
+proof fn lemma_the_hook_only_narrows(chain_allows: bool, outcome: u8)
+    ensures
+        spec_call_passes(chain_allows, outcome) ==> chain_allows,
+        outcome != PDP_PERMIT ==> !spec_call_passes(chain_allows, outcome),
+        outcome == PDP_DENY ==> !spec_call_passes(chain_allows, outcome),
+        outcome == PDP_ERROR ==> !spec_call_passes(chain_allows, outcome),
+{
+}
+
+/// A refusal of the hook is never an OCSF Success.
+proof fn lemma_a_hook_refusal_is_never_a_success(has_status: bool, status: int)
+    ensures
+        !spec_ocsf_success(GRANT_POLICY_DENIED == GRANT_ALLOW, has_status, status),
+        !spec_ocsf_success(GRANT_POLICY_UNAVAILABLE == GRANT_ALLOW, has_status, status),
+{
+}
+
 // ------------------------------------------------------------ WASM functions
 
 /// Host capability of a WASM function: calls through the proxy.
@@ -2189,6 +2261,385 @@ proof fn lemma_fit_never_widens(
             )
         }),
 {
+}
+
+// ------------------------------------------------------------ finer grants
+
+/// The grant does not allow the HTTP method of the call (ADR 0047).
+pub const GRANT_METHOD: u8 = 10;
+/// No path pattern of the grant matches the path of the call (ADR 0047).
+pub const GRANT_PATH: u8 = 11;
+/// The grant does not name the tool of the call (ADR 0047).
+pub const GRANT_TOOL: u8 = 12;
+/// The grant has used all of the calls of its rate window (ADR 0047).
+pub const GRANT_RATE_LIMITED: u8 = 13;
+
+/// Method bit: `GET`.
+pub const METHOD_GET: u16 = 1;
+/// Method bit: `HEAD`.
+pub const METHOD_HEAD: u16 = 2;
+/// Method bit: `OPTIONS`.
+pub const METHOD_OPTIONS: u16 = 4;
+/// Method bit: `POST`.
+pub const METHOD_POST: u16 = 8;
+/// Method bit: `PUT`.
+pub const METHOD_PUT: u16 = 16;
+/// Method bit: `PATCH`.
+pub const METHOD_PATCH: u16 = 32;
+/// Method bit: `DELETE`.
+pub const METHOD_DELETE: u16 = 64;
+/// Method bit: each other method.
+pub const METHOD_OTHER: u16 = 128;
+/// The method mask of a grant with no method list.
+pub const METHODS_ANY: u16 = 255;
+
+/// Spec: one integration allows the method and the path of a call.
+pub open spec fn spec_detail_allows(methods: u16, method: u16, path_ok: bool) -> bool {
+    method != 0 && methods & method == method && path_ok
+}
+
+/// Checks the method and the path of one call against one integration of
+/// a grant (ADR 0047).
+pub fn grant_detail_check(methods: u16, method: u16, path_ok: bool) -> (r: u8)
+    ensures
+        (r == GRANT_ALLOW) == spec_detail_allows(methods, method, path_ok),
+        r == GRANT_ALLOW || r == GRANT_METHOD || r == GRANT_PATH,
+        r == GRANT_ALLOW ==> method & !methods == 0,
+{
+    proof {
+        assert(methods & method == method ==> method & !methods == 0) by (bit_vector);
+    }
+    if method == 0 || methods & method != method {
+        GRANT_METHOD
+    } else if !path_ok {
+        GRANT_PATH
+    } else {
+        GRANT_ALLOW
+    }
+}
+
+/// Returns the method mask of a narrowed integration (ADR 0047).
+pub fn grant_narrow_methods(parent: u16, asked: u16) -> (r: u16)
+    ensures
+        r == parent & asked,
+        r & !parent == 0,
+        r & !asked == 0,
+{
+    proof {
+        assert((parent & asked) & !parent == 0) by (bit_vector);
+        assert((parent & asked) & !asked == 0) by (bit_vector);
+    }
+    parent & asked
+}
+
+/// A narrowed method mask never widens: each call that the narrowed
+/// integration allows, the parent integration allows too.
+proof fn lemma_narrowed_methods_never_widen(parent: u16, asked: u16, method: u16, path_ok: bool)
+    requires
+        spec_detail_allows(parent & asked, method, path_ok),
+    ensures
+        spec_detail_allows(parent, method, path_ok),
+        spec_detail_allows(asked, method, path_ok),
+{
+    assert((parent & asked) & method == method ==> parent & method == method) by (bit_vector);
+    assert((parent & asked) & method == method ==> asked & method == method) by (bit_vector);
+}
+
+/// A method mask of reads only never allows a method that writes.
+proof fn lemma_read_methods_never_write(methods: u16, method: u16, path_ok: bool)
+    requires
+        methods & !7u16 == 0,
+        spec_detail_allows(methods, method, path_ok),
+    ensures
+        method & !7u16 == 0,
+{
+    assert(methods & !7u16 == 0 && methods & method == method ==> method & !7u16 == 0) by (bit_vector);
+}
+
+/// Path pattern segment: `*`, one segment of any text.
+pub const SEG_ONE: u128 = 0;
+/// Path pattern segment: `**`, the rest of the path.
+pub const SEG_REST: u128 = 1;
+
+/// Spec: the pattern `pat` matches the path `path` from segment `i` on.
+pub open spec fn spec_glob_matches_from(pat: Seq<u128>, path: Seq<u128>, i: int) -> bool
+    decreases pat.len() - i,
+{
+    if i < 0 || i >= pat.len() {
+        i == path.len()
+    } else if pat[i] == SEG_REST {
+        true
+    } else if i >= path.len() {
+        false
+    } else if pat[i] != SEG_ONE && pat[i] != path[i] {
+        false
+    } else {
+        spec_glob_matches_from(pat, path, i + 1)
+    }
+}
+
+/// Returns `true` when the path pattern matches the path (ADR 0047).
+pub fn path_glob_matches(pattern: &[u128], path: &[u128]) -> (r: bool)
+    ensures
+        r == spec_glob_matches_from(pattern@, path@, 0),
+{
+    let mut i: usize = 0;
+    while i < pattern.len()
+        invariant
+            0 <= i <= pattern.len(),
+            i <= path.len(),
+            spec_glob_matches_from(pattern@, path@, 0) == spec_glob_matches_from(
+                pattern@,
+                path@,
+                i as int,
+            ),
+        decreases pattern.len() - i,
+    {
+        let p = pattern[i];
+        if p == SEG_REST {
+            return true;
+        }
+        if i >= path.len() {
+            return false;
+        }
+        if p != SEG_ONE && p != path[i] {
+            return false;
+        }
+        i += 1;
+    }
+    i == path.len()
+}
+
+/// Spec: the pattern `q` covers the pattern `p` from segment `i` on.
+pub open spec fn spec_glob_covers_from(q: Seq<u128>, p: Seq<u128>, i: int) -> bool
+    decreases q.len() - i,
+{
+    if i < 0 || i >= q.len() {
+        i == p.len()
+    } else if q[i] == SEG_REST {
+        true
+    } else if i >= p.len() {
+        false
+    } else if p[i] == SEG_REST {
+        false
+    } else if q[i] != SEG_ONE && q[i] != p[i] {
+        false
+    } else {
+        spec_glob_covers_from(q, p, i + 1)
+    }
+}
+
+/// Returns `true` when the pattern `parent` covers the pattern `child`
+/// (ADR 0047).
+pub fn path_glob_covers(parent: &[u128], child: &[u128]) -> (r: bool)
+    ensures
+        r == spec_glob_covers_from(parent@, child@, 0),
+{
+    let mut i: usize = 0;
+    while i < parent.len()
+        invariant
+            0 <= i <= parent.len(),
+            i <= child.len(),
+            spec_glob_covers_from(parent@, child@, 0) == spec_glob_covers_from(
+                parent@,
+                child@,
+                i as int,
+            ),
+        decreases parent.len() - i,
+    {
+        let q = parent[i];
+        if q == SEG_REST {
+            return true;
+        }
+        if i >= child.len() {
+            return false;
+        }
+        let p = child[i];
+        if p == SEG_REST {
+            return false;
+        }
+        if q != SEG_ONE && q != p {
+            return false;
+        }
+        i += 1;
+    }
+    i == child.len()
+}
+
+/// The cover is sound: when `q` covers `p`, `q` matches each path that
+/// `p` matches.
+proof fn lemma_glob_cover_is_sound(q: Seq<u128>, p: Seq<u128>, s: Seq<u128>, i: int)
+    requires
+        0 <= i,
+        spec_glob_covers_from(q, p, i),
+        spec_glob_matches_from(p, s, i),
+    ensures
+        spec_glob_matches_from(q, s, i),
+    decreases q.len() - i,
+{
+    if i < q.len() && q[i] != SEG_REST {
+        lemma_glob_cover_is_sound(q, p, s, i + 1);
+    }
+}
+
+/// Spec: a list of path patterns allows the path `s`.
+pub open spec fn spec_paths_allow(pats: Seq<Seq<u128>>, s: Seq<u128>) -> bool {
+    exists|k: int| 0 <= k < pats.len() && #[trigger] spec_glob_matches_from(pats[k], s, 0)
+}
+
+/// Spec: a pattern of `parent` covers the pattern `c`.
+pub open spec fn spec_has_cover(parent: Seq<Seq<u128>>, c: Seq<u128>) -> bool {
+    exists|k: int| 0 <= k < parent.len() && #[trigger] spec_glob_covers_from(parent[k], c, 0)
+}
+
+/// Spec: each pattern of `child` has a cover in `parent`.
+pub open spec fn spec_paths_covered(parent: Seq<Seq<u128>>, child: Seq<Seq<u128>>) -> bool {
+    forall|j: int| 0 <= j < child.len() ==> #[trigger] spec_has_cover(parent, child[j])
+}
+
+/// Narrowed path patterns never widen: when each child pattern has a
+/// cover in the parent, the parent allows each path that the child allows.
+proof fn lemma_narrowed_paths_never_widen(
+    parent: Seq<Seq<u128>>,
+    child: Seq<Seq<u128>>,
+    s: Seq<u128>,
+)
+    requires
+        spec_paths_covered(parent, child),
+        spec_paths_allow(child, s),
+    ensures
+        spec_paths_allow(parent, s),
+{
+    let j = choose|j: int| 0 <= j < child.len() && #[trigger] spec_glob_matches_from(child[j], s, 0);
+    assert(spec_has_cover(parent, child[j]));
+    let k = choose|k: int|
+        0 <= k < parent.len() && #[trigger] spec_glob_covers_from(parent[k], child[j], 0);
+    lemma_glob_cover_is_sound(parent[k], child[j], s, 0);
+    assert(spec_glob_matches_from(parent[k], s, 0));
+}
+
+/// Checks a tool call against one integration of a grant (ADR 0047).
+pub fn tool_check(listed: bool) -> (r: u8)
+    ensures
+        (r == GRANT_ALLOW) == listed,
+        r == GRANT_ALLOW || r == GRANT_TOOL,
+{
+    if listed {
+        GRANT_ALLOW
+    } else {
+        GRANT_TOOL
+    }
+}
+
+/// A narrowed tool list names only tools that both lists name. A grant
+/// with no tool list names no tool, so it is the empty set here.
+proof fn lemma_narrowed_tools_never_widen(parent: Set<int>, asked: Set<int>, t: int)
+    requires
+        parent.intersect(asked).contains(t),
+    ensures
+        parent.contains(t),
+        asked.contains(t),
+{
+}
+
+/// Spec: a running window holds the call at `now`.
+pub open spec fn spec_window_open(now: int, has_window: bool, start: int, window: int) -> bool {
+    has_window && now >= start && now - start < window
+}
+
+/// Charges one call against a rate window, and returns `(allowed, start,
+/// uses)` (ADR 0047).
+pub fn rate_window_charge(
+    now_ms: u64,
+    has_window: bool,
+    start_ms: u64,
+    uses: u64,
+    calls: u64,
+    window_ms: u64,
+) -> (r: (bool, u64, u64))
+    ensures
+        !r.0 ==> r.1 == start_ms && r.2 == uses,
+        r.0 ==> 1 <= r.2 <= calls,
+        r.0 ==> r.1 <= now_ms,
+        spec_window_open(now_ms as int, has_window, start_ms as int, window_ms as int) && r.0
+            ==> r.1 == start_ms && r.2 == uses + 1,
+        spec_window_open(now_ms as int, has_window, start_ms as int, window_ms as int) && uses
+            >= calls ==> !r.0,
+        !spec_window_open(now_ms as int, has_window, start_ms as int, window_ms as int) ==> r.0
+            == (calls > 0),
+        !spec_window_open(now_ms as int, has_window, start_ms as int, window_ms as int) && r.0
+            ==> r.1 == now_ms && r.2 == 1,
+{
+    if !has_window || now_ms < start_ms || now_ms - start_ms >= window_ms {
+        if calls == 0 {
+            (false, start_ms, uses)
+        } else {
+            (true, now_ms, 1)
+        }
+    } else if uses < calls {
+        (true, start_ms, uses + 1)
+    } else {
+        (false, start_ms, uses)
+    }
+}
+
+/// The window bound is an invariant: when a window holds no more than
+/// `calls` uses, it holds no more after one more charge, allowed or not.
+proof fn lemma_window_never_overfills(
+    now_ms: u64,
+    has_window: bool,
+    start_ms: u64,
+    uses: u64,
+    calls: u64,
+    window_ms: u64,
+)
+    requires
+        has_window ==> uses <= calls,
+    ensures
+        ({
+            let r = rate_window_charge_spec(now_ms, has_window, start_ms, uses, calls, window_ms);
+            (r.0 || has_window) ==> r.2 <= calls
+        }),
+{
+}
+
+/// `rate_window_charge` as a spec.
+pub open spec fn rate_window_charge_spec(
+    now_ms: u64,
+    has_window: bool,
+    start_ms: u64,
+    uses: u64,
+    calls: u64,
+    window_ms: u64,
+) -> (bool, u64, u64) {
+    if !has_window || now_ms < start_ms || now_ms - start_ms >= window_ms {
+        if calls == 0 {
+            (false, start_ms, uses)
+        } else {
+            (true, now_ms, 1)
+        }
+    } else if uses < calls {
+        (true, start_ms, (uses + 1) as u64)
+    } else {
+        (false, start_ms, uses)
+    }
+}
+
+/// Returns the method mask that the fit of a grant suggests (ADR 0047).
+pub fn grant_fit_methods(granted: u16, used: u16) -> (r: u16)
+    ensures
+        r == granted & used,
+        r & !granted == 0,
+        forall|m: u16| granted & m == m && used & m == m ==> #[trigger] (r & m) == m,
+{
+    proof {
+        assert((granted & used) & !granted == 0) by (bit_vector);
+        assert forall|m: u16| granted & m == m && used & m == m implies #[trigger] ((granted
+            & used) & m) == m by {
+            assert(granted & m == m && used & m == m ==> (granted & used) & m == m) by (bit_vector);
+        }
+    }
+    granted & used
 }
 
 // ---------------------------------------------------------- grant standing
@@ -2535,6 +2986,684 @@ proof fn lemma_runway_no_limit_never_ends(charged: u64, span: u64)
 {
 }
 
+// ----------------------------------------------------------- grant approval
+
+/// The approval mode of a grant: no call waits for a person.
+pub const APPROVAL_NONE: u8 = 0;
+/// The approval mode of a grant: each call that can change something waits
+/// for a person.
+pub const APPROVAL_WRITES: u8 = 1;
+/// The approval mode of a grant: each call waits for a person.
+pub const APPROVAL_ALL: u8 = 2;
+
+/// The state of an approval request: nobody decided yet.
+pub const APPROVAL_PENDING: u8 = 0;
+/// The state of an approval request: a person approved the call.
+pub const APPROVAL_APPROVED: u8 = 1;
+/// The state of an approval request: a person denied the call.
+pub const APPROVAL_DENIED: u8 = 2;
+
+/// The verdict of a grant check: the call waits until a person approves it.
+pub const GRANT_APPROVAL_PENDING: u8 = 14;
+/// The verdict of a grant check: a person denied the call.
+pub const GRANT_APPROVAL_DENIED: u8 = 15;
+
+/// Spec: a grant with approval mode `mode` holds the call.
+pub open spec fn spec_approval_needed(mode: u8, needs_write: bool) -> bool {
+    mode >= APPROVAL_ALL || (mode == APPROVAL_WRITES && needs_write)
+}
+
+/// Returns `true` when a grant with approval mode `mode` holds a call until
+/// a person approves it (ADR 0050).
+pub fn approval_needed(mode: u8, needs_write: bool) -> (r: bool)
+    ensures
+        r == spec_approval_needed(mode, needs_write),
+        mode >= APPROVAL_ALL ==> r,
+        mode == APPROVAL_WRITES && needs_write ==> r,
+        mode == APPROVAL_NONE ==> !r,
+{
+    mode >= APPROVAL_ALL || (mode == APPROVAL_WRITES && needs_write)
+}
+
+/// Returns the approval mode of a narrowed grant.
+pub fn grant_narrow_approval(parent: u8, asked: u8) -> (r: u8)
+    ensures
+        r >= parent,
+        r >= asked,
+        r == parent || r == asked,
+{
+    if asked > parent { asked } else { parent }
+}
+
+/// Spec: an approval request can still decide a call.
+pub open spec fn spec_approval_live(used: bool, now: int, expires_at: int) -> bool {
+    !used && now < expires_at
+}
+
+/// Returns `true` when an approval request can still decide a call.
+pub fn approval_live(used: bool, now_ms: u64, expires_at_ms: u64) -> (r: bool)
+    ensures
+        r == spec_approval_live(used, now_ms as int, expires_at_ms as int),
+{
+    !used && now_ms < expires_at_ms
+}
+
+/// Spec: the approval step lets the call through.
+pub open spec fn spec_approval_allows(needed: bool, live: bool, state: u8) -> bool {
+    !needed || (live && state == APPROVAL_APPROVED)
+}
+
+/// Returns the `GRANT_*` verdict of the approval step of one call.
+pub fn approval_check(needed: bool, live: bool, state: u8) -> (r: u8)
+    ensures
+        (r == GRANT_ALLOW) == spec_approval_allows(needed, live, state),
+        r == GRANT_ALLOW || r == GRANT_APPROVAL_PENDING || r == GRANT_APPROVAL_DENIED,
+        needed && live && state == APPROVAL_DENIED ==> r == GRANT_APPROVAL_DENIED,
+{
+    if !needed {
+        GRANT_ALLOW
+    } else if !live || state == APPROVAL_PENDING {
+        GRANT_APPROVAL_PENDING
+    } else if state == APPROVAL_APPROVED {
+        GRANT_ALLOW
+    } else {
+        GRANT_APPROVAL_DENIED
+    }
+}
+
+/// Spec: a person can still decide a request.
+pub open spec fn spec_approval_decidable(state: u8, now: int, expires_at: int) -> bool {
+    state == APPROVAL_PENDING && now < expires_at
+}
+
+/// Returns `true` when a person can still decide a request.
+pub fn approval_decidable(state: u8, now_ms: u64, expires_at_ms: u64) -> (r: bool)
+    ensures
+        r == spec_approval_decidable(state, now_ms as int, expires_at_ms as int),
+        state != APPROVAL_PENDING ==> !r,
+{
+    state == APPROVAL_PENDING && now_ms < expires_at_ms
+}
+
+/// A grant with approval mode `APPROVAL_ALL` holds each call, and a grant
+/// with `APPROVAL_WRITES` holds each write.
+proof fn lemma_approval_mode_holds_its_calls(needs_write: bool)
+    ensures
+        spec_approval_needed(APPROVAL_ALL, needs_write),
+        spec_approval_needed(APPROVAL_WRITES, true),
+        !spec_approval_needed(APPROVAL_NONE, needs_write),
+{
+}
+
+/// A stricter mode holds each call that a weaker mode holds.
+proof fn lemma_approval_mode_is_monotone(weak: u8, strict: u8, needs_write: bool)
+    requires
+        weak <= strict,
+        spec_approval_needed(weak, needs_write),
+    ensures
+        spec_approval_needed(strict, needs_write),
+{
+}
+
+/// A narrowed grant holds each call that its parent holds, whatever the
+/// child asks.
+proof fn lemma_narrowed_grant_keeps_the_approval_rule(parent: u8, asked: u8, needs_write: bool)
+    requires
+        spec_approval_needed(parent, needs_write),
+    ensures
+        spec_approval_needed(if asked > parent { asked } else { parent }, needs_write),
+{
+    let child = if asked > parent { asked } else { parent };
+    lemma_approval_mode_is_monotone(parent, child, needs_write);
+}
+
+/// A held call goes through only with a live request that a person
+/// approved. A pending request, a denial, a used approval and an approval
+/// whose time ended never let it through.
+proof fn lemma_a_held_call_needs_a_live_approval(
+    used: bool,
+    now: int,
+    expires_at: int,
+    state: u8,
+)
+    requires
+        spec_approval_allows(true, spec_approval_live(used, now, expires_at), state),
+    ensures
+        !used,
+        now < expires_at,
+        state == APPROVAL_APPROVED,
+{
+}
+
+/// One approval lets one call through: once the proxy marks it used, it
+/// lets no other call through.
+proof fn lemma_an_approval_is_used_once(now: int, expires_at: int, state: u8)
+    ensures
+        !spec_approval_allows(true, spec_approval_live(true, now, expires_at), state),
+{
+}
+
+/// A decision is final: an approved or a denied request takes no second
+/// decision, so a denial never turns into an approval.
+proof fn lemma_a_decision_is_final(now: int, expires_at: int)
+    ensures
+        !spec_approval_decidable(APPROVAL_APPROVED, now, expires_at),
+        !spec_approval_decidable(APPROVAL_DENIED, now, expires_at),
+{
+}
+
+/// A held call and a denied call are never an OCSF Success.
+proof fn lemma_a_held_call_is_never_a_success(has_status: bool, status: int)
+    ensures
+        !spec_ocsf_success(GRANT_APPROVAL_PENDING == GRANT_ALLOW, has_status, status),
+        !spec_ocsf_success(GRANT_APPROVAL_DENIED == GRANT_ALLOW, has_status, status),
+{
+}
+
+// ------------------------------------------------------------ token exchange
+
+/// Spec: the lowest of three access classes, capped at `FIT_WRITE`.
+pub open spec fn spec_exchange_access(parent: u8, actor: u8, asked: u8) -> u8 {
+    let pa = if parent < actor { parent } else { actor };
+    let r = if pa < asked { pa } else { asked };
+    if r > FIT_WRITE { FIT_WRITE } else { r }
+}
+
+/// Returns the access class of one integration of an exchanged grant
+/// (ADR 0048): the lowest of the parent grant, the actor and the request.
+pub fn exchange_access(parent: u8, actor: u8, asked: u8) -> (r: u8)
+    ensures
+        r == spec_exchange_access(parent, actor, asked),
+        r <= parent,
+        r <= actor,
+        r <= asked,
+        r <= FIT_WRITE,
+        r == FIT_WRITE ==> parent >= FIT_WRITE && actor >= FIT_WRITE && asked >= FIT_WRITE,
+        r != FIT_DROP ==> parent != FIT_DROP && actor != FIT_DROP && asked != FIT_DROP,
+{
+    let pa = if parent < actor { parent } else { actor };
+    let r = if pa < asked { pa } else { asked };
+    if r > FIT_WRITE { FIT_WRITE } else { r }
+}
+
+/// Spec: the integrations of a model as access classes.
+pub open spec fn spec_class_of(g: Map<int, bool>, k: int) -> u8 {
+    if !g.dom().contains(k) {
+        FIT_DROP
+    } else if g[k] {
+        FIT_WRITE
+    } else {
+        FIT_READ
+    }
+}
+
+/// An exchange is a narrowing by the actor and then by the request. Each
+/// call that the exchanged grant allows, the parent grant allows, and so
+/// does a grant with the trust of the actor. Thus a token exchange never
+/// widens either side.
+proof fn lemma_exchange_never_widens(
+    parent: GrantModel,
+    actor: GrantModel,
+    asked: GrantModel,
+    c: CallModel,
+    now: int,
+)
+    requires
+        actor.end_user == parent.end_user,
+        spec_model_allows(spec_narrow(spec_narrow(parent, actor), asked), c, now),
+    ensures
+        spec_model_allows(parent, c, now),
+        spec_model_allows(actor, c, now),
+{
+    lemma_narrowing_never_widens(spec_narrow(parent, actor), asked, c, now);
+    lemma_narrowing_never_widens(parent, actor, c, now);
+}
+
+/// The class that `exchange_access` gives one integration is the class of
+/// that integration in the exchanged model.
+proof fn lemma_exchange_access_is_the_model(
+    p: Map<int, bool>,
+    a: Map<int, bool>,
+    q: Map<int, bool>,
+    k: int,
+)
+    ensures
+        spec_exchange_access(spec_class_of(p, k), spec_class_of(a, k), spec_class_of(q, k))
+            == spec_class_of(spec_narrow_integrations(spec_narrow_integrations(p, a), q), k),
+{
+}
+
+// -------------------------------------------------------- transaction token
+
+/// The longest life of a transaction token: 5 minutes (ADR 0045).
+pub const MAX_TXN_TOKEN_TTL_MS: u64 = 300_000;
+
+/// Spec: the expiry of a transaction token. Its life is `ttl`, at most
+/// `MAX_TXN_TOKEN_TTL_MS`, cut at `u64::MAX` and at the chain expiry.
+pub open spec fn spec_txn_token_expiry(now: int, ttl: int, chain: int) -> int {
+    spec_min(
+        spec_min(now + spec_min(ttl, MAX_TXN_TOKEN_TTL_MS as int), u64::MAX as int),
+        chain,
+    )
+}
+
+/// Returns the expiry of a transaction token for a grant call (ADR 0045).
+pub fn txn_token_expiry_ms(now_ms: u64, ttl_ms: u64, chain_expires_at_ms: u64) -> (r: u64)
+    ensures
+        r as int == spec_txn_token_expiry(now_ms as int, ttl_ms as int, chain_expires_at_ms as int),
+{
+    let ttl = if ttl_ms > MAX_TXN_TOKEN_TTL_MS {
+        MAX_TXN_TOKEN_TTL_MS
+    } else {
+        ttl_ms
+    };
+    let wanted = if now_ms > u64::MAX - ttl {
+        u64::MAX
+    } else {
+        now_ms + ttl
+    };
+    if wanted < chain_expires_at_ms {
+        wanted
+    } else {
+        chain_expires_at_ms
+    }
+}
+
+/// A transaction token never outlives its grant chain. Thus a downstream
+/// never holds a live token of a grant that has expired.
+proof fn lemma_txn_token_never_outlives_the_chain(now: u64, ttl: u64, chain: u64)
+    ensures
+        spec_txn_token_expiry(now as int, ttl as int, chain as int) <= chain as int,
+{
+}
+
+/// A transaction token never lives longer than `MAX_TXN_TOKEN_TTL_MS`,
+/// whatever life the configuration asks for.
+proof fn lemma_txn_token_is_short(now: u64, ttl: u64, chain: u64)
+    ensures
+        spec_txn_token_expiry(now as int, ttl as int, chain as int) <= now as int
+            + MAX_TXN_TOKEN_TTL_MS as int,
+{
+}
+
+/// A transaction token of a live chain with a life that is not zero is
+/// live after `now`. Thus the proxy never sends a token that is already
+/// expired.
+proof fn lemma_txn_token_live_while_the_chain_is_live(now: u64, ttl: u64, chain: u64)
+    requires
+        now < chain,
+        0 < ttl,
+    ensures
+        spec_txn_token_expiry(now as int, ttl as int, chain as int) > now as int,
+{
+}
+
+// ---------------------------------------------------------- security events
+
+/// The verdict of a security event check: the SET is good.
+pub const SET_ACCEPT: u8 = 0;
+/// The issuer is not trusted, or the type, the key or the signature is
+/// wrong.
+pub const SET_UNTRUSTED: u8 = 1;
+/// The audience is not this receiver.
+pub const SET_WRONG_AUDIENCE: u8 = 2;
+/// The SET breaks the SET rules of SSF.
+pub const SET_MALFORMED: u8 = 3;
+/// The SET is issued after `now`, by more than the clock skew.
+pub const SET_NOT_YET_VALID: u8 = 4;
+/// The SET is as old as the age limit, or older.
+pub const SET_TOO_OLD: u8 = 5;
+
+/// Spec: a SET (RFC 8417) is accepted when it is trusted, for this
+/// receiver and well formed, is issued at most `skew` after `now`, and is
+/// younger than `max_age` (ADR 0044).
+pub open spec fn spec_set_accepts(
+    trusted: bool,
+    audience_ok: bool,
+    well_formed: bool,
+    now: int,
+    iat: int,
+    max_age: int,
+    skew: int,
+) -> bool {
+    &&& trusted
+    &&& audience_ok
+    &&& well_formed
+    &&& iat <= now + skew
+    &&& now < iat + max_age
+}
+
+/// Checks one Security Event Token and returns a `SET_*` verdict.
+pub fn set_check(
+    trusted: bool,
+    audience_ok: bool,
+    well_formed: bool,
+    now_ms: u64,
+    iat_ms: u64,
+    max_age_ms: u64,
+    skew_ms: u64,
+) -> (r: u8)
+    ensures
+        (r == SET_ACCEPT) == spec_set_accepts(
+            trusted,
+            audience_ok,
+            well_formed,
+            now_ms as int,
+            iat_ms as int,
+            max_age_ms as int,
+            skew_ms as int,
+        ),
+        r <= SET_TOO_OLD,
+        !trusted ==> r == SET_UNTRUSTED,
+{
+    if !trusted {
+        SET_UNTRUSTED
+    } else if !audience_ok {
+        SET_WRONG_AUDIENCE
+    } else if !well_formed {
+        SET_MALFORMED
+    } else if iat_ms > now_ms && iat_ms - now_ms > skew_ms {
+        SET_NOT_YET_VALID
+    } else if now_ms >= iat_ms && now_ms - iat_ms >= max_age_ms {
+        SET_TOO_OLD
+    } else {
+        SET_ACCEPT
+    }
+}
+
+/// Deny by default: a SET of an untrusted issuer, for another audience or
+/// against the SSF rules is never accepted, whatever its times.
+proof fn lemma_set_denies_by_default(
+    trusted: bool,
+    audience_ok: bool,
+    well_formed: bool,
+    now: int,
+    iat: int,
+    max_age: int,
+    skew: int,
+)
+    requires
+        !trusted || !audience_ok || !well_formed,
+    ensures
+        !spec_set_accepts(trusted, audience_ok, well_formed, now, iat, max_age, skew),
+{
+}
+
+/// Age is final: once a SET is too old, no later time accepts it. So the
+/// store can drop a used `jti` at `iat + max_age`: a replay after that
+/// time fails the age check.
+proof fn lemma_set_age_is_final(t1: int, t2: int, iat: int, max_age: int, skew: int)
+    requires
+        t1 >= iat + max_age,
+        t2 >= t1,
+    ensures
+        !spec_set_accepts(true, true, true, t1, iat, max_age, skew),
+        !spec_set_accepts(true, true, true, t2, iat, max_age, skew),
+{
+}
+
+/// An accepted SET is in its replay window: `now` is before `iat +
+/// max_age`, where the store keeps its `jti`, and its `iat` is at most
+/// `skew` after `now`.
+proof fn lemma_set_accept_is_in_the_window(
+    now: int,
+    iat: int,
+    max_age: int,
+    skew: int,
+)
+    requires
+        spec_set_accepts(true, true, true, now, iat, max_age, skew),
+    ensures
+        now < iat + max_age,
+        iat - skew <= now,
+{
+}
+
+// ------------------------------------------------------------------- DPoP
+
+/// The verdict of a DPoP proof check: the proof is good.
+pub const DPOP_ACCEPT: u8 = 0;
+/// The type, the algorithm, the key or the signature of the proof is wrong.
+pub const DPOP_NOT_SIGNED: u8 = 1;
+/// The proof names another method or another URL.
+pub const DPOP_WRONG_REQUEST: u8 = 2;
+/// The proof names another token.
+pub const DPOP_WRONG_TOKEN: u8 = 3;
+/// The proof is issued after `now`, by more than the clock skew.
+pub const DPOP_NOT_YET_VALID: u8 = 4;
+/// The proof is older than the limit.
+pub const DPOP_TOO_OLD: u8 = 5;
+
+/// Spec: a DPoP proof is accepted.
+pub open spec fn spec_dpop_accepts(
+    signed: bool,
+    request_ok: bool,
+    token_ok: bool,
+    now: int,
+    iat: int,
+    max_age: int,
+    skew: int,
+) -> bool {
+    &&& signed
+    &&& request_ok
+    &&& token_ok
+    &&& iat <= now + skew
+    &&& !(now >= iat && now - iat >= max_age)
+}
+
+/// Checks one DPoP proof (RFC 9449) and returns a `DPOP_*` verdict.
+pub fn dpop_proof_check(
+    signed: bool,
+    request_ok: bool,
+    token_ok: bool,
+    now_ms: u64,
+    iat_ms: u64,
+    max_age_ms: u64,
+    skew_ms: u64,
+) -> (r: u8)
+    ensures
+        (r == DPOP_ACCEPT) == spec_dpop_accepts(
+            signed,
+            request_ok,
+            token_ok,
+            now_ms as int,
+            iat_ms as int,
+            max_age_ms as int,
+            skew_ms as int,
+        ),
+        r <= DPOP_TOO_OLD,
+        !signed ==> r == DPOP_NOT_SIGNED,
+        r == DPOP_ACCEPT ==> (now_ms as int) < (iat_ms as int) + (max_age_ms as int),
+{
+    if !signed {
+        DPOP_NOT_SIGNED
+    } else if !request_ok {
+        DPOP_WRONG_REQUEST
+    } else if !token_ok {
+        DPOP_WRONG_TOKEN
+    } else if iat_ms > now_ms && iat_ms - now_ms > skew_ms {
+        DPOP_NOT_YET_VALID
+    } else if now_ms >= iat_ms && now_ms - iat_ms >= max_age_ms {
+        DPOP_TOO_OLD
+    } else {
+        DPOP_ACCEPT
+    }
+}
+
+/// Deny by default: a proof with a bad signature, for another request or
+/// for another token is never accepted, whatever its times.
+proof fn lemma_dpop_denies_by_default(
+    signed: bool,
+    request_ok: bool,
+    token_ok: bool,
+    now: int,
+    iat: int,
+    max_age: int,
+    skew: int,
+)
+    requires
+        !signed || !request_ok || !token_ok,
+    ensures
+        !spec_dpop_accepts(signed, request_ok, token_ok, now, iat, max_age, skew),
+{
+}
+
+/// Age is final: once a proof is too old, no later time accepts it. So the
+/// store can drop a used `jti` at `iat + max_age`: a replay after that time
+/// fails the age check.
+proof fn lemma_dpop_age_is_final(t1: int, t2: int, iat: int, max_age: int, skew: int)
+    requires
+        t1 <= t2,
+        t1 >= iat,
+        t1 - iat >= max_age,
+    ensures
+        !spec_dpop_accepts(true, true, true, t2, iat, max_age, skew),
+{
+}
+
+/// An accepted proof is younger than the time that the store keeps its
+/// `jti`.
+proof fn lemma_dpop_accept_is_inside_the_kept_time(
+    now: int,
+    iat: int,
+    max_age: int,
+    skew: int,
+)
+    requires
+        max_age >= 0,
+        spec_dpop_accepts(true, true, true, now, iat, max_age, skew),
+    ensures
+        now < iat + max_age,
+{
+}
+
+/// The verdict of a sender check: the holder may use the grant.
+pub const SENDER_ALLOW: u8 = 0;
+/// The grant requires DPoP, and the request has no DPoP proof.
+pub const SENDER_NEEDS_DPOP: u8 = 1;
+/// The DPoP proof is not good.
+pub const SENDER_BAD_PROOF: u8 = 2;
+/// The DPoP proof is signed with another key than the key of the grant.
+pub const SENDER_WRONG_KEY: u8 = 3;
+/// The holder may use the grant, and the grant is bound to the key of the
+/// proof now.
+pub const SENDER_BIND: u8 = 4;
+/// The request uses the DPoP scheme, and the grant does not require DPoP.
+pub const SENDER_NOT_BOUND: u8 = 5;
+
+/// Spec: the sender may use the grant, with no new binding.
+pub open spec fn spec_sender_allows(
+    required: bool,
+    bound: bool,
+    dpop_scheme: bool,
+    proof_ok: bool,
+    key_match: bool,
+) -> bool {
+    if required {
+        dpop_scheme && proof_ok && bound && key_match
+    } else {
+        !dpop_scheme
+    }
+}
+
+/// Spec: the sender may use the grant, and binds it to the key of the
+/// proof.
+pub open spec fn spec_sender_binds(
+    required: bool,
+    bound: bool,
+    dpop_scheme: bool,
+    proof_ok: bool,
+) -> bool {
+    required && dpop_scheme && proof_ok && !bound
+}
+
+/// Checks the sender of one grant request and returns a `SENDER_*`
+/// verdict (ADR 0046).
+pub fn sender_check(
+    required: bool,
+    bound: bool,
+    dpop_scheme: bool,
+    proof_ok: bool,
+    key_match: bool,
+) -> (r: u8)
+    ensures
+        (r == SENDER_ALLOW) == spec_sender_allows(
+            required,
+            bound,
+            dpop_scheme,
+            proof_ok,
+            key_match,
+        ),
+        (r == SENDER_BIND) == spec_sender_binds(required, bound, dpop_scheme, proof_ok),
+        r <= SENDER_NOT_BOUND,
+        required && !dpop_scheme ==> r == SENDER_NEEDS_DPOP,
+{
+    if !required {
+        if dpop_scheme {
+            SENDER_NOT_BOUND
+        } else {
+            SENDER_ALLOW
+        }
+    } else if !dpop_scheme {
+        SENDER_NEEDS_DPOP
+    } else if !proof_ok {
+        SENDER_BAD_PROOF
+    } else if !bound {
+        SENDER_BIND
+    } else if !key_match {
+        SENDER_WRONG_KEY
+    } else {
+        SENDER_ALLOW
+    }
+}
+
+/// A grant that requires DPoP never takes a bearer request: a stolen token
+/// alone does not use it.
+proof fn lemma_dpop_grant_refuses_a_bearer_token(bound: bool, proof_ok: bool, key_match: bool)
+    ensures
+        !spec_sender_allows(true, bound, false, proof_ok, key_match),
+        !spec_sender_binds(true, bound, false, proof_ok),
+{
+}
+
+/// A bound grant never takes a proof of another key, and never binds
+/// again.
+proof fn lemma_bound_grant_keeps_its_key(dpop_scheme: bool, proof_ok: bool)
+    ensures
+        !spec_sender_allows(true, true, dpop_scheme, proof_ok, false),
+        !spec_sender_binds(true, true, dpop_scheme, proof_ok),
+{
+}
+
+/// Returns the `require_dpop` flag of a narrowed grant.
+pub fn grant_narrow_dpop(parent: bool, asked: bool) -> (r: bool)
+    ensures
+        parent ==> r,
+        asked ==> r,
+        r ==> parent || asked,
+{
+    parent || asked
+}
+
+/// A narrowed grant keeps the rule: whatever the child asks, a child of a
+/// grant that requires DPoP takes no bearer request.
+proof fn lemma_narrowed_grant_keeps_dpop(
+    asked: bool,
+    bound: bool,
+    proof_ok: bool,
+    key_match: bool,
+)
+    ensures
+        !spec_sender_allows(grant_narrow_dpop_spec(true, asked), bound, false, proof_ok, key_match),
+{
+}
+
+/// Spec of [`grant_narrow_dpop`], for the lemma.
+pub open spec fn grant_narrow_dpop_spec(parent: bool, asked: bool) -> bool {
+    parent || asked
+{
+}
+
 // ------------------------------------------------------------ catalog diff
 
 /// Catalog diff: the new catalog changes nothing for the provider.
@@ -2548,7 +3677,7 @@ pub const CATALOG_EGRESS: u8 = 3;
 /// Catalog diff: the new catalog has no such provider.
 pub const CATALOG_GONE: u8 = 4;
 
-/// The verdict of a new catalog for one provider in use (ADR 0050).
+/// The verdict of a new catalog for one provider in use (ADR 0054).
 pub open spec fn spec_catalog_change(gone: bool, egress: bool, mode: bool, changed: bool) -> u8 {
     if gone {
         CATALOG_GONE

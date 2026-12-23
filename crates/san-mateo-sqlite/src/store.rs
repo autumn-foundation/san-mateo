@@ -15,10 +15,11 @@ use san_mateo::records::{
     next_write_time,
 };
 use san_mateo::store::{
-    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
-    McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, Store,
-    SyncStateRow, Upserted,
+    ApiKeyRow, ApprovalMode, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
+    EnvironmentStateRow, GrantActor, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow,
+    GrantWindowRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow,
+    McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
+    charge_window,
 };
 use san_mateo::{Error, Result};
 use uuid::Uuid;
@@ -516,6 +517,15 @@ fn connection_list_sql(env: &str, filter: &ConnectionFilter) -> (String, Vec<Str
              CROSS JOIN sm_connections ON sm_connections.id = r.connection \
              WHERE r.key = ? AND r.value = ? AND environment = ?"
         )
+    } else if filter.end_user_id.is_some() && filter.connection_id.is_none() {
+        // An end user has few connections. Without `INDEXED BY`, SQLite
+        // takes a list index for the `ORDER BY` and reads each connection
+        // of the integration or of the environment. The sort of the few
+        // rows of the end user costs less.
+        format!(
+            "SELECT {CONNECTION_COLUMNS} FROM sm_connections \
+             INDEXED BY sm_connections_end_user WHERE environment = ?"
+        )
     } else {
         format!("SELECT {CONNECTION_COLUMNS} FROM sm_connections WHERE environment = ?")
     };
@@ -749,34 +759,49 @@ fn write_record(
     Ok(change)
 }
 
-/// Adds a sync state, or changes the stored one with `merge`. Returns
-/// `false` when the connection does not exist.
-fn write_sync_state(
-    c: &mut Connection,
-    row: &SyncStateRow,
-    merge: impl FnOnce(SyncData) -> SyncData,
-) -> rusqlite::Result<bool> {
-    let tx = write_tx(c)?;
-    let conn = row.connection.to_string();
-    if !connection_exists(&tx, row.connection)? {
-        return Ok(false);
-    }
-    let stored: Option<SyncData> = tx
-        .query_row(
-            "SELECT data FROM sm_sync_states WHERE connection = ?1 AND sync_name = ?2",
-            params![conn, row.sync_name],
-            |r| get_json(r, 0),
-        )
-        .optional()?;
-    let data = stored.map_or_else(|| SyncData::of(row), merge);
-    let text = serde_json::to_string(&data).map_err(|e| conversion(0, Type::Text, e))?;
-    tx.execute(
-        "INSERT INTO sm_sync_states (connection, sync_name, data) VALUES (?1, ?2, ?3) \
-         ON CONFLICT (connection, sync_name) DO UPDATE SET data = excluded.data",
-        params![conn, row.sync_name, text],
+/// The change of a stored sync state at the end of a run: the new state,
+/// with the stored `paused`, `frequency_override_ms` and `checkpoint`. These
+/// fields have their own writes. The same as in the Postgres store. A row
+/// from before `frequency_override_ms` and `checkpoint` has no key for them:
+/// `json(NULL)` is NULL, and `json_set` writes a JSON `null` for it.
+const SYNC_STATE_RUN: &str = "json_set(excluded.data, \
+     '$.paused', json(COALESCE(sm_sync_states.data -> '$.paused', 'false')), \
+     '$.frequency_override_ms', json(sm_sync_states.data -> '$.frequency_override_ms'), \
+     '$.checkpoint', json(sm_sync_states.data -> '$.checkpoint'))";
+
+/// The change of a stored sync state for a pause: only `paused`.
+const SYNC_STATE_PAUSED: &str =
+    "json_set(sm_sync_states.data, '$.paused', json(excluded.data -> '$.paused'))";
+
+/// The change of a stored sync state for a frequency: only
+/// `frequency_override_ms`.
+const SYNC_STATE_FREQUENCY: &str = "json_set(sm_sync_states.data, \
+     '$.frequency_override_ms', json(excluded.data -> '$.frequency_override_ms'))";
+
+/// The change of a stored sync state for a checkpoint: only `checkpoint`.
+const SYNC_STATE_CHECKPOINT: &str =
+    "json_set(sm_sync_states.data, '$.checkpoint', json(excluded.data -> '$.checkpoint'))";
+
+/// Adds a sync state, or changes the stored one with `update` (one of the
+/// `SYNC_STATE_*` expressions). Returns `false` when the connection does not
+/// exist.
+///
+/// It is one statement, so it needs no transaction: no read of the stored
+/// state and no check of the connection before the write.
+fn write_sync_state(c: &Connection, row: &SyncStateRow, update: &str) -> rusqlite::Result<bool> {
+    let text =
+        serde_json::to_string(&SyncData::of(row)).map_err(|e| conversion(0, Type::Text, e))?;
+    // `WHERE` in the `SELECT` also removes the parse ambiguity of an upsert
+    // after `INSERT ... SELECT`.
+    let n = c.execute(
+        &format!(
+            "INSERT INTO sm_sync_states (connection, sync_name, data) \
+             SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM sm_connections WHERE id = ?1) \
+             ON CONFLICT (connection, sync_name) DO UPDATE SET data = {update}"
+        ),
+        params![row.connection.to_string(), row.sync_name, text],
     )?;
-    tx.commit()?;
-    Ok(true)
+    Ok(n == 1)
 }
 
 #[async_trait]
@@ -1348,7 +1373,8 @@ impl Store for SqliteStore {
                 let a = tx.execute(
                     &format!(
                         "INSERT INTO sm_mcp_refresh_families ({FAMILY_COLUMNS}) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING"
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                         ON CONFLICT DO NOTHING"
                     ),
                     params![
                         row.id.to_string(),
@@ -1361,6 +1387,7 @@ impl Store for SqliteStore {
                         us(row.created_at),
                         us(row.expires_at),
                         row.revoked_at.map(us),
+                        row.dpop_jkt,
                     ],
                 )?;
                 let b = tx.execute(
@@ -1748,12 +1775,7 @@ impl Store for SqliteStore {
             .write(move |c| {
                 // `paused`, `frequency_override_ms` and `checkpoint` have
                 // their own writes: keep the stored values.
-                write_sync_state(c, &row, |old| SyncData {
-                    paused: old.paused,
-                    frequency_override_ms: old.frequency_override_ms,
-                    checkpoint: old.checkpoint,
-                    ..SyncData::of(&row)
-                })
+                write_sync_state(c, &row, SYNC_STATE_RUN)
             })
             .await?;
         if written {
@@ -1766,10 +1788,7 @@ impl Store for SqliteStore {
     async fn set_sync_paused(&self, row: SyncStateRow) -> Result<()> {
         let id = row.connection;
         let written = self
-            .write(move |c| {
-                let paused = row.paused;
-                write_sync_state(c, &row, |old| SyncData { paused, ..old })
-            })
+            .write(move |c| write_sync_state(c, &row, SYNC_STATE_PAUSED))
             .await?;
         if written {
             Ok(())
@@ -1781,13 +1800,7 @@ impl Store for SqliteStore {
     async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
         let id = row.connection;
         let written = self
-            .write(move |c| {
-                let f = row.frequency_override_ms;
-                write_sync_state(c, &row, |old| SyncData {
-                    frequency_override_ms: f,
-                    ..old
-                })
-            })
+            .write(move |c| write_sync_state(c, &row, SYNC_STATE_FREQUENCY))
             .await?;
         if written {
             Ok(())
@@ -1799,13 +1812,7 @@ impl Store for SqliteStore {
     async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()> {
         let id = row.connection;
         let written = self
-            .write(move |c| {
-                let cp = row.checkpoint.clone();
-                write_sync_state(c, &row, |old| SyncData {
-                    checkpoint: cp,
-                    ..old
-                })
-            })
+            .write(move |c| write_sync_state(c, &row, SYNC_STATE_CHECKPOINT))
             .await?;
         if written {
             Ok(())
@@ -1879,8 +1886,8 @@ impl Store for SqliteStore {
             .write(move |c| {
                 c.execute(
                     "INSERT INTO sm_api_keys (id, environment, display_name, key_hash, scopes, \
-                     created_at, last_used_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-                     ON CONFLICT DO NOTHING",
+                     created_at, last_used_at, expires_at, dpop_jkt) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT DO NOTHING",
                     params![
                         row.id.to_string(),
                         row.environment,
@@ -1890,6 +1897,7 @@ impl Store for SqliteStore {
                         us(row.created_at),
                         row.last_used_at.map(us),
                         row.expires_at.map(us),
+                        row.dpop_jkt,
                     ],
                 )
             })
@@ -1972,8 +1980,10 @@ impl Store for SqliteStore {
                 let n = tx.execute(
                     "INSERT INTO sm_grants (id, environment, parent_id, display_name, \
                      end_user_id, token_hash, integrations, expires_at, max_uses, uses, \
-                     created_at, revoked_at, last_used_at, require_purpose) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                     created_at, revoked_at, last_used_at, require_purpose, require_dpop, \
+                     dpop_jkt, actor_issuer, actor_subject, approval) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
+                     ?16, ?17, ?18, ?19) \
                      ON CONFLICT DO NOTHING",
                     params![
                         row.id.to_string(),
@@ -1990,6 +2000,11 @@ impl Store for SqliteStore {
                         row.revoked_at.map(us),
                         row.last_used_at.map(us),
                         row.require_purpose,
+                        row.require_dpop,
+                        row.dpop_jkt,
+                        row.actor.as_ref().map(|a| a.issuer.clone()),
+                        row.actor.as_ref().map(|a| a.subject.clone()),
+                        row.approval.as_str(),
                     ],
                 )?;
                 tx.commit()?;
@@ -2064,11 +2079,28 @@ impl Store for SqliteStore {
         Ok(n > 0)
     }
 
-    async fn charge_grants(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<bool> {
-        let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+    async fn bind_grant_key(&self, env: &str, id: Uuid, jkt: &str) -> Result<bool> {
+        let env = env.to_owned();
+        let jkt = jkt.to_owned();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sm_grants SET dpop_jkt = ?3 \
+                     WHERE id = ?1 AND environment = ?2 AND require_dpop = 1 \
+                     AND dpop_jkt IS NULL",
+                    params![id.to_string(), env, jkt],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn charge_grants(&self, charges: &[GrantCharge], at: DateTime<Utc>) -> Result<bool> {
+        let charges = charges.to_vec();
         self.write(move |c| {
             let tx = write_tx(c)?;
-            for id in &ids {
+            for charge in &charges {
+                let id = charge.id.to_string();
                 let n = tx.execute(
                     "UPDATE sm_grants SET uses = uses + 1, last_used_at = ?2 \
                      WHERE id = ?1 AND revoked_at IS NULL \
@@ -2079,11 +2111,216 @@ impl Store for SqliteStore {
                     // Dropping the transaction rolls back the charges so far.
                     return Ok(false);
                 }
+                let Some(rate) = &charge.rate else {
+                    continue;
+                };
+                let row = tx
+                    .query_row(
+                        "SELECT window_start, uses FROM sm_grant_windows \
+                         WHERE grant_id = ?1 AND integration = ?2",
+                        params![id, rate.integration],
+                        |r| {
+                            let uses: i64 = r.get(1)?;
+                            Ok(GrantWindowRow {
+                                grant_id: charge.id,
+                                integration: rate.integration.clone(),
+                                window_start: get_time(r, 0)?,
+                                uses: u64::try_from(uses).unwrap_or(0),
+                            })
+                        },
+                    )
+                    .optional()?;
+                // The kernel decides. The write transaction holds the grant
+                // row, so no other charge moves the window in between.
+                let Some((start, uses)) = charge_window(row.as_ref(), rate.window, at) else {
+                    return Ok(false);
+                };
+                tx.execute(
+                    "INSERT INTO sm_grant_windows (grant_id, integration, window_start, uses) \
+                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT (grant_id, integration) \
+                     DO UPDATE SET window_start = excluded.window_start, uses = excluded.uses",
+                    params![id, rate.integration, us(start), count(uses)],
+                )?;
             }
             tx.commit()?;
             Ok(true)
         })
         .await
+    }
+
+    async fn list_grant_windows(&self, ids: &[Uuid]) -> Result<Vec<GrantWindowRow>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let args: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        let marks = (1..=args.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT grant_id, integration, window_start, uses FROM sm_grant_windows \
+                 WHERE grant_id IN ({marks}) ORDER BY grant_id, integration"
+            ))?
+            .query_map(rusqlite::params_from_iter(args), |r| {
+                let uses: i64 = r.get(3)?;
+                Ok(GrantWindowRow {
+                    grant_id: get_uuid(r, 0)?,
+                    integration: r.get(1)?,
+                    window_start: get_time(r, 2)?,
+                    uses: u64::try_from(uses).unwrap_or(0),
+                })
+            })?
+            .collect()
+        })
+        .await
+    }
+
+    async fn insert_grant_approval(&self, row: GrantApprovalRow) -> Result<()> {
+        let (id, grant_id) = (row.id, row.grant_id);
+        let outcome = self
+            .write(move |c| {
+                let tx = write_tx(c)?;
+                let found: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM sm_grants WHERE id = ?1 AND environment = ?2",
+                        params![row.grant_id.to_string(), row.environment],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if found.is_none() {
+                    return Ok(GrantInsert::UnknownParent);
+                }
+                let n = tx.execute(
+                    "INSERT INTO sm_grant_approvals (id, environment, grant_id, integration, \
+                     method, path, call_hash, goal, intent, state, created_at, expires_at, \
+                     decided_at, used_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                     ON CONFLICT DO NOTHING",
+                    params![
+                        row.id.to_string(),
+                        row.environment,
+                        row.grant_id.to_string(),
+                        row.integration,
+                        row.method,
+                        row.path,
+                        row.call_hash,
+                        row.goal,
+                        row.intent,
+                        row.state.as_str(),
+                        us(row.created_at),
+                        us(row.expires_at),
+                        row.decided_at.map(us),
+                        row.used_at.map(us),
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(if n == 0 {
+                    GrantInsert::Conflict
+                } else {
+                    GrantInsert::Done
+                })
+            })
+            .await?;
+        match outcome {
+            GrantInsert::Done => Ok(()),
+            GrantInsert::Conflict => Err(Error::Conflict(format!("approval {id} exists"))),
+            GrantInsert::UnknownParent => Err(Error::UnknownGrant(grant_id.to_string())),
+        }
+    }
+
+    async fn get_grant_approval(&self, env: &str, id: Uuid) -> Result<Option<GrantApprovalRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                &format!(
+                    "SELECT {GRANT_APPROVAL_COLUMNS} FROM sm_grant_approvals \
+                     WHERE id = ?1 AND environment = ?2"
+                ),
+                params![id.to_string(), env],
+                read_grant_approval,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn find_grant_approval(
+        &self,
+        env: &str,
+        grant_id: Uuid,
+        call_hash: &str,
+    ) -> Result<Option<GrantApprovalRow>> {
+        let (env, hash) = (env.to_owned(), call_hash.to_owned());
+        self.read(move |c| {
+            c.query_row(
+                &format!(
+                    "SELECT {GRANT_APPROVAL_COLUMNS} FROM sm_grant_approvals \
+                     WHERE environment = ?1 AND grant_id = ?2 AND call_hash = ?3 \
+                     ORDER BY created_at DESC, id DESC LIMIT 1"
+                ),
+                params![env, grant_id.to_string(), hash],
+                read_grant_approval,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn list_grant_approvals(
+        &self,
+        env: &str,
+        state: Option<ApprovalState>,
+        limit: u32,
+    ) -> Result<Vec<GrantApprovalRow>> {
+        let env = env.to_owned();
+        let state = state.map(ApprovalState::as_str);
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {GRANT_APPROVAL_COLUMNS} FROM sm_grant_approvals \
+                 WHERE environment = ?1 AND (?2 IS NULL OR state = ?2) \
+                 ORDER BY created_at DESC, id DESC LIMIT ?3"
+            ))?
+            .query_map(params![env, state, limit], read_grant_approval)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn decide_grant_approval(
+        &self,
+        env: &str,
+        id: Uuid,
+        state: ApprovalState,
+        at: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<bool> {
+        let env = env.to_owned();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sm_grant_approvals SET state = ?3, decided_at = ?4, expires_at = ?5 \
+                     WHERE id = ?1 AND environment = ?2 AND state = 'pending' AND expires_at > ?4",
+                    params![id.to_string(), env, state.as_str(), us(at), us(until)],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn use_grant_approval(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+        let env = env.to_owned();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sm_grant_approvals SET used_at = ?3 \
+                     WHERE id = ?1 AND environment = ?2 AND state = 'approved' \
+                     AND used_at IS NULL AND expires_at > ?3",
+                    params![id.to_string(), env, us(at)],
+                )
+            })
+            .await?;
+        Ok(n > 0)
     }
 
     async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {
@@ -2190,7 +2427,36 @@ impl Store for SqliteStore {
 
 const GRANT_COLUMNS: &str = "id, environment, parent_id, display_name, end_user_id, token_hash, \
      integrations, expires_at, max_uses, uses, created_at, revoked_at, last_used_at, \
-     require_purpose";
+     require_purpose, require_dpop, dpop_jkt, actor_issuer, actor_subject, approval";
+
+const GRANT_APPROVAL_COLUMNS: &str = "id, environment, grant_id, integration, method, path, \
+     call_hash, goal, intent, state, created_at, expires_at, decided_at, used_at";
+
+fn read_grant_approval(r: &Row<'_>) -> rusqlite::Result<GrantApprovalRow> {
+    let state: String = r.get(9)?;
+    Ok(GrantApprovalRow {
+        id: get_uuid(r, 0)?,
+        environment: r.get(1)?,
+        grant_id: get_uuid(r, 2)?,
+        integration: r.get(3)?,
+        method: r.get(4)?,
+        path: r.get(5)?,
+        call_hash: r.get(6)?,
+        goal: r.get(7)?,
+        intent: r.get(8)?,
+        state: ApprovalState::parse(&state).ok_or_else(|| {
+            conversion(
+                9,
+                Type::Text,
+                std::io::Error::other("unknown approval state"),
+            )
+        })?,
+        created_at: get_time(r, 10)?,
+        expires_at: get_time(r, 11)?,
+        decided_at: get_opt_time(r, 12)?,
+        used_at: get_opt_time(r, 13)?,
+    })
+}
 
 const GRANT_CALL_COLUMNS: &str = "id, environment, grant_id, integration, connection_id, method, \
      path, status, verdict, at, goal, intent";
@@ -2254,11 +2520,32 @@ fn read_grant(r: &Row<'_>) -> rusqlite::Result<GrantRow> {
         revoked_at: get_opt_time(r, 11)?,
         last_used_at: get_opt_time(r, 12)?,
         require_purpose: r.get(13)?,
+        require_dpop: r.get(14)?,
+        dpop_jkt: r.get(15)?,
+        actor: read_actor(r.get(16)?, r.get(17)?),
+        approval: {
+            let mode: String = r.get(18)?;
+            ApprovalMode::parse(&mode).ok_or_else(|| {
+                conversion(
+                    18,
+                    Type::Text,
+                    std::io::Error::other("unknown approval mode"),
+                )
+            })?
+        },
     })
 }
 
-const API_KEY_COLUMNS: &str =
-    "id, environment, display_name, key_hash, scopes, created_at, last_used_at, expires_at";
+/// The actor of a grant from its two columns. Both are set, or neither.
+fn read_actor(issuer: Option<String>, subject: Option<String>) -> Option<GrantActor> {
+    match (issuer, subject) {
+        (Some(issuer), Some(subject)) => Some(GrantActor { issuer, subject }),
+        _ => None,
+    }
+}
+
+const API_KEY_COLUMNS: &str = "id, environment, display_name, key_hash, scopes, created_at, last_used_at, expires_at, \
+     dpop_jkt";
 
 fn read_api_key(r: &Row<'_>) -> rusqlite::Result<ApiKeyRow> {
     Ok(ApiKeyRow {
@@ -2270,6 +2557,7 @@ fn read_api_key(r: &Row<'_>) -> rusqlite::Result<ApiKeyRow> {
         created_at: get_time(r, 5)?,
         last_used_at: get_opt_time(r, 6)?,
         expires_at: get_opt_time(r, 7)?,
+        dpop_jkt: r.get(8)?,
     })
 }
 
@@ -2300,7 +2588,7 @@ fn read_mcp_auth(r: &Row<'_>) -> rusqlite::Result<McpAuthRequestRow> {
 }
 
 const FAMILY_COLUMNS: &str = "id, environment, client_id, client_name, resource, approval, \
-     access_id, created_at, expires_at, revoked_at";
+     access_id, created_at, expires_at, revoked_at, dpop_jkt";
 
 fn read_family(r: &Row<'_>) -> rusqlite::Result<McpRefreshFamilyRow> {
     let access: Option<String> = r.get(6)?;
@@ -2315,6 +2603,7 @@ fn read_family(r: &Row<'_>) -> rusqlite::Result<McpRefreshFamilyRow> {
         created_at: get_time(r, 7)?,
         expires_at: get_time(r, 8)?,
         revoked_at: get_opt_time(r, 9)?,
+        dpop_jkt: r.get(10)?,
     })
 }
 
@@ -2381,6 +2670,44 @@ mod tests {
         assert!(!text.contains("SCAN sm_connections"), "{text}");
     }
 
+    /// The connections of an end user (the grant calls, `GET /grant` and
+    /// `GET /connections?endUserId=`) come from `sm_connections_end_user`:
+    /// a few rows. The list indexes give the order of the list, but they
+    /// read each connection of the integration or of the environment.
+    #[test]
+    fn the_end_user_lookup_reads_the_end_user_index() {
+        for key in [None, Some("crm".to_owned())] {
+            let filter = ConnectionFilter {
+                provider_config_key: key,
+                end_user_id: Some("user-1".to_owned()),
+                ..ConnectionFilter::default()
+            };
+            let text = list_plan(&filter).join("\n");
+            assert!(
+                text.contains(
+                    "SEARCH sm_connections USING INDEX sm_connections_end_user \
+                     (environment=? AND end_user_id=?)"
+                ),
+                "{text}"
+            );
+        }
+        // A connection id with its integration is one row of the unique key.
+        let filter = ConnectionFilter {
+            provider_config_key: Some("crm".to_owned()),
+            connection_id: Some("acct-1".to_owned()),
+            end_user_id: Some("user-1".to_owned()),
+            ..ConnectionFilter::default()
+        };
+        let text = list_plan(&filter).join("\n");
+        assert!(
+            text.contains(
+                "SEARCH sm_connections USING INDEX sqlite_autoindex_sm_connections_2 \
+                 (environment=? AND provider_config_key=? AND connection_id=?)"
+            ),
+            "{text}"
+        );
+    }
+
     #[test]
     fn records_and_sync_states_cascade_from_connections() {
         let sql = full_migrations_sql();
@@ -2422,25 +2749,16 @@ mod tests {
 
     #[test]
     fn the_connection_list_of_an_integration_reads_the_index_order() {
-        for filter in [
-            ConnectionFilter {
-                provider_config_key: Some("crm".into()),
-                ..ConnectionFilter::default()
-            },
-            ConnectionFilter {
-                provider_config_key: Some("crm".into()),
-                end_user_id: Some("u1".into()),
-                ..ConnectionFilter::default()
-            },
-        ] {
-            let plan = list_plan(&filter);
-            assert!(
-                plan.iter()
-                    .any(|l| l.contains("USING INDEX sm_connections_list")),
-                "{plan:?}"
-            );
-            assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
-        }
+        let plan = list_plan(&ConnectionFilter {
+            provider_config_key: Some("crm".into()),
+            ..ConnectionFilter::default()
+        });
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("USING INDEX sm_connections_list")),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
     }
 
     #[test]

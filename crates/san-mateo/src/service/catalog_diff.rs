@@ -1,6 +1,6 @@
 //! The catalog diff: what a new provider catalog changes for the
 //! integrations in use, before a restart takes it. A read only. See ADR
-//! 0050.
+//! 0054.
 //!
 //! A catalog entry tells San Mateo where to send the client secret, the
 //! tokens of each connection and the end user. Thus a new catalog is a
@@ -254,7 +254,7 @@ fn diff_entry(provider: &str, old: Option<&Provider>, new: Option<&Provider>) ->
 
 impl SanMateo {
     /// Returns what the catalog `next` changes for the integrations in use,
-    /// against the catalog of the service. See ADR 0050.
+    /// against the catalog of the service. See ADR 0054.
     ///
     /// The integrations in use are the stored integrations of each
     /// environment of the config, and the integrations of `planned` (a

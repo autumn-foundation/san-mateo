@@ -1,0 +1,172 @@
+//! The DPoP sender check of a request (ADR 0046).
+//!
+//! A grant with `require_dpop` takes only `Authorization: DPoP` requests
+//! with a good proof of the key of the grant. A grant with no key yet is
+//! bound by the first good proof, with a compare-and-swap in the store.
+//! A grant without `require_dpop` takes only bearer requests.
+//!
+//! An API key from a DPoP sign-in has a key too. It takes only DPoP
+//! requests with a proof of that key. Other secret keys take only bearer
+//! requests.
+//!
+//! [`SanMateo::grant_sender`] and [`SanMateo::authorize_sender`] make the
+//! check. The HTTP routes call them before they act. The in-process API
+//! (`GrantCaller`) has no network sender to prove, so it does not call
+//! them.
+
+use super::{Principal, SanMateo};
+use crate::dpop::{CheckedProof, ProofRequest, check_proof};
+use crate::error::{Error, Result};
+use crate::policy::{SENDER_ALLOW, SENDER_BIND, SENDER_WRONG_KEY, sender_check};
+use crate::store::GrantRow;
+
+/// How one HTTP request presents an access token: a grant token or a
+/// secret key.
+#[derive(Debug, Clone, Copy)]
+pub struct TokenPresentation<'a> {
+    /// The access token.
+    pub token: &'a str,
+    /// `true` for `Authorization: DPoP`, `false` for `Authorization: Bearer`.
+    pub dpop_scheme: bool,
+    /// The `DPoP` header, if the request has one.
+    pub proof: Option<&'a str>,
+    /// The HTTP method, in upper case.
+    pub method: &'a str,
+    /// The URLs of the request that a proof can name, each normalized with
+    /// [`crate::dpop::normalize_htu`].
+    pub urls: &'a [String],
+}
+
+impl SanMateo {
+    /// Checks a proof against a request and records its `jti`. Returns the
+    /// proof when [`check_proof`] accepts it and its `jti` is new. The
+    /// store keeps each `jti` until the proof is too old. `token` is the
+    /// access token of a resource request, `None` at the token endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Store errors.
+    pub(super) async fn fresh_proof(
+        &self,
+        proof: &str,
+        method: &str,
+        urls: &[String],
+        token: Option<&str>,
+    ) -> Result<Option<CheckedProof>> {
+        let now = self.now();
+        let Ok(checked) = check_proof(
+            proof,
+            &ProofRequest {
+                method,
+                urls,
+                token,
+                now_ms: crate::clock::to_ms(now),
+            },
+        ) else {
+            return Ok(None);
+        };
+        let first = self
+            .first_use(
+                &["dpop", &checked.jkt, &checked.jti],
+                checked.keep_until_ms(),
+                now,
+            )
+            .await?;
+        Ok(first.then_some(checked))
+    }
+
+    /// The proof of a resource request: `None` without the DPoP scheme or
+    /// without a fresh proof.
+    async fn presented_proof(&self, p: &TokenPresentation<'_>) -> Result<Option<CheckedProof>> {
+        match (p.dpop_scheme, p.proof) {
+            (true, Some(proof)) => {
+                self.fresh_proof(proof, p.method, p.urls, Some(p.token))
+                    .await
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Checks the sender of a grant request, and binds a grant that
+    /// requires DPoP and has no key to the key of a good proof. Returns
+    /// the grant.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unauthorized`] for a token that is not valid, and
+    /// [`Error::DpopRefused`] with the `SENDER_*` verdict when the check
+    /// fails.
+    pub async fn grant_sender(&self, p: &TokenPresentation<'_>) -> Result<GrantRow> {
+        let mut grant = self.grant_by_token(p.token).await?;
+        let checked = self.presented_proof(p).await?;
+        let key_match = |g: &GrantRow| {
+            checked
+                .as_ref()
+                .is_some_and(|c| g.dpop_jkt.as_deref() == Some(c.jkt.as_str()))
+        };
+        let mut v = sender_check(
+            grant.require_dpop,
+            grant.dpop_jkt.is_some(),
+            p.dpop_scheme,
+            checked.is_some(),
+            key_match(&grant),
+        );
+        if v == SENDER_BIND
+            && let Some(c) = &checked
+        {
+            let won = self
+                .inner
+                .store
+                .bind_grant_key(&grant.environment, grant.id, &c.jkt)
+                .await?;
+            if won {
+                tracing::info!(grant = %grant.id, "grant bound to a DPoP key");
+                grant.dpop_jkt = Some(c.jkt.clone());
+                v = SENDER_ALLOW;
+            } else {
+                // Another request bound the grant first: compare again.
+                grant = self.grant_by_token(p.token).await?;
+                v = if key_match(&grant) {
+                    SENDER_ALLOW
+                } else {
+                    SENDER_WRONG_KEY
+                };
+            }
+        }
+        if v == SENDER_ALLOW {
+            Ok(grant)
+        } else {
+            Err(Error::DpopRefused(v))
+        }
+    }
+
+    /// Finds the caller of a request that sends a secret key, and checks
+    /// its sender. A key from a DPoP sign-in needs a good proof of its
+    /// key. Every other key needs the bearer scheme. A secret key is never
+    /// bound at first use: its key comes from the token endpoint.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unauthorized`] when no key matches, and
+    /// [`Error::DpopRefused`] with the `SENDER_*` verdict when the check
+    /// fails.
+    pub async fn authorize_sender(&self, p: &TokenPresentation<'_>) -> Result<Principal> {
+        let (principal, jkt) = self.authorize_key(p.token).await?;
+        let checked = self.presented_proof(p).await?;
+        let key_match = checked
+            .as_ref()
+            .is_some_and(|c| jkt.as_deref() == Some(c.jkt.as_str()));
+        let v = sender_check(
+            jkt.is_some(),
+            true,
+            p.dpop_scheme,
+            checked.is_some(),
+            key_match,
+        );
+        if v == SENDER_ALLOW {
+            Ok(principal)
+        } else {
+            Err(Error::DpopRefused(v))
+        }
+    }
+}

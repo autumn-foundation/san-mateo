@@ -1,5 +1,5 @@
 //! The catalog diff: what a new provider catalog changes for the
-//! integrations in use, before a restart takes it. ADR 0050.
+//! integrations in use, before a restart takes it. ADR 0054.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

@@ -1,4 +1,4 @@
-# ADR 0050: Catalog diff
+# ADR 0054: Catalog diff
 
 - Status: Accepted
 - Date: 2026-12-20

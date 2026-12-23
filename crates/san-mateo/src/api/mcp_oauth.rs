@@ -4,6 +4,7 @@
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,7 +16,7 @@ use super::{ApiError, ApiResult, Caller, Env, body_json, query_get, query_pairs,
 use crate::error::Error;
 use crate::service::{
     ID_JAG_PROFILE, JWT_BEARER_GRANT, McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest,
-    McpEndpoint, McpSignIn, McpTokenRequest, SanMateo,
+    McpEndpoint, McpSignIn, McpTokenRequest, SanMateo, TOKEN_EXCHANGE_GRANT,
 };
 use crate::store::GrantIntegration;
 
@@ -91,7 +92,7 @@ fn protected_resource(san: &SanMateo, endpoint: McpEndpoint) -> ApiResult<axum::
         return Err(ApiError(Error::UnknownSignIn("this server".to_owned())));
     }
     let servers: Vec<String> = envs.iter().map(|e| san.mcp_issuer(e)).collect();
-    Ok(axum::Json(json!({
+    let mut body = json!({
         "resource": san.mcp_resource(endpoint),
         "authorization_servers": servers,
         "bearer_methods_supported": ["header"],
@@ -99,7 +100,10 @@ fn protected_resource(san: &SanMateo, endpoint: McpEndpoint) -> ApiResult<axum::
             McpEndpoint::Management => "San Mateo management MCP",
             McpEndpoint::Grant => "San Mateo grant MCP",
         },
-    })))
+    });
+    // RFC 9728: a token of each endpoint can be DPoP-bound (ADR 0046).
+    body["dpop_signing_alg_values_supported"] = json!(crate::dpop::DPOP_ALGS);
+    Ok(axum::Json(body))
 }
 
 /// `GET /.well-known/oauth-protected-resource/mcp` (RFC 9728).
@@ -125,6 +129,7 @@ pub(super) async fn server_metadata(
     let issuer = san.mcp_issuer(&env);
     let login = san.has_mcp_login(&env);
     let id_jag = san.accepts_id_jag(&env);
+    let workloads = san.accepts_workloads(&env);
     let mut grants = Vec::new();
     let mut auth_methods = Vec::new();
     if login {
@@ -132,12 +137,22 @@ pub(super) async fn server_metadata(
         auth_methods.push("none");
     }
     if id_jag {
-        grants.push(JWT_BEARER_GRANT);
         auth_methods.push("private_key_jwt");
+    }
+    if id_jag || workloads {
+        grants.push(JWT_BEARER_GRANT);
+    }
+    // Token exchange of a grant token needs no client authentication: the
+    // subject token is the proof (ADR 0048).
+    grants.push(TOKEN_EXCHANGE_GRANT);
+    if workloads && !auth_methods.contains(&"none") {
+        auth_methods.push("none");
     }
     let mut body = json!({
         "issuer": issuer,
         "token_endpoint": format!("{issuer}/token"),
+        // RFC 9449, section 5.1: the token endpoint takes DPoP proofs.
+        "dpop_signing_alg_values_supported": crate::dpop::DPOP_ALGS,
         "response_types_supported": if login { json!(["code"]) } else { json!([]) },
         "grant_types_supported": grants,
         "token_endpoint_auth_methods_supported": auth_methods,
@@ -169,7 +184,8 @@ fn challenge(san: &SanMateo, endpoint: McpEndpoint, mut res: Response) -> Respon
             endpoint.path()
         );
         if let Ok(v) = HeaderValue::from_str(&format!("Bearer resource_metadata=\"{url}\"")) {
-            res.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+            // Append: a failed DPoP check has its own DPoP challenge.
+            res.headers_mut().append(header::WWW_AUTHENTICATE, v);
         }
     }
     res
@@ -212,6 +228,7 @@ pub(super) async fn authorize(
 pub(super) async fn token(
     State(san): State<SanMateo>,
     Path(env): Path<String>,
+    parts: Parts,
     body: Bytes,
 ) -> ApiResult<Response> {
     if body.len() > MAX_TOKEN_BODY {
@@ -233,12 +250,23 @@ pub(super) async fn token(
         assertion: get("assertion"),
         client_assertion: get("client_assertion"),
         client_assertion_type: get("client_assertion_type"),
+        // Two proofs give an empty proof, which no check accepts.
+        dpop_proof: super::dpop::one_proof(&parts.headers)
+            .map_or_else(|_| Some(String::new()), |p| p.map(str::to_owned)),
+        dpop_urls: super::dpop::request_urls(&san, &parts),
+        scope: get("scope"),
+        subject_token: get("subject_token"),
+        subject_token_type: get("subject_token_type"),
+        actor_token: get("actor_token"),
+        actor_token_type: get("actor_token_type"),
+        requested_token_type: get("requested_token_type"),
+        audience: get("audience"),
     };
     Ok(match san.mcp_token(&env, request).await? {
         Ok(t) => {
             let mut body = json!({
                 "access_token": t.access_token.expose(),
-                "token_type": "Bearer",
+                "token_type": if t.dpop_jkt.is_some() { "DPoP" } else { "Bearer" },
                 "expires_in": t.expires_in,
             });
             if let Some(scope) = t.scope {
@@ -246,6 +274,12 @@ pub(super) async fn token(
             }
             if let Some(refresh) = t.refresh_token {
                 body["refresh_token"] = json!(refresh.expose());
+            }
+            if let Some(details) = t.authorization_details {
+                body["authorization_details"] = json!(details);
+            }
+            if let Some(kind) = t.issued_token_type {
+                body["issued_token_type"] = json!(kind);
             }
             no_store(StatusCode::OK, &body)
         }
@@ -331,6 +365,8 @@ struct GrantBody {
     refresh_for_ms: Option<u64>,
     #[serde(default)]
     require_purpose: bool,
+    #[serde(default)]
+    approval: crate::store::ApprovalMode,
 }
 
 /// `POST /oauth2/requests/{id}/approve`. The body depends on the endpoint
@@ -361,6 +397,7 @@ pub(super) async fn approve_request(
                 max_uses: b.max_uses,
                 refresh_for_ms: b.refresh_for_ms,
                 require_purpose: b.require_purpose,
+                approval: b.approval,
             }
         }
     };
