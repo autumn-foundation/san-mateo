@@ -2202,6 +2202,7 @@ paths:
       description: |
         Gives the grant and each grant that was narrowed from it, depth
         first, the children of a grant in the order of their creation.
+        Each node has the fields of `GET /grants/{id}`.
         `standing` is the state of the grant alone: `live`, `revoked`,
         `expired` or `exhausted`. `effective_standing` and
         `effective_calls_left` look at the full chain, ancestors above the
@@ -3143,38 +3144,18 @@ components:
             nodes:
               type: array
               items:
-                type: object
-                properties:
-                  id: { type: string, format: uuid }
-                  parent_id: { type: [string, "null"], format: uuid }
-                  depth: { type: integer }
-                  display_name: { type: string }
-                  integrations:
-                    type: array
-                    items:
-                      type: object
-                      properties:
-                        key: { type: string }
-                        write: { type: boolean }
-                  expires_at: { type: string, format: date-time }
-                  last_used_at: { type: [string, "null"], format: date-time }
-                  actor:
-                    description: "The workload that holds the grant (ADR 0048), or null."
-                    oneOf:
-                      - type: "null"
-                      - type: object
-                        properties:
-                          issuer: { type: string }
-                          subject: { type: string }
-                  uses: { type: integer }
-                  max_uses: { type: [integer, "null"] }
-                  calls_left: { type: [integer, "null"], description: The calls that the grant alone has left. Null with no limit. }
-                  standing: { type: string, enum: [live, revoked, expired, exhausted] }
-                  effective_standing: { type: string, enum: [live, revoked, expired, exhausted] }
-                  effective_calls_left: { type: [integer, "null"], description: The fewest calls left of a grant in the full chain. Null with no limit. }
-                  children: { type: integer }
-                  promised: { type: integer }
-                  oversubscribed: { type: boolean }
+                allOf:
+                  - $ref: "#/components/schemas/Grant"
+                  - type: object
+                    properties:
+                      depth: { type: integer }
+                      calls_left: { type: [integer, "null"], description: The calls that the grant alone has left. Null with no limit. }
+                      standing: { type: string, enum: [live, revoked, expired, exhausted] }
+                      effective_standing: { type: string, enum: [live, revoked, expired, exhausted] }
+                      effective_calls_left: { type: [integer, "null"], description: The fewest calls left of a grant in the full chain. Null with no limit. }
+                      children: { type: integer }
+                      promised: { type: integer }
+                      oversubscribed: { type: boolean }
     GrantRunway:
       type: object
       properties:
