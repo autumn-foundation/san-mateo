@@ -649,6 +649,61 @@ async fn subscribed_handlers_run_for_each_connection() {
     assert_eq!(page.records.len(), 1);
 }
 
+/// The payload goes to more than one place: one forward event for each
+/// connection and one handler for each subscribed sync. Each gets all of
+/// the payload, the last one too.
+#[tokio::test]
+async fn each_forward_event_and_handler_gets_the_whole_payload() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let listener = |name: &str| Listener {
+        integration: "hub",
+        subscriptions: vec![name.to_owned()],
+        seen: seen.clone(),
+        fail: false,
+    };
+    let registry = Registry::new().sync(listener("push")).sync(listener("*"));
+    let h = hooked(registry).await;
+    for id in ["c1", "c2"] {
+        add_connection(&h, "hub", id, json!({"installation_id": 9}), json!({})).await;
+    }
+    let body = r#"{"installation":{"id":9},"commits":[{"id":"a1"},{"id":"b2"}]}"#;
+    let payload: Value = serde_json::from_str(body).unwrap();
+    let report = accepted(
+        h.san
+            .receive_webhook(
+                "dev",
+                "hub",
+                request(
+                    &[
+                        ("x-hub-signature-256", &hub_sig(body)),
+                        ("x-hub-event", "push"),
+                    ],
+                    &[],
+                    body,
+                ),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(report.handlers, 4);
+    let forwarded = forwards(&h).await;
+    assert_eq!(forwarded.len(), 2);
+    for event in &forwarded {
+        assert_eq!(event["payload"], payload);
+    }
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        seen,
+        vec![
+            ("c1".to_owned(), payload.clone()),
+            ("c1".to_owned(), payload.clone()),
+            ("c2".to_owned(), payload.clone()),
+            ("c2".to_owned(), payload),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn unknown_integrations_and_environments_fail() {
     let h = hooked(Registry::new()).await;

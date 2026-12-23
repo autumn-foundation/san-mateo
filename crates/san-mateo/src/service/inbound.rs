@@ -40,6 +40,17 @@ pub struct InboundReport {
     pub event_type: Option<String>,
 }
 
+/// Returns the payload for one use. With no use after this one
+/// (`uses_after` is 0), it takes the payload and leaves `Value::Null`. Else
+/// it gives a copy.
+fn take_if_last(payload: &mut Value, uses_after: usize) -> Value {
+    if uses_after == 0 {
+        std::mem::take(payload)
+    } else {
+        payload.clone()
+    }
+}
+
 const fn decide(facts: SignatureFacts, allow_unverified: bool) -> WebhookCheck {
     policy::webhook_check(
         facts.secret_set,
@@ -206,7 +217,7 @@ impl SanMateo {
         }
         let WebhookPlan {
             row,
-            payload,
+            mut payload,
             targets,
             event_type,
             ..
@@ -215,11 +226,19 @@ impl SanMateo {
             event_type: event_type.clone(),
             ..InboundReport::default()
         };
-        for target in targets {
+        let last = targets.len().saturating_sub(1);
+        for (i, target) in targets.into_iter().enumerate() {
             let unverified = matches!(target.check, WebhookCheck::Unverified);
-            let handlers = target.starts_handlers();
+            let syncs = if target.starts_handlers() {
+                self.webhook_syncs(&row.unique_key, event_type.as_deref())
+            } else {
+                Vec::new()
+            };
             let conn = target.conn;
             report.unverified |= unverified;
+            // The last use of the payload takes it. Each use before it gets
+            // a copy.
+            let uses_after = if i == last { syncs.len() } else { usize::MAX };
             self.spawn_webhook(
                 env,
                 conn.as_ref().and_then(|c| c.webhook_url_override.clone()),
@@ -227,17 +246,16 @@ impl SanMateo {
                     provider: row.provider.clone(),
                     provider_config_key: row.unique_key.clone(),
                     connection_id: conn.as_ref().map(|c| c.connection_id.clone()),
-                    payload: payload.clone(),
+                    payload: take_if_last(&mut payload, uses_after),
                     unverified,
                 }),
             );
             let Some(conn) = conn else { continue };
-            if handlers {
-                for sync in self.webhook_syncs(&row.unique_key, event_type.as_deref()) {
-                    self.spawn_webhook_handler(env, &conn, sync, payload.clone())
-                        .await?;
-                    report.handlers += 1;
-                }
+            for (j, sync) in syncs.into_iter().enumerate() {
+                let payload = take_if_last(&mut payload, uses_after.saturating_sub(j + 1));
+                self.spawn_webhook_handler(env, &conn, sync, payload)
+                    .await?;
+                report.handlers += 1;
             }
             report.connections.push(conn.connection_id);
         }
