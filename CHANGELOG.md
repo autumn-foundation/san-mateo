@@ -28,6 +28,16 @@ version change can break the API.
 
 ### Security
 
+- **A remote grant call stays on the route of its integration.**
+  `RemoteClient` put the endpoint of a call after
+  `/grant/proxy/<integration>`, and the HTTP client then resolved the `..`
+  segments. An agent gives the endpoint, and the app holds the grant
+  token. Thus an endpoint such as `/../../../grants/narrow` gave the model
+  of a harvest `GrantTool::write` a child grant token, and `/../slack/...`
+  went past the integration list of the tool. Now `RemoteClient` refuses
+  an endpoint that leaves its integration (`invalid_body`), before it
+  sends. `GrantCaller` (San Mateo in the same process) did not have this
+  problem.
 - **A revoked grant ends its MCP sign-in.** A grant sign-in refreshed to a
   new grant after the owner revoked the current one, or after the holder
   released it. Now that refresh revokes the sign-in and gives
@@ -53,6 +63,8 @@ version change can break the API.
 
 ### Upgrade
 
+- An app that gives an agent `GrantTool` with a `RemoteClient` must update.
+  An endpoint with `..` that stays below its integration still works.
 - `GrantSpec`, `NarrowSpec`, `Grant`, `GrantRow`, `GrantCheck`,
   `TrustedIssuer`, `TrustedWorkload` and `McpApproval::Grant` have a new `approval` (or
   `needs_approval`) field. A struct literal must set it:
