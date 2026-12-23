@@ -102,6 +102,13 @@ the grant with `event_timestamp`. A grant that the person got between the
 event and its delivery ends too. That errs on the safe side, and a push
 arrives in seconds.
 
+It also marks each expired root grant of the end user as revoked. Such a
+grant allows no call, but it can be the current grant of an MCP sign-in:
+an agent that sleeps longer than its access token has only the refresh
+token. Without the mark, the next refresh gives a new grant, up to 366
+days after the event. An expired grant does not count as revoked by the
+SET, and the transmitter sends no event for it.
+
 The SSF verification event, every other event type and a replay get 202
 and change nothing (SSF 1.0 section 4.2.3).
 

@@ -114,3 +114,8 @@ harness = false
 [[bench]]
 name = "records_save"
 harness = false
+
+# A workload for a profiler, not a clock benchmark. `cargo xtask bench webhook_receive`.
+[[bench]]
+name = "webhook_receive"
+harness = false
