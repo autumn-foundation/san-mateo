@@ -63,6 +63,7 @@ where
     record_batch_mixes_all_classes(make().await).await;
     record_batch_repeats_an_id(make().await).await;
     record_listing(make().await).await;
+    record_filters_stay_in_the_connection(make().await).await;
     record_times_only_go_up(make().await).await;
     writes_for_an_unknown_connection_fail(make().await).await;
     sync_states(make().await).await;
@@ -1513,6 +1514,38 @@ pub async fn record_listing(s: Arc<dyn Store>) {
         .await
         .unwrap();
     assert!(other_model.is_empty());
+}
+
+/// A filter with more than one action reads only the records of the
+/// connection and the model of the call.
+pub async fn record_filters_stay_in_the_connection(s: Arc<dyn Store>) {
+    let conn = new_connection(&s).await;
+    let other = new_connection(&s).await;
+    for (c, model) in [(conn, "m"), (conn, "n"), (other, "m")] {
+        let batch = ["a", "b"].iter().map(|n| write(c, n, "h1")).collect();
+        s.upsert_records(c, model, batch, t(1)).await.unwrap();
+        s.upsert_records(c, model, vec![write(c, "b", "h2")], t(2))
+            .await
+            .unwrap();
+    }
+    for filter in [
+        vec![LastAction::Added, LastAction::Updated],
+        vec![LastAction::Added, LastAction::Updated, LastAction::Deleted],
+    ] {
+        let query = RecordQuery {
+            model: "m".to_owned(),
+            limit: 100,
+            filter,
+            ..RecordQuery::default()
+        };
+        let rows = s.list_records(conn, &query).await.unwrap();
+        let got: Vec<(Uuid, &str)> = rows
+            .iter()
+            .map(|r| (r.id, r.external_id.as_str()))
+            .collect();
+        let want = ["a", "b"].map(|n| (crate::records::record_id(conn, "m", n), n));
+        assert_eq!(got, want, "{:?}", query.filter);
+    }
 }
 
 pub async fn record_times_only_go_up(s: Arc<dyn Store>) {

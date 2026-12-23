@@ -766,3 +766,87 @@ async fn a_sync_state_write_is_one_statement_and_does_not_lock_the_connection() 
         Err(san_mateo::Error::UnknownConnection(_))
     ));
 }
+
+/// `GET /records?filter=added,updated` with the key of one environment
+/// gives no record of another environment.
+#[tokio::test]
+async fn a_record_filter_reads_only_its_connection() {
+    let Some(s) = store().await else { return };
+    let tag = Uuid::new_v4().simple().to_string();
+    let envs = [format!("fa-{tag}"), format!("fb-{tag}")];
+    let mut builder = SanMateo::builder()
+        .server_url("https://sm.example.com")
+        .catalog(
+            Catalog::from_yaml_str(
+                "keyed:\n  display_name: Keyed\n  auth_mode: API_KEY\n  proxy:\n    base_url: https://api.keyed.example.com\n",
+            )
+            .unwrap(),
+        )
+        .store(Arc::new(s))
+        .key_ring(KeyRing::new("k1", [7; 32]).unwrap())
+        .transport(Arc::new(MemoryTransport::new()));
+    for env in &envs {
+        builder = builder.environment(EnvironmentConfig::new(env, format!("sk_{env}")));
+    }
+    let san = builder.build().unwrap();
+    let key = san_mateo::ConnectionKey::new("keyed", "c1");
+    let read = |filter: Option<&str>| san_mateo::RecordsRequest {
+        model: "M".to_owned(),
+        filter: filter.map(str::to_owned),
+        ..Default::default()
+    };
+    // The second environment saves first, so its records are older. It
+    // prunes them: a pruned record has no sealed data to open.
+    for (env, id) in [(&envs[1], "secret-id-of-b"), (&envs[0], "own-id-of-a")] {
+        san.create_integration(
+            env,
+            NewIntegration {
+                unique_key: "keyed".into(),
+                provider: "keyed".into(),
+                ..NewIntegration::default()
+            },
+        )
+        .await
+        .unwrap();
+        san.import_connection(
+            env,
+            san_mateo::ImportConnection {
+                connection_id: Some("c1".to_owned()),
+                provider_config_key: "keyed".to_owned(),
+                credentials: san_mateo::Credentials::ApiKey {
+                    api_key: Secret::new("k"),
+                },
+                connection_config: serde_json::Map::new(),
+                metadata: serde_json::Map::new(),
+                tags: BTreeMap::new(),
+                end_user: None,
+                webhook_url_override: None,
+            },
+        )
+        .await
+        .unwrap();
+        for v in [1, 2] {
+            san.save_records(env, &key, "M", vec![json!({"id": id, "v": v})])
+                .await
+                .unwrap();
+        }
+        let page = san.list_records(env, &key, read(None)).await.unwrap();
+        let cursor = page.records[0]["_nango_metadata"]["cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        san.prune_records(env, &key, "M", &cursor, None)
+            .await
+            .unwrap();
+    }
+    let page = san
+        .list_records(&envs[0], &key, read(Some("added,updated")))
+        .await
+        .unwrap();
+    let ids: Vec<&str> = page
+        .records
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["own-id-of-a"]);
+}
