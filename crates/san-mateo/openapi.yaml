@@ -425,18 +425,29 @@ paths:
       description: >-
         The browser must send the flow cookie that `GET /oauth/connect/{key}`
         set. A callback from another browser gets `invalid_oauth_state` and
-        does not use the state (RFC 9700, section 4.7.1).
+        does not use the state (RFC 9700, section 4.7.1). The cookie is on
+        the host of the server URL. When an environment has a callback URL
+        on another host or path, a callback with no cookie gets one redirect
+        to `/oauth/callback` of the server URL.
       security: []
       parameters:
         - { name: code, in: query, schema: { type: string } }
         - { name: state, in: query, schema: { type: string } }
         - { name: error, in: query, schema: { type: string } }
+        - name: sm_returned
+          in: query
+          description: Set by the redirect to the server URL. It stops a second redirect.
+          schema: { type: string }
       responses:
         "200":
           description: The result page.
           content:
             text/html:
               schema: { type: string }
+        "302":
+          description: >-
+            Redirect to the callback of the server URL, with the same query
+            and `sm_returned=1`.
         "400":
           description: The result page with an error.
           content:

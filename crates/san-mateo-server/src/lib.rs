@@ -15,7 +15,7 @@
 //! | `SAN_MATEO_LOOKUP_KEY_ID` | Key id for lookup hashes. Default: the active key. Required with old keys. |
 //! | `SAN_MATEO_ENVIRONMENTS` | Environment ids, comma separated. Default `dev`. |
 //! | `SAN_MATEO_<ENV>_SECRET_KEY` | Secret key of each environment. Required. |
-//! | `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. |
+//! | `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. Default: `<server URL>/oauth/callback`. Another host or path must get to that route. |
 //! | `SAN_MATEO_<ENV>_WEBHOOK_URL`, `..._WEBHOOK_URL_SECONDARY` | Webhook URLs. |
 //! | `SAN_MATEO_<ENV>_WEBHOOK_SECRET` | Webhook signing secret. |
 //! | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. |

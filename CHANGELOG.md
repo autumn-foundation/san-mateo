@@ -26,6 +26,17 @@ version change can break the API.
   `GET /ssf/{env}/jwks.json`, the metadata at
   `GET /.well-known/ssf-configuration/ssf/{env}`. New `sig::rs256_public`.
 
+### Fixed
+
+- **A callback URL on another host or path connects again.** In an
+  environment whose OAuth callback URL (`SAN_MATEO_<ENV>_CALLBACK_URL`,
+  `callback_url`) is not below the server URL, each `OAUTH2`, `OAUTH1` and
+  `APP` connect gave `invalid_oauth_state`: the browser holds the flow
+  cookie for the server URL only. Now such a callback goes to
+  `<server URL>/oauth/callback` with one redirect, and the flow ends there.
+  A browser that did not start the flow still gets `invalid_oauth_state`,
+  and the server logs a warning. (#99)
+
 ### Security
 
 - **A revoked grant ends its MCP sign-in.** A grant sign-in refreshed to a
