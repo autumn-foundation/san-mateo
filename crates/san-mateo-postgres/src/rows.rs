@@ -109,7 +109,9 @@ pub struct ConnectionDb {
     pub version: i64,
 }
 
-/// The columns that a write changes. `id`, `created_at` and `version` stay.
+/// The columns that a write changes. `id`, `created_at`, `last_fetched_at` and
+/// `version` stay. Only `touch_connection` changes the read time of a stored
+/// row.
 #[derive(AsChangeset)]
 #[diesel(table_name = sm_connections, treat_none_as_null = true)]
 pub struct ConnectionChange {
@@ -126,7 +128,6 @@ pub struct ConnectionChange {
     pub end_user_id: Option<String>,
     pub webhook_url_override: Option<String>,
     pub updated_at: DateTime<Utc>,
-    pub last_fetched_at: Option<DateTime<Utc>>,
     pub last_refresh_success: Option<DateTime<Utc>>,
     pub last_refresh_failure: Option<DateTime<Utc>>,
     pub refresh_attempts: i32,
@@ -175,7 +176,6 @@ impl ConnectionDb {
             end_user_id: self.end_user_id.clone(),
             webhook_url_override: self.webhook_url_override.clone(),
             updated_at: self.updated_at,
-            last_fetched_at: self.last_fetched_at,
             last_refresh_success: self.last_refresh_success,
             last_refresh_failure: self.last_refresh_failure,
             refresh_attempts: self.refresh_attempts,

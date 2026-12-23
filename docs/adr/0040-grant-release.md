@@ -43,7 +43,9 @@ The body is optional: `{"grant_id": "..."}`.
 - The holder of a grant that is revoked, expired or exhausted can still
   release. A release only takes rights away.
 - The body must be a JSON object or empty. A release cannot be undone, so
-  a JSON array does not release.
+  a JSON array does not release. A `null` body and `{"grant_id": null}`
+  give 400 `invalid_body` too. An agent often sends `null` for an id that
+  is not set. It means to end a child, and must not end itself.
 - The grant MCP server has a `grant_release` tool. It calls
   `POST /grant/release` with the grant token of the caller.
 
