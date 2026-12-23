@@ -280,6 +280,14 @@ version change can break the API.
   8,000 connections, statements go from 2,023 to 1,239 and write
   transactions from 197 to 1, with the same results and the same page
   writes. See `docs/perf/ledger/sqlite-sync-write-*`.
+- **An inbound webhook makes no copy of the payload for its forward event.**
+  `WebhookEvent::body` writes a `forward` event from the payload in its
+  place, not from a new `Value` that `to_json` made. The bytes and the
+  signature do not change. `receive_webhook` gives the payload to its last
+  use (the last forward event or webhook handler) and copies it only for
+  the uses before that one. `cargo xtask bench webhook_receive` (a GitHub
+  `push` of 5 KiB): instructions -21.7 %, heap blocks -43.4 % for each
+  call (`docs/perf/webhook_receive/README.md`).
 
 ### Fixed
 
