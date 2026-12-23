@@ -231,6 +231,11 @@ version change can break the API.
   `Store` still compiles (`docs/perf/ledger/README.md`).
 ### Fixed
 
+- **A denied `OAUTH1` connect tells the integrator.** X/Twitter sends a
+  denial back with only `denied=<request token>`. The callback found no
+  flow, so the end user saw `invalid_oauth_state` and no `auth` webhook
+  went out. Now it gives `authorization_denied` and sends the failure
+  webhook. The message no longer holds the request token. Issue #123.
 - **The grant tree shows no limit for a used grant with no limit.**
   `GET /grants/{id}/tree` gave such a grant a `calls_left` and an
   `effective_calls_left` near 2^64, not `null`. Its children counted in
