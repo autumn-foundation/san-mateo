@@ -83,6 +83,16 @@ version change can break the API.
 
 ### Added
 
+- **Camel steps through a grant.** `SanMateoComponent::with_caller` takes a
+  `ProviderCaller` in place of a `SanMateo`, so a `san-mateo:` step calls
+  through a grant, in the same process or against a hosted San Mateo. The
+  new endpoint options `goal` and `intent`, and the headers `SanMateoGoal`
+  and `SanMateoIntent`, go to the call log. An option that the grant picks
+  (`connectionId`, `environment`, `baseUrlOverride`) and
+  `operation=webhook` fail the route at start. `to_camel_error` now gives
+  `Unauthorized` for a grant refusal and a pending approval, and
+  `Unauthenticated` for an unknown grant and a DPoP refusal. All of them
+  gave `Config` before. ADR 0053. (#129)
 - **Approval-gated grants.** A grant can hold a call until a person
   approves it: `approval` is `none` (the default), `writes` or `all` on
   `POST /grants`, `POST /grants/narrow`, an MCP sign-in grant approval,

@@ -35,7 +35,7 @@ Style for all docs and comments: ASD-STE100.
 | `crates/san-mateo-server` | The `san-mateo` binary. Env config and the `SAN_MATEO_CONFIG` file. Feature `sqlite`. |
 | `crates/autumn-plugin-san-mateo` | autumn-web 0.12 plugin. |
 | `crates/san-mateo-harvest` | autumn-harvest 0.12 activities and workflows. Feature `agent`: the harvest-agent grant tool and its connect wait (`agent.rs`, ADR 0020). |
-| `crates/san-mateo-camel` | rust-camel 0.72 `san-mateo:` component: proxy calls, and event sources into inbound webhooks (`webhook.rs`, ADR 0024). |
+| `crates/san-mateo-camel` | rust-camel 0.72 `san-mateo:` component: proxy calls, calls through a grant with a `ProviderCaller` (ADR 0053), and event sources into inbound webhooks (`webhook.rs`, ADR 0024). |
 | `crates/san-mateo-python` | PyO3 bindings: the `san-mateo` wheel on PyPI. Python package in `python/san_mateo`, pytest tests in `tests/`. ADR 0019. |
 | `crates/*/examples/` | Runnable examples: `embedded`, `desktop` (SQLite desktop and edge recipe, ADR 0026), `autumn_app`, `harvest_workflow`. |
 | `examples/harvest-camel` | The `harvest_camel` example. A separate workspace (ADR 0006). |

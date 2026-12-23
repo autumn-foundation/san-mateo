@@ -719,6 +719,32 @@ san-mateo:hubspot?connectionId=acme&path=/crm/v3/objects/contacts&retries=2
   default is `false`. Do not set it on a route where an outside caller can
   set headers.
 
+#### Camel steps through a grant
+
+`SanMateoComponent::with_caller(caller)` takes a `ProviderCaller` in place
+of a `SanMateo`. Each step then calls through one grant: a `GrantCaller` in
+the same process, or a `RemoteClient` of a hosted San Mateo. The routes are
+the same for both, and a remote app needs no secret key:
+
+```text
+san-mateo:hubspot?path=/crm/v3/objects/contacts&intent=list%20the%20contacts
+```
+
+- The grant picks the environment and the connection of its end user.
+  `connectionId`, `environment`, `baseUrlOverride` and
+  `operation=webhook` fail the route at start.
+- `goal` and `intent` go to the call log, never to the provider. The
+  `SanMateoGoal` and `SanMateoIntent` headers give a text that the URI does
+  not set. They replace a text of the URI only with
+  `allowHeaderOverrides=true`.
+- A grant refusal, for example `grant_read_only`, fails the exchange with a
+  non-retryable `Unauthorized` error that has the code. It is the same for
+  both callers.
+- One component has one grant, so it acts for one end user. A retry of the
+  `retries` option uses one more call of the grant.
+
+See [ADR 0053](docs/adr/0053-camel-provider-caller.md).
+
 #### Event sources
 
 With `operation=webhook`, the endpoint turns an event from any camel
