@@ -120,16 +120,16 @@ impl Jwt {
         self.claims.get(name).and_then(Value::as_str)
     }
 
-    /// A claim of any JSON type.
-    #[must_use]
-    pub fn claim(&self, name: &str) -> Option<&Value> {
-        self.claims.get(name)
-    }
-
     /// `true` when the claims have the field.
     #[must_use]
     pub fn has_claim(&self, name: &str) -> bool {
         self.claims.contains_key(name)
+    }
+
+    /// A claim, as JSON.
+    #[must_use]
+    pub fn claim(&self, name: &str) -> Option<&Value> {
+        self.claims.get(name)
     }
 
     /// A time claim (a `NumericDate` in seconds), in milliseconds since the

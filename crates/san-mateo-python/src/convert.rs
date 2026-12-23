@@ -109,12 +109,7 @@ pub fn seconds_to_millis(seconds: f64) -> PyResult<u64> {
 pub fn grant_integrations(value: &Bound<'_, PyAny>) -> PyResult<Vec<GrantIntegration>> {
     let map: BTreeMap<String, String> = value.extract()?;
     map.into_iter()
-        .map(|(key, access)| {
-            Ok(GrantIntegration {
-                key,
-                write: write_access(&access)?,
-            })
-        })
+        .map(|(key, access)| Ok(GrantIntegration::new(key, write_access(&access)?)))
         .collect()
 }
 

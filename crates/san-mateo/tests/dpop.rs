@@ -479,6 +479,22 @@ async fn a_nested_router_takes_the_url_that_the_client_used() {
     assert_eq!(r.code(), "invalid_dpop_proof");
 }
 
+#[tokio::test]
+async fn the_tool_route_refuses_a_bearer_request_for_a_dpop_grant() {
+    let h = ready_crm().await;
+    let key = SigningKey::p256("agent");
+    let (_, token) = new_grant(&h, json!({"dpop_jkt": jkt(&key)})).await;
+    let r = call(
+        &h,
+        "POST",
+        "/grant/tools/crm/create-note",
+        &bearer(&token),
+        Some(json!({"input": {}})),
+    )
+    .await;
+    assert_eq!(r.code(), "dpop_required");
+}
+
 /// The holder route of approval-gated grants (ADR 0050) takes a grant token
 /// through the DPoP sender check, as each other holder route does. A held
 /// call of a bound grant gives a ticket, and only the key reads it.

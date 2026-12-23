@@ -282,6 +282,9 @@ pub(super) async fn token(
             if let Some(refresh) = t.refresh_token {
                 body["refresh_token"] = json!(refresh.expose());
             }
+            if let Some(details) = t.authorization_details {
+                body["authorization_details"] = json!(details);
+            }
             if let Some(kind) = t.issued_token_type {
                 body["issued_token_type"] = json!(kind);
             }
