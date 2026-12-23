@@ -1634,7 +1634,12 @@ impl Store for PgStore {
                     LastAction::Updated => "(deleted_at IS NULL AND created_at <> updated_at)",
                 })
                 .collect();
-            q = q.filter(diesel::dsl::sql::<Bool>(&parts.join(" OR ")));
+            // The parentheses keep the `OR` inside the filter. Without them,
+            // `AND` binds first and the query leaves the connection.
+            q = q.filter(diesel::dsl::sql::<Bool>(&format!(
+                "({})",
+                parts.join(" OR ")
+            )));
         }
         let mut c = self.conn().await?;
         let rows: Vec<rows::RecordDb> = q
