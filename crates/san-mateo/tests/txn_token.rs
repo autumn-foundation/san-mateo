@@ -412,3 +412,64 @@ async fn a_bad_configuration_fails_the_build() {
         assert!(built.is_err());
     }
 }
+
+/// A held call with a transaction token goes through after the approval.
+/// Each send gets a new token, so the hash of the call must not include
+/// it (ADR 0050). The agent also sends its own `Txn-Token`, which never
+/// goes upstream.
+#[tokio::test]
+async fn an_approved_call_carries_its_token_once() {
+    let txn = TxnTokenConfig::new(keys::rsa_pem(), "k").audience("crm", "crm.acme.example");
+    let h = harness_txn(Some(txn)).await;
+    connect_crm(&h, "at-1", None, None).await;
+    h.http
+        .reply("POST", NOTES, HttpResponse::json(201, &json!({"id": 1})));
+    let (status, _, body) = call(
+        &h,
+        "POST",
+        "/grants",
+        &[("authorization", AUTH)],
+        Some(json!({
+            "display_name": "agent",
+            "end_user_id": "user-1",
+            "integrations": [{"key": "crm", "write": true}],
+            "expires_in_ms": 3_600_000,
+            "approval": "writes",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let bearer = format!("Bearer {}", body["data"]["token"].as_str().unwrap());
+    let headers = [("authorization", bearer.as_str()), ("txn-token", "forged")];
+    let send = || {
+        call(
+            &h,
+            "POST",
+            "/grant/proxy/crm/v3/notes",
+            &headers,
+            Some(json!({"text": "hi"})),
+        )
+    };
+    let (status, _, held) = send().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{held}");
+    assert_eq!(held["error"]["code"], "approval_pending");
+    let id = held["error"]["approval"]["id"].as_str().unwrap().to_owned();
+    let (status, _, body) = call(
+        &h,
+        "POST",
+        &format!("/grant-approvals/{id}/approve"),
+        &[("authorization", AUTH)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = send().await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let token = txn_header(&h).unwrap();
+    assert_ne!(token, "forged");
+    assert_eq!(claims_of(&token)["scope"], "crm:write");
+    let (status, _, again) = send().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{again}");
+    assert_eq!(again["error"]["code"], "approval_pending");
+    assert_eq!(h.http.requests_to(NOTES).len(), 1);
+}

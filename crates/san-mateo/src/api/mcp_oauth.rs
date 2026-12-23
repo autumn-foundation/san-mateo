@@ -275,6 +275,9 @@ pub(super) async fn token(
             if let Some(refresh) = t.refresh_token {
                 body["refresh_token"] = json!(refresh.expose());
             }
+            if let Some(details) = t.authorization_details {
+                body["authorization_details"] = json!(details);
+            }
             if let Some(kind) = t.issued_token_type {
                 body["issued_token_type"] = json!(kind);
             }
@@ -362,6 +365,8 @@ struct GrantBody {
     refresh_for_ms: Option<u64>,
     #[serde(default)]
     require_purpose: bool,
+    #[serde(default)]
+    approval: crate::store::ApprovalMode,
 }
 
 /// `POST /oauth2/requests/{id}/approve`. The body depends on the endpoint
@@ -392,6 +397,7 @@ pub(super) async fn approve_request(
                 max_uses: b.max_uses,
                 refresh_for_ms: b.refresh_for_ms,
                 require_purpose: b.require_purpose,
+                approval: b.approval,
             }
         }
     };

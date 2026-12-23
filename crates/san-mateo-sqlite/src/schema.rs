@@ -61,6 +61,14 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/20261220053551_grant_actor/up.sql"),
     ),
     (
+        "20261220053945_grant_windows",
+        include_str!("../migrations/20261220053945_grant_windows/up.sql"),
+    ),
+    (
+        "20261220054540_grant_approvals",
+        include_str!("../migrations/20261220054540_grant_approvals/up.sql"),
+    ),
+    (
         "20261220054626_dpop",
         include_str!("../migrations/20261220054626_dpop/up.sql"),
     ),

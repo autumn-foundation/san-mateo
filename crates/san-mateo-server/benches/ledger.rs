@@ -73,8 +73,8 @@ use san_mateo::credentials::OAuth2Credentials;
 use san_mateo::store::{SyncCounts, SyncStateRow, SyncStatus};
 use san_mateo::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError};
 use san_mateo::{
-    Catalog, Credentials, EndUser, EnvironmentConfig, ImportConnection, KeyRing, NewIntegration,
-    Registry, SanMateo, Secret, Store, SyncContext, SyncFunction, SyncSpec,
+    Catalog, Credentials, EndUser, EnvironmentConfig, GrantSpec, ImportConnection, KeyRing,
+    NewIntegration, Registry, SanMateo, Secret, Store, SyncContext, SyncFunction, SyncSpec,
 };
 use san_mateo_postgres::PgStore;
 use san_mateo_sqlite::SqliteStore;
@@ -590,6 +590,23 @@ impl Probe {
                         ),
                     ),
                     (
+                        "list_connections by integration and end user (grant calls)",
+                        format!(
+                            "SELECT id FROM sm_connections \
+                             INDEXED BY sm_connections_end_user WHERE environment = '{PROD}' \
+                             AND provider_config_key = 'app-00' AND end_user_id = 'user-1' \
+                             ORDER BY created_at, id"
+                        ),
+                    ),
+                    (
+                        "list_connections by end user (GET /connections?endUserId)",
+                        format!(
+                            "SELECT id FROM sm_connections \
+                             INDEXED BY sm_connections_end_user WHERE environment = '{PROD}' \
+                             AND end_user_id = 'user-1' ORDER BY created_at, id"
+                        ),
+                    ),
+                    (
                         "get_connections (due rows of the tick)",
                         format!(
                             "SELECT id FROM (SELECT value AS want FROM json_each('[\"{id}\"]')) AS j \
@@ -663,6 +680,21 @@ impl Probe {
                             "SELECT id, connection_id FROM sm_connections \
                              WHERE environment = '{PROD}' AND provider_config_key = 'app-00' \
                              ORDER BY created_at, id"
+                        ),
+                    ),
+                    (
+                        "list_connections by integration and end user (grant calls)",
+                        format!(
+                            "SELECT * FROM sm_connections WHERE environment = '{PROD}' \
+                             AND provider_config_key = 'app-00' AND end_user_id = 'user-1' \
+                             ORDER BY created_at, id"
+                        ),
+                    ),
+                    (
+                        "list_connections by end user (GET /connections?endUserId)",
+                        format!(
+                            "SELECT * FROM sm_connections WHERE environment = '{PROD}' \
+                             AND end_user_id = 'user-1' ORDER BY created_at, id"
                         ),
                     ),
                     (
@@ -883,6 +915,140 @@ async fn connections(san: &SanMateo, targets: &[(String, String)]) -> (String, S
         digest(&all),
         format!("listed: {listed}; reads: {}", targets.len()),
     )
+}
+
+/// Grants in the `grants` workload: five end users with a connection in
+/// each of the first four integrations.
+const GRANTS_PER_INTEGRATION: usize = 5;
+/// Proxy calls of each grant holder in the `grants` workload.
+const GRANT_CALLS: usize = 3;
+
+/// The grants that the `grants` workload calls, with their tokens. Each is
+/// a root grant for an end user who has a connection in the integration,
+/// picked at even steps through the list of the integration. The workload
+/// does not measure this setup.
+async fn grant_targets(san: &SanMateo) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for i in 0..4 {
+        let conns = san
+            .store()
+            .list_connections(
+                PROD,
+                &san_mateo::store::ConnectionFilter {
+                    provider_config_key: Some(key(i)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let users: Vec<String> = conns
+            .iter()
+            .filter(|c| !c.refresh_exhausted)
+            .filter_map(|c| c.end_user.as_ref().map(|u| u.id.clone()))
+            .collect();
+        let step = (users.len() / GRANTS_PER_INTEGRATION).max(1);
+        for user in users.into_iter().step_by(step).take(GRANTS_PER_INTEGRATION) {
+            let created = san
+                .create_grant(
+                    PROD,
+                    GrantSpec {
+                        display_name: format!("agent for {user}"),
+                        end_user_id: user.clone(),
+                        integrations: vec![san_mateo::store::GrantIntegration {
+                            key: key(i),
+                            write: false,
+                        }],
+                        expires_in_ms: 86_400_000,
+                        max_uses: None,
+                        require_purpose: false,
+                    },
+                )
+                .await
+                .unwrap();
+            out.push((key(i), user, created.token.expose().to_owned()));
+        }
+    }
+    out
+}
+
+/// The agent workload of a grant holder, then the app view of its end
+/// user. For each grant: `GET /grant`, `POST /grant/check`, then
+/// `GRANT_CALLS` calls of `GET /grant/proxy/{key}/contacts`. Then
+/// `GET /connections?endUserId=...` with the API key for each end user.
+async fn grants(
+    san: &SanMateo,
+    clock: &ManualClock,
+    targets: &[(String, String, String)],
+) -> (String, String) {
+    let mut all = Vec::new();
+    for (key, _, token) in targets {
+        let bearer = format!("Bearer {token}");
+        let req = http::Request::get("/grant")
+            .header("authorization", &bearer)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = call(san, req).await;
+        assert_eq!(status, 200, "GET /grant failed");
+        all.extend_from_slice(&body);
+        let req = http::Request::post("/grant/check")
+            .header("authorization", &bearer)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({"integration": key, "method": "GET"}).to_string(),
+            ))
+            .unwrap();
+        let (status, body) = call(san, req).await;
+        assert_eq!(status, 200, "POST /grant/check failed");
+        all.extend_from_slice(&body);
+        for page in 0..GRANT_CALLS {
+            clock.advance(chrono::Duration::seconds(1));
+            let req = http::Request::get(format!("/grant/proxy/{key}/contacts?page={page}"))
+                .header("authorization", &bearer)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, body) = call(san, req).await;
+            assert_eq!(status, 200, "GET /grant/proxy failed");
+            all.extend_from_slice(&body);
+        }
+    }
+    for (_, user, _) in targets {
+        let req = http::Request::get(format!("/connections?endUserId={user}"))
+            .header("authorization", format!("Bearer {PROD_SECRET}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = call(san, req).await;
+        assert_eq!(status, 200, "GET /connections?endUserId failed");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            v["connections"].as_array().is_some_and(|a| !a.is_empty()),
+            "the end user has no connection"
+        );
+        all.extend_from_slice(&body);
+    }
+    (
+        digest(&all),
+        format!(
+            "grants: {}; grant calls: {}; end-user lists: {}",
+            targets.len(),
+            targets.len() * GRANT_CALLS,
+            targets.len()
+        ),
+    )
+}
+
+/// The cost and the calls of the connection lists of an end user: the
+/// statements on `sm_connections` with an `end_user_id = ?` filter.
+fn end_user_lists(profile: &Profile) -> (u64, u64) {
+    profile
+        .iter()
+        .filter(|(sql, _)| {
+            // Postgres statements have quoted names.
+            let sql = sql.replace('"', "");
+            sql.contains("FROM sm_connections") && sql.contains("end_user_id = ")
+        })
+        .fold((0, 0), |(calls, cost), (_, s)| {
+            (calls + s.calls, cost + s.cost)
+        })
 }
 
 /// The installation id of the connection with seed number `n`.
@@ -1445,6 +1611,9 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     let hooks_m = measure(probe, &san, || webhooks(&san, &hooks)).await;
     let imports_m = measure(probe, &san, || imports(&san, &clock)).await;
     let hook_cost: u64 = hooks_m.profile.values().map(|s| s.cost).sum();
+    let grant_targets = grant_targets(&san).await;
+    let grants_m = measure(probe, &san, || grants(&san, &clock, &grant_targets)).await;
+    let (end_user_calls, end_user_cost) = end_user_lists(&grants_m.profile);
     let all = [
         ("tick", &tick_m),
         ("sync status", &status_m),
@@ -1453,6 +1622,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         ("records", &records_m),
         ("webhooks", &hooks_m),
         ("imports", &imports_m),
+        ("grants", &grants_m),
     ];
     let key_reads: u64 = all.iter().map(|(_, m)| self::key_reads(&m.profile)).sum();
     let key_line = all
@@ -1545,6 +1715,18 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         &imports_m,
         unit,
     ));
+    out.push('\n');
+    out.push_str(&render(
+        "workload grants: 20 grants x (GET /grant + POST /grant/check + 3 grant proxy calls) \
+         + GET /connections?endUserId x20",
+        &grants_m,
+        unit,
+    ));
+    writeln!(
+        out,
+        "\nend-user connection lists: {end_user_calls} statements, {end_user_cost} {unit}"
+    )
+    .unwrap();
     writeln!(
         out,
         "\n## webhook signing key reads (no webhook URL set)\n{key_line}; all workloads {key_reads}"

@@ -4,9 +4,9 @@
 //! An agent connects with its grant token as `Authorization: Bearer`. Each
 //! tool sends one request to a grant route of the REST router with the same
 //! token: `GET /grant`, `/grant/proxy/{key}/{path}`, `POST /grant/check`,
-//! `POST /grants/narrow`, `POST /grant/release` and `GET /grant/tree`. Thus
-//! a tool can do only
-//! what the grant allows.
+//! `POST /grants/narrow`, `POST /grant/release`, `GET /grant/tree`,
+//! `GET /grant/runway` and `GET /grant/approvals/{id}`. Thus a tool can do
+//! only what the grant allows.
 //!
 //! When the end user has no connection for an integration of the grant,
 //! the `proxy` tool asks the user to connect one. A client that declares
@@ -15,6 +15,11 @@
 //! environment. It retries the call after the user connects. Another client
 //! gets a tool error with the link. The server keeps no state between the
 //! two calls, so the result has no `requestState`.
+//!
+//! When a grant of the chain holds a call for a person (ADR 0050), the
+//! `proxy` tool asks for the approval in the same way, with the approval
+//! page of the environment. The retry is the same call: the proxy finds the
+//! approval by the call itself.
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
@@ -37,6 +42,22 @@ use crate::purpose::{
 };
 use crate::service::SanMateo;
 
+/// The `grant_approval` tool (ADR 0050).
+fn approval_tool() -> Value {
+    json!({
+        "name": "grant_approval",
+        "description": "Tells if a person approved a call that the grant holds. The proxy tool gives the approval id. With wait_ms, the tool waits while nobody decided. When the status is approved, make the same call again, with the same arguments: it goes through once. Denied: do not make the call. Expired: the same call asks again.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "approval_id": {"type": "string", "description": "The id of the approval request."},
+                "wait_ms": {"type": "integer", "minimum": 0, "maximum": 25_000, "description": "How long to wait while the request is pending, in milliseconds. Default 0."},
+            },
+            "required": ["approval_id"],
+        },
+    })
+}
+
 fn tools() -> Value {
     json!({ "tools": [
         {
@@ -46,7 +67,7 @@ fn tools() -> Value {
         },
         {
             "name": "proxy",
-            "description": "Calls the provider API of one integration of the grant, as the end user of the grant. A read grant allows GET, HEAD and OPTIONS only. When the end user has no connection, the tool asks the user to connect one.",
+            "description": "Calls the provider API of one integration of the grant, as the end user of the grant. A read grant allows GET, HEAD and OPTIONS only. When the end user has no connection, the tool asks the user to connect one. When the grant holds the call for a person, the tool asks the user to approve it: wait with grant_approval, then make the same call again.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -64,6 +85,21 @@ fn tools() -> Value {
             },
         },
         {
+            "name": "tool_call",
+            "description": "Calls a tool (action) of one integration of the grant, as the end user of the grant. The grant must name the tool. A read grant calls no tool.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "integration": {"type": "string", "description": "The integration key."},
+                    "tool": {"type": "string", "description": "The tool name."},
+                    "input": {"description": "The input of the tool."},
+                    "goal": {"type": "string", "maxLength": MAX_GOAL_CHARS, "description": GOAL_DESCRIPTION},
+                    "intent": {"type": "string", "maxLength": MAX_INTENT_CHARS, "description": INTENT_DESCRIPTION},
+                },
+                "required": ["integration", "tool", "goal", "intent"],
+            },
+        },
+        {
             "name": "grant_check",
             "description": "Tells if a proxy call would go through now, before you make it. It sends nothing to the provider and uses no call of the grant. A refusal has the error code that the proxy would give.",
             "inputSchema": {
@@ -71,6 +107,8 @@ fn tools() -> Value {
                 "properties": {
                     "integration": {"type": "string", "description": "The integration key."},
                     "method": {"type": "string", "description": "The HTTP method. Default GET."},
+                    "path": {"type": "string", "description": "The provider path, to check the path rules of the grant too."},
+                    "tool": {"type": "string", "description": "A tool name, to check a tool call instead of a proxy call."},
                     "goal": {"type": "string", "maxLength": MAX_GOAL_CHARS, "description": GOAL_DESCRIPTION},
                     "intent": {"type": "string", "maxLength": MAX_INTENT_CHARS, "description": INTENT_DESCRIPTION},
                 },
@@ -88,7 +126,18 @@ fn tools() -> Value {
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "properties": {"key": {"type": "string"}, "write": {"type": "boolean"}},
+                            "properties": {
+                                "key": {"type": "string"},
+                                "write": {"type": "boolean"},
+                                "methods": {"type": "array", "items": {"type": "string"}, "description": "The HTTP methods. Omitted: those of this grant."},
+                                "paths": {"type": "array", "items": {"type": "string"}, "description": "Path patterns, for example /repos/acme/*/issues/**. Omitted: those of this grant."},
+                                "tools": {"type": "array", "items": {"type": "string"}, "description": "The tools. Omitted: those of this grant."},
+                                "rate": {
+                                    "type": "object",
+                                    "properties": {"calls": {"type": "integer", "minimum": 1}, "window_ms": {"type": "integer", "minimum": 1000}},
+                                    "required": ["calls", "window_ms"],
+                                },
+                            },
                             "required": ["key", "write"],
                         },
                     },
@@ -129,6 +178,7 @@ fn tools() -> Value {
                 },
             },
         },
+        approval_tool(),
     ]})
 }
 
@@ -327,6 +377,9 @@ async fn proxy_tool(
             )),
         ));
     }
+    if reply.refusal.as_deref() == Some("approval_pending") {
+        return Ok(approval_reply(&key, &reply, env));
+    }
     if reply.refusal.is_some() {
         return Ok(tool_result(reply.status, &reply.body));
     }
@@ -334,6 +387,42 @@ async fn proxy_tool(
         reply.status,
         &json!({"status": reply.status, "body": reply.body}),
     ))
+}
+
+/// The reply of a held call. A client with URL elicitation gets an
+/// `InputRequiredResult` with the approval page, when the environment has
+/// one. It retries the same call after the person decides. Another client
+/// gets a tool error with the approval id and the link.
+fn approval_reply(key: &str, reply: &Reply, env: &Envelope) -> Value {
+    let ticket = &reply.body["error"]["approval"];
+    let id = ticket["id"].as_str().unwrap_or_default();
+    let message = format!("Approve this call to {key}, then retry.");
+    if let Some(url) = ticket["approval_url"].as_str()
+        && env.url_elicitation()
+    {
+        return json!({
+            "resultType": "input_required",
+            "inputRequests": {
+                format!("approve_{id}"): {
+                    "method": "elicitation/create",
+                    "params": {
+                        "mode": "url",
+                        "message": message,
+                        "url": url,
+                    },
+                },
+            },
+        });
+    }
+    let link = ticket["approval_url"]
+        .as_str()
+        .map_or_else(String::new, |u| format!(" Open: {u}"));
+    tool_result(
+        reply.status,
+        &Value::String(format!(
+            "The grant holds this call until a person approves it. Approval id: {id}. Wait with grant_approval, then make the same call again.{link}"
+        )),
+    )
 }
 
 async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value, RpcError> {
@@ -367,6 +456,7 @@ async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value,
             headers: Vec::new(),
             body: Some(Value::Object(args)),
         },
+        "tool_call" => tool_call(&args)?,
         "grant_release" => Call {
             method: "POST".to_owned(),
             uri: "/grant/release".to_owned(),
@@ -385,10 +475,34 @@ async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value,
             headers: Vec::new(),
             body: None,
         },
+        "grant_approval" => Call {
+            method: "GET".to_owned(),
+            uri: approval_uri(&args)?,
+            headers: Vec::new(),
+            body: None,
+        },
         other => return Err(bad_params(format!("unknown tool {other}"))),
     };
     let reply = run(san, token, call).await?;
     Ok(tool_result(reply.status, &reply.body))
+}
+
+/// The REST call of the `tool_call` tool.
+fn tool_call(args: &Map<String, Value>) -> Result<Call, RpcError> {
+    only_args(args, &["integration", "tool", "input", "goal", "intent"])?;
+    let key = str_arg(args, "integration")?;
+    let tool = str_arg(args, "tool")?;
+    // The REST route checks the texts. Here they only become headers.
+    let purpose = CallPurpose {
+        goal: opt_str(args, "goal").map(str::to_owned),
+        intent: opt_str(args, "intent").map(str::to_owned),
+    };
+    Ok(Call {
+        method: "POST".to_owned(),
+        uri: format!("/grant/tools/{}/{}", seg(key), seg(tool)),
+        headers: purpose.headers().into_iter().collect(),
+        body: Some(json!({ "input": args.get("input").cloned().unwrap_or(Value::Null) })),
+    })
 }
 
 /// The URI of the `grant_tree` tool. Only an id goes into the query.
@@ -410,6 +524,26 @@ fn runway_uri(args: &Map<String, Value>) -> Result<String, RpcError> {
         ),
     };
     Ok(with_query("/grant/runway", &[grant_id_arg(args)?, window]))
+}
+
+/// The URI of the `grant_approval` tool. Only a parsed id and a whole
+/// number go into the path and the query.
+fn approval_uri(args: &Map<String, Value>) -> Result<String, RpcError> {
+    only_args(args, &["approval_id", "wait_ms"])?;
+    let id = args
+        .get("approval_id")
+        .and_then(Value::as_str)
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .ok_or_else(|| bad_params("approval_id must be an approval id"))?;
+    let wait = match args.get("wait_ms") {
+        None | Some(Value::Null) => None,
+        Some(w) => Some(
+            w.as_u64()
+                .map(|w| format!("wait_ms={w}"))
+                .ok_or_else(|| bad_params("wait_ms must be a whole number"))?,
+        ),
+    };
+    Ok(with_query(&format!("/grant/approvals/{id}"), &[wait]))
 }
 
 /// Refuses an argument that is not in `known`.
@@ -510,11 +644,13 @@ mod tests {
             [
                 "grant_get",
                 "proxy",
+                "tool_call",
                 "grant_check",
                 "grant_narrow",
                 "grant_release",
                 "grant_tree",
-                "grant_runway"
+                "grant_runway",
+                "grant_approval"
             ]
         );
     }

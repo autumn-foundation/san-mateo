@@ -34,6 +34,7 @@ fn narrow_spec(
         expires_in_ms: expires_in.map(millis).transpose()?,
         max_uses,
         require_purpose,
+        approval: san_mateo::store::ApprovalMode::None,
         require_dpop,
         dpop_jkt,
     })
