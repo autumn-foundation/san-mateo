@@ -86,7 +86,7 @@ async fn import(h: &Harness, key: &str, id: &str, end_user: Option<&str>) {
 }
 
 fn read(key: &str) -> GrantIntegration {
-    GrantIntegration::new(key.into(), false)
+    GrantIntegration::new(key, false)
 }
 
 async fn grant(h: &Harness, name: &str, user: &str, keys: &[&str]) -> (uuid::Uuid, String) {
