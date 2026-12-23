@@ -86,10 +86,7 @@ async fn import(h: &Harness, key: &str, id: &str, end_user: Option<&str>) {
 }
 
 fn read(key: &str) -> GrantIntegration {
-    GrantIntegration {
-        key: key.into(),
-        write: false,
-    }
+    GrantIntegration::new(key.into(), false)
 }
 
 async fn grant(h: &Harness, name: &str, user: &str, keys: &[&str]) -> (uuid::Uuid, String) {
@@ -104,6 +101,9 @@ async fn grant(h: &Harness, name: &str, user: &str, keys: &[&str]) -> (uuid::Uui
                 expires_in_ms: DAY_MS,
                 max_uses: None,
                 require_purpose: false,
+                approval: san_mateo::store::ApprovalMode::None,
+                require_dpop: false,
+                dpop_jkt: None,
             },
         )
         .await
