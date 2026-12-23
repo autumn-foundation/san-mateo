@@ -517,6 +517,15 @@ fn connection_list_sql(env: &str, filter: &ConnectionFilter) -> (String, Vec<Str
              CROSS JOIN sm_connections ON sm_connections.id = r.connection \
              WHERE r.key = ? AND r.value = ? AND environment = ?"
         )
+    } else if filter.end_user_id.is_some() && filter.connection_id.is_none() {
+        // An end user has few connections. Without `INDEXED BY`, SQLite
+        // takes a list index for the `ORDER BY` and reads each connection
+        // of the integration or of the environment. The sort of the few
+        // rows of the end user costs less.
+        format!(
+            "SELECT {CONNECTION_COLUMNS} FROM sm_connections \
+             INDEXED BY sm_connections_end_user WHERE environment = ?"
+        )
     } else {
         format!("SELECT {CONNECTION_COLUMNS} FROM sm_connections WHERE environment = ?")
     };
@@ -2662,6 +2671,44 @@ mod tests {
         assert!(!text.contains("SCAN sm_connections"), "{text}");
     }
 
+    /// The connections of an end user (the grant calls, `GET /grant` and
+    /// `GET /connections?endUserId=`) come from `sm_connections_end_user`:
+    /// a few rows. The list indexes give the order of the list, but they
+    /// read each connection of the integration or of the environment.
+    #[test]
+    fn the_end_user_lookup_reads_the_end_user_index() {
+        for key in [None, Some("crm".to_owned())] {
+            let filter = ConnectionFilter {
+                provider_config_key: key,
+                end_user_id: Some("user-1".to_owned()),
+                ..ConnectionFilter::default()
+            };
+            let text = list_plan(&filter).join("\n");
+            assert!(
+                text.contains(
+                    "SEARCH sm_connections USING INDEX sm_connections_end_user \
+                     (environment=? AND end_user_id=?)"
+                ),
+                "{text}"
+            );
+        }
+        // A connection id with its integration is one row of the unique key.
+        let filter = ConnectionFilter {
+            provider_config_key: Some("crm".to_owned()),
+            connection_id: Some("acct-1".to_owned()),
+            end_user_id: Some("user-1".to_owned()),
+            ..ConnectionFilter::default()
+        };
+        let text = list_plan(&filter).join("\n");
+        assert!(
+            text.contains(
+                "SEARCH sm_connections USING INDEX sqlite_autoindex_sm_connections_2 \
+                 (environment=? AND provider_config_key=? AND connection_id=?)"
+            ),
+            "{text}"
+        );
+    }
+
     #[test]
     fn records_and_sync_states_cascade_from_connections() {
         let sql = full_migrations_sql();
@@ -2708,25 +2755,16 @@ mod tests {
 
     #[test]
     fn the_connection_list_of_an_integration_reads_the_index_order() {
-        for filter in [
-            ConnectionFilter {
-                provider_config_key: Some("crm".into()),
-                ..ConnectionFilter::default()
-            },
-            ConnectionFilter {
-                provider_config_key: Some("crm".into()),
-                end_user_id: Some("u1".into()),
-                ..ConnectionFilter::default()
-            },
-        ] {
-            let plan = list_plan(&filter);
-            assert!(
-                plan.iter()
-                    .any(|l| l.contains("USING INDEX sm_connections_list")),
-                "{plan:?}"
-            );
-            assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
-        }
+        let plan = list_plan(&ConnectionFilter {
+            provider_config_key: Some("crm".into()),
+            ..ConnectionFilter::default()
+        });
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("USING INDEX sm_connections_list")),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
     }
 
     #[test]

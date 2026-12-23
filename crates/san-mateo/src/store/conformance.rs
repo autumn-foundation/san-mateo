@@ -45,6 +45,7 @@ where
     connection_writes_keep_the_read_time(make().await).await;
     connection_list_filters(make().await).await;
     connection_list_of_an_environment_orders_ties_by_id(make().await).await;
+    connection_list_of_an_end_user_orders_ties_by_id(make().await).await;
     connection_keys_match_the_list(make().await).await;
     connections_by_id(make().await).await;
     connection_list_by_config_value(make().await).await;
@@ -97,6 +98,19 @@ where
 
 fn env() -> String {
     format!("env-{}", Uuid::new_v4().simple())
+}
+
+/// Returns a far-future instant in a window of 100,000 seconds that is
+/// almost always new for each call.
+///
+/// A test that reads rows of all environments in a time range uses it. The
+/// rows of earlier runs on the same database are then not in its range.
+/// The maximum is below 2^53 microseconds: a store can keep the instant as
+/// microseconds in a 2^53 integer.
+fn far_window() -> DateTime<Utc> {
+    let slot = i64::try_from(Uuid::new_v4().as_u128() % 40_000).unwrap();
+    Utc.timestamp_opt(4_200_000_000 + slot * 100_000, 0)
+        .unwrap()
 }
 
 fn t(secs: i64) -> DateTime<Utc> {
@@ -348,6 +362,71 @@ pub async fn connection_list_filters(s: Arc<dyn Store>) {
         ids(s.list_connections(&e, &by_id).await.unwrap()),
         vec!["c2"]
     );
+}
+
+/// The list of an end user comes in the order (`created_at`, `id`).
+///
+/// With and without an integration, it has only the rows of that end user
+/// in that environment. Rows with the same time come in id order. A row
+/// with no end user or with another end user is not in the list.
+pub async fn connection_list_of_an_end_user_orders_ties_by_id(s: Arc<dyn Store>) {
+    let e = env();
+    let other = env();
+    let user = |id: &str| EndUser {
+        id: id.to_owned(),
+        ..EndUser::default()
+    };
+    let mut all = Vec::new();
+    for (n, key) in ["gh", "slack", "gh", "jira", "gh", "slack", "gh", "gh"]
+        .iter()
+        .enumerate()
+    {
+        let mut r = connection(&e, key, &format!("c{n}"));
+        // Rows at t(5) and at t(9), in a mixed order.
+        r.created_at = if n % 3 == 0 { t(9) } else { t(5) };
+        r.end_user = match n {
+            3 => None,
+            5 => Some(user("u2")),
+            _ => Some(user("u1")),
+        };
+        all.push(r);
+    }
+    let mut x = connection(&other, "gh", "c0");
+    x.created_at = t(5);
+    x.end_user = Some(user("u1"));
+    all.push(x);
+    for r in all.iter().rev() {
+        s.upsert_connection(r.clone()).await.unwrap();
+    }
+    for key in [None, Some("gh"), Some("slack"), Some("none")] {
+        let mut want: Vec<_> = all
+            .iter()
+            .filter(|r| r.environment == e)
+            .filter(|r| r.end_user.as_ref().is_some_and(|u| u.id == "u1"))
+            .filter(|r| key.is_none_or(|k| r.provider_config_key == k))
+            .map(|r| (r.created_at, r.id))
+            .collect();
+        want.sort();
+        let filter = ConnectionFilter {
+            provider_config_key: key.map(str::to_owned),
+            end_user_id: Some("u1".to_owned()),
+            ..ConnectionFilter::default()
+        };
+        let got: Vec<_> = s
+            .list_connections(&e, &filter)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.created_at, r.id))
+            .collect();
+        assert_eq!(got, want, "{key:?}");
+    }
+    // An end user with no connection: an empty list.
+    let filter = ConnectionFilter {
+        end_user_id: Some("nobody".to_owned()),
+        ..ConnectionFilter::default()
+    };
+    assert!(s.list_connections(&e, &filter).await.unwrap().is_empty());
 }
 
 /// The list of an environment with no filter comes in the order
@@ -748,8 +827,9 @@ pub async fn integration_delete_cascades(s: Arc<dyn Store>) {
 
 pub async fn expiring_connections(s: Arc<dyn Store>) {
     let e = env();
-    // Use far-future instants, so rows of other tests do not interfere.
-    let base = Utc.timestamp_opt(4_000_000_000, 0).unwrap();
+    // A far-future window of this run only, so rows of other tests and of
+    // earlier runs do not interfere.
+    let base = far_window();
     let mut soon = connection(&e, "gh", "soon");
     soon.credentials_expires_at = Some(base + Duration::seconds(10));
     let mut sooner = connection(&e, "gh", "sooner");
@@ -765,7 +845,11 @@ pub async fn expiring_connections(s: Arc<dyn Store>) {
         s.upsert_connection(r).await.unwrap();
     }
     let got: Vec<String> = s
-        .connections_expiring_before(base + Duration::seconds(60), None, 1_000)
+        .connections_expiring_before(
+            base + Duration::seconds(60),
+            Some((base, Uuid::nil())),
+            1_000,
+        )
         .await
         .unwrap()
         .into_iter()
@@ -782,8 +866,9 @@ pub async fn expiring_connections(s: Arc<dyn Store>) {
 
 pub async fn expiring_connections_page_with_a_cursor(s: Arc<dyn Store>) {
     let e = env();
-    // Far-future instants, so rows of other tests do not interfere.
-    let base = Utc.timestamp_opt(4_010_000_000, 0).unwrap();
+    // A far-future window of this run only, so rows of other tests and of
+    // earlier runs do not interfere.
+    let base = far_window();
     let mut ids = Vec::new();
     for (i, secs) in [5, 5, 7, 9].into_iter().enumerate() {
         let mut r = connection(&e, "gh", &format!("c{i}"));
