@@ -28,6 +28,11 @@ version change can break the API.
 
 ### Security
 
+- **A `null` does not release a grant.** `POST /grant/release` and the
+  `grant_release` MCP tool read `{"grant_id": null}` as no `grant_id`,
+  and ended the grant of the caller and each grant below it. Now a `null`
+  `grant_id` or a `null` body gives 400 `invalid_body` and ends nothing.
+  To end your own grant, send no body or `{}`.
 - **A revoked grant ends its MCP sign-in.** A grant sign-in refreshed to a
   new grant after the owner revoked the current one, or after the holder
   released it. Now that refresh revokes the sign-in and gives
@@ -269,13 +274,32 @@ version change can break the API.
   read time. For an app with its own `Store`: `upsert_connection` on a
   stored connection and `update_connection` must keep the stored
   `last_fetched_at` (the conformance suite checks it). No migration.
+- **A denied `OAUTH1` connect tells the integrator.** X/Twitter sends a
+  denial back with only `denied=<request token>`. The callback found no
+  flow, so the end user saw `invalid_oauth_state` and no `auth` webhook
+  went out. Now it gives `authorization_denied` and sends the failure
+  webhook. The message no longer holds the request token. Issue #123.
 - **The grant tree shows no limit for a used grant with no limit.**
   `GET /grants/{id}/tree` gave such a grant a `calls_left` and an
   `effective_calls_left` near 2^64, not `null`. Its children counted in
   the `promised` calls of their parent, so a tree with no limit at all
   said `oversubscribed`. `POST /grant/check` gave `null`.
+- **The grant tree holds each field of a grant.** `GET /grants/{id}/tree`
+  and `GET /grant/tree` left out `end_user_id`, `require_purpose`,
+  `created_at`, `revoked_at`, `approval`, `require_dpop`, `dpop_jkt` and
+  `authorization_details`. Now each node has the fields of
+  `GET /grants/{id}`, as ADR 0039 says (#113).
 ### Changed
 
+- **The connect pages tell the person what to do next.** Each error page
+  and each form error has a next step, such as "Go back to the app to get
+  a new link". A provider error shows no developer text, and the code has
+  its own line. The OAuth result page names the integration by its display
+  name. A form error marks the field with `aria-invalid`. A form success
+  closes the popup, as the OAuth flow does, and a form with an expired
+  connect session sends `AUTHORIZATION_FAILED` to the opener. The message
+  for a config value that fails its pattern has the pattern and the
+  catalog example, also in the JSON error. (#86)
 - **A SQLite record save writes only a pruned record with the same
   data.** `SqliteStore` and `DoStore` sent `UPDATE ... AND data = ''`
   for each record of a save batch with the same data, to put back the

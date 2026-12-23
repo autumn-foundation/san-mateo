@@ -397,32 +397,23 @@ fn runway_json(r: &GrantRunway) -> Value {
     }})
 }
 
-/// The reply of a tree route. It holds no token.
+/// The reply of a tree route. Each node is the grant as [`grant_json`]
+/// gives it, with its place in the tree. It holds no token.
 fn tree_json(t: &GrantTree) -> Value {
     let nodes: Vec<Value> = t
         .nodes
         .iter()
         .map(|n| {
-            let g = &n.grant;
-            json!({
-                "id": g.id,
-                "parent_id": g.parent_id,
-                "depth": n.depth,
-                "display_name": g.display_name,
-                "integrations": g.integrations,
-                "expires_at": rfc3339(g.expires_at),
-                "last_used_at": g.last_used_at.map(rfc3339),
-                "actor": g.actor,
-                "uses": g.uses,
-                "max_uses": g.max_uses,
-                "calls_left": n.calls_left,
-                "standing": standing_name(n.standing),
-                "effective_standing": standing_name(n.effective_standing),
-                "effective_calls_left": n.effective_calls_left,
-                "children": n.children,
-                "promised": n.promised,
-                "oversubscribed": n.oversubscribed(),
-            })
+            let mut v = grant_json(&n.grant);
+            v["depth"] = json!(n.depth);
+            v["calls_left"] = json!(n.calls_left);
+            v["standing"] = json!(standing_name(n.standing));
+            v["effective_standing"] = json!(standing_name(n.effective_standing));
+            v["effective_calls_left"] = json!(n.effective_calls_left);
+            v["children"] = json!(n.children);
+            v["promised"] = json!(n.promised);
+            v["oversubscribed"] = json!(n.oversubscribed());
+            v
         })
         .collect();
     json!({ "data": {
@@ -576,12 +567,20 @@ pub(super) async fn release_grant(
 ) -> ApiResult<axum::Json<Value>> {
     let token = holder.0.as_str();
     // A release cannot be undone. Take only an object or no body, so that
-    // a JSON array (which serde reads as a struct) does not release.
-    let b = match body_json::<Option<Value>>(&body)? {
-        None => ReleaseBody::default(),
-        Some(v @ Value::Object(_)) => serde_json::from_value::<ReleaseBody>(v)
-            .map_err(|e| invalid(format!("the body is not valid: {e}")))?,
-        Some(_) => return Err(invalid("the body must be a JSON object")),
+    // a JSON array (which serde reads as a struct) does not release. A
+    // `null` is an id that the caller did not set, not the default: an
+    // agent that means to end a child must not end itself.
+    let b = if body.is_empty() {
+        ReleaseBody::default()
+    } else {
+        match body_json::<Value>(&body)? {
+            Value::Object(m) if m.get("grant_id").is_some_and(Value::is_null) => {
+                return Err(invalid("grant_id must be a grant id, not null"));
+            }
+            v @ Value::Object(_) => serde_json::from_value::<ReleaseBody>(v)
+                .map_err(|e| invalid(format!("the body is not valid: {e}")))?,
+            _ => return Err(invalid("the body must be a JSON object")),
+        }
     };
     let target = b.grant_id.as_deref().map(grant_id).transpose()?;
     let released = san.release_grant(token, target).await?;
