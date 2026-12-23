@@ -140,10 +140,7 @@ async fn service() -> (SanMateo, String) {
             GrantSpec {
                 display_name: "Support agent".to_owned(),
                 end_user_id: "user-007".to_owned(),
-                integrations: vec![GrantIntegration {
-                    key: "crm".to_owned(),
-                    write: true,
-                }],
+                integrations: vec![GrantIntegration::new("crm".to_owned(), true)],
                 expires_in_ms: 3_600_000,
                 max_uses: Some(MAX_USES),
                 require_purpose: true,
@@ -159,10 +156,7 @@ async fn service() -> (SanMateo, String) {
             root.token.expose(),
             NarrowSpec {
                 display_name: "Contact lookup".to_owned(),
-                integrations: Some(vec![GrantIntegration {
-                    key: "crm".to_owned(),
-                    write: false,
-                }]),
+                integrations: Some(vec![GrantIntegration::new("crm".to_owned(), false)]),
                 max_uses: Some(MAX_USES),
                 require_purpose: true,
                 ..NarrowSpec::default()
