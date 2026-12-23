@@ -298,6 +298,9 @@ pub struct McpToken {
     pub scope: Option<String>,
     /// The refresh token, when the sign-in has one.
     pub refresh_token: Option<crate::Secret>,
+    /// The integrations of a grant token as RFC 9396 authorization
+    /// details (ADR 0047). `None` for an API key.
+    pub authorization_details: Option<Vec<super::AuthorizationDetail>>,
     /// The DPoP key thumbprint that the access token is bound to (ADR
     /// 0046). The token type is then `DPoP`, else `Bearer`.
     pub dpop_jkt: Option<String>,
@@ -688,7 +691,7 @@ impl SanMateo {
                     return Err(invalid("end_user_id must not be empty"));
                 }
                 check_ttl(*expires_in_ms)?;
-                check_integrations(integrations)?;
+                check_integrations(integrations.clone())?;
                 for i in integrations {
                     self.inner
                         .store
@@ -1233,6 +1236,7 @@ impl SanMateo {
                     expires_in: life_ms / 1000,
                     scope: Some(scopes.join(" ")),
                     refresh_token: None,
+                    authorization_details: None,
                     dpop_jkt: jkt.map(str::to_owned),
                     issued_token_type: None,
                 })
@@ -1268,6 +1272,9 @@ impl SanMateo {
                     expires_in: life_ms / 1000,
                     scope: None,
                     refresh_token: None,
+                    authorization_details: Some(super::to_authorization_details(
+                        &created.grant.integrations,
+                    )),
                     dpop_jkt: jkt.map(str::to_owned),
                     issued_token_type: None,
                 })

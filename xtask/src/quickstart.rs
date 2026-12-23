@@ -19,6 +19,7 @@
 //! `target/quickstart/session.log`. Unix only. Port 3003 must be free,
 //! because the README uses it.
 
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write as _;
@@ -67,6 +68,8 @@ pub const KEPT_VARS: &[&str] = &[
 /// What the run does with one `sh` block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
+    /// A block of commands that must only exit 0, for example `cargo add`.
+    Setup(String),
     /// The block that starts the server. The text has the background
     /// change.
     Server(String),
@@ -194,10 +197,15 @@ pub fn mask(text: &str) -> String {
     out
 }
 
+/// Wants exit code 0 of a block.
+fn check_exit(_output: &str, exit: &str) -> Option<String> {
+    (exit.trim() != "0").then(|| format!("the block exited with {}", exit.trim()))
+}
+
 /// Checks the output of a request block. Gives the reason for a failure.
 pub fn check_replies(output: &str, exit: &str) -> Option<String> {
-    if exit.trim() != "0" {
-        return Some(format!("the block exited with {}", exit.trim()));
+    if let Some(why) = check_exit(output, exit) {
+        return Some(why);
     }
     if output.contains("\"error\"") {
         return Some("a reply holds an error".into());
@@ -235,6 +243,17 @@ pub struct Outcome {
     pub detail: String,
 }
 
+/// Where and with what a session runs.
+#[derive(Debug)]
+pub struct Place<'a> {
+    /// The directory of the user.
+    pub dir: &'a Path,
+    /// The directory for the log and the server files.
+    pub work: &'a Path,
+    /// Variables that the session gets on top of [`KEPT_VARS`].
+    pub env: &'a [(&'a str, OsString)],
+}
+
 /// The state of one run.
 struct Session {
     child: Child,
@@ -260,7 +279,8 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn start(root: &Path, work: &Path) -> Result<Self> {
+    fn start(place: &Place<'_>) -> Result<Self> {
+        let work = place.work;
         let log = work.join("session.log");
         let pid_file = work.join("server.pid");
         let exit_file = work.join("server.exit");
@@ -275,7 +295,8 @@ impl Session {
         let mut child = command
             .env("SM_QS_PID", &pid_file)
             .env("SM_QS_EXIT", &exit_file)
-            .current_dir(root)
+            .envs(place.env.iter().map(|(name, value)| (name, value)))
+            .current_dir(place.dir)
             .stdin(Stdio::piped())
             .stderr(out.try_clone()?)
             .stdout(out)
@@ -329,7 +350,14 @@ impl Session {
         }
     }
 
-    fn run_block(&mut self, n: usize, block: &str) -> Result<Option<String>> {
+    /// Types a block and waits for its end. `check` reads its output and
+    /// its exit code.
+    fn run_block(
+        &mut self,
+        n: usize,
+        block: &str,
+        check: fn(&str, &str) -> Option<String>,
+    ) -> Result<Option<String>> {
         self.type_text(&format!(
             "echo {m}_start\n{block}\necho {m}_end $?\n",
             m = marker(n)
@@ -337,7 +365,7 @@ impl Session {
         let end = Instant::now() + STEP_LIMIT;
         loop {
             if let Some((output, exit)) = block_output(&self.log_text(), n) {
-                return Ok(check_replies(&output, &exit));
+                return Ok(check(&output, &exit));
             }
             if Instant::now() >= end {
                 return Ok(Some("no end of the block in 60 s".into()));
@@ -374,14 +402,19 @@ fn verdict(failure: Option<String>, ok_detail: &str) -> (&'static str, String) {
     failure.map_or_else(|| ("ok", ok_detail.to_string()), |why| ("FAILED", why))
 }
 
-/// Runs the steps. Gives one outcome for each block and one for the stop.
-fn walk(root: &Path, work: &Path, steps: &[Step]) -> Result<(Vec<Outcome>, String)> {
-    let mut session = Session::start(root, work)?;
+/// Runs the steps. Gives one outcome for each block, and one for the stop
+/// when `stop` is true. Without it, the end of the run kills the server.
+pub fn walk(place: &Place<'_>, steps: &[Step], stop: bool) -> Result<(Vec<Outcome>, String)> {
+    let mut session = Session::start(place)?;
     let mut outcomes = Vec::new();
     let mut up = false;
     for (i, step) in steps.iter().enumerate() {
         let block = i + 1;
         let (status, detail) = match step {
+            Step::Setup(text) => verdict(
+                session.run_block(block, text, check_exit)?,
+                "each command exits 0",
+            ),
             Step::Server(text) => {
                 session.type_text(text)?;
                 let failure = session.wait_up();
@@ -390,9 +423,10 @@ fn walk(root: &Path, work: &Path, steps: &[Step]) -> Result<(Vec<Outcome>, Strin
             }
             Step::Skip(_, why) => ("skipped", (*why).to_string()),
             Step::Requests(_) if !up => ("skipped", "the server is not up".to_string()),
-            Step::Requests(text) => {
-                verdict(session.run_block(block, text)?, "each reply holds data")
-            }
+            Step::Requests(text) => verdict(
+                session.run_block(block, text, check_replies)?,
+                "each reply holds data",
+            ),
         };
         outcomes.push(Outcome {
             block,
@@ -400,7 +434,7 @@ fn walk(root: &Path, work: &Path, steps: &[Step]) -> Result<(Vec<Outcome>, Strin
             detail,
         });
     }
-    if up {
+    if up && stop {
         let (status, detail) = verdict(
             session.stop_server()?,
             "SIGTERM stops the server with exit code 0",
@@ -416,12 +450,12 @@ fn walk(root: &Path, work: &Path, steps: &[Step]) -> Result<(Vec<Outcome>, Strin
     Ok((outcomes, log))
 }
 
-/// Returns the report of a run as text.
-pub fn report(steps: &[Step], outcomes: &[Outcome], minutes: f64) -> String {
-    let commands: usize = steps
+/// Returns the count of command lines in `steps`.
+pub fn command_lines(steps: &[Step]) -> usize {
+    steps
         .iter()
         .map(|s| match s {
-            Step::Server(t) | Step::Requests(t) | Step::Skip(t, _) => t
+            Step::Setup(t) | Step::Server(t) | Step::Requests(t) | Step::Skip(t, _) => t
                 .lines()
                 .filter(|l| {
                     let l = l.trim();
@@ -429,7 +463,12 @@ pub fn report(steps: &[Step], outcomes: &[Outcome], minutes: f64) -> String {
                 })
                 .count(),
         })
-        .sum();
+        .sum()
+}
+
+/// Returns the report of a run as text.
+pub fn report(steps: &[Step], outcomes: &[Outcome], minutes: f64) -> String {
+    let commands = command_lines(steps);
     let failed = outcomes.iter().filter(|o| o.status == "FAILED").count();
     let mut out = String::new();
     // Writes to a String do not fail.
@@ -458,7 +497,15 @@ pub fn run(root: &Path) -> Result<()> {
         .with_context(|| format!("port {PORT} is in use; the README commands use it"))?;
     let work = fs::temp_dir()?;
     let started = Instant::now();
-    let (outcomes, log) = walk(root, work.path(), &steps)?;
+    let (outcomes, log) = walk(
+        &Place {
+            dir: root,
+            work: work.path(),
+            env: &[],
+        },
+        &steps,
+        true,
+    )?;
     let minutes = started.elapsed().as_secs_f64() / 60.0;
     let keep = root.join("target/quickstart");
     std::fs::create_dir_all(&keep)?;

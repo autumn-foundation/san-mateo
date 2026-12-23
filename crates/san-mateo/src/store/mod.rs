@@ -391,13 +391,129 @@ pub struct McpAuthDecision {
     pub code_expires_at: Option<DateTime<Utc>>,
 }
 
-/// One integration that a grant lists, with its access class.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One integration that a grant lists, with its access class and its
+/// finer rules (ADR 0047).
+///
+/// Each finer rule can only take calls away. A field that is `None` adds no
+/// rule, except `tools`: a grant with no tool list calls no tool. An
+/// unknown field is an error, so that a typo cannot widen a grant.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GrantIntegration {
     /// The integration key (`provider_config_key`).
     pub key: String,
     /// `true`: every method. `false`: `GET`, `HEAD` and `OPTIONS` only.
     pub write: bool,
+    /// The HTTP methods that the proxy allows, in upper case. `None`: each
+    /// method that `write` allows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub methods: Option<Vec<String>>,
+    /// The path patterns that the proxy allows, for example
+    /// `/repos/acme/*/issues/**`. `*` is one segment, a last `**` is the
+    /// rest of the path. `None`: each path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+    /// The tools (actions) that the grant can call. `None`: no tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    /// The most calls in a rate window, beside `max_uses`. `None`: no
+    /// window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<RateWindow>,
+}
+
+impl GrantIntegration {
+    /// An integration with an access class and no finer rule.
+    #[must_use]
+    pub fn new(key: impl Into<String>, write: bool) -> Self {
+        Self {
+            key: key.into(),
+            write,
+            ..Self::default()
+        }
+    }
+}
+
+/// A rate window of one integration of a grant: at most `calls` calls in
+/// `window_ms` milliseconds (ADR 0047). A window starts at the first call
+/// after the last window ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateWindow {
+    /// The most calls in one window.
+    pub calls: u64,
+    /// The length of one window, in milliseconds.
+    pub window_ms: u64,
+}
+
+/// One grant that a call charges, as [`Store::charge_grants`] takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantCharge {
+    /// The grant.
+    pub id: Uuid,
+    /// The rate window of the integration of the call, if the grant has
+    /// one.
+    pub rate: Option<RateCharge>,
+}
+
+impl GrantCharge {
+    /// A charge with no rate window.
+    #[must_use]
+    pub const fn plain(id: Uuid) -> Self {
+        Self { id, rate: None }
+    }
+}
+
+/// The rate window that a charge counts against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateCharge {
+    /// The integration key: each integration of a grant has its own window.
+    pub integration: String,
+    /// The limits of the window.
+    pub window: RateWindow,
+}
+
+/// The stored state of one rate window of a grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantWindowRow {
+    /// The grant.
+    pub grant_id: Uuid,
+    /// The integration key.
+    pub integration: String,
+    /// The start of the current window.
+    pub window_start: DateTime<Utc>,
+    /// The calls in the current window.
+    pub uses: u64,
+}
+
+/// Charges one rate window with [`crate::policy::rate_window_charge`].
+///
+/// `row` is the stored window, if any. Returns the new state, or `None`
+/// when the window refuses the call. Each store calls this inside the
+/// transaction of the charge, so the proved kernel decides.
+#[must_use]
+pub fn charge_window(
+    row: Option<&GrantWindowRow>,
+    window: RateWindow,
+    at: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, u64)> {
+    let ms = |t: DateTime<Utc>| u64::try_from(t.timestamp_millis()).unwrap_or(0);
+    let (allowed, start, uses) = crate::policy::rate_window_charge(
+        ms(at),
+        row.is_some(),
+        row.map_or(0, |r| ms(r.window_start)),
+        row.map_or(0, |r| r.uses),
+        window.calls,
+        window.window_ms,
+    );
+    if !allowed {
+        return None;
+    }
+    let start = match row {
+        Some(r) if ms(r.window_start) == start => r.window_start,
+        _ => at,
+    };
+    Some((start, uses))
 }
 
 /// A stored grant: a right for one agent to call the connections of one
@@ -997,10 +1113,16 @@ pub trait Store: Send + Sync + 'static {
     /// when the grant does not exist, does not require DPoP or already has
     /// a key: the first bind wins.
     async fn bind_grant_key(&self, env: &str, id: Uuid, jkt: &str) -> Result<bool>;
-    /// Counts one call against each grant of `ids`, in one transaction.
-    /// Each grant must exist, must not be revoked, and must have a call
-    /// left. Otherwise nothing changes and the result is `false`.
-    async fn charge_grants(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<bool>;
+    /// Counts one call against each grant of `charges`, in one
+    /// transaction. Each grant must exist, must not be revoked, and must
+    /// have a call left. A charge with a rate window must also have a call
+    /// left in the window of its integration, by [`charge_window`], and
+    /// moves that window. Otherwise nothing changes and the result is
+    /// `false`.
+    async fn charge_grants(&self, charges: &[GrantCharge], at: DateTime<Utc>) -> Result<bool>;
+    /// Reads the rate windows of the grants of `ids`, sorted by grant and
+    /// integration.
+    async fn list_grant_windows(&self, ids: &[Uuid]) -> Result<Vec<GrantWindowRow>>;
     /// Appends an entry to the call log of the grants.
     async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()>;
     /// Lists the call log of a grant, newest first, at most `limit` rows.

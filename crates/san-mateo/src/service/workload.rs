@@ -22,6 +22,7 @@
 
 use chrono::{DateTime, Utc};
 
+use super::grant_rules::narrow_rules;
 use super::id_jag::{asked_integrations, grant_error, integration_scopes};
 use super::mcp_auth::{MCP_SCOPE, token_error};
 use super::{
@@ -176,7 +177,7 @@ impl TrustedWorkload {
             }
         }
         if !self.integrations.is_empty() {
-            super::grants::check_integrations(&self.integrations)?;
+            super::grants::check_integrations(self.integrations.clone())?;
         }
         super::grants::check_ttl(self.expires_in_ms)?;
         if self.max_assertion_life_ms == 0
@@ -291,9 +292,22 @@ fn exchanged_integrations(
                 actor.map_or(FIT_WRITE, |a| a.class_of(key)),
                 asked.map_or(FIT_WRITE, |q| class_in(q, key)),
             );
-            (class != FIT_DROP).then(|| GrantIntegration {
-                key: key.to_owned(),
-                write: class == FIT_WRITE,
+            (class != FIT_DROP).then(|| {
+                // The finer rules of the parent hold, and the rules of the
+                // actor narrow them (ADR 0047).
+                let base = parent
+                    .iter()
+                    .find(|i| i.key == key)
+                    .cloned()
+                    .unwrap_or_else(|| GrantIntegration::new(key, true));
+                let mut out = match actor.and_then(|a| a.integrations.iter().find(|i| i.key == key))
+                {
+                    Some(rules) => narrow_rules(&base, rules),
+                    None => base,
+                };
+                key.clone_into(&mut out.key);
+                out.write = class == FIT_WRITE;
+                out
             })
         })
         .collect()
@@ -821,16 +835,23 @@ impl SanMateo {
                 "token exchange: a workload holds a child grant"
             );
         }
-        let left_ms = (created.grant.expires_at - now).num_milliseconds();
-        Ok(Ok(McpToken {
-            access_token: created.token,
-            expires_in: u64::try_from(left_ms).unwrap_or(0) / 1000,
-            access_id: created.grant.id,
-            scope: Some(integration_scopes(&created.grant.integrations)),
-            refresh_token: None,
-            issued_token_type: Some(ACCESS_TOKEN_TYPE),
-            dpop_jkt: created.grant.dpop_jkt,
-        }))
+        Ok(Ok(exchange_reply(created, now)))
+    }
+}
+
+/// The token reply of a token exchange: the new child grant as an access
+/// token of the type [`ACCESS_TOKEN_TYPE`].
+fn exchange_reply(created: super::GrantCreated, now: DateTime<Utc>) -> McpToken {
+    let left_ms = (created.grant.expires_at - now).num_milliseconds();
+    McpToken {
+        access_token: created.token,
+        expires_in: u64::try_from(left_ms).unwrap_or(0) / 1000,
+        access_id: created.grant.id,
+        scope: Some(integration_scopes(&created.grant.integrations)),
+        refresh_token: None,
+        issued_token_type: Some(ACCESS_TOKEN_TYPE),
+        authorization_details: Some(super::to_authorization_details(&created.grant.integrations)),
+        dpop_jkt: created.grant.dpop_jkt,
     }
 }
 
@@ -870,10 +891,7 @@ mod tests {
     use super::*;
 
     fn gi(key: &str, write: bool) -> GrantIntegration {
-        GrantIntegration {
-            key: key.to_owned(),
-            write,
-        }
+        GrantIntegration::new(key, write)
     }
 
     fn spire() -> TrustedWorkload {
@@ -937,6 +955,29 @@ mod tests {
             vec![gi("github", false), gi("slack", true)]
         );
         assert!(exchanged_integrations(&[], Some(&actor), None).is_empty());
+    }
+
+    #[test]
+    fn an_exchange_keeps_the_finer_rules_of_the_parent_and_the_actor() {
+        let s = |v: &[&str]| Some(v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>());
+        let parent = vec![GrantIntegration {
+            methods: s(&["GET", "POST"]),
+            paths: s(&["/repos/**"]),
+            ..gi("github", true)
+        }];
+        let mut actor = spire();
+        actor.integrations = vec![GrantIntegration {
+            methods: s(&["GET"]),
+            ..gi("github", true)
+        }];
+        let out = exchanged_integrations(&parent, Some(&actor), None);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].methods, s(&["GET"]));
+        assert_eq!(out[0].paths, s(&["/repos/**"]));
+        assert!(out[0].write);
+        // Without an actor, the rules of the parent hold as they are.
+        let out = exchanged_integrations(&parent, None, None);
+        assert_eq!(out[0].methods, s(&["GET", "POST"]));
     }
 
     #[test]
