@@ -140,6 +140,8 @@ jobs:
         run: cargo xtask harvest-workflow-twice
       - name: "README quick start: the server (clean room)"
         run: cargo xtask quickstart
+      - name: "README: embed the core in a new project (clean room)"
+        run: cargo xtask quickstart-embed
 
   # The harvest-camel example is a separate workspace (ADR 0006). The root
   # jobs do not see it, so this job has its own gates.
