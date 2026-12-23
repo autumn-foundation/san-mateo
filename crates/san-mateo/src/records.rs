@@ -142,6 +142,19 @@ pub fn canonical_json(value: &Value) -> String {
     out
 }
 
+/// Writes the text of [`canonical_json`] for `value` at the end of `out`.
+pub(crate) fn push_canonical(value: &Value, out: &mut String) {
+    // A write to a `String` does not fail.
+    let _ = write_canonical(value, out);
+}
+
+/// Writes `s` as a JSON string, with the escapes of [`canonical_json`], at
+/// the end of `out`.
+pub(crate) fn push_json_str(s: &str, out: &mut String) {
+    // A write to a `String` does not fail.
+    let _ = write_json_str(s, out);
+}
+
 fn write_canonical<W: Write + ?Sized>(value: &Value, out: &mut W) -> fmt::Result {
     match value {
         Value::Object(map) => {
@@ -419,7 +432,7 @@ fn invalid(msg: impl Into<String>) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;
@@ -621,7 +634,7 @@ mod tests {
 
     /// JSON values with all the escape classes in text: control
     /// characters, quotes, back slashes, DEL and characters out of ASCII.
-    fn any_json() -> impl Strategy<Value = Value> {
+    pub(crate) fn any_json() -> impl Strategy<Value = Value> {
         let text = "[\\x00-\\x1f\"\\\\\\x7fa-z\u{e9}\u{2028}\u{1f600}]{0,8}";
         let leaf = prop_oneof![
             Just(Value::Null),

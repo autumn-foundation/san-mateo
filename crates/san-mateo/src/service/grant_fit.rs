@@ -5,16 +5,19 @@
 //! narrowed from it. For each integration of the grant,
 //! [`crate::policy::grant_fit`] gives the narrowest access. The Verus spec
 //! proves that this access allows each counted call, and that it never
-//! adds write access.
+//! adds write access. [`crate::policy::grant_fit_methods`] gives the
+//! narrowest method list, and the fit keeps only the tools that a call
+//! used (ADR 0047).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use super::{MAX_GRANT_CALLS, SanMateo, method_needs_write, verdict_name};
+use super::grant_rules::{mask_names, method_bit, methods_mask};
+use super::{MAX_GRANT_CALLS, SanMateo, TOOL_CALL_METHOD, method_needs_write, verdict_name};
 use crate::error::{Error, Result};
-use crate::policy::{FIT_DROP, FIT_WRITE, GRANT_ALLOW, grant_fit};
+use crate::policy::{FIT_DROP, FIT_WRITE, GRANT_ALLOW, METHOD_OTHER, grant_fit, grant_fit_methods};
 use crate::store::{GrantIntegration, GrantRow};
 
 /// The most integration keys in [`GrantFit::not_granted`].
@@ -33,6 +36,40 @@ pub struct IntegrationFit {
     pub writes: u64,
     /// The `FIT_*` value of [`crate::policy::grant_fit`].
     pub fit: u8,
+    /// The method list of the grant. `None`: each method.
+    pub methods: Option<Vec<String>>,
+    /// The methods that the fit keeps: those of the allowed proxy calls,
+    /// of the method list of the grant. `None`: keep the methods of the
+    /// grant, because the grant has no method list. A fit that added a
+    /// list to each grant would call nearly each grant too wide.
+    pub fit_methods: Option<Vec<String>>,
+    /// The tool list of the grant. `None`: no tool.
+    pub tools: Option<Vec<String>>,
+    /// The tools that the fit keeps: those of the allowed tool calls.
+    pub fit_tools: Option<Vec<String>>,
+}
+
+impl IntegrationFit {
+    /// The integration of the narrowest grant. Its paths and its rate
+    /// window are omitted, so a narrowing keeps those of the grant.
+    #[must_use]
+    pub fn narrowed(&self) -> GrantIntegration {
+        GrantIntegration {
+            methods: self.fit_methods.clone(),
+            tools: self.fit_tools.clone(),
+            ..GrantIntegration::new(self.key.clone(), self.fit == FIT_WRITE)
+        }
+    }
+
+    /// `true` when the fit keeps the access, the methods and the tools of
+    /// the grant.
+    fn unchanged(&self) -> bool {
+        let methods_kept = self.fit_methods.is_none()
+            || methods_mask(self.fit_methods.as_deref()) == methods_mask(self.methods.as_deref());
+        (self.fit == FIT_WRITE) == self.write
+            && methods_kept
+            && self.fit_tools.as_ref().map(Vec::len) == self.tools.as_ref().map(Vec::len)
+    }
 }
 
 /// What the fit suggests for the whole grant.
@@ -90,10 +127,7 @@ impl GrantFit {
         self.integrations
             .iter()
             .filter(|i| i.fit != FIT_DROP)
-            .map(|i| GrantIntegration {
-                key: i.key.clone(),
-                write: i.fit == FIT_WRITE,
-            })
+            .map(IntegrationFit::narrowed)
             .collect()
     }
 
@@ -104,16 +138,22 @@ impl GrantFit {
         if narrow.is_empty() {
             FitChange::Unused
         } else if narrow.len() == self.integrations.len()
-            && narrow
-                .iter()
-                .zip(&self.integrations)
-                .all(|(n, i)| n.write == i.write)
+            && self.integrations.iter().all(IntegrationFit::unchanged)
         {
             FitChange::None
         } else {
             FitChange::Narrow
         }
     }
+}
+
+/// What the allowed calls of one integration used.
+#[derive(Default)]
+struct Used {
+    calls: u64,
+    writes: u64,
+    methods: u16,
+    tools: BTreeSet<String>,
 }
 
 /// The grant `root` and each grant that was narrowed from it, root first.
@@ -155,7 +195,7 @@ impl SanMateo {
             .find(|r| r.id == id)
             .ok_or_else(|| Error::UnknownGrant(id.to_string()))?;
         let ids = subtree(&rows, id);
-        let mut counts: HashMap<&str, (u64, u64)> = HashMap::new();
+        let mut counts: HashMap<&str, Used> = HashMap::new();
         let mut refused: BTreeMap<&'static str, u64> = BTreeMap::new();
         let mut not_granted: BTreeSet<String> = BTreeSet::new();
         let mut since: Option<DateTime<Utc>> = None;
@@ -174,8 +214,13 @@ impl SanMateo {
                 if c.verdict == GRANT_ALLOW {
                     if let Some(i) = grant.integrations.iter().find(|i| i.key == c.integration) {
                         let e = counts.entry(i.key.as_str()).or_default();
-                        e.0 += 1;
-                        e.1 += u64::from(method_needs_write(&c.method));
+                        e.calls += 1;
+                        e.writes += u64::from(method_needs_write(&c.method));
+                        if c.method == TOOL_CALL_METHOD {
+                            e.tools.insert(c.path.clone());
+                        } else {
+                            e.methods |= method_bit(&c.method);
+                        }
                     }
                 } else {
                     *refused.entry(verdict_name(c.verdict)).or_default() += 1;
@@ -191,13 +236,24 @@ impl SanMateo {
             .integrations
             .iter()
             .map(|i| {
-                let (calls, writes) = counts.get(i.key.as_str()).copied().unwrap_or_default();
+                let used = counts.remove(i.key.as_str()).unwrap_or_default();
+                let fitted = grant_fit_methods(methods_mask(i.methods.as_deref()), used.methods);
                 IntegrationFit {
                     key: i.key.clone(),
                     write: i.write,
-                    calls,
-                    writes,
-                    fit: grant_fit(i.write, calls, writes),
+                    calls: used.calls,
+                    writes: used.writes,
+                    fit: grant_fit(i.write, used.calls, used.writes),
+                    methods: i.methods.clone(),
+                    fit_methods: (i.methods.is_some() && fitted & METHOD_OTHER == 0)
+                        .then(|| mask_names(fitted)),
+                    tools: i.tools.clone(),
+                    fit_tools: i.tools.as_ref().map(|t| {
+                        t.iter()
+                            .filter(|n| used.tools.contains(*n))
+                            .cloned()
+                            .collect()
+                    }),
                 }
             })
             .collect();
@@ -230,11 +286,14 @@ mod tests {
             integrations: vec![],
             expires_at: DateTime::<Utc>::MIN_UTC,
             require_purpose: false,
+            approval: crate::store::ApprovalMode::None,
             max_uses: None,
             uses: 0,
             created_at: DateTime::<Utc>::MIN_UTC,
             revoked_at: None,
             last_used_at: None,
+            require_dpop: false,
+            dpop_jkt: None,
             actor: None,
         }
     }
@@ -270,6 +329,10 @@ mod tests {
                     calls: 0,
                     writes: 0,
                     fit: *f,
+                    methods: None,
+                    fit_methods: None,
+                    tools: None,
+                    fit_tools: None,
                 })
                 .collect(),
             refused: BTreeMap::new(),

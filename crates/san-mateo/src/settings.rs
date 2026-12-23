@@ -46,6 +46,7 @@
 //! integrations = [{ key = "github", write = false }]
 //! expires_in_ms = 3600000
 //! require_purpose = true
+//! approval = "writes"
 //! ```
 //!
 //! A server can sign a transaction token on the grant calls to some
@@ -126,7 +127,7 @@ use crate::service::{
     SignalIssuer, SignalStream, SignalSubject, SignalTransmitter, TrustedIssuer, TrustedWorkload,
     TxnTokenAudience, TxnTokenConfig,
 };
-use crate::store::GrantIntegration;
+use crate::store::{ApprovalMode, GrantIntegration};
 
 /// The environment of a section with no `environment` key.
 pub const DEFAULT_ENVIRONMENT: &str = "dev";
@@ -456,6 +457,10 @@ pub struct TrustedWorkloadSettings {
     /// Each grant refuses a call with no goal or no intent (ADR 0023).
     #[serde(default)]
     pub require_purpose: bool,
+    /// The calls of each grant that wait for a person (ADR 0050):
+    /// `none` (the default), `writes` or `all`.
+    #[serde(default)]
+    pub approval: ApprovalMode,
     /// The longest life of an assertion, in milliseconds. Default 10
     /// minutes.
     #[serde(default = "default_workload_life_ms")]
@@ -500,6 +505,7 @@ impl TrustedWorkloadSettings {
             expires_in_ms: self.expires_in_ms,
             max_uses: self.max_uses,
             require_purpose: self.require_purpose,
+            approval: self.approval,
             max_assertion_life_ms: self.max_assertion_life_ms,
             single_use: self.single_use,
         };
@@ -550,6 +556,10 @@ pub struct TrustedIssuerSettings {
     /// Each grant refuses a call with no goal or no intent (ADR 0023).
     #[serde(default)]
     pub require_purpose: bool,
+    /// The calls of each grant that wait until a person approves them:
+    /// `none` (the default), `writes` or `all` (ADR 0050).
+    #[serde(default)]
+    pub approval: ApprovalMode,
 }
 
 const fn default_token_ttl_ms() -> u64 {
@@ -583,6 +593,7 @@ impl TrustedIssuerSettings {
             expires_in_ms: self.expires_in_ms,
             max_uses: self.max_uses,
             require_purpose: self.require_purpose,
+            approval: self.approval,
         };
         issuer
             .validate()
@@ -1162,6 +1173,7 @@ mcp_scopes = ["environment:mcp"]
 integrations = [{ key = "github", write = true }]
 max_uses = 100
 require_purpose = true
+approval = "writes"
 "#;
 
     #[test]
@@ -1175,6 +1187,7 @@ require_purpose = true
         assert_eq!(t.expires_in_ms, DEFAULT_ID_JAG_TOKEN_TTL_MS);
         assert_eq!(t.max_uses, Some(100));
         assert!(t.require_purpose);
+        assert_eq!(t.approval, ApprovalMode::Writes);
         assert!(t.integrations[0].write);
         let inline = "[[trusted_issuer]]
 issuer = \"https://idp\"\n\
@@ -1186,6 +1199,7 @@ issuer = \"https://idp\"\n\
         let t = &s.trusted_issuers().unwrap()[0];
         assert!(t.jwks.is_some());
         assert!(!t.require_purpose, "the default asks for no purpose");
+        assert_eq!(t.approval, ApprovalMode::None, "the default holds no call");
     }
 
     const TRANSMITTER: &str = r#"
@@ -1319,6 +1333,12 @@ authorization_env = "ACME_SSF_AUTH"
             crate::service::DEFAULT_WORKLOAD_ASSERTION_LIFE_MS
         );
         assert_eq!(w.expires_in_ms, DEFAULT_ID_JAG_TOKEN_TTL_MS);
+        assert_eq!(w.approval, ApprovalMode::None, "no call waits by default");
+        let held = Settings::from_toml_str(&format!("{text}approval = \"writes\"\n")).unwrap();
+        assert_eq!(
+            held.trusted_workloads().unwrap()[0].approval,
+            ApprovalMode::Writes
+        );
         let twice = format!("{text}{text}");
         assert!(Settings::from_toml_str(&twice).is_err(), "an issuer twice");
         let remote =

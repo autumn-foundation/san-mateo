@@ -5150,6 +5150,7 @@ name = "san-mateo-camel"
 version = "0.3.0"
 dependencies = [
  "async-trait",
+ "axum",
  "camel-api",
  "camel-builder",
  "camel-component-api",

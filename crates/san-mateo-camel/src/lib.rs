@@ -4,7 +4,8 @@
 //! Mateo refreshes `OAuth2` tokens before each call when they expire soon. It
 //! also refreshes one time after a 401 reply.
 //!
-//! The component is producer-only. Register it with a [`SanMateo`] service.
+//! The component is producer-only. Register it with a [`SanMateo`] service,
+//! or with the caller of a grant: see "Grants".
 //! Then send exchanges to a `san-mateo:<integration>` endpoint. With
 //! `operation=webhook`, the endpoint takes events in place of calls: see
 //! "Event sources".
@@ -51,6 +52,8 @@
 //! | `maxBodySize` | 2 MiB | The largest request body in bytes. |
 //! | `allowHeaderOverrides` | `false` | Let the headers below replace `connectionId`, `method` and `path`. |
 //! | `retryNonIdempotent` | `false` | Let harvest retry a non-idempotent call with no idempotency key after a 5xx, 408, 425 or a network error. See "Retries". |
+//! | `goal` | none | The task that the user asked for. Only with a caller. See "Grants". |
+//! | `intent` | none | The reason for the call. Only with a caller. See "Grants". |
 //!
 //! Percent-encode `?` and `&` in a `path` value, for example
 //! `path=/v3/contacts%3Flimit%3D10`.
@@ -62,6 +65,7 @@
 //! | [`HEADER_CONNECTION_ID`] | in | Replaces `connectionId` (needs `allowHeaderOverrides`). |
 //! | [`HEADER_METHOD`] | in | Replaces `method` (needs `allowHeaderOverrides`). |
 //! | [`HEADER_PATH`] | in | Replaces `path` (needs `allowHeaderOverrides`). The value can have a query. |
+//! | [`HEADER_GOAL`], [`HEADER_INTENT`] | in | The goal and the intent of a grant call. See "Grants". |
 //! | `SanMateoProxy-<Name>` | in | Goes upstream as `<Name>`. |
 //! | [`HEADER_RESPONSE_CODE`] | out | The reply status as a number. |
 //! | `SanMateoResponse-<name>` | out | One reply header. Secret headers stay out. |
@@ -107,6 +111,46 @@
 //! - the endpoint sets `retryNonIdempotent=true`.
 //!
 //! `san_mateo_harvest::proxy_with` uses the same rule.
+//!
+//! # Grants
+//!
+//! [`SanMateoComponent::with_caller`] takes a
+//! [`ProviderCaller`](san_mateo::caller::ProviderCaller) in place of a
+//! [`SanMateo`] (ADR 0053). Each step then calls through one grant, with the
+//! grant check, the call budget and the call log. The caller is a
+//! `GrantCaller` in the same process or a `RemoteClient` of a hosted San
+//! Mateo. The routes do not change between them.
+//!
+//! ```no_run
+//! # async fn demo(san: san_mateo::SanMateo, token: san_mateo::Secret) -> Result<(), camel_api::CamelError> {
+//! use std::sync::Arc;
+//! use camel_builder::{RouteBuilder, StepAccumulator};
+//! use camel_core::CamelContext;
+//! use san_mateo::caller::GrantCaller;
+//! use san_mateo_camel::SanMateoComponent;
+//!
+//! let mut camel = CamelContext::builder().build().await?;
+//! camel.register_component(SanMateoComponent::with_caller(Arc::new(GrantCaller::new(san, token))));
+//! let route = RouteBuilder::from("direct:contacts")
+//!     .to("san-mateo:hubspot?path=/crm/v3/objects/contacts&intent=list%20the%20contacts")
+//!     .build()?;
+//! camel.add_route_definition(route).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! - The grant picks the environment and the connection of its end user.
+//!   `connectionId`, `environment`, `baseUrlOverride` and
+//!   `operation=webhook` fail the route at start.
+//! - `goal` and `intent` go to the call log, never to the provider
+//!   (ADR 0023). [`HEADER_GOAL`] and [`HEADER_INTENT`] give a text that the
+//!   URI does not set. They replace a text of the URI only with
+//!   `allowHeaderOverrides=true`.
+//! - A grant refusal fails the exchange with a non-retryable
+//!   [`CamelError::Unauthorized`](camel_api::CamelError::Unauthorized) that
+//!   has the code, for example `grant_read_only`. It is the same for both
+//!   callers.
+//! - A retry of the `retries` option uses one more call of the grant.
 //!
 //! # Event sources
 //!
@@ -182,6 +226,15 @@ pub const HEADER_PATH: &str = "SanMateoPath";
 /// In header: the HTTP method. It replaces the `method` option only with
 /// `allowHeaderOverrides=true`.
 pub const HEADER_METHOD: &str = "SanMateoMethod";
+
+/// In header: the goal of a call through a grant. It gives the text when the
+/// URI has no `goal` option. It replaces the option only with
+/// `allowHeaderOverrides=true`.
+pub const HEADER_GOAL: &str = "SanMateoGoal";
+
+/// In header: the intent of a call through a grant. It follows the rule of
+/// [`HEADER_GOAL`].
+pub const HEADER_INTENT: &str = "SanMateoIntent";
 
 /// In header prefix, with `operation=webhook`: `SanMateoWebhook-<Name>`
 /// becomes the webhook request header `<name>`.

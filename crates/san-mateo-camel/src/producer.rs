@@ -1,43 +1,69 @@
 //! The `san-mateo:` producer: exchange to proxy call, and reply to exchange.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 
 use camel_api::{Body, CamelError, Exchange, Message, Value};
+use san_mateo::caller::ProviderCaller;
 use san_mateo::transport::is_secret_like_header;
-use san_mateo::{ConnectionKey, ProxyRequest, ProxyResponse, SanMateo};
+use san_mateo::{CallPurpose, ConnectionKey, ProxyRequest, ProxyResponse, SanMateo};
 
 use crate::error::{reason, status_error, to_camel_error};
 use crate::options::{EndpointOptions, METHODS, check_path, normalize_method};
 use crate::{
-    HEADER_CONNECTION_ID, HEADER_METHOD, HEADER_PATH, HEADER_PROXY_PREFIX, HEADER_RESPONSE_CODE,
-    HEADER_RESPONSE_PREFIX, SCHEME,
+    HEADER_CONNECTION_ID, HEADER_GOAL, HEADER_INTENT, HEADER_METHOD, HEADER_PATH,
+    HEADER_PROXY_PREFIX, HEADER_RESPONSE_CODE, HEADER_RESPONSE_PREFIX, SCHEME,
 };
+
+/// What a component sends its calls to.
+#[derive(Clone)]
+pub(crate) enum Backend {
+    /// The proxy of a San Mateo in this process, with a connection.
+    Service(SanMateo),
+    /// A grant, in this process or against a hosted San Mateo (ADR 0053).
+    Caller(Arc<dyn ProviderCaller>),
+}
+
+impl fmt::Debug for Backend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Service(san) => san.fmt(f),
+            Self::Caller(_) => f.write_str("ProviderCaller"),
+        }
+    }
+}
 
 /// Sends exchanges through the San Mateo proxy.
 #[derive(Debug, Clone)]
 pub(crate) struct Producer {
-    san: SanMateo,
+    backend: Backend,
     options: Arc<EndpointOptions>,
 }
 
-/// The call target of one exchange, after the header overrides.
+/// The backend of one exchange, with the connection that a service needs.
+enum Call<'a> {
+    Service(&'a SanMateo, ConnectionKey),
+    Caller(&'a dyn ProviderCaller, CallPurpose),
+}
+
+/// The upstream target of one exchange, after the header overrides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Target {
-    pub(crate) connection_id: String,
     pub(crate) method: String,
     pub(crate) path: String,
 }
 
 impl Producer {
     /// Makes a producer for one endpoint.
-    pub(crate) const fn new(san: SanMateo, options: Arc<EndpointOptions>) -> Self {
-        Self { san, options }
+    pub(crate) const fn new(backend: Backend, options: Arc<EndpointOptions>) -> Self {
+        Self { backend, options }
     }
 
     /// Sends one exchange and puts the reply into it.
     pub(crate) async fn send(&self, mut exchange: Exchange) -> Result<Exchange, CamelError> {
         let options = &self.options;
+        let call = self.call(&exchange.input)?;
         let target = target(&exchange.input, options)?;
         let mut request = ProxyRequest::new(&target.method, target.path.clone());
         request.headers = forwarded_headers(&exchange.input.headers)?;
@@ -56,20 +82,22 @@ impl Producer {
             .clone_from(&options.base_url_override);
 
         let url = error_url(&options.integration, &target.path);
-        let key = ConnectionKey::new(&options.integration, &target.connection_id);
         let guard = SendAgain::new(&target.method, &request, options);
-        let reply = self
-            .san
-            .proxy(&options.environment, &key, request)
-            .await
-            .map_err(|e| {
-                let err = to_camel_error(&e, &target.method, &url);
-                if matches!(e, san_mateo::Error::Upstream(_)) && !guard.safe(None) {
-                    not_sent_again(&target.method, &url, &format!("san-mateo {}", e.code()))
-                } else {
-                    err
-                }
-            })?;
+        let reply = match call {
+            Call::Service(san, key) => san.proxy(&options.environment, &key, request).await,
+            Call::Caller(caller, purpose) => {
+                request.purpose = purpose;
+                caller.call(&options.integration, request).await
+            }
+        }
+        .map_err(|e| {
+            let err = to_camel_error(&e, &target.method, &url);
+            if matches!(e, san_mateo::Error::Upstream(_)) && !guard.safe(None) {
+                not_sent_again(&target.method, &url, &format!("san-mateo {}", e.code()))
+            } else {
+                err
+            }
+        })?;
         tracing::debug!(
             integration = %options.integration,
             method = %target.method,
@@ -89,6 +117,30 @@ impl Producer {
         }
         apply_reply(&mut exchange, reply);
         Ok(exchange)
+    }
+
+    /// Reads what the backend needs from the message: the connection of a
+    /// service call, or the purpose of a grant call.
+    fn call(&self, message: &Message) -> Result<Call<'_>, CamelError> {
+        let options = &self.options;
+        match &self.backend {
+            Backend::Service(san) => {
+                let id = connection_id(message, options)?;
+                Ok(Call::Service(
+                    san,
+                    ConnectionKey::new(&options.integration, &id),
+                ))
+            }
+            Backend::Caller(caller) => {
+                if override_header(message, options, HEADER_CONNECTION_ID).is_some() {
+                    return Err(bad_header(
+                        HEADER_CONNECTION_ID,
+                        "does not work with a caller: the grant picks the connection",
+                    ));
+                }
+                Ok(Call::Caller(caller.as_ref(), purpose(message, options)?))
+            }
+        }
     }
 }
 
@@ -154,31 +206,67 @@ fn bad_header(name: &str, problem: &str) -> CamelError {
     CamelError::ValidationError(format!("the {name} header {problem}"))
 }
 
-/// Reads the connection id, the method and the path. The headers replace
-/// the endpoint options only with `allowHeaderOverrides`.
-pub(crate) fn target(message: &Message, options: &EndpointOptions) -> Result<Target, CamelError> {
-    let header = |name: &str| {
-        if options.allow_header_overrides {
-            header(message, name)
-        } else {
-            None
-        }
-    };
-    let connection_id = match header(HEADER_CONNECTION_ID) {
-        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
-        Some(Value::Number(n)) => n.to_string(),
-        Some(_) => {
-            return Err(bad_header(
-                HEADER_CONNECTION_ID,
-                "must be a non-empty string",
-            ));
-        }
+/// Returns a header that replaces an endpoint option: only with
+/// `allowHeaderOverrides`.
+fn override_header<'a>(
+    message: &'a Message,
+    options: &EndpointOptions,
+    name: &str,
+) -> Option<&'a Value> {
+    options
+        .allow_header_overrides
+        .then(|| header(message, name))
+        .flatten()
+}
+
+/// Reads the connection id from the header or the option.
+pub(crate) fn connection_id(
+    message: &Message,
+    options: &EndpointOptions,
+) -> Result<String, CamelError> {
+    match override_header(message, options, HEADER_CONNECTION_ID) {
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.clone()),
+        Some(Value::Number(n)) => Ok(n.to_string()),
+        Some(_) => Err(bad_header(
+            HEADER_CONNECTION_ID,
+            "must be a non-empty string",
+        )),
         None => options.connection_id.clone().ok_or_else(|| {
             CamelError::ValidationError(format!(
                 "no connection id: set the connectionId option or the {HEADER_CONNECTION_ID} header"
             ))
-        })?,
+        }),
+    }
+}
+
+/// Reads the goal and the intent of a grant call. A header fills a text
+/// that the URI does not set. It replaces a text of the URI only with
+/// `allowHeaderOverrides`.
+fn purpose(message: &Message, options: &EndpointOptions) -> Result<CallPurpose, CamelError> {
+    let text = |name: &str, option: Option<&String>| {
+        let value = if option.is_some() {
+            override_header(message, options, name)
+        } else {
+            header(message, name)
+        };
+        match value {
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(bad_header(name, "must be a string")),
+            None => Ok(option.cloned()),
+        }
     };
+    CallPurpose {
+        goal: text(HEADER_GOAL, options.purpose.goal.as_ref())?,
+        intent: text(HEADER_INTENT, options.purpose.intent.as_ref())?,
+    }
+    .checked()
+    .map_err(|e| CamelError::ValidationError(e.to_string()))
+}
+
+/// Reads the method and the path. The headers replace the endpoint options
+/// only with `allowHeaderOverrides`.
+pub(crate) fn target(message: &Message, options: &EndpointOptions) -> Result<Target, CamelError> {
+    let header = |name: &str| override_header(message, options, name);
     let method = match header(HEADER_METHOD) {
         Some(Value::String(s)) => normalize_method(s)
             .ok_or_else(|| {
@@ -203,11 +291,7 @@ pub(crate) fn target(message: &Message, options: &EndpointOptions) -> Result<Tar
             ))
         })?,
     };
-    Ok(Target {
-        connection_id,
-        method,
-        path,
-    })
+    Ok(Target { method, path })
 }
 
 /// Removes an ASCII prefix. The match ignores case.
@@ -395,11 +479,12 @@ mod tests {
 
     #[test]
     fn target_from_options() {
+        let id = connection_id(&Message::default(), &options()).unwrap();
+        assert_eq!(id, "c1");
         let t = target(&Message::default(), &options()).unwrap();
         assert_eq!(
             t,
             Target {
-                connection_id: "c1".to_owned(),
                 method: "GET".to_owned(),
                 path: "/v3/contacts".to_owned(),
             }
@@ -413,13 +498,13 @@ mod tests {
         m.set_header(HEADER_METHOD, "patch");
         m.set_header(HEADER_PATH, "/v3/contacts/7?archived=true");
         let t = target(&m, &options()).unwrap();
-        assert_eq!(t.connection_id, "c2");
+        assert_eq!(connection_id(&m, &options()).unwrap(), "c2");
         assert_eq!(t.method, "PATCH");
         assert_eq!(t.path, "/v3/contacts/7?archived=true");
         // The match ignores case. A number is a valid connection id.
         let mut m = Message::default();
         m.set_header("sanmateoconnectionid", json!(42));
-        assert_eq!(target(&m, &options()).unwrap().connection_id, "42");
+        assert_eq!(connection_id(&m, &options()).unwrap(), "42");
         // A null header counts as no header.
         let mut m = Message::default();
         m.set_header(HEADER_PATH, json!(null));
@@ -431,10 +516,9 @@ mod tests {
         let no_defaults =
             EndpointOptions::parse("san-mateo:crm?allowHeaderOverrides=true", Some("dev"), 1024)
                 .unwrap();
-        assert!(validation(target(&Message::default(), &no_defaults)).contains("connection"));
-        let mut m = Message::default();
-        m.set_header(HEADER_CONNECTION_ID, "c1");
-        assert!(validation(target(&m, &no_defaults)).contains("path"));
+        let none = Message::default();
+        assert!(validation(connection_id(&none, &no_defaults)).contains("connection"));
+        assert!(validation(target(&none, &no_defaults)).contains("path"));
         for (name, value) in [
             (HEADER_CONNECTION_ID, json!("")),
             (HEADER_CONNECTION_ID, json!({"a": 1})),
@@ -445,7 +529,8 @@ mod tests {
         ] {
             let mut m = Message::default();
             m.set_header(name, value.clone());
-            let msg = validation(target(&m, &options()));
+            let msg =
+                validation(connection_id(&m, &options()).and_then(|_| target(&m, &options())));
             assert!(msg.contains(name), "{name}={value}: {msg}");
         }
     }
