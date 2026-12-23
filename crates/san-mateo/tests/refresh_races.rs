@@ -18,9 +18,9 @@ use san_mateo::credentials::OAuth2Credentials;
 use san_mateo::records::{Change, RecordQuery};
 use san_mateo::store::{
     ApiKeyRow, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
-    EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision,
-    McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow,
-    RecordWrite, SyncStateRow, Upserted,
+    EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow, GrantWindowRow,
+    IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation,
+    OAuthSessionRow, RecordRow, RecordWrite, SyncStateRow, Upserted,
 };
 use san_mateo::transport::{HttpRequest, HttpResponse, TransportError};
 use san_mateo::{
@@ -410,8 +410,11 @@ impl Store for Flaky {
     async fn bind_grant_key(&self, env: &str, id: Uuid, jkt: &str) -> Result<bool> {
         self.inner.bind_grant_key(env, id, jkt).await
     }
-    async fn charge_grants(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<bool> {
-        self.inner.charge_grants(ids, at).await
+    async fn charge_grants(&self, charges: &[GrantCharge], at: DateTime<Utc>) -> Result<bool> {
+        self.inner.charge_grants(charges, at).await
+    }
+    async fn list_grant_windows(&self, ids: &[Uuid]) -> Result<Vec<GrantWindowRow>> {
+        self.inner.list_grant_windows(ids).await
     }
     async fn insert_grant_approval(&self, row: GrantApprovalRow) -> Result<()> {
         self.inner.insert_grant_approval(row).await

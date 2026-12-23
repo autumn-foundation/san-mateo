@@ -53,6 +53,19 @@ version change can break the API.
 
 ### Upgrade
 
+- Run the new migration `20261220053945_grant_windows` (Postgres and
+  SQLite). It adds `sm_grant_windows`.
+- `Store::charge_grants` takes `&[GrantCharge]` instead of `&[Uuid]`
+  (`GrantCharge::plain(id)` is the old charge), and `Store` has a new
+  method, `list_grant_windows`. A store outside this repository must
+  move the rate window in the charge transaction with
+  `store::charge_window`.
+- `GrantIntegration` has four new fields and refuses an unknown field.
+  Build one with `GrantIntegration::new(key, write)`. A request body
+  with a misspelled rule now gives 400. `GrantIntegrationView` has
+  `rules`, `GrantCheck` has `window_calls_left`, `IntegrationFit` has
+  the method and tool fields, and `McpToken` has
+  `authorization_details`.
 - `GrantSpec`, `NarrowSpec`, `Grant`, `GrantRow`, `GrantCheck`,
   `TrustedIssuer`, `TrustedWorkload` and `McpApproval::Grant` have a new `approval` (or
   `needs_approval`) field. A struct literal must set it:
@@ -83,6 +96,21 @@ version change can break the API.
 
 ### Added
 
+- **Finer grants.** Each integration of a grant can carry `methods`,
+  `paths` (patterns such as `/repos/acme/*/issues/**`), `tools` and a
+  `rate` window (`calls` in `window_ms`). Each rule only takes calls
+  away, with the new refusals `grant_method`, `grant_path`, `grant_tool`
+  (403) and `grant_rate_limited` (429). `POST /grant/tools/{key}/{name}`
+  and the grant MCP tool `tool_call` call a tool that the grant names.
+  `POST /grant/check` takes `path` or `tool`, and gives
+  `window_calls_left`. `POST /grants`, `POST /grants/narrow` and an
+  ID-JAG claim take RFC 9396 `authorization_details`, and each grant
+  reply and grant token reply has them. The fit suggests `fit_methods`
+  and `fit_tools`. `verus/policy.rs` proves that a narrowed method mask,
+  path pattern list or tool list never widens, and that a rate window
+  never holds more than its calls. New in Rust: `SanMateo::grant_tool`,
+  `SanMateo::grant_preflight_call`, `GrantCall`, `AuthorizationDetail`.
+  ADR 0047.
 - **Approval-gated grants.** A grant can hold a call until a person
   approves it: `approval` is `none` (the default), `writes` or `all` on
   `POST /grants`, `POST /grants/narrow`, an MCP sign-in grant approval,
