@@ -425,12 +425,17 @@ paths:
       description: >-
         The browser must send the flow cookie that `GET /oauth/connect/{key}`
         set. A callback from another browser gets `invalid_oauth_state` and
-        does not use the state (RFC 9700, section 4.7.1).
+        does not use the state (RFC 9700, section 4.7.1). An `OAUTH1`
+        callback has no `state`: `oauth_token` finds the flow, or `denied`
+        when the provider sends only that parameter on a denial.
       security: []
       parameters:
         - { name: code, in: query, schema: { type: string } }
         - { name: state, in: query, schema: { type: string } }
         - { name: error, in: query, schema: { type: string } }
+        - { name: oauth_token, in: query, schema: { type: string } }
+        - { name: oauth_verifier, in: query, schema: { type: string } }
+        - { name: denied, in: query, schema: { type: string } }
       responses:
         "200":
           description: The result page.

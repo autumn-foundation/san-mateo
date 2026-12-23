@@ -78,10 +78,7 @@ fn spec() -> GrantSpec {
     GrantSpec {
         display_name: "camel".to_owned(),
         end_user_id: USER.to_owned(),
-        integrations: vec![GrantIntegration {
-            key: "keyed".to_owned(),
-            write: true,
-        }],
+        integrations: vec![GrantIntegration::new("keyed", true)],
         expires_in_ms: 60 * 60 * 1000,
         max_uses: None,
         require_purpose: false,
@@ -211,10 +208,7 @@ async fn same_error(spec: GrantSpec, to: &str, message: Message) -> CamelError {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refusal_is_the_same_exchange_error_in_both_modes() {
     let read_only = GrantSpec {
-        integrations: vec![GrantIntegration {
-            key: "keyed".to_owned(),
-            write: false,
-        }],
+        integrations: vec![GrantIntegration::new("keyed", false)],
         ..spec()
     };
     let post = "san-mateo:keyed?method=POST&path=/v1/items";
