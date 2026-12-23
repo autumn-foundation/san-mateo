@@ -60,3 +60,18 @@ Heap blocks with a grant cause (DHAT, blocks for each call):
 `GET /proxy` (`proxy_load`) on the same machine: 89,789 -> 90,502
 instructions (+0.8 %, less than the 1 % noise floor of a moved harness),
 129 -> 129 heap blocks, 14,564 -> 14,340 heap bytes.
+
+## Again on main @ 2026-12-23 (after the approval, DPoP and finer grant steps)
+
+Main added steps to the grant call (ADR 0046, ADR 0047, ADR 0050), so the
+numbers above are old. The same bench, on the same machine in one session:
+main with this change taken out, then main with this change.
+
+| Counter | Main | With this change | Change |
+|---|---|---|---|
+| Instructions | 163,271 | 154,735 | -5.2 % |
+| Heap blocks | 213 | 187 | -12.2 % |
+| Heap bytes | 23,495 | 24,176 | +2.9 % |
+
+The heap bytes go up because the boxed handler future is larger. The blocks
+go down by the same 26 as before.

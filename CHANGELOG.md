@@ -215,8 +215,8 @@ version change can break the API.
   from the store again. Now the proxy uses the row that the grant picked:
   one `SELECT` less for each grant call on Postgres and SQLite. With no
   call policy hook, the call makes no `PolicyCall`. The `grant_proxy`
-  workload (`cargo xtask bench grant_proxy`) goes from 130,349 to 121,353
-  instructions (-6.9 %) and from 188 to 162 heap blocks (-13.8 %) for each
+  workload (`cargo xtask bench grant_proxy`) goes from 163,271 to 154,735
+  instructions (-5.2 %) and from 213 to 187 heap blocks (-12.2 %) for each
   call (`docs/perf/grant_proxy/README.md`).
 - **A SQLite record batch reads its records with one statement.**
   `SqliteStore` and `DoStore` read the state of each record of a save or
