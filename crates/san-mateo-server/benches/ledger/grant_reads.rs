@@ -101,10 +101,7 @@ pub async fn seed(san: &SanMateo, clock: &ManualClock, total: usize) -> Grants {
                     display_name: format!("agent {n}"),
                     end_user_id: end_user.clone(),
                     integrations: (0..=rng.below(3) as usize)
-                        .map(|i| GrantIntegration {
-                            key: key(i),
-                            write: rng.chance(30),
-                        })
+                        .map(|i| GrantIntegration::new(key(i), rng.chance(30)))
                         .collect(),
                     expires_in_ms: ttl,
                     max_uses: rng.chance(40).then_some(5_000),
