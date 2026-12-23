@@ -22,7 +22,7 @@ use autumn_harvest_agent::{
     ToolContext, ToolEffect,
 };
 use common::{CATALOG, ENV, SECRET, SERVER, start};
-use san_mateo::caller::{GrantCaller, ProviderCaller};
+use san_mateo::caller::{GrantCaller, ProviderCaller, RemoteClient};
 use san_mateo::clock::{ManualClock, SeqEntropy};
 use san_mateo::store::GrantIntegration;
 use san_mateo::transport::HttpResponse;
@@ -252,6 +252,38 @@ async fn the_tool_answers_each_case_without_a_wait() {
         1,
         "only the allowed read went out"
     );
+}
+
+/// The endpoint is text of the model. With a hosted San Mateo, a `..` in it
+/// went to another route with the grant token: `/grants/narrow` gave the
+/// model a token, and another integration key went past the list of the tool.
+#[tokio::test]
+async fn an_endpoint_of_the_model_stays_in_the_integration_of_the_tool() {
+    let remote = MemoryTransport::new();
+    let client =
+        RemoteClient::new(SERVER, Secret::new("smg_parent"), Arc::new(remote.clone())).unwrap();
+    let grants = Arc::new(Grants::default());
+    grants.hold("u-1", Arc::new(client));
+    let source: Arc<dyn GrantSource> = grants.clone();
+    let read = GrantTool::read(source.clone()).integrations(["keyed"]);
+    let write = GrantTool::write(source).integrations(["keyed"]);
+    for (tool, method, endpoint) in [
+        (&write, "POST", "/../../../grants/narrow"),
+        (&write, "POST", "/../../../grant/release"),
+        (&write, "POST", "/../crm/v1/items"),
+        (&read, "GET", "/../crm/v1/items"),
+        (&read, "GET", "/%2e%2e/crm/v1/items"),
+    ] {
+        remote.reply(
+            method,
+            &format!("{SERVER}/grant/proxy/keyed{endpoint}"),
+            HttpResponse::json(200, &json!({"data": {"token": "smg_child"}})),
+        );
+        let input = json!({"integration": "keyed", "method": method, "endpoint": endpoint});
+        let got = tool.execute(input, &ctx(Some("u-1"))).await;
+        assert!(got.is_err(), "{endpoint}: the model got a reply");
+        assert!(remote.requests().is_empty(), "{endpoint}: was sent");
+    }
 }
 
 #[tokio::test]
