@@ -97,14 +97,35 @@ impl SanMateo {
     /// # Errors
     ///
     /// [`Error::Unauthorized`] when no key matches.
+    /// [`Error::DpopRefused`] for a key from a DPoP sign-in: it needs
+    /// [`Self::authorize_sender`] with a proof.
     pub async fn authorize(&self, secret_key: &str) -> Result<Principal> {
+        match self.authorize_key(secret_key).await? {
+            (p, None) => Ok(p),
+            (_, Some(_)) => Err(Error::DpopRefused(crate::policy::SENDER_NEEDS_DPOP)),
+        }
+    }
+
+    /// Finds the caller of a secret key. Returns the principal and the
+    /// DPoP key thumbprint of the key, if it has one (ADR 0046).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unauthorized`] when no key matches.
+    pub(super) async fn authorize_key(
+        &self,
+        secret_key: &str,
+    ) -> Result<(Principal, Option<String>)> {
         if let Ok(env) = self.authenticate(secret_key) {
-            return Ok(Principal {
-                environment: env.id.clone(),
-                scopes: ScopeSet::full(),
-                api_key: None,
-                expires_at: None,
-            });
+            return Ok((
+                Principal {
+                    environment: env.id.clone(),
+                    scopes: ScopeSet::full(),
+                    api_key: None,
+                    expires_at: None,
+                },
+                None,
+            ));
         }
         let deny = || Error::Unauthorized("the secret key is not valid".to_owned());
         if !secret_key.starts_with(API_KEY_PREFIX) {
@@ -133,12 +154,15 @@ impl SanMateo {
         if stale && let Err(e) = self.inner.store.touch_api_key(row.id, now).await {
             tracing::warn!(code = e.code(), "the API key use time was not written");
         }
-        Ok(Principal {
-            environment: row.environment,
-            scopes,
-            api_key: Some(row.id),
-            expires_at: row.expires_at,
-        })
+        Ok((
+            Principal {
+                environment: row.environment,
+                scopes,
+                api_key: Some(row.id),
+                expires_at: row.expires_at,
+            },
+            row.dpop_jkt,
+        ))
     }
 
     /// Adds an API key to an environment. With no scopes, the key has full
@@ -207,6 +231,7 @@ impl SanMateo {
             created_at: self.now(),
             last_used_at: None,
             expires_at,
+            dpop_jkt: None,
         };
         self.inner.store.insert_api_key(row.clone()).await?;
         Ok(ApiKeyCreated {

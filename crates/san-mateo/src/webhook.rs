@@ -143,6 +143,36 @@ pub struct ForwardEvent {
     pub unverified: bool,
 }
 
+impl ForwardEvent {
+    /// Returns the canonical text of [`WebhookEvent::to_json`] for this
+    /// event. It writes the payload from its place and does not copy it into
+    /// a new JSON value. The keys are in sorted order, and a null member is
+    /// not in the text, as in `to_json`.
+    fn body(&self) -> String {
+        use crate::records::{push_canonical, push_json_str};
+        let mut out = String::from("{");
+        if let Some(id) = &self.connection_id {
+            out.push_str("\"connectionId\":");
+            push_json_str(id, &mut out);
+            out.push(',');
+        }
+        out.push_str("\"from\":");
+        push_json_str(&self.provider, &mut out);
+        if !self.payload.is_null() {
+            out.push_str(",\"payload\":");
+            push_canonical(&self.payload, &mut out);
+        }
+        out.push_str(",\"providerConfigKey\":");
+        push_json_str(&self.provider_config_key, &mut out);
+        out.push_str(",\"type\":\"forward\"");
+        if self.unverified {
+            out.push_str(",\"unverified\":true");
+        }
+        out.push('}');
+        out
+    }
+}
+
 /// The header on a `forward` event that San Mateo did not check.
 pub const UNVERIFIED_HEADER: &str = "x-san-mateo-webhook-unverified";
 /// The Nango-compatible header on a `forward` event that San Mateo did not
@@ -247,7 +277,12 @@ impl WebhookEvent {
     /// Returns the body bytes: JSON with sorted keys.
     #[must_use]
     pub fn body(&self) -> Vec<u8> {
-        crate::records::canonical_json(&self.to_json()).into_bytes()
+        match self {
+            Self::Forward(e) => e.body().into_bytes(),
+            Self::Auth(_) | Self::Sync(_) => {
+                crate::records::canonical_json(&self.to_json()).into_bytes()
+            }
+        }
     }
 
     const fn wanted(&self, settings: &WebhookSettings) -> bool {
@@ -756,5 +791,30 @@ mod tests {
                 .await
                 .is_empty()
         );
+    }
+
+    proptest::proptest! {
+        /// The forward body is the canonical text of `to_json`: the same
+        /// bytes, so the signature of the event does not change.
+        #[test]
+        fn forward_body_is_the_canonical_text_of_to_json(
+            payload in crate::records::tests::any_json(),
+            provider in "[a-z\"\\\\\x00-\x1f\u{e9}]{0,8}",
+            key in "[a-z\"\\\\\x00-\x1f\u{e9}]{0,8}",
+            connection_id in proptest::option::of("[a-z\"\\\\\x00-\x1f\u{e9}]{0,8}"),
+            unverified in proptest::prelude::any::<bool>(),
+        ) {
+            let event = WebhookEvent::Forward(ForwardEvent {
+                provider,
+                provider_config_key: key,
+                connection_id,
+                payload,
+                unverified,
+            });
+            proptest::prop_assert_eq!(
+                event.body(),
+                crate::records::canonical_json(&event.to_json()).into_bytes()
+            );
+        }
     }
 }
