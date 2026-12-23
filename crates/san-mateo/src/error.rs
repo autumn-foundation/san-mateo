@@ -274,8 +274,14 @@ impl Error {
             | Self::ForbiddenHost(_)
             | Self::Forbidden(_)
             | Self::ApprovalPending(_) => 403,
-            // As in Nango: a failed credential check is a client error.
-            Self::Provider { code, .. } if matches!(code.as_bytes(), b"connection_test_failed") => {
+            // As in Nango: a failed credential check is a client error. So is
+            // an end user who says no at the provider: no upstream failed.
+            Self::Provider { code, .. }
+                if matches!(
+                    code.as_bytes(),
+                    b"connection_test_failed" | b"authorization_denied"
+                ) =>
+            {
                 400
             }
             Self::UnknownProvider(_)
@@ -403,6 +409,24 @@ mod tests {
                     message: "m".into(),
                 },
                 "token_exchange_failed",
+                502,
+            ),
+            (
+                Error::Provider {
+                    code: "authorization_denied",
+                    status: None,
+                    message: "m".into(),
+                },
+                "authorization_denied",
+                400,
+            ),
+            (
+                Error::Provider {
+                    code: "authorization_failed",
+                    status: None,
+                    message: "m".into(),
+                },
+                "authorization_failed",
                 502,
             ),
             (Error::RefreshExhausted, "connection_refresh_exhausted", 424),

@@ -417,6 +417,8 @@ paths:
         "400": { $ref: "#/components/responses/BrowserError" }
         "401": { $ref: "#/components/responses/BrowserError" }
         "403": { $ref: "#/components/responses/BrowserError" }
+        "404": { $ref: "#/components/responses/BrowserError" }
+        "502": { $ref: "#/components/responses/BrowserError" }
   /oauth/callback:
     get:
       tags: [Connect]
@@ -425,7 +427,11 @@ paths:
       description: >-
         The browser must send the flow cookie that `GET /oauth/connect/{key}`
         set. A callback from another browser gets `invalid_oauth_state` and
-        does not use the state (RFC 9700, section 4.7.1).
+        does not use the state (RFC 9700, section 4.7.1). An `error` from
+        the provider, for example when the end user says no, gives 400
+        `authorization_denied`. The errors `server_error` and
+        `temporarily_unavailable` are failures of the provider: they give
+        502 `authorization_failed`.
       security: []
       parameters:
         - { name: code, in: query, schema: { type: string } }
@@ -437,11 +443,11 @@ paths:
           content:
             text/html:
               schema: { type: string }
-        "400":
-          description: The result page with an error.
-          content:
-            text/html:
-              schema: { type: string }
+        "400": { $ref: "#/components/responses/ResultPageError" }
+        "401": { $ref: "#/components/responses/ResultPageError" }
+        "403": { $ref: "#/components/responses/ResultPageError" }
+        "404": { $ref: "#/components/responses/ResultPageError" }
+        "502": { $ref: "#/components/responses/ResultPageError" }
   /oauth2/auth/{key}:
     post:
       tags: [Connect]
@@ -2998,6 +3004,13 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
+    ResultPageError:
+      description: >-
+        The result page with an error. It is always HTML, and it sends
+        `AUTHORIZATION_FAILED` to the window opener.
+      content:
+        text/html:
+          schema: { type: string }
     BrowserError:
       description: >-
         An error. A request with an `Accept` header that names `text/html`

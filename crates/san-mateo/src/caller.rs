@@ -621,6 +621,7 @@ mod tests {
             Error::ForbiddenHost(m()),
             Error::Conflict(m()),
             provider("authorization_denied"),
+            provider("authorization_failed"),
             provider("connection_test_failed"),
             provider("refresh_failed"),
             provider("request_token_failed"),

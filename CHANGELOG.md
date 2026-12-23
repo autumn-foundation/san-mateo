@@ -236,6 +236,14 @@ version change can break the API.
   `effective_calls_left` near 2^64, not `null`. Its children counted in
   the `promised` calls of their parent, so a tree with no limit at all
   said `oversubscribed`. `POST /grant/check` gave `null`.
+- **A denied consent is a 400, not a 502.** When the end user says no at
+  the provider, `GET /oauth/callback` showed the correct page with status
+  502, so a normal choice counted as a server error. The code stays
+  `authorization_denied`. A provider that reports its own failure in the
+  redirect (`server_error`, `temporarily_unavailable`) still gives 502,
+  now with the new code `authorization_failed`, also in the `auth`
+  webhook. `openapi.yaml` lists each error status of the callback and of
+  `GET /oauth/connect/{key}`.
 ### Changed
 
 - **A SQLite record batch reads its records with one statement.**
