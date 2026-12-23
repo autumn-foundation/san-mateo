@@ -519,7 +519,8 @@ config are `REDACTED`:
 ```
 
 A refused call gives `allowed: false` and the `refusal` of the proxy, for
-example `forbidden_host`. See [ADR 0034](docs/adr/0034-proxy-explain.md).
+example `forbidden_host`, or `connection_refresh_backoff` when the token
+has expired and its refresh failed a short time ago. See [ADR 0034](docs/adr/0034-proxy-explain.md).
 
 Why does a provider webhook get 401, or go to no connection? Send the same
 raw body, headers and query to `POST /explain/webhook/{key}` (scope

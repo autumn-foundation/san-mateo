@@ -231,6 +231,12 @@ version change can break the API.
   `Store` still compiles (`docs/perf/ledger/README.md`).
 ### Fixed
 
+- **The proxy explain asks the refresh gate.** After a failed token
+  refresh, `/explain/proxy/{path}` said `allowed: true` and
+  `refresh_first: true` for an expired token, but the proxy refused the
+  call. Now it gives `allowed: false` with `connection_refresh_backoff` or
+  `connection_refresh_exhausted`. `refresh_first` and `refresh_on_401` are
+  `false` while a refresh cannot start. Issue #84.
 - **The grant tree shows no limit for a used grant with no limit.**
   `GET /grants/{id}/tree` gave such a grant a `calls_left` and an
   `effective_calls_left` near 2^64, not `null`. Its children counted in

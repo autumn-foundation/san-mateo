@@ -3065,7 +3065,7 @@ components:
                   refusal:
                     type: [object, "null"]
                     properties:
-                      code: { type: string, examples: [forbidden_host, invalid_template] }
+                      code: { type: string, examples: [forbidden_host, invalid_template, connection_refresh_backoff, connection_refresh_exhausted] }
                       message: { type: string }
                   headers:
                     type: array
@@ -3077,8 +3077,8 @@ components:
                         value: { type: string }
                         source: { type: string, enum: [provider, auth, caller] }
                   signature: { type: [string, "null"], enum: [oauth1, null] }
-                  refresh_first: { type: boolean }
-                  refresh_on_401: { type: boolean }
+                  refresh_first: { type: boolean, description: "False when a refresh is due but cannot start after a failed refresh." }
+                  refresh_on_401: { type: boolean, description: "False when a refresh cannot start after a failed refresh." }
                   idempotent: { type: boolean }
                   max_attempts: { type: integer, minimum: 1 }
                   retry_on: { type: array, items: { type: integer } }
