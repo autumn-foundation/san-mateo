@@ -52,10 +52,7 @@ struct Fixture {
 }
 
 fn gi(key: &str, write: bool) -> GrantIntegration {
-    GrantIntegration {
-        key: key.to_owned(),
-        write,
-    }
+    GrantIntegration::new(key, write)
 }
 
 /// `dev` has a login page and trusts two workload issuers:

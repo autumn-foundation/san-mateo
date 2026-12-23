@@ -955,6 +955,19 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   sees no id of a grant above it. The forecast never gives more time
   than the calls left buy at the window rate (Verus). See
   [ADR 0042](docs/adr/0042-grant-runway.md).
+- **Finer rules.** Each integration can carry `methods` (from `GET`,
+  `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, `DELETE`), `paths` (patterns
+  such as `/repos/acme/*/issues/**`: `*` is one segment, a last `**` the
+  rest), `tools` (the actions that `POST /grant/tools/{key}/{name}` can
+  call; no list, no tool) and `rate` (`{"calls": 10, "window_ms": 60000}`).
+  Each rule only takes calls away: refusals are `grant_method`,
+  `grant_path`, `grant_tool` (403) and `grant_rate_limited` (429). A path
+  with a dot segment or an encoded dot, slash or backslash matches no
+  pattern. A narrowing keeps the rule of the parent where the request
+  omits it. `POST /grants` also takes the integrations as RFC 9396
+  `authorization_details`, and each grant reply has both. Verus proves
+  that a narrowed rule never widens and that a rate window never holds
+  more than its calls. See [ADR 0047](docs/adr/0047-finer-grants.md).
 - **Preflight.** `POST /grant/check` with the grant token and
   `{"integration": "github", "method": "POST"}` tells if the call would go
   through now: `allowed`, `refusal` (the error code of the proxy),
