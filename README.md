@@ -198,25 +198,68 @@ fails, `2` when the settings are wrong.
 
 ## Embed the core
 
-```rust,no_run
-use std::sync::Arc;
-use san_mateo::{EnvironmentConfig, KeyRing, SanMateo};
-use san_mateo_postgres::PgStore;
+In a new cargo project, add the crates and make two secrets:
 
-# async fn demo() -> san_mateo::Result<()> {
-let store = PgStore::connect("postgres://localhost/san_mateo", 16)?;
-store.migrate().await?;
-let san = SanMateo::builder()
-    .server_url("https://sm.example.com")
-    .environment(EnvironmentConfig::new("prod", "sk_live_..."))
-    .key_ring(KeyRing::from_base64("k1", "<32 random bytes, base64>")?)
-    .store(Arc::new(store))
-    .build()?;
-let app: axum::Router = san_mateo::api::router(san.clone());
-let background = san.start_background(Default::default());
-# let _ = (app, background);
-# Ok(())
-# }
+```sh
+cargo add san-mateo
+cargo add axum
+cargo add tokio --features full
+export SAN_MATEO_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+export SAN_MATEO_DEV_SECRET_KEY="sk_dev_$(openssl rand -hex 16)"
+```
+
+This is a full `src/main.rs`:
+
+```rust,no_run
+use san_mateo::{EnvironmentConfig, KeyRing, SanMateo};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let key = std::env::var("SAN_MATEO_ENCRYPTION_KEY").expect("set SAN_MATEO_ENCRYPTION_KEY");
+    let secret = std::env::var("SAN_MATEO_DEV_SECRET_KEY").expect("set SAN_MATEO_DEV_SECRET_KEY");
+    let san = SanMateo::builder()
+        .server_url("http://localhost:3003")
+        .environment(EnvironmentConfig::new("dev", secret))
+        .key_ring(KeyRing::from_base64("k1", &key)?)
+        .build()?;
+    // The refresh sweep, the sync scheduler and the session purge.
+    let background = san.start_background(Default::default());
+    // Merge your own routes into this router, or nest it in your app.
+    let app: axum::Router = san_mateo::api::router(san);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:3003").await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    background.stop().await;
+    Ok(())
+}
+```
+
+Start it with `cargo run`. Then ask it, from a second terminal with the
+same `SAN_MATEO_DEV_SECRET_KEY`:
+
+```sh
+curl -s localhost:3003/integrations \
+  -H "Authorization: Bearer $SAN_MATEO_DEV_SECRET_KEY"
+```
+
+The reply is `{"data":[]}`. Go on from step 4 of
+[Quick start: the server](#quick-start-the-server): the API is the same.
+
+With no store, data stays in memory. To keep it in Postgres, add the crate
+`san-mateo-postgres` and give the builder `.store(open_store(url).await?)`:
+
+```rust,no_run
+use san_mateo_postgres::PgStore;
+use std::sync::Arc;
+
+async fn open_store(url: &str) -> san_mateo::Result<Arc<PgStore>> {
+    let store = PgStore::connect(url, 16)?;
+    store.migrate().await?;
+    Ok(Arc::new(store))
+}
 ```
 
 Write syncs and actions as Rust types that implement `SyncFunction` and
@@ -250,21 +293,18 @@ connection of the run. It gets only the capabilities that it declares, and
 an action never writes records or a checkpoint. Each run has fuel, memory,
 wall-clock and host-call limits.
 
-```rust,no_run
-# #[cfg(feature = "wasm-functions")]
-# fn demo(spec: san_mateo::SyncSpec, bytes: &[u8]) -> san_mateo::Result<()> {
-use san_mateo::Registry;
+```rust,ignore
+// From `crates/san-mateo/tests/wasm_readme.rs`.
 use san_mateo::wasm::{WasmCapability, WasmHost, WasmSync};
+use san_mateo::{Registry, SyncSpec};
 
-let host = WasmHost::new();
-let module = host.load(bytes)?;
-let registry = Registry::new().sync(
-    WasmSync::new(spec, module)
-        .capabilities(&[WasmCapability::Proxy, WasmCapability::Records]),
-);
-# let _ = registry;
-# Ok(())
-# }
+fn wasm_registry(spec: SyncSpec, bytes: &[u8]) -> san_mateo::Result<Registry> {
+    let host = WasmHost::new();
+    let module = host.load(bytes)?;
+    Ok(Registry::new().sync(
+        WasmSync::new(spec, module).capabilities(&[WasmCapability::Proxy, WasmCapability::Records]),
+    ))
+}
 ```
 
 See [ADR 0032](docs/adr/0032-wasm-functions.md) for the guest ABI and the
@@ -347,14 +387,14 @@ changes nothing.
 ```rust,no_run
 use san_mateo::{SanMateo, Settings};
 
-# async fn demo(san: SanMateo, file: &str) -> san_mateo::Result<()> {
-let settings = Settings::from_document_str(file)?;
-san.apply_integrations(settings.environment(), &settings.integrations, |var| {
-    std::env::var(var).ok()
-})
-.await?;
-# Ok(())
-# }
+async fn apply(san: &SanMateo, file: &str) -> san_mateo::Result<()> {
+    let settings = Settings::from_document_str(file)?;
+    san.apply_integrations(settings.environment(), &settings.integrations, |var| {
+        std::env::var(var).ok()
+    })
+    .await?;
+    Ok(())
+}
 ```
 
 The server reads the file of `SAN_MATEO_CONFIG` at each start.
@@ -390,20 +430,18 @@ the name. In code:
 ```rust
 use san_mateo::Catalog;
 
-# fn demo() -> san_mateo::Result<()> {
-let extra = Catalog::from_toml_str(
-    r#"
+const ACME: &str = r#"
 [acme]
 display_name = "Acme"
 auth_mode = "API_KEY"
 proxy = { base_url = "https://api.acme.example" }
-"#,
-)?;
-let catalog = Catalog::builtin()?.merge(extra);
-assert!(catalog.get("acme").is_some());
-# Ok(())
-# }
-# demo().unwrap();
+"#;
+
+fn main() -> san_mateo::Result<()> {
+    let catalog = Catalog::builtin()?.merge(Catalog::from_toml_str(ACME)?);
+    assert!(catalog.get("acme").is_some());
+    Ok(())
+}
 ```
 
 `Catalog::from_file` chooses by the name. `from_toml_file` and
@@ -422,17 +460,17 @@ reconnect for a scope of the file.
 ```rust,no_run
 use san_mateo::{SanMateo, Settings};
 
-# async fn demo(san: SanMateo, file: &str) -> san_mateo::Result<()> {
-let settings = Settings::from_document_str(file)?;
-let plan = san
-    .plan_integrations(settings.environment(), &settings.integrations, |var| {
-        std::env::var(var).ok()
-    })
-    .await?;
-println!("{plan}");
-assert!(plan.can_apply());
-# Ok(())
-# }
+async fn show_plan(san: &SanMateo, file: &str) -> san_mateo::Result<()> {
+    let settings = Settings::from_document_str(file)?;
+    let plan = san
+        .plan_integrations(settings.environment(), &settings.integrations, |var| {
+            std::env::var(var).ok()
+        })
+        .await?;
+    println!("{plan}");
+    assert!(plan.can_apply());
+    Ok(())
+}
 ```
 
 The server does the same with `san-mateo plan`. Run it with the
@@ -572,26 +610,24 @@ use std::sync::Arc;
 use san_mateo::caller::{ProviderCaller, RemoteClient};
 use san_mateo::{NarrowSpec, ProxyRequest, ReqwestTransport, Settings};
 
-# async fn demo(file: &str) -> san_mateo::Result<()> {
-let settings = Settings::from_document_str(file)?;
-let remote = settings.remote.as_ref().ok_or_else(|| {
-    san_mateo::Error::Invalid("no remote".into())
-})?;
-let transport = Arc::new(
-    ReqwestTransport::new(Default::default())
-        .map_err(|e| san_mateo::Error::Internal(e.to_string()))?,
-);
-let caller = RemoteClient::from_settings(remote, |v| std::env::var(v).ok(), transport)?;
-let issues = caller
-    .call("github", ProxyRequest::get("/repos/acme/app/issues"))
-    .await?;
-// A provider error is a reply. A refusal of San Mateo is an `Err`.
-println!("{}", issues.status);
-// A sub-agent gets a narrower grant.
-let sub = caller.narrow(NarrowSpec { max_uses: Some(10), ..Default::default() }).await?;
-# let _ = sub;
-# Ok(())
-# }
+async fn list_issues(
+    file: &str,
+) -> Result<Arc<dyn ProviderCaller>, Box<dyn std::error::Error>> {
+    let settings = Settings::from_document_str(file)?;
+    let remote = settings.remote.as_ref().ok_or("no [san_mateo.remote] table")?;
+    let transport = Arc::new(ReqwestTransport::new(Default::default())?);
+    let caller = RemoteClient::from_settings(remote, |v| std::env::var(v).ok(), transport)?;
+    let issues = caller
+        .call("github", ProxyRequest::get("/repos/acme/app/issues"))
+        .await?;
+    // A provider error is a reply. A refusal of San Mateo is an `Err`.
+    println!("{}", issues.status);
+    // A sub-agent gets a narrower grant.
+    let sub = caller
+        .narrow(NarrowSpec { max_uses: Some(10), ..Default::default() })
+        .await?;
+    Ok(sub)
+}
 ```
 
 A refusal of San Mateo has the `San-Mateo-Error` response header with the
@@ -1110,18 +1146,16 @@ use san_mateo::clock::{OsEntropy, SystemClock};
 use san_mateo::dpop::DpopKey;
 use san_mateo::{HttpTransport, Secret};
 
-# fn demo(pem: String, token: String, transport: Arc<dyn HttpTransport>) -> san_mateo::Result<()> {
-let key = DpopKey::from_rsa_pem(Secret::new(pem), Arc::new(SystemClock), Arc::new(OsEntropy))?;
-println!("dpop_jkt: {}", key.jkt());
-let client = RemoteClient::new(
-    "https://sm.example.com",
-    Secret::new(token),
-    transport,
-)?
-.with_dpop(key);
-# let _ = client;
-# Ok(())
-# }
+fn dpop_client(
+    pem: String,
+    token: String,
+    transport: Arc<dyn HttpTransport>,
+) -> san_mateo::Result<RemoteClient> {
+    let key = DpopKey::from_rsa_pem(Secret::new(pem), Arc::new(SystemClock), Arc::new(OsEntropy))?;
+    println!("dpop_jkt: {}", key.jkt());
+    let client = RemoteClient::new("https://sm.example.com", Secret::new(token), transport)?;
+    Ok(client.with_dpop(key))
+}
 ```
 
 The in-process `GrantCaller` has no network sender, so it does not check
