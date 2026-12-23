@@ -24,6 +24,7 @@ tower.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 camel-builder = "0.72"
 camel-component-direct = "0.72"
 tokio = { workspace = true, features = ["test-util"] }
