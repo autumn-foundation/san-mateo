@@ -291,6 +291,9 @@ pub struct ApiKeyRow {
     pub last_used_at: Option<DateTime<Utc>>,
     /// The key works only before this time. `None`: no expiry.
     pub expires_at: Option<DateTime<Utc>>,
+    /// The JWK SHA-256 thumbprint of the key that the key is bound to with
+    /// DPoP (ADR 0046). Each request with the key needs a proof of it.
+    pub dpop_jkt: Option<String>,
 }
 
 /// A pending sign-in of an MCP client (ADR 0018). The store keeps only the
@@ -359,6 +362,9 @@ pub struct McpRefreshFamilyRow {
     pub expires_at: DateTime<Utc>,
     /// The time of the revocation. A revoked family stays revoked.
     pub revoked_at: Option<DateTime<Utc>>,
+    /// The DPoP key thumbprint of the sign-in (ADR 0046). A refresh needs a
+    /// proof of the same key.
+    pub dpop_jkt: Option<String>,
 }
 
 /// The result of [`Store::rotate_mcp_refresh_token`].
@@ -418,6 +424,8 @@ pub struct GrantRow {
     pub expires_at: DateTime<Utc>,
     /// The grant refuses a call with no goal or no intent (ADR 0023).
     pub require_purpose: bool,
+    /// The calls that wait until a person approves them (ADR 0050).
+    pub approval: ApprovalMode,
     /// The most calls. `None`: no limit.
     pub max_uses: Option<u64>,
     /// The calls so far. It only goes up.
@@ -428,6 +436,12 @@ pub struct GrantRow {
     pub revoked_at: Option<DateTime<Utc>>,
     /// The last time that a call used the grant.
     pub last_used_at: Option<DateTime<Utc>>,
+    /// The grant takes only DPoP requests (ADR 0046).
+    pub require_dpop: bool,
+    /// The JWK SHA-256 thumbprint of the key of the holder. `None` with
+    /// `require_dpop`: the first good proof binds the grant. Once set, it
+    /// never changes.
+    pub dpop_jkt: Option<String>,
     /// The workload that holds the grant, when a token exchange or a
     /// workload assertion made it (ADR 0048). `None` for each other grant.
     pub actor: Option<GrantActor>,
@@ -442,6 +456,149 @@ pub struct GrantActor {
     pub issuer: String,
     /// The `sub` of the assertion, for example `spiffe://example.org/agent`.
     pub subject: String,
+}
+
+/// The calls of a grant that wait until a person approves them (ADR 0050).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalMode {
+    /// No call waits.
+    #[default]
+    None,
+    /// Each call that can change something waits: each method other than
+    /// `GET`, `HEAD` and `OPTIONS`.
+    Writes,
+    /// Each call waits.
+    All,
+}
+
+impl ApprovalMode {
+    /// The stored and the API name: `none`, `writes` or `all`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Writes => "writes",
+            Self::All => "all",
+        }
+    }
+
+    /// Reads a stored or an API name.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "none" => Some(Self::None),
+            "writes" => Some(Self::Writes),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    /// The `APPROVAL_*` mode of [`crate::policy::approval_needed`].
+    #[must_use]
+    pub const fn policy(self) -> u8 {
+        match self {
+            Self::None => crate::policy::APPROVAL_NONE,
+            Self::Writes => crate::policy::APPROVAL_WRITES,
+            Self::All => crate::policy::APPROVAL_ALL,
+        }
+    }
+
+    /// The mode of an `APPROVAL_*` value. A value above
+    /// [`crate::policy::APPROVAL_ALL`] is [`Self::All`].
+    #[must_use]
+    pub const fn from_policy(mode: u8) -> Self {
+        match mode {
+            crate::policy::APPROVAL_NONE => Self::None,
+            crate::policy::APPROVAL_WRITES => Self::Writes,
+            _ => Self::All,
+        }
+    }
+}
+
+/// The decision on an approval request (ADR 0050).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalState {
+    /// Nobody decided yet.
+    Pending,
+    /// A person approved the call.
+    Approved,
+    /// A person denied the call.
+    Denied,
+}
+
+impl ApprovalState {
+    /// The stored and the API name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+        }
+    }
+
+    /// Reads a stored or an API name.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "pending" => Some(Self::Pending),
+            "approved" => Some(Self::Approved),
+            "denied" => Some(Self::Denied),
+            _ => None,
+        }
+    }
+
+    /// The `APPROVAL_*` state of [`crate::policy::approval_check`].
+    #[must_use]
+    pub const fn policy(self) -> u8 {
+        match self {
+            Self::Pending => crate::policy::APPROVAL_PENDING,
+            Self::Approved => crate::policy::APPROVAL_APPROVED,
+            Self::Denied => crate::policy::APPROVAL_DENIED,
+        }
+    }
+}
+
+/// A request of a grant call for the approval of a person (ADR 0050). It
+/// never holds a body, a header or a query string. `call_hash` binds the
+/// approval to the whole call, query and body included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantApprovalRow {
+    /// The id.
+    pub id: Uuid,
+    /// The environment id.
+    pub environment: String,
+    /// The grant that the caller presented.
+    pub grant_id: Uuid,
+    /// The integration key of the call.
+    pub integration: String,
+    /// The HTTP method.
+    pub method: String,
+    /// The path, without the query string.
+    pub path: String,
+    /// The keyed lookup hash of the integration, method, endpoint with its
+    /// query and body.
+    pub call_hash: String,
+    /// The task of the user, as the agent tells it. Untrusted text.
+    pub goal: Option<String>,
+    /// The reason of the agent for this call. Untrusted text.
+    pub intent: Option<String>,
+    /// The decision.
+    pub state: ApprovalState,
+    /// Creation time.
+    pub created_at: DateTime<Utc>,
+    /// A pending request can be decided until this time. An approved
+    /// request can be used until this time. A denial holds until this time.
+    pub expires_at: DateTime<Utc>,
+    /// The time of the decision.
+    pub decided_at: Option<DateTime<Utc>>,
+    /// The time when a call used the approval. An approval lets one call
+    /// through.
+    pub used_at: Option<DateTime<Utc>>,
 }
 
 /// One entry of the append-only call log of the grants. It never holds a
@@ -835,6 +992,11 @@ pub trait Store: Send + Sync + 'static {
     /// Revokes a grant. A second revocation keeps the first time. Returns
     /// `false` when the grant does not exist.
     async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool>;
+    /// Binds a grant that requires DPoP and has no key to the key
+    /// thumbprint `jkt` (ADR 0046). Returns `false`, and changes nothing,
+    /// when the grant does not exist, does not require DPoP or already has
+    /// a key: the first bind wins.
+    async fn bind_grant_key(&self, env: &str, id: Uuid, jkt: &str) -> Result<bool>;
     /// Counts one call against each grant of `ids`, in one transaction.
     /// Each grant must exist, must not be revoked, and must have a call
     /// left. Otherwise nothing changes and the result is `false`.
@@ -857,6 +1019,44 @@ pub trait Store: Send + Sync + 'static {
         after: Option<(DateTime<Utc>, Uuid)>,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>>;
+    /// Adds an approval request. [`crate::Error::Conflict`] when one has the
+    /// same id. [`crate::Error::UnknownGrant`] when `grant_id` names no grant
+    /// of the same environment.
+    async fn insert_grant_approval(&self, row: GrantApprovalRow) -> Result<()>;
+    /// Reads an approval request of an environment.
+    async fn get_grant_approval(&self, env: &str, id: Uuid) -> Result<Option<GrantApprovalRow>>;
+    /// Finds the newest approval request of `grant_id` with `call_hash`:
+    /// the greatest `(created_at, id)`.
+    async fn find_grant_approval(
+        &self,
+        env: &str,
+        grant_id: Uuid,
+        call_hash: &str,
+    ) -> Result<Option<GrantApprovalRow>>;
+    /// Lists the approval requests of an environment, newest first, at most
+    /// `limit` rows. `state`: only the requests with this decision.
+    async fn list_grant_approvals(
+        &self,
+        env: &str,
+        state: Option<ApprovalState>,
+        limit: u32,
+    ) -> Result<Vec<GrantApprovalRow>>;
+    /// Decides a pending request whose `expires_at` is after `at`: sets
+    /// `state`, `decided_at = at` and `expires_at = until`. Returns `false`,
+    /// and changes nothing, when the request does not exist, is decided or
+    /// its time ended. `state` must not be [`ApprovalState::Pending`].
+    async fn decide_grant_approval(
+        &self,
+        env: &str,
+        id: Uuid,
+        state: ApprovalState,
+        at: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<bool>;
+    /// Marks an approved request used, when it is not used and its
+    /// `expires_at` is after `at`. Returns `false`, and changes nothing,
+    /// otherwise. Of two calls that race for one approval, one wins.
+    async fn use_grant_approval(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool>;
     /// Reads the stored settings of an environment.
     async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>>;
     /// Adds or replaces the stored settings of an environment.

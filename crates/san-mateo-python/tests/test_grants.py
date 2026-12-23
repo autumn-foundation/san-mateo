@@ -266,6 +266,33 @@ def test_the_goal_and_the_intent_reach_the_log_and_can_be_required(fake: san_mat
     run(scenario)
 
 
+def test_a_grant_can_require_dpop_and_name_a_key(fake: san_mateo.FakeTransport) -> None:
+    jkt = "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
+
+    async def scenario() -> None:
+        san = await open_san(fake)
+        bound = await san.create_grant("u1", {"acme": "read"}, display_name="agent", expires_in=600, dpop_jkt=jkt)
+        assert bound.grant.require_dpop
+        assert bound.grant.dpop_jkt == jkt
+        open_grant = await san.create_grant(
+            "u1", {"acme": "read"}, display_name="agent", expires_in=600, require_dpop=True
+        )
+        assert open_grant.grant.require_dpop
+        assert open_grant.grant.dpop_jkt is None
+        plain = await san.create_grant("u1", {"acme": "read"}, display_name="plain", expires_in=600)
+        assert not plain.grant.require_dpop
+        with pytest.raises(san_mateo.InvalidInput):
+            await san.create_grant("u1", {"acme": "read"}, display_name="bad", expires_in=600, dpop_jkt="short")
+
+        # A child of a bearer grant can require DPoP for a sub-agent key.
+        await san.caller(plain.token).narrow(display_name="sub", dpop_jkt=jkt)
+        child = next(g for g in await san.list_grants() if g.display_name == "sub")
+        assert child.require_dpop
+        assert child.dpop_jkt == jkt
+
+    run(scenario)
+
+
 PDP = "https://pdp.example.com/access/v1/evaluation"
 
 

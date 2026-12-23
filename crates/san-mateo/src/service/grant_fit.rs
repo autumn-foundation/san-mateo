@@ -230,11 +230,14 @@ mod tests {
             integrations: vec![],
             expires_at: DateTime::<Utc>::MIN_UTC,
             require_purpose: false,
+            approval: crate::store::ApprovalMode::None,
             max_uses: None,
             uses: 0,
             created_at: DateTime::<Utc>::MIN_UTC,
             revoked_at: None,
             last_used_at: None,
+            require_dpop: false,
+            dpop_jkt: None,
             actor: None,
         }
     }

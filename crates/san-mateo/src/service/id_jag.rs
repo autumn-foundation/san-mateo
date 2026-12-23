@@ -26,7 +26,7 @@ use crate::policy::{
     ASSERTION_UNTRUSTED, ASSERTION_WRONG_AUDIENCE, ASSERTION_WRONG_CLIENT, assertion_check,
 };
 use crate::scopes::ScopeSet;
-use crate::store::GrantIntegration;
+use crate::store::{ApprovalMode, GrantIntegration};
 use crate::transport::HttpRequest;
 
 /// The `grant_type` of the JWT bearer grant (RFC 7523).
@@ -111,6 +111,9 @@ pub struct TrustedIssuer {
     /// Each grant refuses a call with no goal or no intent (ADR 0023).
     /// Default `false`.
     pub require_purpose: bool,
+    /// The calls of each grant that wait until a person approves them
+    /// (ADR 0050). Default [`ApprovalMode::None`].
+    pub approval: ApprovalMode,
 }
 
 impl TrustedIssuer {
@@ -131,6 +134,7 @@ impl TrustedIssuer {
             expires_in_ms: DEFAULT_ID_JAG_TOKEN_TTL_MS,
             max_uses: None,
             require_purpose: false,
+            approval: ApprovalMode::None,
         }
     }
 
@@ -288,6 +292,7 @@ fn id_jag_approval(
                 max_uses: issuer.max_uses,
                 refresh_for_ms: None,
                 require_purpose: issuer.require_purpose,
+                approval: issuer.approval,
             })
         }
     }
@@ -451,7 +456,10 @@ impl SanMateo {
         Ok(Ok((client_id, doc)))
     }
 
-    /// The JWT bearer grant with an ID-JAG (ADR 0021).
+    /// The JWT bearer grant with an ID-JAG (ADR 0021). `jkt` is the key
+    /// of the DPoP proof of the request. An ID-JAG with `cnf.jkt` needs a
+    /// proof of that key (ADR 0046). The new token is bound to the key of
+    /// the proof.
     ///
     /// # Errors
     ///
@@ -460,6 +468,7 @@ impl SanMateo {
         &self,
         env: &str,
         request: McpTokenRequest,
+        jkt: Option<String>,
     ) -> Result<std::result::Result<McpToken, McpTokenError>> {
         if !self.accepts_id_jag(env) {
             return Ok(Err(token_error(
@@ -485,10 +494,8 @@ impl SanMateo {
         else {
             return Ok(Err(grant_error(verdict_text(ASSERTION_UNTRUSTED))));
         };
-        if jwt.has_claim("cnf") {
-            return Ok(Err(grant_error(
-                "a sender-constrained ID-JAG is not supported",
-            )));
+        if let Err(e) = cnf_check(&jwt, jkt.as_deref()) {
+            return Ok(Err(e));
         }
         let (true, Some(jti), Some(iat), Some(exp)) = (
             jwt.has_claim("sub"),
@@ -548,13 +555,31 @@ impl SanMateo {
             return Ok(Err(grant_error("the ID-JAG was used before")));
         }
         tracing::info!(env, client = %client_id, issuer = %issuer.issuer, "ID-JAG accepted");
-        let mut token = self
-            .mint(env, &doc.client_name, &approval, issuer.expires_in_ms, now)
-            .await?;
+        let (name, life, key) = (&doc.client_name, issuer.expires_in_ms, jkt.as_deref());
+        let mut token = self.mint(env, name, &approval, life, now, key).await?;
         if let McpApproval::Grant { integrations, .. } = &approval {
             token.scope = Some(integration_scopes(integrations));
         }
         Ok(Ok(token))
+    }
+}
+
+/// Checks the `cnf` claim of an ID-JAG against `jkt`, the key of the DPoP
+/// proof of the request (ADR 0046). An ID-JAG with no `cnf` passes. A
+/// `cnf` needs a `jkt` member and a proof of that key.
+fn cnf_check(jwt: &Jwt, jkt: Option<&str>) -> std::result::Result<(), McpTokenError> {
+    let Some(cnf) = jwt.claim("cnf") else {
+        return Ok(());
+    };
+    match (cnf.get("jkt").and_then(serde_json::Value::as_str), jkt) {
+        (Some(bound), Some(key)) if bound == key => Ok(()),
+        (Some(_), None) => Err(grant_error(
+            "the ID-JAG is bound to a DPoP key: send a DPoP proof of it",
+        )),
+        (Some(_), Some(_)) => Err(grant_error(
+            "the DPoP proof is not of the key of the ID-JAG",
+        )),
+        (None, _) => Err(grant_error("cnf of the ID-JAG has no jkt")),
     }
 }
 

@@ -4,9 +4,9 @@
 //! An agent connects with its grant token as `Authorization: Bearer`. Each
 //! tool sends one request to a grant route of the REST router with the same
 //! token: `GET /grant`, `/grant/proxy/{key}/{path}`, `POST /grant/check`,
-//! `POST /grants/narrow`, `POST /grant/release` and `GET /grant/tree`. Thus
-//! a tool can do only
-//! what the grant allows.
+//! `POST /grants/narrow`, `POST /grant/release`, `GET /grant/tree`,
+//! `GET /grant/runway` and `GET /grant/approvals/{id}`. Thus a tool can do
+//! only what the grant allows.
 //!
 //! When the end user has no connection for an integration of the grant,
 //! the `proxy` tool asks the user to connect one. A client that declares
@@ -15,6 +15,11 @@
 //! environment. It retries the call after the user connects. Another client
 //! gets a tool error with the link. The server keeps no state between the
 //! two calls, so the result has no `requestState`.
+//!
+//! When a grant of the chain holds a call for a person (ADR 0050), the
+//! `proxy` tool asks for the approval in the same way, with the approval
+//! page of the environment. The retry is the same call: the proxy finds the
+//! approval by the call itself.
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
@@ -23,18 +28,35 @@ use axum::response::Response;
 use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 
+use super::grants::{GrantHolder, SenderChecked};
 use super::mcp::{
     MAX_TOOL_REPLY, PROTOCOL_VERSIONS, RpcError, bad_params, opt_str, origin_allowed, rpc_error,
     seg, str_arg, tool_result,
 };
 use super::mcp_protocol::{self, Envelope};
-use super::{ApiResult, grants::grant_token, router};
+use super::{ApiResult, router};
 use crate::caller::ERROR_HEADER;
 use crate::error::Error;
 use crate::purpose::{
     CallPurpose, GOAL_DESCRIPTION, INTENT_DESCRIPTION, MAX_GOAL_CHARS, MAX_INTENT_CHARS,
 };
 use crate::service::SanMateo;
+
+/// The `grant_approval` tool (ADR 0050).
+fn approval_tool() -> Value {
+    json!({
+        "name": "grant_approval",
+        "description": "Tells if a person approved a call that the grant holds. The proxy tool gives the approval id. With wait_ms, the tool waits while nobody decided. When the status is approved, make the same call again, with the same arguments: it goes through once. Denied: do not make the call. Expired: the same call asks again.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "approval_id": {"type": "string", "description": "The id of the approval request."},
+                "wait_ms": {"type": "integer", "minimum": 0, "maximum": 25_000, "description": "How long to wait while the request is pending, in milliseconds. Default 0."},
+            },
+            "required": ["approval_id"],
+        },
+    })
+}
 
 fn tools() -> Value {
     json!({ "tools": [
@@ -45,7 +67,7 @@ fn tools() -> Value {
         },
         {
             "name": "proxy",
-            "description": "Calls the provider API of one integration of the grant, as the end user of the grant. A read grant allows GET, HEAD and OPTIONS only. When the end user has no connection, the tool asks the user to connect one.",
+            "description": "Calls the provider API of one integration of the grant, as the end user of the grant. A read grant allows GET, HEAD and OPTIONS only. When the end user has no connection, the tool asks the user to connect one. When the grant holds the call for a person, the tool asks the user to approve it: wait with grant_approval, then make the same call again.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -128,6 +150,7 @@ fn tools() -> Value {
                 },
             },
         },
+        approval_tool(),
     ]})
 }
 
@@ -146,6 +169,8 @@ struct Reply {
     body: Value,
 }
 
+/// Sends the inner request of a tool. Call it only after the
+/// [`GrantHolder`] check of the outer request with the same token.
 async fn run(san: &SanMateo, token: &str, call: Call) -> Result<Reply, RpcError> {
     let mut builder = Request::builder()
         .method(call.method.as_str())
@@ -168,9 +193,12 @@ async fn run(san: &SanMateo, token: &str, call: Call) -> Result<Reply, RpcError>
             Body::from(v.to_string())
         }
     };
-    let req = builder
+    let mut req = builder
         .body(body)
         .map_err(|_| bad_params("the arguments do not make a valid request"))?;
+    // The outer request passed the DPoP check (ADR 0046). The inner
+    // request has no proof of its own, so it carries the mark.
+    req.extensions_mut().insert(SenderChecked(token.to_owned()));
     let reply = router(san.clone())
         .oneshot(req)
         .await
@@ -321,6 +349,9 @@ async fn proxy_tool(
             )),
         ));
     }
+    if reply.refusal.as_deref() == Some("approval_pending") {
+        return Ok(approval_reply(&key, &reply, env));
+    }
     if reply.refusal.is_some() {
         return Ok(tool_result(reply.status, &reply.body));
     }
@@ -328,6 +359,42 @@ async fn proxy_tool(
         reply.status,
         &json!({"status": reply.status, "body": reply.body}),
     ))
+}
+
+/// The reply of a held call. A client with URL elicitation gets an
+/// `InputRequiredResult` with the approval page, when the environment has
+/// one. It retries the same call after the person decides. Another client
+/// gets a tool error with the approval id and the link.
+fn approval_reply(key: &str, reply: &Reply, env: &Envelope) -> Value {
+    let ticket = &reply.body["error"]["approval"];
+    let id = ticket["id"].as_str().unwrap_or_default();
+    let message = format!("Approve this call to {key}, then retry.");
+    if let Some(url) = ticket["approval_url"].as_str()
+        && env.url_elicitation()
+    {
+        return json!({
+            "resultType": "input_required",
+            "inputRequests": {
+                format!("approve_{id}"): {
+                    "method": "elicitation/create",
+                    "params": {
+                        "mode": "url",
+                        "message": message,
+                        "url": url,
+                    },
+                },
+            },
+        });
+    }
+    let link = ticket["approval_url"]
+        .as_str()
+        .map_or_else(String::new, |u| format!(" Open: {u}"));
+    tool_result(
+        reply.status,
+        &Value::String(format!(
+            "The grant holds this call until a person approves it. Approval id: {id}. Wait with grant_approval, then make the same call again.{link}"
+        )),
+    )
 }
 
 async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value, RpcError> {
@@ -379,6 +446,12 @@ async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value,
             headers: Vec::new(),
             body: None,
         },
+        "grant_approval" => Call {
+            method: "GET".to_owned(),
+            uri: approval_uri(&args)?,
+            headers: Vec::new(),
+            body: None,
+        },
         other => return Err(bad_params(format!("unknown tool {other}"))),
     };
     let reply = run(san, token, call).await?;
@@ -404,6 +477,26 @@ fn runway_uri(args: &Map<String, Value>) -> Result<String, RpcError> {
         ),
     };
     Ok(with_query("/grant/runway", &[grant_id_arg(args)?, window]))
+}
+
+/// The URI of the `grant_approval` tool. Only a parsed id and a whole
+/// number go into the path and the query.
+fn approval_uri(args: &Map<String, Value>) -> Result<String, RpcError> {
+    only_args(args, &["approval_id", "wait_ms"])?;
+    let id = args
+        .get("approval_id")
+        .and_then(Value::as_str)
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .ok_or_else(|| bad_params("approval_id must be an approval id"))?;
+    let wait = match args.get("wait_ms") {
+        None | Some(Value::Null) => None,
+        Some(w) => Some(
+            w.as_u64()
+                .map(|w| format!("wait_ms={w}"))
+                .ok_or_else(|| bad_params("wait_ms must be a whole number"))?,
+        ),
+    };
+    Ok(with_query(&format!("/grant/approvals/{id}"), &[wait]))
 }
 
 /// Refuses an argument that is not in `known`.
@@ -454,6 +547,7 @@ const INSTRUCTIONS: &str = "Call the provider APIs of one end user through a San
 /// `POST /grant/mcp`.
 pub(super) async fn post_grant_mcp(
     State(san): State<SanMateo>,
+    holder: GrantHolder,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
@@ -462,7 +556,7 @@ pub(super) async fn post_grant_mcp(
             "the Origin is not allowed".to_owned(),
         )));
     }
-    let token = grant_token(&headers)?;
+    let token = holder.0.as_str();
     // Check the token before any method, so that a wrong token gets 401.
     san.grant_view(token).await?;
     let env = match mcp_protocol::parse(&headers, &body) {
@@ -507,7 +601,8 @@ mod tests {
                 "grant_narrow",
                 "grant_release",
                 "grant_tree",
-                "grant_runway"
+                "grant_runway",
+                "grant_approval"
             ]
         );
     }

@@ -12,10 +12,10 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::{
-    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow,
-    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
-    McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, Store,
-    SyncStateRow, Upserted,
+    ApiKeyRow, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
+    EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision,
+    McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow,
+    RecordWrite, Store, SyncStateRow, Upserted,
 };
 use crate::error::{Error, Result};
 use crate::records::{
@@ -36,6 +36,7 @@ struct Inner {
     api_keys: BTreeMap<Uuid, ApiKeyRow>,
     grants: BTreeMap<Uuid, GrantRow>,
     grant_calls: Vec<GrantCallRow>,
+    grant_approvals: BTreeMap<Uuid, GrantApprovalRow>,
     mcp_auth_requests: BTreeMap<Uuid, McpAuthRequestRow>,
     mcp_refresh_families: BTreeMap<Uuid, McpRefreshFamilyRow>,
     // Token hash to family and use time.
@@ -899,6 +900,21 @@ impl Store for MemoryStore {
         }
     }
 
+    async fn bind_grant_key(&self, env: &str, id: Uuid, jkt: &str) -> Result<bool> {
+        let mut g = self.lock();
+        match g
+            .grants
+            .get_mut(&id)
+            .filter(|k| k.environment == env && k.require_dpop && k.dpop_jkt.is_none())
+        {
+            Some(k) => {
+                k.dpop_jkt = Some(jkt.to_owned());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     async fn charge_grants(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<bool> {
         let mut g = self.lock();
         let chargeable = ids.iter().all(|id| {
@@ -916,6 +932,101 @@ impl Store for MemoryStore {
             }
         }
         Ok(true)
+    }
+
+    async fn insert_grant_approval(&self, row: GrantApprovalRow) -> Result<()> {
+        let mut g = self.lock();
+        if g.grant_approvals.contains_key(&row.id) {
+            return Err(Error::Conflict(format!("approval {} exists", row.id)));
+        }
+        if g.grants
+            .get(&row.grant_id)
+            .is_none_or(|p| p.environment != row.environment)
+        {
+            return Err(Error::UnknownGrant(row.grant_id.to_string()));
+        }
+        g.grant_approvals.insert(row.id, row);
+        Ok(())
+    }
+
+    async fn get_grant_approval(&self, env: &str, id: Uuid) -> Result<Option<GrantApprovalRow>> {
+        Ok(self
+            .lock()
+            .grant_approvals
+            .get(&id)
+            .filter(|a| a.environment == env)
+            .cloned())
+    }
+
+    async fn find_grant_approval(
+        &self,
+        env: &str,
+        grant_id: Uuid,
+        call_hash: &str,
+    ) -> Result<Option<GrantApprovalRow>> {
+        Ok(self
+            .lock()
+            .grant_approvals
+            .values()
+            .filter(|a| a.environment == env && a.grant_id == grant_id && a.call_hash == call_hash)
+            .max_by_key(|a| (a.created_at, a.id))
+            .cloned())
+    }
+
+    async fn list_grant_approvals(
+        &self,
+        env: &str,
+        state: Option<ApprovalState>,
+        limit: u32,
+    ) -> Result<Vec<GrantApprovalRow>> {
+        let mut rows: Vec<GrantApprovalRow> = self
+            .lock()
+            .grant_approvals
+            .values()
+            .filter(|a| a.environment == env && state.is_none_or(|s| a.state == s))
+            .cloned()
+            .collect();
+        rows.sort_by_key(|a| std::cmp::Reverse((a.created_at, a.id)));
+        rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(rows)
+    }
+
+    async fn decide_grant_approval(
+        &self,
+        env: &str,
+        id: Uuid,
+        state: ApprovalState,
+        at: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<bool> {
+        let mut g = self.lock();
+        match g.grant_approvals.get_mut(&id).filter(|a| {
+            a.environment == env && a.state == ApprovalState::Pending && a.expires_at > at
+        }) {
+            Some(a) => {
+                a.state = state;
+                a.decided_at = Some(at);
+                a.expires_at = until;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn use_grant_approval(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+        let mut g = self.lock();
+        match g.grant_approvals.get_mut(&id).filter(|a| {
+            a.environment == env
+                && a.state == ApprovalState::Approved
+                && a.used_at.is_none()
+                && a.expires_at > at
+        }) {
+            Some(a) => {
+                a.used_at = Some(at);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {

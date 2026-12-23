@@ -41,6 +41,7 @@ pub mod caller;
 pub mod clock;
 pub mod credentials;
 pub mod crypto;
+pub mod dpop;
 pub mod error;
 pub mod functions;
 pub mod inbound;
@@ -96,8 +97,8 @@ pub use service::{
     McpToken, McpTokenError, McpTokenRequest, NarrowSpec, NewIntegration, PlanAction, Principal,
     ProxyExplain, PruneOutcome, RecordPage, RecordsRequest, RefreshReport, RoutedBy, SanMateo,
     SanMateoBuilder, ScopeGaps, SecretPlan, ShortConnection, SignatureExplain, SignatureMode,
-    SyncRunReport, SyncStatusEntry, TXN_TOKEN_HEADER, TargetExplain, TriggerOptions,
-    TxnTokenAudience, TxnTokenConfig, WebhookExplain, WebhookOutcome,
+    SyncRunReport, SyncStatusEntry, TXN_TOKEN_HEADER, TargetExplain, TokenPresentation,
+    TriggerOptions, TxnTokenAudience, TxnTokenConfig, WebhookExplain, WebhookOutcome,
 };
 pub use settings::{Applied, IntegrationSettings, RemoteSettings, Settings};
 pub use store::{MemoryStore, Store};

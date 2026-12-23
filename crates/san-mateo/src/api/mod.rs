@@ -34,6 +34,8 @@ use crate::service::{
 };
 use crate::store::ConnectionFilter;
 
+mod dpop;
+mod grant_approvals;
 mod grant_mcp;
 mod grants;
 mod html;
@@ -171,6 +173,26 @@ pub const ROUTES: &[RouteSpec] = &[
     r("GET", "/grants/{id}/tree", "environment:grants:read"),
     r("GET", "/grants/{id}/runway", "environment:grants:read"),
     r("GET", "/audit/ocsf", "environment:audit:read"),
+    r(
+        "GET",
+        "/grant-approvals",
+        "environment:grant_approvals:read",
+    ),
+    r(
+        "GET",
+        "/grant-approvals/{id}",
+        "environment:grant_approvals:read",
+    ),
+    r(
+        "POST",
+        "/grant-approvals/{id}/approve",
+        "environment:grant_approvals:write",
+    ),
+    r(
+        "POST",
+        "/grant-approvals/{id}/deny",
+        "environment:grant_approvals:write",
+    ),
     open("POST", "/grants/narrow"),
     open("ANY", "/grant/proxy/{key}/{*path}"),
     open("GET", "/grant"),
@@ -178,6 +200,7 @@ pub const ROUTES: &[RouteSpec] = &[
     open("POST", "/grant/release"),
     open("GET", "/grant/tree"),
     open("GET", "/grant/runway"),
+    open("GET", "/grant/approvals/{id}"),
     open("GET", "/txn-token/{env}/jwks"),
     open("POST", "/grant/mcp"),
     open("GET", "/.well-known/oauth-protected-resource/mcp"),
@@ -347,6 +370,7 @@ pub fn router(san: SanMateo) -> Router {
         .route("/grant/release", post(grants::release_grant))
         .route("/grant/tree", get(grants::holder_tree))
         .route("/grant/runway", get(grants::holder_runway))
+        .merge(grant_approvals::routes())
         .route("/txn-token/{env}/jwks", get(txn_token::jwks))
         .merge(ssf::routes())
         .merge(mcp_oauth::routes(&san))
@@ -371,18 +395,32 @@ impl IntoResponse for ApiError {
         if status.is_server_error() {
             tracing::error!(code = self.0.code(), "request failed");
         }
-        let message = match &self.0 {
-            // Internal details stay in the log.
-            Error::Store(_) | Error::Internal(_) => "an internal error occurred".to_owned(),
-            other => other.to_string(),
-        };
-        (
+        // Internal details stay in the log: the body has the public message.
+        let mut res = (
             status,
             [(crate::caller::ERROR_HEADER, self.0.code())],
-            axum::Json(json!({"error": {"code": self.0.code(), "message": message}})),
+            axum::Json(self.0.body_json()),
         )
-            .into_response()
+            .into_response();
+        if let Error::DpopRefused(v) = self.0 {
+            res.headers_mut()
+                .append(header::WWW_AUTHENTICATE, dpop_challenge(v));
+        }
+        res
     }
+}
+
+/// The `WWW-Authenticate` challenge of a failed DPoP check (RFC 9449,
+/// section 7.1).
+fn dpop_challenge(verdict: u8) -> HeaderValue {
+    let error = match verdict {
+        crate::policy::SENDER_NEEDS_DPOP => "",
+        crate::policy::SENDER_BAD_PROOF => ", error=\"invalid_dpop_proof\"",
+        _ => ", error=\"invalid_token\"",
+    };
+    let algs = crate::dpop::DPOP_ALGS.join(" ");
+    HeaderValue::from_str(&format!("DPoP algs=\"{algs}\"{error}"))
+        .unwrap_or_else(|_| HeaderValue::from_static("DPoP"))
 }
 
 type ApiResult<T> = std::result::Result<T, ApiError>;
@@ -450,9 +488,19 @@ async fn principal(parts: &mut Parts, san: &SanMateo) -> ApiResult<Principal> {
     if let Some(p) = parts.extensions.get::<Principal>() {
         return Ok(p.clone());
     }
-    let key = bearer(parts)
+    let (dpop_scheme, key) = dpop::presented_token(&parts.headers)
         .ok_or_else(|| ApiError(Error::Unauthorized("a secret key is required".to_owned())))?;
-    let p = san.authorize(key).await?;
+    let proof = dpop::one_proof(&parts.headers)?;
+    let urls = dpop::request_urls(san, parts);
+    let p = san
+        .authorize_sender(&crate::service::TokenPresentation {
+            token: key,
+            dpop_scheme,
+            proof,
+            method: parts.method.as_str(),
+            urls: &urls,
+        })
+        .await?;
     parts.extensions.insert(p.clone());
     Ok(p)
 }

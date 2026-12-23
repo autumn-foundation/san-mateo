@@ -53,6 +53,22 @@ version change can break the API.
 
 ### Upgrade
 
+- `GrantSpec`, `NarrowSpec`, `Grant`, `GrantRow`, `GrantCheck`,
+  `TrustedIssuer`, `TrustedWorkload` and `McpApproval::Grant` have a new `approval` (or
+  `needs_approval`) field. A struct literal must set it:
+  `ApprovalMode::None` keeps the old behaviour. `ProviderCaller` has a new
+  method, `approval`. A `Store` implementation needs the six new grant
+  approval methods. Run the migrations.
+- `GrantRow`, `GrantSpec`, `NarrowSpec` and `Grant` have the new fields
+  `require_dpop` and `dpop_jkt`. Set `require_dpop: false, dpop_jkt: None`
+  in a struct literal for the old behaviour. A `Store` of your own needs
+  the new method `bind_grant_key`. The database stores add the migration
+  `20261220054626_dpop`. The new error `Error::DpopRefused` gives 401.
+- `ApiKeyRow` and `McpRefreshFamilyRow` have the new field `dpop_jkt`,
+  `McpToken` has `dpop_jkt`, and `McpTokenRequest` has `dpop_proof` and
+  `dpop_urls`. Set `None` (or an empty `Vec`) for the old behaviour.
+  `SanMateo::authorize` refuses an API key from a DPoP sign-in: use
+  `SanMateo::authorize_sender` with the proof.
 - Run migration `20261220053551_grant_actor`. The server metadata of each
   token endpoint now lists the token exchange grant. `McpToken` has a new
   field, `issued_token_type`, and `McpTokenRequest` has the token
@@ -67,6 +83,41 @@ version change can break the API.
 
 ### Added
 
+- **Approval-gated grants.** A grant can hold a call until a person
+  approves it: `approval` is `none` (the default), `writes` or `all` on
+  `POST /grants`, `POST /grants/narrow`, an MCP sign-in grant approval,
+  `[[san_mateo.trusted_issuer]]` and `[[san_mateo.trusted_workload]]`. A
+  child keeps the stricter mode, and so does a token exchange. A held
+  call gives 403 `approval_pending` with `error.approval` (the request id
+  and the link to `grant_approval_url`, `SAN_MATEO_<ENV>_GRANT_APPROVAL_URL`).
+  The app decides with `POST /grant-approvals/{id}/approve` or `/deny`
+  (scope `environment:grant_approvals:write`) and lists with
+  `GET /grant-approvals`. The agent waits with `GET /grant/approvals/{id}`
+  (`?wait_ms=` long poll), then sends the same call again: it goes
+  through once. A denial gives `approval_denied`. The grant MCP server
+  opens the approval page with a URL elicitation and has a
+  `grant_approval` tool. `POST /grant/check` tells `needs_approval`. In
+  Rust: `caller::call_when_approved`, `ProviderCaller::approval`,
+  `Error::ApprovalPending` and `Error::UnknownApproval`. Five policy
+  functions with Verus proofs. Migration `20261220054540_grant_approvals`
+  in both database stores. ADR 0050.
+- **DPoP on grant tokens.** A grant with `"require_dpop": true` takes
+  only `Authorization: DPoP` requests with a DPoP proof (RFC 9449) of the
+  key of its holder, so a stolen token alone does not use it. Give the
+  key thumbprint (`dpop_jkt`, RFC 7638) at creation, or let the first
+  good proof bind the grant. Each holder route checks the proof, a `jti`
+  is good once, and a narrowed grant keeps DPoP. New in Rust:
+  `dpop::DpopKey`, `RemoteClient::with_dpop`, `SanMateo::grant_sender`.
+  The Verus spec proves that a DPoP grant never takes a bearer request.
+  ADR 0046.
+- **DPoP on MCP sign-in tokens.** `POST /oauth2/{env}/token` takes a
+  `DPoP` proof. The new access token (an API key for `/mcp`, a grant for
+  `/grant/mcp`) and the refresh token are bound to the key of the client,
+  and the reply has `token_type` `DPoP`. A bound API key takes only DPoP
+  requests with a proof of its key. A bound refresh token needs a proof
+  of its key, else the sign-in is revoked. An ID-JAG with `cnf.jkt` now
+  works with a proof of that key, where it was refused before. New in
+  Rust: `SanMateo::authorize_sender` and `TokenPresentation`. ADR 0046.
 - **Call policy hook.** An outside policy engine can refuse a grant call.
   San Mateo asks it after the grant chain allows the call and before it
   charges the call. The built-in engine speaks the OpenID AuthZEN

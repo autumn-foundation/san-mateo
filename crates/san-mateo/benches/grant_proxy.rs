@@ -26,7 +26,7 @@ use axum::body::Body;
 use axum::http::Request;
 use san_mateo::credentials::OAuth2Credentials;
 use san_mateo::service::NarrowSpec;
-use san_mateo::store::GrantIntegration;
+use san_mateo::store::{ApprovalMode, GrantIntegration};
 use san_mateo::transport::{HttpRequest, HttpResponse, TransportError};
 use san_mateo::{
     Catalog, Credentials, EndUser, EnvironmentConfig, GrantSpec, HttpTransport, ImportConnection,
@@ -147,6 +147,9 @@ async fn service() -> (SanMateo, String) {
                 expires_in_ms: 3_600_000,
                 max_uses: Some(MAX_USES),
                 require_purpose: true,
+                approval: ApprovalMode::None,
+                require_dpop: false,
+                dpop_jkt: None,
             },
         )
         .await

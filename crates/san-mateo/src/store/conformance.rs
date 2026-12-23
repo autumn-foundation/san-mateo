@@ -21,10 +21,10 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow, GrantActor,
-    GrantCallRow, GrantIntegration, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
-    McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordWrite, Store, SyncCounts,
-    SyncStateRow, SyncStatus,
+    ApiKeyRow, ApprovalMode, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
+    EnvironmentStateRow, GrantActor, GrantApprovalRow, GrantCallRow, GrantIntegration, GrantRow,
+    IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation,
+    OAuthSessionRow, RecordWrite, Store, SyncCounts, SyncStateRow, SyncStatus,
 };
 use crate::error::Error;
 use crate::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization};
@@ -82,7 +82,11 @@ where
     grant_calls(make().await).await;
     environment_grant_calls_page_in_order(make().await).await;
     grant_purpose_round_trips(make().await).await;
+    grant_dpop_binds_once(make().await).await;
+    dpop_keys_round_trip(make().await).await;
     grant_actor_round_trips(make().await).await;
+    grant_approval_mode_round_trips(make().await).await;
+    grant_approvals(make().await).await;
     environment_state(make().await).await;
     record_purge_removes_one_model(make().await).await;
     environments_are_isolated(make().await).await;
@@ -1900,11 +1904,14 @@ fn grant(env: &str, parent: Option<Uuid>, created: i64, max_uses: Option<u64>) -
         ],
         expires_at: t(10_000),
         require_purpose: false,
+        approval: ApprovalMode::None,
         max_uses,
         uses: 0,
         created_at: t(created),
         revoked_at: None,
         last_used_at: None,
+        require_dpop: false,
+        dpop_jkt: None,
         actor: None,
     }
 }
@@ -2033,6 +2040,79 @@ pub async fn grant_calls(s: Arc<dyn Store>) {
     );
 }
 
+pub async fn grant_dpop_binds_once(s: Arc<dyn Store>) {
+    let e = env();
+    let bound = GrantRow {
+        require_dpop: true,
+        dpop_jkt: Some("jkt-bound".to_owned()),
+        ..grant(&e, None, 1, None)
+    };
+    let open = GrantRow {
+        require_dpop: true,
+        ..grant(&e, None, 2, None)
+    };
+    let bearer = grant(&e, None, 3, None);
+    for g in [bound.clone(), open.clone(), bearer.clone()] {
+        s.insert_grant(g).await.unwrap();
+    }
+    // Both fields round-trip.
+    assert_eq!(
+        s.get_grant(&e, bound.id).await.unwrap(),
+        Some(bound.clone())
+    );
+    assert_eq!(s.get_grant(&e, open.id).await.unwrap(), Some(open.clone()));
+    // A bound grant keeps its key. A bearer grant takes no key.
+    assert!(!s.bind_grant_key(&e, bound.id, "jkt-x").await.unwrap());
+    assert!(!s.bind_grant_key(&e, bearer.id, "jkt-x").await.unwrap());
+    let got = s.get_grant(&e, bearer.id).await.unwrap().unwrap();
+    assert_eq!(got.dpop_jkt, None);
+    // Another environment and an unknown grant change nothing.
+    assert!(!s.bind_grant_key(&env(), open.id, "jkt-x").await.unwrap());
+    assert!(!s.bind_grant_key(&e, Uuid::new_v4(), "jkt-x").await.unwrap());
+    // The first bind wins.
+    assert!(s.bind_grant_key(&e, open.id, "jkt-first").await.unwrap());
+    assert!(!s.bind_grant_key(&e, open.id, "jkt-second").await.unwrap());
+    let got = s.get_grant(&e, open.id).await.unwrap().unwrap();
+    assert_eq!(got.dpop_jkt.as_deref(), Some("jkt-first"));
+    assert_eq!(
+        s.get_grant_by_hash(&open.token_hash).await.unwrap(),
+        Some(got)
+    );
+}
+
+pub async fn dpop_keys_round_trip(s: Arc<dyn Store>) {
+    let e = env();
+    let bound = ApiKeyRow {
+        dpop_jkt: Some("jkt-key".to_owned()),
+        ..api_key(&e, "bound", 1)
+    };
+    s.insert_api_key(bound.clone()).await.unwrap();
+    assert_eq!(
+        s.get_api_key_by_hash(&bound.key_hash).await.unwrap(),
+        Some(bound.clone())
+    );
+    let plain = api_key(&e, "plain", 2);
+    s.insert_api_key(plain.clone()).await.unwrap();
+    assert_eq!(s.list_api_keys(&e).await.unwrap(), vec![bound, plain]);
+
+    let f = McpRefreshFamilyRow {
+        dpop_jkt: Some("jkt-family".to_owned()),
+        ..family(&e, 1, 1_000)
+    };
+    let first = refresh_hash();
+    s.insert_mcp_refresh_family(f.clone(), &first)
+        .await
+        .unwrap();
+    let McpRefreshRotation::Rotated(got) = s
+        .rotate_mcp_refresh_token(&e, &first, &refresh_hash(), t(5))
+        .await
+        .unwrap()
+    else {
+        panic!("the first rotation rotates");
+    };
+    assert_eq!(got.dpop_jkt.as_deref(), Some("jkt-family"));
+}
+
 pub async fn grant_actor_round_trips(s: Arc<dyn Store>) {
     let e = env();
     let root = GrantRow {
@@ -2063,6 +2143,175 @@ pub async fn grant_actor_round_trips(s: Arc<dyn Store>) {
     assert_eq!(
         s.get_grant(&e, plain.id).await.unwrap().unwrap().actor,
         None
+    );
+}
+
+pub async fn grant_approval_mode_round_trips(s: Arc<dyn Store>) {
+    let e = env();
+    for (i, mode) in [ApprovalMode::None, ApprovalMode::Writes, ApprovalMode::All]
+        .into_iter()
+        .enumerate()
+    {
+        let g = GrantRow {
+            approval: mode,
+            ..grant(&e, None, i64::try_from(i).unwrap(), None)
+        };
+        s.insert_grant(g.clone()).await.unwrap();
+        assert_eq!(s.get_grant(&e, g.id).await.unwrap(), Some(g.clone()));
+        assert_eq!(
+            s.get_grant_by_hash(&g.token_hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .approval,
+            mode
+        );
+    }
+}
+
+fn approval(env: &str, grant_id: Uuid, hash: &str, created: i64) -> GrantApprovalRow {
+    GrantApprovalRow {
+        id: Uuid::new_v4(),
+        environment: env.to_owned(),
+        grant_id,
+        integration: "linear".to_owned(),
+        method: "POST".to_owned(),
+        path: "/issues".to_owned(),
+        call_hash: hash.to_owned(),
+        goal: Some("file the bug".to_owned()),
+        intent: None,
+        state: ApprovalState::Pending,
+        created_at: t(created),
+        expires_at: t(created + 900),
+        decided_at: None,
+        used_at: None,
+    }
+}
+
+pub async fn grant_approvals(s: Arc<dyn Store>) {
+    let e = env();
+    let g = grant(&e, None, 1, None);
+    s.insert_grant(g.clone()).await.unwrap();
+    let a = approval(&e, g.id, "h1", 10);
+    s.insert_grant_approval(a.clone()).await.unwrap();
+    assert_eq!(
+        s.get_grant_approval(&e, a.id).await.unwrap(),
+        Some(a.clone())
+    );
+    assert_eq!(s.get_grant_approval(&env(), a.id).await.unwrap(), None);
+    assert!(matches!(
+        s.insert_grant_approval(a.clone()).await,
+        Err(Error::Conflict(_))
+    ));
+    // The grant must be in the same environment.
+    let stray = approval(&env(), g.id, "h1", 10);
+    assert!(matches!(
+        s.insert_grant_approval(stray).await,
+        Err(Error::UnknownGrant(_))
+    ));
+
+    // The newest request of a call wins.
+    let newer = approval(&e, g.id, "h1", 20);
+    let other_call = approval(&e, g.id, "h2", 30);
+    s.insert_grant_approval(newer.clone()).await.unwrap();
+    s.insert_grant_approval(other_call.clone()).await.unwrap();
+    assert_eq!(
+        s.find_grant_approval(&e, g.id, "h1").await.unwrap(),
+        Some(newer.clone())
+    );
+    assert_eq!(s.find_grant_approval(&e, g.id, "h3").await.unwrap(), None);
+    assert_eq!(
+        s.find_grant_approval(&env(), g.id, "h1").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        s.find_grant_approval(&e, Uuid::new_v4(), "h1")
+            .await
+            .unwrap(),
+        None
+    );
+
+    // A decision needs a pending request whose time did not end.
+    assert!(
+        !s.decide_grant_approval(&e, a.id, ApprovalState::Approved, t(910), t(1200))
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.decide_grant_approval(&e, a.id, ApprovalState::Approved, t(100), t(400))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.decide_grant_approval(&e, a.id, ApprovalState::Denied, t(101), t(400))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.decide_grant_approval(&env(), newer.id, ApprovalState::Denied, t(101), t(400))
+            .await
+            .unwrap()
+    );
+    let decided = s.get_grant_approval(&e, a.id).await.unwrap().unwrap();
+    assert_eq!(decided.state, ApprovalState::Approved);
+    assert_eq!(decided.decided_at, Some(t(100)));
+    assert_eq!(decided.expires_at, t(400));
+    assert_eq!(decided.used_at, None);
+    assert!(
+        s.decide_grant_approval(&e, newer.id, ApprovalState::Denied, t(100), t(400))
+            .await
+            .unwrap()
+    );
+
+    // An approval is used once, before its time ends, and only when approved.
+    assert!(!s.use_grant_approval(&e, newer.id, t(150)).await.unwrap());
+    assert!(
+        !s.use_grant_approval(&e, other_call.id, t(150))
+            .await
+            .unwrap()
+    );
+    assert!(!s.use_grant_approval(&env(), a.id, t(150)).await.unwrap());
+    assert!(!s.use_grant_approval(&e, a.id, t(400)).await.unwrap());
+    assert!(s.use_grant_approval(&e, a.id, t(150)).await.unwrap());
+    assert!(!s.use_grant_approval(&e, a.id, t(151)).await.unwrap());
+    assert_eq!(
+        s.get_grant_approval(&e, a.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .used_at,
+        Some(t(150))
+    );
+
+    // The list is newest first, and filters by decision.
+    let ids = |rows: Vec<GrantApprovalRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(s.list_grant_approvals(&e, None, 10).await.unwrap()),
+        vec![other_call.id, newer.id, a.id]
+    );
+    assert_eq!(
+        ids(s.list_grant_approvals(&e, None, 2).await.unwrap()),
+        vec![other_call.id, newer.id]
+    );
+    assert_eq!(
+        ids(s
+            .list_grant_approvals(&e, Some(ApprovalState::Pending), 10)
+            .await
+            .unwrap()),
+        vec![other_call.id]
+    );
+    assert_eq!(
+        ids(s
+            .list_grant_approvals(&e, Some(ApprovalState::Denied), 10)
+            .await
+            .unwrap()),
+        vec![newer.id]
+    );
+    assert!(
+        s.list_grant_approvals(&env(), None, 10)
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -2207,6 +2456,7 @@ fn api_key(env: &str, name: &str, created: i64) -> ApiKeyRow {
         created_at: t(created),
         last_used_at: None,
         expires_at: None,
+        dpop_jkt: None,
     }
 }
 
@@ -2256,6 +2506,7 @@ fn family(env: &str, created: i64, life: i64) -> McpRefreshFamilyRow {
         created_at: t(created),
         expires_at: t(created + life),
         revoked_at: None,
+        dpop_jkt: None,
     }
 }
 

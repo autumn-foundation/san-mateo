@@ -895,6 +895,91 @@ pub const fn grant_runway_ms(left: u64, charged: u64, span_ms: u64) -> u64 {
     }
 }
 
+// ----------------------------------------------------------- grant approval
+
+/// The approval mode of a grant: no call waits for a person.
+pub const APPROVAL_NONE: u8 = 0;
+/// The approval mode of a grant: each call that can change something waits
+/// for a person.
+pub const APPROVAL_WRITES: u8 = 1;
+/// The approval mode of a grant: each call waits for a person.
+pub const APPROVAL_ALL: u8 = 2;
+
+/// The state of an approval request: nobody decided yet.
+pub const APPROVAL_PENDING: u8 = 0;
+/// The state of an approval request: a person approved the call.
+pub const APPROVAL_APPROVED: u8 = 1;
+/// The state of an approval request: a person denied the call.
+pub const APPROVAL_DENIED: u8 = 2;
+
+/// The verdict of a grant check: the call waits until a person approves it
+/// (ADR 0050).
+pub const GRANT_APPROVAL_PENDING: u8 = 14;
+/// The verdict of a grant check: a person denied the call.
+pub const GRANT_APPROVAL_DENIED: u8 = 15;
+
+/// Returns `true` when a grant with approval mode `mode` holds a call until
+/// a person approves it (ADR 0050).
+///
+/// `needs_write` is true for each method other than `GET`, `HEAD` and
+/// `OPTIONS`. A mode above [`APPROVAL_ALL`] counts as [`APPROVAL_ALL`], so
+/// a bad value holds each call. The Verus spec proves that a grant with
+/// [`APPROVAL_ALL`] holds each call, that a grant with [`APPROVAL_WRITES`]
+/// holds each write, and that a stricter mode holds each call that a
+/// weaker mode holds.
+#[must_use]
+pub const fn approval_needed(mode: u8, needs_write: bool) -> bool {
+    mode >= APPROVAL_ALL || (mode == APPROVAL_WRITES && needs_write)
+}
+
+/// Returns the approval mode of a narrowed grant: the stricter of the mode
+/// of the parent and the mode that the child asks for. The Verus spec
+/// proves that a child holds each call that its parent holds.
+#[must_use]
+pub const fn grant_narrow_approval(parent: u8, asked: u8) -> u8 {
+    if asked > parent { asked } else { parent }
+}
+
+/// Returns `true` when an approval request can still decide a call: it is
+/// not used, and its time did not end. A request that is not live does not
+/// count, and the next call makes a new one.
+#[must_use]
+pub const fn approval_live(used: bool, now_ms: u64, expires_at_ms: u64) -> bool {
+    !used && now_ms < expires_at_ms
+}
+
+/// Returns the `GRANT_*` verdict of the approval step of one call.
+///
+/// `needed` comes from [`approval_needed`] over the chain. `live` comes from
+/// [`approval_live`] for the newest request of the same call, and is false
+/// when there is no request. `state` is the `APPROVAL_*` state of that
+/// request. The Verus spec proves that a held call goes through only with a
+/// live approved request, so a denial, a pending request, a used approval
+/// and an old approval never let a call through. An unknown state counts as
+/// a denial.
+#[must_use]
+pub const fn approval_check(needed: bool, live: bool, state: u8) -> u8 {
+    if !needed {
+        GRANT_ALLOW
+    } else if !live || state == APPROVAL_PENDING {
+        GRANT_APPROVAL_PENDING
+    } else if state == APPROVAL_APPROVED {
+        GRANT_ALLOW
+    } else {
+        GRANT_APPROVAL_DENIED
+    }
+}
+
+/// Returns `true` when a person can still decide a request.
+///
+/// The request must be pending, and its time must not have ended. The Verus
+/// spec proves that a decision is final: an approved or a denied request
+/// takes no second decision.
+#[must_use]
+pub const fn approval_decidable(state: u8, now_ms: u64, expires_at_ms: u64) -> bool {
+    state == APPROVAL_PENDING && now_ms < expires_at_ms
+}
+
 // ------------------------------------------------------------ token exchange
 
 /// Returns the access class of one integration of an exchanged grant
@@ -1002,6 +1087,131 @@ pub const fn set_check(
     } else {
         SET_ACCEPT
     }
+}
+
+// ------------------------------------------------------------------- DPoP
+
+/// The verdict of a DPoP proof check: the proof is good.
+pub const DPOP_ACCEPT: u8 = 0;
+/// The type, the algorithm, the key or the signature of the proof is wrong.
+pub const DPOP_NOT_SIGNED: u8 = 1;
+/// The proof names another method or another URL.
+pub const DPOP_WRONG_REQUEST: u8 = 2;
+/// The proof names another token: its `ath` is not the hash of the token.
+pub const DPOP_WRONG_TOKEN: u8 = 3;
+/// The proof is issued after `now`, by more than the clock skew.
+pub const DPOP_NOT_YET_VALID: u8 = 4;
+/// The proof is older than the limit.
+pub const DPOP_TOO_OLD: u8 = 5;
+
+/// The longest age of a DPoP proof: 2 minutes. The store keeps each
+/// `jti` this long after its `iat`.
+pub const DPOP_MAX_AGE_MS: u64 = 120_000;
+/// The clock skew that a DPoP proof can have: 30 seconds.
+pub const DPOP_SKEW_MS: u64 = 30_000;
+
+/// Checks one DPoP proof (RFC 9449) and returns a `DPOP_*` verdict.
+///
+/// `signed` is true when the type is `dpop+jwt`, the algorithm is RS256 or
+/// ES256, the header has a public key and the key checks the signature.
+/// `request_ok` compares `htm` and `htu` with the request. `token_ok`
+/// compares `ath` with the hash of the token. The caller records the `jti`
+/// until `iat_ms + max_age_ms` after an accept. The Verus spec proves that
+/// an accept needs every condition, and that no proof is accepted at or
+/// after `iat_ms + max_age_ms` (so a purged `jti` cannot come back).
+#[must_use]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the Verus spec states the check over plain values; the body must match it"
+)]
+pub const fn dpop_proof_check(
+    signed: bool,
+    request_ok: bool,
+    token_ok: bool,
+    now_ms: u64,
+    iat_ms: u64,
+    max_age_ms: u64,
+    skew_ms: u64,
+) -> u8 {
+    if !signed {
+        DPOP_NOT_SIGNED
+    } else if !request_ok {
+        DPOP_WRONG_REQUEST
+    } else if !token_ok {
+        DPOP_WRONG_TOKEN
+    } else if iat_ms > now_ms && iat_ms - now_ms > skew_ms {
+        DPOP_NOT_YET_VALID
+    } else if now_ms >= iat_ms && now_ms - iat_ms >= max_age_ms {
+        DPOP_TOO_OLD
+    } else {
+        DPOP_ACCEPT
+    }
+}
+
+/// The verdict of a sender check: the holder may use the grant.
+pub const SENDER_ALLOW: u8 = 0;
+/// The grant requires DPoP, and the request has no DPoP proof.
+pub const SENDER_NEEDS_DPOP: u8 = 1;
+/// The DPoP proof is not good.
+pub const SENDER_BAD_PROOF: u8 = 2;
+/// The DPoP proof is signed with another key than the key of the grant.
+pub const SENDER_WRONG_KEY: u8 = 3;
+/// The holder may use the grant, and the grant is bound to the key of the
+/// proof now. The caller binds it with a compare-and-swap.
+pub const SENDER_BIND: u8 = 4;
+/// The request uses the DPoP scheme, and the grant does not require DPoP.
+pub const SENDER_NOT_BOUND: u8 = 5;
+
+/// Checks the sender of one grant request and returns a `SENDER_*`
+/// verdict (ADR 0046).
+///
+/// `required` is true for a grant that requires DPoP. `bound` is true
+/// when the grant has a key thumbprint. `dpop_scheme` is true for
+/// `Authorization: DPoP`. `proof_ok` is true when a proof is present and
+/// [`dpop_proof_check`] accepts it and its `jti` is new. `key_match`
+/// compares the thumbprint of the proof key with the key of the grant.
+///
+/// The Verus spec proves that a grant that requires DPoP never allows a
+/// bearer request, that each allow of such a grant needs a good proof with
+/// the key of the grant, that a bind needs a good proof and a grant with
+/// no key, and that a grant that does not require DPoP takes bearer
+/// requests only.
+#[must_use]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the Verus spec states the check over plain values; the body must match it"
+)]
+pub const fn sender_check(
+    required: bool,
+    bound: bool,
+    dpop_scheme: bool,
+    proof_ok: bool,
+    key_match: bool,
+) -> u8 {
+    if !required {
+        if dpop_scheme {
+            SENDER_NOT_BOUND
+        } else {
+            SENDER_ALLOW
+        }
+    } else if !dpop_scheme {
+        SENDER_NEEDS_DPOP
+    } else if !proof_ok {
+        SENDER_BAD_PROOF
+    } else if !bound {
+        SENDER_BIND
+    } else if !key_match {
+        SENDER_WRONG_KEY
+    } else {
+        SENDER_ALLOW
+    }
+}
+
+/// Returns the `require_dpop` flag of a narrowed grant. A child of a grant
+/// that requires DPoP requires it too.
+#[must_use]
+pub const fn grant_narrow_dpop(parent: bool, asked: bool) -> bool {
+    parent || asked
 }
 
 #[cfg(test)]
@@ -1467,6 +1677,71 @@ mod tests {
     }
 
     #[test]
+    fn approval_rules() {
+        // The mode decides which calls wait.
+        assert!(!approval_needed(APPROVAL_NONE, true));
+        assert!(!approval_needed(APPROVAL_WRITES, false));
+        assert!(approval_needed(APPROVAL_WRITES, true));
+        assert!(approval_needed(APPROVAL_ALL, false));
+        // A bad mode holds each call.
+        assert!(approval_needed(7, false));
+        // A child takes the stricter mode.
+        assert_eq!(
+            grant_narrow_approval(APPROVAL_WRITES, APPROVAL_NONE),
+            APPROVAL_WRITES
+        );
+        assert_eq!(
+            grant_narrow_approval(APPROVAL_NONE, APPROVAL_ALL),
+            APPROVAL_ALL
+        );
+        // A request is live until it is used or its time ends.
+        assert!(approval_live(false, 9, 10));
+        assert!(!approval_live(false, 10, 10));
+        assert!(!approval_live(true, 9, 10));
+        // Only a live approved request lets a held call through.
+        assert_eq!(approval_check(false, false, APPROVAL_DENIED), GRANT_ALLOW);
+        assert_eq!(approval_check(true, true, APPROVAL_APPROVED), GRANT_ALLOW);
+        assert_eq!(
+            approval_check(true, false, APPROVAL_APPROVED),
+            GRANT_APPROVAL_PENDING
+        );
+        assert_eq!(
+            approval_check(true, true, APPROVAL_PENDING),
+            GRANT_APPROVAL_PENDING
+        );
+        assert_eq!(
+            approval_check(true, true, APPROVAL_DENIED),
+            GRANT_APPROVAL_DENIED
+        );
+        assert_eq!(approval_check(true, true, 42), GRANT_APPROVAL_DENIED);
+        // A decision is final.
+        assert!(approval_decidable(APPROVAL_PENDING, 9, 10));
+        assert!(!approval_decidable(APPROVAL_PENDING, 10, 10));
+        assert!(!approval_decidable(APPROVAL_APPROVED, 9, 10));
+        assert!(!approval_decidable(APPROVAL_DENIED, 9, 10));
+    }
+
+    proptest! {
+        #[test]
+        fn a_held_call_goes_only_with_a_live_approval(
+            mode in 0u8..5, write: bool, used: bool, now: u64, exp: u64, state in 0u8..4,
+        ) {
+            let needed = approval_needed(mode, write);
+            let live = approval_live(used, now, exp);
+            if needed && approval_check(needed, live, state) == GRANT_ALLOW {
+                prop_assert!(!used && now < exp && state == APPROVAL_APPROVED);
+            }
+        }
+
+        #[test]
+        fn a_child_holds_what_its_parent_holds(parent in 0u8..5, asked in 0u8..5, write: bool) {
+            if approval_needed(parent, write) {
+                prop_assert!(approval_needed(grant_narrow_approval(parent, asked), write));
+            }
+        }
+    }
+
+    #[test]
     fn purpose_rules() {
         assert_eq!(purpose_check(false, false, false), GRANT_ALLOW);
         assert_eq!(purpose_check(true, true, true), GRANT_ALLOW);
@@ -1641,9 +1916,17 @@ mod tests {
             "grant_chain_standing",
             "grant_release_reaches",
             "grant_runway_ms",
+            "approval_needed",
+            "grant_narrow_approval",
+            "approval_live",
+            "approval_check",
+            "approval_decidable",
             "exchange_access",
             "txn_token_expiry_ms",
             "set_check",
+            "dpop_proof_check",
+            "sender_check",
+            "grant_narrow_dpop",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }
@@ -2187,6 +2470,117 @@ mod tests {
         fn expired_is_monotonic_in_time(now in 0_u64..1_000_000, later in 0_u64..1_000_000, exp in 0_u64..2_000_000, buf in 0_u64..100_000) {
             if token_expired(now, exp, buf) {
                 prop_assert!(token_expired(now.saturating_add(later), exp, buf));
+            }
+        }
+    }
+
+    #[test]
+    fn dpop_proof_check_cases() {
+        let (age, skew) = (DPOP_MAX_AGE_MS, DPOP_SKEW_MS);
+        let now = 1_000_000;
+        assert_eq!(
+            dpop_proof_check(true, true, true, now, now, age, skew),
+            DPOP_ACCEPT
+        );
+        assert_eq!(
+            dpop_proof_check(false, true, true, now, now, age, skew),
+            DPOP_NOT_SIGNED
+        );
+        assert_eq!(
+            dpop_proof_check(true, false, true, now, now, age, skew),
+            DPOP_WRONG_REQUEST
+        );
+        assert_eq!(
+            dpop_proof_check(true, true, false, now, now, age, skew),
+            DPOP_WRONG_TOKEN
+        );
+        assert_eq!(
+            dpop_proof_check(true, true, true, now, now + skew, age, skew),
+            DPOP_ACCEPT
+        );
+        assert_eq!(
+            dpop_proof_check(true, true, true, now, now + skew + 1, age, skew),
+            DPOP_NOT_YET_VALID
+        );
+        assert_eq!(
+            dpop_proof_check(true, true, true, now, now - age + 1, age, skew),
+            DPOP_ACCEPT
+        );
+        assert_eq!(
+            dpop_proof_check(true, true, true, now, now - age, age, skew),
+            DPOP_TOO_OLD
+        );
+        assert_eq!(
+            dpop_proof_check(true, true, true, u64::MAX, 0, age, skew),
+            DPOP_TOO_OLD
+        );
+    }
+
+    #[test]
+    fn sender_check_cases() {
+        assert_eq!(
+            sender_check(false, false, false, false, false),
+            SENDER_ALLOW
+        );
+        assert_eq!(
+            sender_check(false, false, true, true, false),
+            SENDER_NOT_BOUND
+        );
+        assert_eq!(
+            sender_check(true, true, false, false, false),
+            SENDER_NEEDS_DPOP
+        );
+        assert_eq!(
+            sender_check(true, true, false, true, true),
+            SENDER_NEEDS_DPOP
+        );
+        assert_eq!(
+            sender_check(true, true, true, false, true),
+            SENDER_BAD_PROOF
+        );
+        assert_eq!(sender_check(true, false, true, true, false), SENDER_BIND);
+        assert_eq!(
+            sender_check(true, true, true, true, false),
+            SENDER_WRONG_KEY
+        );
+        assert_eq!(sender_check(true, true, true, true, true), SENDER_ALLOW);
+        assert!(grant_narrow_dpop(true, false));
+        assert!(grant_narrow_dpop(false, true));
+        assert!(!grant_narrow_dpop(false, false));
+    }
+
+    proptest! {
+        #[test]
+        fn an_accepted_proof_is_younger_than_the_kept_time(
+            now in any::<u64>(), iat in any::<u64>(), age in 1_u64..1_000_000, skew in 0_u64..1_000_000
+        ) {
+            if dpop_proof_check(true, true, true, now, iat, age, skew) == DPOP_ACCEPT {
+                prop_assert!(u128::from(now) < u128::from(iat) + u128::from(age));
+                prop_assert!(u128::from(iat) <= u128::from(now) + u128::from(skew));
+            }
+        }
+
+        #[test]
+        fn a_dpop_grant_never_takes_a_bearer_request(
+            bound: bool, proof: bool, key: bool
+        ) {
+            let v = sender_check(true, bound, false, proof, key);
+            prop_assert_eq!(v, SENDER_NEEDS_DPOP);
+        }
+
+        #[test]
+        fn each_pass_of_a_dpop_grant_needs_its_key(
+            required: bool, bound: bool, scheme: bool, proof: bool, key: bool
+        ) {
+            let v = sender_check(required, bound, scheme, proof, key);
+            if required && v == SENDER_ALLOW {
+                prop_assert!(scheme && proof && bound && key);
+            }
+            if v == SENDER_BIND {
+                prop_assert!(required && scheme && proof && !bound);
+            }
+            if !required {
+                prop_assert_eq!(v == SENDER_ALLOW, !scheme);
             }
         }
     }
