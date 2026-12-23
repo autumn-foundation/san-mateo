@@ -136,17 +136,16 @@ pub(crate) fn valid_connection_id(id: &str) -> bool {
 
 /// The state of a flow from a provider URL or a callback query. An
 /// `OAuth1` flow has no state: its temporary token finds the flow.
+///
+/// RFC 5849 defines no callback for a denial. X/Twitter sends the temporary
+/// token only as `denied`, with no `oauth_token`.
 fn flow_state(query: &BTreeMap<String, String>) -> Option<String> {
-    query
-        .get("state")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .or_else(|| {
-            query
-                .get("oauth_token")
-                .filter(|s| !s.is_empty())
-                .map(|t| super::modes::oauth1_state(t))
-        })
+    let get = |k: &str| query.get(k).filter(|s| !s.is_empty());
+    get("state").cloned().or_else(|| {
+        get("oauth_token")
+            .or_else(|| get("denied"))
+            .map(|t| super::modes::oauth1_state(t))
+    })
 }
 
 fn to_session(row: ConnectSessionRow) -> ConnectSession {
@@ -719,7 +718,8 @@ impl SanMateo {
     /// browser that starts the flow, and the callback requires that cookie
     /// (RFC 9700, section 4.7.1). So a provider URL that an end user sends
     /// to another person cannot connect the account of that person to the
-    /// end user. `None` when the query has no state.
+    /// end user. `None` when the query has no state and no `OAuth1` temporary
+    /// token.
     #[must_use]
     pub fn oauth_browser_binding(&self, query: &BTreeMap<String, String>) -> Option<String> {
         flow_state(query).map(|state| {
