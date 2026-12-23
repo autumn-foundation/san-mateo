@@ -231,6 +231,15 @@ version change can break the API.
   `Store` still compiles (`docs/perf/ledger/README.md`).
 ### Fixed
 
+- **The grant call log has each refused call.** A grant call that San
+  Mateo refuses because it cannot read it was not in the log: a bad goal
+  or intent, a bad `Retries` or `Retry-On` header, a tool body that is not
+  valid, or a body that is too large. Now `GET /grants/{id}/calls` and
+  `GET /audit/ocsf` have it, with the new verdict `invalid_request`. The
+  reply does not change. The entry keeps no bad text. New in Rust:
+  `policy::GRANT_INVALID_REQUEST`, `SanMateo::log_invalid_grant_call`,
+  `CallPurpose::valid_texts` and `CallPurpose::valid_from_headers`.
+  ADR 0023.
 - **The grant tree shows no limit for a used grant with no limit.**
   `GET /grants/{id}/tree` gave such a grant a `calls_left` and an
   `effective_calls_left` near 2^64, not `null`. Its children counted in

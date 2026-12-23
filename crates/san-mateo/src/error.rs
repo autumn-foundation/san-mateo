@@ -142,6 +142,7 @@ const fn grant_reason(verdict: u8) -> &'static str {
         crate::policy::GRANT_POLICY_UNAVAILABLE => "the call policy gave no decision",
         crate::policy::GRANT_APPROVAL_PENDING => "the call waits for an approval",
         crate::policy::GRANT_APPROVAL_DENIED => "a person denied the call",
+        crate::policy::GRANT_INVALID_REQUEST => "the request is not valid",
         // Another end user and a missing integration look the same, so a
         // caller cannot learn which connections exist.
         _ => "no such integration",
@@ -188,6 +189,7 @@ const fn grant_code(verdict: u8) -> &'static str {
         crate::policy::GRANT_POLICY_UNAVAILABLE => "grant_policy_unavailable",
         crate::policy::GRANT_APPROVAL_PENDING => "approval_pending",
         crate::policy::GRANT_APPROVAL_DENIED => "approval_denied",
+        crate::policy::GRANT_INVALID_REQUEST => "invalid_body",
         _ => "unknown_provider_config",
     }
 }
@@ -204,7 +206,7 @@ const fn grant_status(verdict: u8) -> u16 {
         | crate::policy::GRANT_APPROVAL_PENDING
         | crate::policy::GRANT_APPROVAL_DENIED => 403,
         crate::policy::GRANT_EXHAUSTED | crate::policy::GRANT_RATE_LIMITED => 429,
-        crate::policy::GRANT_NO_PURPOSE => 400,
+        crate::policy::GRANT_NO_PURPOSE | crate::policy::GRANT_INVALID_REQUEST => 400,
         crate::policy::GRANT_POLICY_UNAVAILABLE => 503,
         _ => 404,
     }

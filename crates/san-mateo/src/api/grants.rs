@@ -6,10 +6,11 @@
 //! secret key.
 
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{FromRequestParts, Path, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, Uri};
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -618,8 +619,36 @@ pub(super) async fn narrow_grant(
     Ok(axum::Json(created_json(&created)))
 }
 
+/// Writes the call log entry of a grant call that a route refuses because
+/// it cannot read the request (ADR 0023). The route then gives its own
+/// refusal.
+async fn log_unread(
+    san: &SanMateo,
+    token: &str,
+    integration: &str,
+    call: &GrantCall<'_>,
+    headers: &HeaderMap,
+) -> ApiResult<()> {
+    let purpose = CallPurpose::valid_from_headers(
+        header_str(headers, GOAL_HEADER),
+        header_str(headers, INTENT_HEADER),
+    );
+    san.log_invalid_grant_call(token, integration, call, purpose)
+        .await?;
+    Ok(())
+}
+
+/// The goal and the intent of the request headers.
+fn header_purpose(headers: &HeaderMap) -> ApiResult<CallPurpose> {
+    Ok(CallPurpose::from_headers(
+        header_str(headers, GOAL_HEADER),
+        header_str(headers, INTENT_HEADER),
+    )?)
+}
+
 /// `ANY /grant/proxy/{key}/{*path}`: the agent calls the provider for the
 /// end user of its grant. The headers and retries are those of `/proxy`.
+/// A request that this route cannot read is in the call log too.
 pub(super) async fn grant_proxy(
     State(san): State<SanMateo>,
     Path((key, _path)): Path<(String, String)>,
@@ -627,7 +656,7 @@ pub(super) async fn grant_proxy(
     uri: Uri,
     holder: GrantHolder,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Response> {
     let token = holder.0.as_str();
     let path_and_query = uri
@@ -640,11 +669,29 @@ pub(super) async fn grant_proxy(
         .and_then(|r| r.split_once('/'))
         .map(|(_, r)| format!("/{r}"))
         .ok_or_else(|| invalid("the proxy path is not valid"))?;
-    let mut request = proxy_request(&method, rest, &headers, &body)?;
-    request.purpose = CallPurpose::from_headers(
-        header_str(&headers, GOAL_HEADER),
-        header_str(&headers, INTENT_HEADER),
-    )?;
+    let path = rest.split_once('?').map_or(rest.as_str(), |(p, _)| p);
+    let call = GrantCall::Proxy {
+        method: method.as_str(),
+        path: Some(path),
+    };
+    let body = match body {
+        Ok(body) => body,
+        Err(refusal) => {
+            log_unread(&san, token, &key, &call, &headers).await?;
+            return Ok(refusal.into_response());
+        }
+    };
+    let read = proxy_request(&method, rest.clone(), &headers, &body).and_then(|mut request| {
+        request.purpose = header_purpose(&headers)?;
+        Ok(request)
+    });
+    let request = match read {
+        Ok(request) => request,
+        Err(refusal) => {
+            log_unread(&san, token, &key, &call, &headers).await?;
+            return Err(refusal);
+        }
+    };
     let reply = san.grant_proxy(token, &key, request).await?;
     Ok(proxy_response(reply))
 }
@@ -658,22 +705,33 @@ struct GrantToolBody {
 
 /// `POST /grant/tools/{key}/{name}`: the agent calls a tool (action) of an
 /// integration for the end user of its grant (ADR 0047). The integration
-/// must name the tool in each grant of the chain.
+/// must name the tool in each grant of the chain. A request that this route
+/// cannot read is in the call log too.
 pub(super) async fn grant_tool(
     State(san): State<SanMateo>,
     Path((key, name)): Path<(String, String)>,
     holder: GrantHolder,
     headers: HeaderMap,
-    body: Bytes,
-) -> ApiResult<axum::Json<Value>> {
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<Response> {
     let token = holder.0.as_str();
-    let b: Option<GrantToolBody> = body_json(&body)?;
-    let purpose = CallPurpose::from_headers(
-        header_str(&headers, GOAL_HEADER),
-        header_str(&headers, INTENT_HEADER),
-    )?;
-    let output = san
-        .grant_tool(token, &key, &name, b.unwrap_or_default().input, purpose)
-        .await?;
-    Ok(axum::Json(output))
+    let call = GrantCall::Tool { name: &name };
+    let body = match body {
+        Ok(body) => body,
+        Err(refusal) => {
+            log_unread(&san, token, &key, &call, &headers).await?;
+            return Ok(refusal.into_response());
+        }
+    };
+    let read = body_json::<Option<GrantToolBody>>(&body)
+        .and_then(|b| Ok((b.unwrap_or_default().input, header_purpose(&headers)?)));
+    let (input, purpose) = match read {
+        Ok(read) => read,
+        Err(refusal) => {
+            log_unread(&san, token, &key, &call, &headers).await?;
+            return Err(refusal);
+        }
+    };
+    let output = san.grant_tool(token, &key, &name, input, purpose).await?;
+    Ok(axum::Json(output).into_response())
 }
