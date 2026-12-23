@@ -1421,8 +1421,9 @@ authorization_env = "ACME_SSF_AUTHORIZATION"   # optional
 - A CAEP `session-revoked`, a CAEP `credential-change` with `change_type`
   `revoke` or `delete`, and a RISC `account-disabled`, `account-purged`,
   `credential-compromise` or `sessions-revoked` event revoke each live
-  grant of the end user, and the grants narrowed from them. A grant
-  sign-in of a revoked grant cannot refresh.
+  grant of the end user, and the grants narrowed from them. Each grant
+  sign-in of the end user ends too: it cannot refresh, also when its
+  access token was expired before the event.
 - Other events, the verification event and a replay get 202 and change
   nothing. A refused SET gets the RFC 8935 error object.
 

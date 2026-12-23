@@ -32,6 +32,11 @@ version change can break the API.
   new grant after the owner revoked the current one, or after the holder
   released it. Now that refresh revokes the sign-in and gives
   `invalid_grant`.
+- **A security event ends a sign-in whose access token is expired.** The
+  SSF receiver skipped each expired grant. Thus an agent that had only its
+  refresh token when the event arrived got a new grant with the next
+  refresh. Now the event ends that sign-in too. The receiver is not in a
+  release yet.
 
 - **A grant retry uses the call budget.** The grant proxy charged one call
   and then sent the retries that the grant holder asked for with `Retries`
