@@ -3215,6 +3215,12 @@ components:
           properties:
             code: { type: string, examples: [unknown_connection, ambiguous_connection] }
             message: { type: string }
+            upstream_status:
+              type: integer
+              description: >-
+                The HTTP status that the provider gave, for a provider error
+                such as `refresh_failed`. Absent when the provider gave no
+                HTTP status.
     Tags:
       type: object
       additionalProperties: { type: string }

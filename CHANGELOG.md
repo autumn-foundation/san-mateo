@@ -231,6 +231,15 @@ version change can break the API.
   `Store` still compiles (`docs/perf/ledger/README.md`).
 ### Fixed
 
+- **`RemoteClient` keeps a failed token refresh.** A hosted San Mateo
+  answered `refresh_failed`, and `RemoteClient` gave `Error::Upstream`
+  (`UpstreamError` in Python) with the code `upstream_error`. Now it gives
+  the same `Error::Provider` (`ProviderError`) as `GrantCaller`, with the
+  same code and the same `is_retryable`. The other provider codes and
+  `invalid_template` keep their kind too. For this, the body of a provider
+  error has a new optional field, `error.upstream_status`: the HTTP status
+  that the provider gave. A reply of an older server has no such field,
+  and the error is then retryable, as before (issue #73).
 - **The grant tree shows no limit for a used grant with no limit.**
   `GET /grants/{id}/tree` gave such a grant a `calls_left` and an
   `effective_calls_left` near 2^64, not `null`. Its children counted in
