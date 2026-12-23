@@ -225,6 +225,23 @@ async fn a_release_needs_a_grant_token_and_a_valid_body() {
     );
 }
 
+/// An agent that means "end this child" can send an id that is not set. A
+/// release cannot be undone, so `null` is not the default (issue #118).
+#[tokio::test]
+async fn a_null_does_not_release_the_grant_of_the_caller() {
+    let h = ready().await;
+    connect_crm(&h, "at-1", None, None).await;
+    let (_, token) = root(&h).await;
+    let (_, child) = narrow(&h, &token, "worker").await;
+    for bad in [Value::Null, json!({"grant_id": null})] {
+        let (status, r) = release(&h, &token, Some(bad.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {r}");
+        assert_eq!(r["error"]["code"], "invalid_body", "{bad}: {r}");
+        assert_eq!(refusal(&h, &token).await, None, "{bad}: the caller");
+        assert_eq!(refusal(&h, &child).await, None, "{bad}: the child");
+    }
+}
+
 #[tokio::test]
 async fn the_service_release_gives_the_grant_and_the_count() {
     let h = ready().await;
