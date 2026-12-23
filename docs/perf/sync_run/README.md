@@ -36,3 +36,29 @@ The cost of one run (callgrind, inclusive):
 `Paginator::advance` calls it again, only to count the records, and drops
 the copy. Then `paginate` drops the page, with the first set of records in
 it. The two copies and the drop of the page are 25.0 % of the instructions.
+
+## After: count the records in place and move them out
+
+`Paginator::advance` counts the records through a reference. Then
+`Paginator::take_records` moves the array out of the parsed page.
+`Paginator::records` and `records_from` still give a copy, as before.
+
+| Counter | Baseline | After | Change |
+|---|---|---|---|
+| Instructions | 122,922,678 | 91,953,008 | -25.2 % |
+| Heap blocks | 102,989 | 42,970 | -58.3 % |
+| Heap bytes | 8,033,888 | 4,859,385 | -39.5 % |
+
+## What is left (after the change)
+
+| Function | Instructions for each run | Part of the run |
+|---|---|---|
+| `records::hash_data` (1,000 records, most of it SHA-256) | 37,356,571 | 40.6 % |
+| `serde_json::from_slice` of the 10 page bodies | 20,780,727 | 22.6 % |
+| `KeyRing::seal_json` (1,000 records) | 15,958,997 | 17.4 % |
+| drop of the records after the save | 4,916,270 | 5.3 % |
+
+`save_records` seals each record before the store compares the data hash.
+For a record with no change, the store does not use the sealed text (only
+the restore of a pruned record does). To seal only the changed records, the
+store must give the stored hashes first. That is a change to the `Store` trait.

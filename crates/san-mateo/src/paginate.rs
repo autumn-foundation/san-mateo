@@ -162,7 +162,7 @@ impl Paginator {
     /// the end. A next cursor or link that is the same as the last one is
     /// the end.
     pub fn advance(&mut self, headers: &[(String, String)], body: &Value) -> Option<PageQuery> {
-        let count = self.records(body).len();
+        let count = records_at(body, self.config.response_path()).len();
         match &self.config {
             PaginationConfig::Cursor {
                 cursor_path_in_response,
@@ -238,6 +238,20 @@ impl Paginator {
     pub fn records(&self, body: &Value) -> Vec<Value> {
         records_from(body, self.config.response_path())
     }
+
+    /// Moves the records out of a page reply: the values of
+    /// [`Self::records`] with no copy. Call [`Self::advance`] first, because
+    /// it counts the records in the body.
+    pub(crate) fn take_records(&self, body: &mut Value) -> Vec<Value> {
+        let target = match self.config.response_path() {
+            Some(path) => crate::template::lookup_mut(body, path),
+            None => Some(body),
+        };
+        match target {
+            Some(Value::Array(items)) => std::mem::take(items),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Returns `true` when `next` is the same as `last`. Else keeps `next` in
@@ -254,11 +268,14 @@ fn repeats(last: &mut Option<String>, next: &str) -> bool {
 /// A value that is not an array gives no records.
 #[must_use]
 pub fn records_from(body: &Value, path: Option<&str>) -> Vec<Value> {
-    let target = path.map_or(Some(body), |p| crate::template::lookup(body, p));
-    match target {
-        Some(Value::Array(items)) => items.clone(),
-        _ => Vec::new(),
-    }
+    records_at(body, path).to_vec()
+}
+
+/// Does [`records_from`] with no copy.
+fn records_at<'a>(body: &'a Value, path: Option<&str>) -> &'a [Value] {
+    path.map_or(Some(body), |p| crate::template::lookup(body, p))
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
 }
 
 /// Splits a `Link` header value at the commas that are not in `<...>` or in
@@ -457,6 +474,36 @@ mod tests {
         );
         assert!(records_from(&json!({"a": 1}), Some("a")).is_empty());
         assert!(records_from(&json!({"a": 1}), None).is_empty());
+    }
+
+    #[test]
+    fn take_records_gives_the_records_and_empties_the_page() {
+        let mut cfg = cursor();
+        let mut set = |path: Option<&str>| {
+            let PaginationConfig::Cursor { response_path, .. } = &mut cfg else {
+                unreachable!("the config is a cursor");
+            };
+            *response_path = path.map(str::to_owned);
+            Paginator::new(cfg.clone(), None)
+        };
+        let rows = json!([{"id": 1}, {"id": 2}]);
+        // A nested path, a key with dots, the body itself, and no records.
+        for (path, body) in [
+            (Some("a.b"), json!({"a": {"b": rows}, "next": "c"})),
+            (Some("a.b"), json!({"a.b": rows, "a": {"b": [9]}})),
+            (Some("a.b.c"), json!({"a": {"b.c": rows}})),
+            (None, rows),
+            (Some("a.b"), json!({"a": {"b": "text"}})),
+            (Some("a.b"), json!({"a": [1]})),
+            (Some("a.b"), json!({"x": 1})),
+            (None, json!({"a": 1})),
+        ] {
+            let p = set(path);
+            let expected = p.records(&body);
+            let mut page = body.clone();
+            assert_eq!(p.take_records(&mut page), expected, "{path:?} {body}");
+            assert!(p.records(&page).is_empty(), "{path:?} {body}");
+        }
     }
 
     #[test]
