@@ -1020,13 +1020,13 @@ async fn grant_targets(san: &SanMateo) -> Vec<(String, String, String)> {
                     GrantSpec {
                         display_name: format!("agent for {user}"),
                         end_user_id: user.clone(),
-                        integrations: vec![san_mateo::store::GrantIntegration {
-                            key: key(i),
-                            write: false,
-                        }],
+                        integrations: vec![san_mateo::store::GrantIntegration::new(key(i), false)],
                         expires_in_ms: 86_400_000,
                         max_uses: None,
                         require_purpose: false,
+                        approval: san_mateo::store::ApprovalMode::None,
+                        require_dpop: false,
+                        dpop_jkt: None,
                     },
                 )
                 .await
