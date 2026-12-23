@@ -231,6 +231,16 @@ version change can break the API.
   `Store` still compiles (`docs/perf/ledger/README.md`).
 ### Fixed
 
+- **A reconnect keeps the last read of a connection.** A reconnect, or an
+  import over a stored connection, set `last_fetched_at` to null. The
+  health report then counted the idle time from the creation, so a
+  connection that a caller read one day ago was `idle` with the next step
+  `review`. Now only a read changes `last_fetched_at`, in each store, and
+  `GET /connection/{id}` shows the last read after a reconnect. A token
+  refresh or a metadata change at the same time as a read also keeps the
+  read time. For an app with its own `Store`: `upsert_connection` on a
+  stored connection and `update_connection` must keep the stored
+  `last_fetched_at` (the conformance suite checks it). No migration.
 - **The grant tree shows no limit for a used grant with no limit.**
   `GET /grants/{id}/tree` gave such a grant a `calls_left` and an
   `effective_calls_left` near 2^64, not `null`. Its children counted in
