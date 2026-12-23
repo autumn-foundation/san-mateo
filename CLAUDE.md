@@ -137,8 +137,9 @@ cargo xtask camel msrv
   `serde_json::from_slice` (CodeQL `rust/unsafe-deserialization`).
 - An MCP tool calls one REST route as the caller. Do not give a tool its
   own access path.
-- `DoStore` (`san-mateo-workers`) has the SQL of `SqliteStore`. Change
-  both. The test `sql_parity` compares them (ADR 0036). A Durable
+- `DoStore` (`san-mateo-workers`) has the SQL and the code of
+  `SqliteStore`. Change both. The tests `sql_parity` (the SQL) and
+  `body_parity` (each function body) compare them (ADR 0036). A Durable
   Object takes integers only up to 2^53 - 1: no `i64::MIN` or
   `i64::MAX` sentinel. The host test executor refuses them too.
 - Do not copy Nango code or data. Read only the Nango file format.
