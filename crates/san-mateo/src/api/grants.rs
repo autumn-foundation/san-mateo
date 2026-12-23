@@ -576,12 +576,20 @@ pub(super) async fn release_grant(
 ) -> ApiResult<axum::Json<Value>> {
     let token = holder.0.as_str();
     // A release cannot be undone. Take only an object or no body, so that
-    // a JSON array (which serde reads as a struct) does not release.
-    let b = match body_json::<Option<Value>>(&body)? {
-        None => ReleaseBody::default(),
-        Some(v @ Value::Object(_)) => serde_json::from_value::<ReleaseBody>(v)
-            .map_err(|e| invalid(format!("the body is not valid: {e}")))?,
-        Some(_) => return Err(invalid("the body must be a JSON object")),
+    // a JSON array (which serde reads as a struct) does not release. A
+    // `null` is an id that the caller did not set, not the default: an
+    // agent that means to end a child must not end itself.
+    let b = if body.is_empty() {
+        ReleaseBody::default()
+    } else {
+        match body_json::<Value>(&body)? {
+            Value::Object(m) if m.get("grant_id").is_some_and(Value::is_null) => {
+                return Err(invalid("grant_id must be a grant id, not null"));
+            }
+            v @ Value::Object(_) => serde_json::from_value::<ReleaseBody>(v)
+                .map_err(|e| invalid(format!("the body is not valid: {e}")))?,
+            _ => return Err(invalid("the body must be a JSON object")),
+        }
     };
     let target = b.grant_id.as_deref().map(grant_id).transpose()?;
     let released = san.release_grant(token, target).await?;

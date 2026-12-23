@@ -28,6 +28,11 @@ version change can break the API.
 
 ### Security
 
+- **A `null` does not release a grant.** `POST /grant/release` and the
+  `grant_release` MCP tool read `{"grant_id": null}` as no `grant_id`,
+  and ended the grant of the caller and each grant below it. Now a `null`
+  `grant_id` or a `null` body gives 400 `invalid_body` and ends nothing.
+  To end your own grant, send no body or `{}`.
 - **A revoked grant ends its MCP sign-in.** A grant sign-in refreshed to a
   new grant after the owner revoked the current one, or after the holder
   released it. Now that refresh revokes the sign-in and gives

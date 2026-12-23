@@ -1722,6 +1722,8 @@ paths:
         second release is not an error: it ends nothing and keeps the
         first `revoked_at`. `ended` is the number of grants that the grant
         proxy allowed before the release and refuses now (ADR 0040).
+        A `null` body or a `null` `grant_id` gives 400 `invalid_body` and
+        ends nothing.
       requestBody:
         required: false
         content:
