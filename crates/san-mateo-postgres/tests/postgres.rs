@@ -619,6 +619,80 @@ async fn last_query(url: &str, pid: i32) -> String {
         .query
 }
 
+/// The plan of a statement text with open parameters, when the planner must
+/// use an index that has the order of the statement.
+async fn ordered_plan(url: &str, sql: &str) -> String {
+    use diesel::sql_types::Text;
+    use diesel_async::{
+        AsyncConnection as _, AsyncPgConnection, RunQueryDsl as _, SimpleAsyncConnection as _,
+    };
+    #[derive(diesel::QueryableByName)]
+    struct Line {
+        #[diesel(sql_type = Text)]
+        line: String,
+    }
+    let mut c = AsyncPgConnection::establish(url).await.unwrap();
+    // The test tables are small: with no `SET`, a scan and a sort is cheap.
+    c.batch_execute(
+        "SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off; \
+         CREATE FUNCTION pg_temp.plan_of(q text) RETURNS SETOF text LANGUAGE plpgsql AS \
+         $f$ BEGIN RETURN QUERY EXECUTE 'EXPLAIN (GENERIC_PLAN, COSTS OFF) ' || q; END $f$",
+    )
+    .await
+    .unwrap();
+    let lines: Vec<Line> = diesel::sql_query("SELECT l AS line FROM pg_temp.plan_of($1) AS l")
+        .bind::<Text, _>(sql)
+        .load(&mut c)
+        .await
+        .unwrap();
+    let lines: Vec<String> = lines.into_iter().map(|l| l.line).collect();
+    lines.join("\n")
+}
+
+/// A page of records and a page of the audit export start at their cursor
+/// in the index. A cursor in a `Filter` line reads all rows before the
+/// cursor again for each page.
+#[tokio::test]
+async fn a_page_starts_at_its_cursor_in_the_index() {
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+        return;
+    };
+    let s =
+        PgStore::connect_with_idle_check(&url, 1, std::time::Duration::from_secs(3_600)).unwrap();
+    s.migrate().await.unwrap();
+    let pid = pool_pid(&s).await;
+    let at = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+    let query = RecordQuery {
+        model: "m".to_owned(),
+        limit: 100,
+        cursor: Some(san_mateo::records::Cursor {
+            updated_at_us: at.timestamp_micros(),
+            id: Uuid::nil(),
+        }),
+        ..RecordQuery::default()
+    };
+    s.list_records(Uuid::new_v4(), &query).await.unwrap();
+    let records = last_query(&url, pid).await;
+    s.list_environment_grant_calls("env-no-calls", Some((at, Uuid::nil())), 100)
+        .await
+        .unwrap();
+    let calls = last_query(&url, pid).await;
+    for (sql, index, bound) in [
+        (
+            records,
+            "sm_records_cursor",
+            "ROW(updated_at, id) > ROW($3, $4)",
+        ),
+        (calls, "sm_grant_calls_env_at", "ROW(at, id) > ROW($2, $3)"),
+    ] {
+        let plan = ordered_plan(&url, &sql).await;
+        assert!(plan.contains(&format!("using {index} on")), "{sql}\n{plan}");
+        assert!(plan.contains(bound), "{sql}\n{plan}");
+        assert!(!plan.contains("Filter:"), "{sql}\n{plan}");
+    }
+}
+
 /// A busy connection goes out with no check query, and an idle one gets
 /// the check (issue 91). `pg_stat_activity` shows the last statement of
 /// the pool connection after a checkout.

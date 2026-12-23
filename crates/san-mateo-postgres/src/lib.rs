@@ -1594,10 +1594,16 @@ impl Store for PgStore {
             .into_boxed();
         if let Some(cur) = query.cursor {
             let ts = from_micros(cur.updated_at_us)?;
+            // A row comparison is a bound of `sm_records_cursor`: the page
+            // starts at the cursor. With `updated_at > $1 OR (updated_at =
+            // $1 AND id > $2)`, Postgres reads each row before the cursor
+            // and filters it.
             q = q.filter(
-                r::updated_at
-                    .gt(ts)
-                    .or(r::updated_at.eq(ts).and(r::id.gt(cur.id))),
+                diesel::dsl::sql::<Bool>("(updated_at, id) > (")
+                    .bind::<Timestamptz, _>(ts)
+                    .sql(", ")
+                    .bind::<diesel::sql_types::Uuid, _>(cur.id)
+                    .sql(")"),
             );
         }
         if let Some(us) = query.modified_after_us {
@@ -2197,7 +2203,14 @@ impl Store for PgStore {
             .select(rows::GrantCallDb::as_select())
             .into_boxed();
         if let Some((at, id)) = after {
-            query = query.filter(k::at.gt(at).or(k::at.eq(at).and(k::id.gt(id))));
+            // A bound of `sm_grant_calls_env_at`, as in `list_records`.
+            query = query.filter(
+                diesel::dsl::sql::<Bool>("(at, id) > (")
+                    .bind::<Timestamptz, _>(at)
+                    .sql(", ")
+                    .bind::<diesel::sql_types::Uuid, _>(id)
+                    .sql(")"),
+            );
         }
         let rows: Vec<rows::GrantCallDb> = query.load(&mut c).await.map_err(db)?;
         Ok(rows.into_iter().map(rows::GrantCallDb::into_row).collect())

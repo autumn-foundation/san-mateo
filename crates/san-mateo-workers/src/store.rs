@@ -390,6 +390,60 @@ fn connection_list_sql(env: &str, filter: &ConnectionFilter) -> (String, Vec<Str
     (sql, args)
 }
 
+/// The SQL and the parameters of `list_records`.
+fn record_list_sql(connection: Uuid, query: &RecordQuery) -> (String, Vec<Box<dyn ToSql + Send>>) {
+    let mut sql =
+        format!("SELECT {RECORD_COLUMNS} FROM sm_records WHERE connection = ? AND model = ?");
+    let mut args: Vec<Box<dyn ToSql + Send>> = vec![
+        Box::new(connection.to_string()),
+        Box::new(query.model.clone()),
+    ];
+    // One start bound, so that `sm_records_cursor` starts at the page: the
+    // later of the two starts includes the other one. With both in the SQL,
+    // SQLite uses one of them, possibly the earlier. The row value is a bound
+    // of the index; `updated_at > ? OR (updated_at = ? AND id > ?)` is not.
+    let cursor = query.cursor.filter(|cur| {
+        query
+            .modified_after_us
+            .is_none_or(|t| cur.updated_at_us >= t)
+    });
+    if let Some(cur) = cursor {
+        sql.push_str(" AND (updated_at, id) > (?, ?)");
+        args.push(Box::new(cur.updated_at_us));
+        args.push(Box::new(cur.id.to_string()));
+    } else if let Some(t) = query.modified_after_us {
+        sql.push_str(" AND updated_at >= ?");
+        args.push(Box::new(t));
+    }
+    if !query.external_ids.is_empty() {
+        let marks = vec!["?"; query.external_ids.len()].join(", ");
+        sql.push_str(" AND external_id IN (");
+        sql.push_str(&marks);
+        sql.push(')');
+        for e in &query.external_ids {
+            args.push(Box::new(e.clone()));
+        }
+    }
+    if !query.filter.is_empty() {
+        // The parts are fixed text, so this SQL has no caller input.
+        let parts: Vec<&str> = query
+            .filter
+            .iter()
+            .map(|a| match a {
+                LastAction::Deleted => "(deleted_at IS NOT NULL)",
+                LastAction::Added => "(deleted_at IS NULL AND created_at = updated_at)",
+                LastAction::Updated => "(deleted_at IS NULL AND created_at <> updated_at)",
+            })
+            .collect();
+        sql.push_str(" AND (");
+        sql.push_str(&parts.join(" OR "));
+        sql.push(')');
+    }
+    sql.push_str(" ORDER BY updated_at, id LIMIT ?");
+    args.push(Box::new(i64::from(query.limit) + 1));
+    (sql, args)
+}
+
 /// Returns `true` when the connection exists.
 fn connection_exists(c: &Connection, id: Uuid) -> sql::Result<bool> {
     c.query_row(
@@ -1546,48 +1600,7 @@ impl Store for DoStore {
     }
 
     async fn list_records(&self, connection: Uuid, query: &RecordQuery) -> Result<Vec<RecordRow>> {
-        let mut sql =
-            format!("SELECT {RECORD_COLUMNS} FROM sm_records WHERE connection = ? AND model = ?");
-        let mut args: Vec<Box<dyn ToSql + Send>> = vec![
-            Box::new(connection.to_string()),
-            Box::new(query.model.clone()),
-        ];
-        if let Some(cur) = query.cursor {
-            sql.push_str(" AND (updated_at > ? OR (updated_at = ? AND id > ?))");
-            args.push(Box::new(cur.updated_at_us));
-            args.push(Box::new(cur.updated_at_us));
-            args.push(Box::new(cur.id.to_string()));
-        }
-        if let Some(t) = query.modified_after_us {
-            sql.push_str(" AND updated_at >= ?");
-            args.push(Box::new(t));
-        }
-        if !query.external_ids.is_empty() {
-            let marks = vec!["?"; query.external_ids.len()].join(", ");
-            sql.push_str(" AND external_id IN (");
-            sql.push_str(&marks);
-            sql.push(')');
-            for e in &query.external_ids {
-                args.push(Box::new(e.clone()));
-            }
-        }
-        if !query.filter.is_empty() {
-            // The parts are fixed text, so this SQL has no caller input.
-            let parts: Vec<&str> = query
-                .filter
-                .iter()
-                .map(|a| match a {
-                    LastAction::Deleted => "(deleted_at IS NOT NULL)",
-                    LastAction::Added => "(deleted_at IS NULL AND created_at = updated_at)",
-                    LastAction::Updated => "(deleted_at IS NULL AND created_at <> updated_at)",
-                })
-                .collect();
-            sql.push_str(" AND (");
-            sql.push_str(&parts.join(" OR "));
-            sql.push(')');
-        }
-        sql.push_str(" ORDER BY updated_at, id LIMIT ?");
-        args.push(Box::new(i64::from(query.limit) + 1));
+        let (sql, args) = record_list_sql(connection, query);
         self.read(move |c| {
             c.prepare(&sql)?
                 .query_map(

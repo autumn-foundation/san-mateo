@@ -62,6 +62,7 @@ where
     record_batch_mixes_all_classes(make().await).await;
     record_batch_repeats_an_id(make().await).await;
     record_listing(make().await).await;
+    record_pages_start_after_the_cursor(make().await).await;
     record_times_only_go_up(make().await).await;
     writes_for_an_unknown_connection_fail(make().await).await;
     sync_states(make().await).await;
@@ -1485,6 +1486,91 @@ pub async fn record_listing(s: Arc<dyn Store>) {
         .await
         .unwrap();
     assert!(other_model.is_empty());
+}
+
+/// Each start of a page gives the same rows as a check of each record.
+///
+/// The cursors are on a record, between two records and at the edges of a
+/// time that more than one record has, each with each `modified_after`.
+pub async fn record_pages_start_after_the_cursor(s: Arc<dyn Store>) {
+    let conn = new_connection(&s).await;
+    // Batches of 1 to 4 records: the records of a batch have one time.
+    for (at, names) in [
+        (1, &["a", "b", "c", "d"][..]),
+        (2, &["e"]),
+        (4, &["f", "g", "h"]),
+    ] {
+        let batch = names.iter().map(|n| write(conn, n, "h1")).collect();
+        s.upsert_records(conn, "m", batch, t(at)).await.unwrap();
+    }
+    s.upsert_records(conn, "m", vec![write(conn, "b", "h2")], t(5))
+        .await
+        .unwrap();
+    let gone = vec![(crate::records::record_id(conn, "m", "g"), "g".to_owned())];
+    s.delete_records(conn, "m", gone, t(6)).await.unwrap();
+    // Another model and another connection have rows at the same times.
+    s.upsert_records(conn, "n", vec![write(conn, "a", "h1")], t(4))
+        .await
+        .unwrap();
+    let other = new_connection(&s).await;
+    s.upsert_records(other, "m", vec![write(other, "a", "h1")], t(4))
+        .await
+        .unwrap();
+
+    let base = RecordQuery {
+        model: "m".to_owned(),
+        limit: 100,
+        ..RecordQuery::default()
+    };
+    let all = s.list_records(conn, &base).await.unwrap();
+    assert_eq!(all.len(), 8);
+    let mut cursors = vec![None];
+    let mut times = vec![None];
+    for r in &all {
+        let us = r.updated_at.timestamp_micros();
+        for id in [r.id, Uuid::nil(), Uuid::max()] {
+            cursors.push(Some(Cursor {
+                updated_at_us: us,
+                id,
+            }));
+        }
+        times.extend([us - 1, us, us + 1].map(Some));
+    }
+    times.sort_unstable();
+    times.dedup();
+    let filters = [vec![], vec![LastAction::Deleted], vec![LastAction::Added]];
+    for cursor in &cursors {
+        for modified_after_us in &times {
+            for filter in &filters {
+                let query = RecordQuery {
+                    cursor: *cursor,
+                    modified_after_us: *modified_after_us,
+                    filter: filter.clone(),
+                    limit: 2,
+                    ..base.clone()
+                };
+                let want: Vec<Uuid> = all
+                    .iter()
+                    .filter(|r| {
+                        let at = (r.updated_at.timestamp_micros(), r.id);
+                        cursor.is_none_or(|c| at > (c.updated_at_us, c.id))
+                            && modified_after_us.is_none_or(|m| at.0 >= m)
+                            && (filter.is_empty() || filter.contains(&r.last_action()))
+                    })
+                    .map(|r| r.id)
+                    .take(3)
+                    .collect();
+                let got: Vec<Uuid> = s
+                    .list_records(conn, &query)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.id)
+                    .collect();
+                assert_eq!(got, want, "{query:?}");
+            }
+        }
+    }
 }
 
 pub async fn record_times_only_go_up(s: Arc<dyn Store>) {
