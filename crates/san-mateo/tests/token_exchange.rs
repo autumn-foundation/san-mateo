@@ -24,7 +24,7 @@ use san_mateo::service::{
     ACCESS_TOKEN_TYPE, EnvironmentConfig, JWT_BEARER_GRANT, JWT_TOKEN_TYPE, SanMateo,
     TOKEN_EXCHANGE_GRANT, TrustedWorkload,
 };
-use san_mateo::store::{GrantIntegration, MemoryStore};
+use san_mateo::store::{ApprovalMode, GrantIntegration, MemoryStore};
 use san_mateo::transport::{HttpResponse, MemoryTransport};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
@@ -40,6 +40,8 @@ const PLANNER: &str = "spiffe://example.org/ns/agents/sa/planner";
 const CODER: &str = "spiffe://example.org/ns/agents/sa/coder";
 const NOTES: &str = "https://api.crm.example.com/v3/notes";
 const AUTH: &str = "sk_test_dev_0123456789";
+const AP: &str = "https://sm.example.com/oauth2/ap";
+const AP_KEY: &str = "sk_test_ap_0123456789";
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 struct Fixture {
@@ -50,10 +52,7 @@ struct Fixture {
 }
 
 fn gi(key: &str, write: bool) -> GrantIntegration {
-    GrantIntegration {
-        key: key.to_owned(),
-        write,
-    }
+    GrantIntegration::new(key, write)
 }
 
 /// `dev` has a login page and trusts two workload issuers:
@@ -95,6 +94,11 @@ async fn fixture() -> Fixture {
     dev.oauth_login_url = Some(LOGIN.to_owned());
     dev.trusted_workloads = vec![by_uri.clone(), inline];
 
+    let mut ap = EnvironmentConfig::new("ap", AP_KEY);
+    let mut held = by_uri.clone();
+    held.approval = ApprovalMode::Writes;
+    ap.trusted_workloads = vec![held];
+
     let mut wl = EnvironmentConfig::new("wl", "sk_test_wl_0123456789");
     wl.trusted_workloads = vec![by_uri];
 
@@ -104,6 +108,7 @@ async fn fixture() -> Fixture {
         .server_url(SERVER)
         .environment(dev)
         .environment(wl)
+        .environment(ap)
         .environment(EnvironmentConfig::new("prod", PROD_SECRET))
         .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
         .store(memory.clone())
@@ -123,10 +128,10 @@ async fn fixture() -> Fixture {
         keys: keys(),
     };
     add_integrations(&h).await;
-    for key in ["crm", "zen"] {
+    for (env, key) in [("wl", "crm"), ("wl", "zen"), ("ap", "crm"), ("ap", "zen")] {
         h.san
             .create_integration(
-                "wl",
+                env,
                 san_mateo::service::NewIntegration {
                     unique_key: key.to_owned(),
                     provider: key.to_owned(),
@@ -880,4 +885,135 @@ async fn a_workload_assertion_as_the_subject_is_the_jwt_bearer_grant() {
             "subject_token: the audience is not this server"
         )
     );
+}
+
+/// A workload trust with `approval` holds the writes of each grant that it
+/// gives (ADR 0050). A token exchange keeps the stricter mode of the parent
+/// and the actor trust, so an exchange never drops an approval.
+#[tokio::test]
+async fn the_approval_mode_of_a_workload_trust_reaches_its_grants() {
+    let f = fixture().await;
+    let r = bearer(&f, "ap", &f.svid(PLANNER, AP), &[("resource", GRANT_MCP)]).await;
+    assert_eq!(r.0, StatusCode::OK, "{}", r.1);
+    let (_, list) = http(&f.h, "GET", "/grants", Some(AP_KEY), "").await;
+    assert_eq!(list["data"][0]["approval"], json!("writes"));
+
+    // An exchange of a parent with no approval: the actor trust holds writes.
+    let body = json!({
+        "display_name": "orchestrator",
+        "end_user_id": "user-1",
+        "integrations": [{"key": "zen", "write": true}],
+        "expires_in_ms": DAY_MS,
+    })
+    .to_string();
+    let (status, v) = http(&f.h, "POST", "/grants", Some(AP_KEY), &body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["data"]["approval"], json!("none"));
+    let parent = v["data"]["token"].as_str().unwrap().to_owned();
+    let r = exchange(&f, "ap", &parent, Some(&f.svid(CODER, AP)), &[]).await;
+    assert_eq!(r.0, StatusCode::OK, "{}", r.1);
+    let child = r.1["access_token"].as_str().unwrap();
+    let (status, v) = http(&f.h, "GET", "/grant", Some(child), "").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["data"]["approval"], json!("writes"), "{v}");
+
+    // An exchange with no actor keeps the mode of the parent.
+    let body = json!({
+        "display_name": "strict",
+        "end_user_id": "user-1",
+        "integrations": [{"key": "zen", "write": true}],
+        "expires_in_ms": DAY_MS,
+        "approval": "all",
+    })
+    .to_string();
+    let (_, v) = http(&f.h, "POST", "/grants", Some(AUTH), &body).await;
+    let strict = v["data"]["token"].as_str().unwrap().to_owned();
+    let r = exchange(&f, "dev", &strict, None, &[]).await;
+    assert_eq!(r.0, StatusCode::OK, "{}", r.1);
+    let child = r.1["access_token"].as_str().unwrap();
+    let (_, v) = http(&f.h, "GET", "/grant", Some(child), "").await;
+    assert_eq!(v["data"]["approval"], json!("all"), "{v}");
+}
+
+/// A DPoP proof of `key` for the token endpoint of `dev`.
+fn token_proof(f: &Fixture, key: &SigningKey, jti: &str) -> String {
+    key.sign(
+        &json!({"typ": "dpop+jwt", "jwk": key.jwk()}),
+        &json!({"jti": jti, "htm": "POST", "htu": format!("{DEV}/token"),
+                "iat": now(&f.h).timestamp()}),
+    )
+}
+
+/// A token exchange of a grant token with a DPoP proof.
+async fn dpop_exchange(f: &Fixture, subject: &str, proof: &str) -> (StatusCode, Value) {
+    let body = form(&[
+        ("grant_type", TOKEN_EXCHANGE_GRANT),
+        ("subject_token", subject),
+        ("subject_token_type", ACCESS_TOKEN_TYPE),
+    ]);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/oauth2/dev/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("dpop", proof)
+        .body(Body::from(body))
+        .unwrap();
+    let res = san_mateo::api::router(f.h.san.clone())
+        .oneshot(req)
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn a_dpop_bound_subject_grant_needs_its_key_to_be_exchanged() {
+    let f = fixture().await;
+    let agent = SigningKey::p256("agent");
+    let jkt = san_mateo::jwt::PublicJwk::from_value(&agent.jwk())
+        .unwrap()
+        .thumbprint()
+        .to_owned();
+    let body = json!({
+        "display_name": "orchestrator",
+        "end_user_id": "user-1",
+        "integrations": [{"key": "crm", "write": true}],
+        "expires_in_ms": DAY_MS,
+        "dpop_jkt": jkt,
+    })
+    .to_string();
+    let (status, v) = http(&f.h, "POST", "/grants", Some(AUTH), &body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let parent = v["data"]["token"].as_str().unwrap().to_owned();
+
+    // A stolen bound token does not become an unbound child.
+    let r = exchange(&f, "dev", &parent, None, &[]).await;
+    assert_eq!(error_of(&r).0, "invalid_dpop_proof");
+    let thief = SigningKey::p256("thief");
+    let r = dpop_exchange(&f, &parent, &token_proof(&f, &thief, "x1")).await;
+    assert_eq!(error_of(&r).0, "invalid_dpop_proof");
+
+    // The holder with the key gets a child bound to the same key.
+    let r = dpop_exchange(&f, &parent, &token_proof(&f, &agent, "x2")).await;
+    assert_eq!(r.0, StatusCode::OK, "{}", r.1);
+    assert_eq!(r.1["token_type"], "DPoP");
+    let id = r.1["access_token"].as_str().unwrap();
+    let (status, _) = http(&f.h, "GET", "/grant", Some(id), "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "a bearer request fails");
+    let child =
+        f.h.san
+            .list_grants("dev")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|g| g.parent_id.is_some())
+            .unwrap();
+    assert!(child.require_dpop);
+    assert_eq!(child.dpop_jkt.as_deref(), Some(jkt.as_str()));
 }

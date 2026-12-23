@@ -22,6 +22,7 @@
 
 use chrono::{DateTime, Utc};
 
+use super::grant_rules::narrow_rules;
 use super::id_jag::{asked_integrations, grant_error, integration_scopes};
 use super::mcp_auth::{MCP_SCOPE, token_error};
 use super::{
@@ -36,7 +37,7 @@ use crate::policy::{
     FIT_WRITE, assertion_check, exchange_access,
 };
 use crate::scopes::ScopeSet;
-use crate::store::{GrantActor, GrantIntegration, GrantRow};
+use crate::store::{ApprovalMode, GrantActor, GrantIntegration, GrantRow};
 
 /// The `grant_type` of token exchange (RFC 8693).
 pub const TOKEN_EXCHANGE_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -87,6 +88,10 @@ pub struct TrustedWorkload {
     pub max_uses: Option<u64>,
     /// Each grant refuses a call with no goal or no intent (ADR 0023).
     pub require_purpose: bool,
+    /// The calls of each grant that wait until a person approves them
+    /// (ADR 0050). A token exchange keeps the stricter mode of this trust
+    /// and of the subject grant.
+    pub approval: ApprovalMode,
     /// The longest life of an assertion (`exp - iat`), in milliseconds.
     /// With no `iat`, the time to `exp`.
     pub max_assertion_life_ms: u64,
@@ -114,6 +119,7 @@ impl TrustedWorkload {
             expires_in_ms: DEFAULT_EXCHANGE_TTL_MS,
             max_uses: None,
             require_purpose: false,
+            approval: ApprovalMode::None,
             max_assertion_life_ms: DEFAULT_WORKLOAD_ASSERTION_LIFE_MS,
             single_use: true,
         }
@@ -171,7 +177,7 @@ impl TrustedWorkload {
             }
         }
         if !self.integrations.is_empty() {
-            super::grants::check_integrations(&self.integrations)?;
+            super::grants::check_integrations(self.integrations.clone())?;
         }
         super::grants::check_ttl(self.expires_in_ms)?;
         if self.max_assertion_life_ms == 0
@@ -286,9 +292,22 @@ fn exchanged_integrations(
                 actor.map_or(FIT_WRITE, |a| a.class_of(key)),
                 asked.map_or(FIT_WRITE, |q| class_in(q, key)),
             );
-            (class != FIT_DROP).then(|| GrantIntegration {
-                key: key.to_owned(),
-                write: class == FIT_WRITE,
+            (class != FIT_DROP).then(|| {
+                // The finer rules of the parent hold, and the rules of the
+                // actor narrow them (ADR 0047).
+                let base = parent
+                    .iter()
+                    .find(|i| i.key == key)
+                    .cloned()
+                    .unwrap_or_else(|| GrantIntegration::new(key, true));
+                let mut out = match actor.and_then(|a| a.integrations.iter().find(|i| i.key == key))
+                {
+                    Some(rules) => narrow_rules(&base, rules),
+                    None => base,
+                };
+                key.clone_into(&mut out.key);
+                out.write = class == FIT_WRITE;
+                out
             })
         })
         .collect()
@@ -380,8 +399,32 @@ fn workload_approval(
                 max_uses: trust.max_uses,
                 refresh_for_ms: None,
                 require_purpose: trust.require_purpose,
+                approval: trust.approval,
             })
         }
+    }
+}
+
+/// The spec of the child of a token exchange. The child takes the trust of
+/// the actor: its life, its call limit, its purpose rule and its approval
+/// mode (ADR 0050). [`SanMateo::narrow_from`] keeps the stricter rules of
+/// the parent.
+fn exchange_spec(
+    actor: Option<&Workload>,
+    integrations: Vec<GrantIntegration>,
+    jkt: Option<&str>,
+) -> NarrowSpec {
+    NarrowSpec {
+        display_name: actor
+            .map(|w| w.subject.chars().take(255).collect())
+            .unwrap_or_default(),
+        integrations: Some(integrations),
+        expires_in_ms: Some(actor.map_or(DEFAULT_EXCHANGE_TTL_MS, |w| w.trust.expires_in_ms)),
+        max_uses: actor.and_then(|w| w.trust.max_uses),
+        require_purpose: actor.is_some_and(|w| w.trust.require_purpose),
+        approval: actor.map_or(ApprovalMode::None, |w| w.trust.approval),
+        require_dpop: jkt.is_some(),
+        dpop_jkt: jkt.map(str::to_owned),
     }
 }
 
@@ -488,7 +531,8 @@ impl SanMateo {
     }
 
     /// The JWT bearer grant: a workload assertion (ADR 0048) or an ID-JAG
-    /// (ADR 0021).
+    /// (ADR 0021). `jkt` is the key of the DPoP proof of the request: the
+    /// new token is bound to it (ADR 0046).
     ///
     /// # Errors
     ///
@@ -497,11 +541,12 @@ impl SanMateo {
         &self,
         env: &str,
         request: McpTokenRequest,
+        jkt: Option<String>,
     ) -> Result<std::result::Result<McpToken, McpTokenError>> {
         if self.is_workload_assertion(env, &request) {
-            self.workload_token(env, request).await
+            self.workload_token(env, request, jkt).await
         } else {
-            self.id_jag_token(env, request).await
+            self.id_jag_token(env, request, jkt).await
         }
     }
 
@@ -532,6 +577,7 @@ impl SanMateo {
         &self,
         env: &str,
         request: McpTokenRequest,
+        jkt: Option<String>,
     ) -> Result<std::result::Result<McpToken, McpTokenError>> {
         let now = self.now();
         let w = match self
@@ -542,8 +588,13 @@ impl SanMateo {
             Err(why) => return Ok(Err(grant_error(format!("workload: {why}")))),
         };
         let scopes = scope_param(&request).or_else(|| w.jwt.scopes());
-        self.workload_root(env, &w, request.resource.as_deref(), scopes, now, false)
-            .await
+        let root = Root {
+            resource: request.resource.as_deref(),
+            scopes,
+            exchange: false,
+            jkt: jkt.as_deref(),
+        };
+        self.workload_root(env, &w, root, now).await
     }
 
     /// A root grant or an API key for a checked workload.
@@ -551,11 +602,15 @@ impl SanMateo {
         &self,
         env: &str,
         w: &Workload<'_>,
-        resource: Option<&str>,
-        scopes: Option<Vec<String>>,
+        root: Root<'_>,
         now: DateTime<Utc>,
-        exchange: bool,
     ) -> Result<std::result::Result<McpToken, McpTokenError>> {
+        let Root {
+            resource,
+            scopes,
+            exchange,
+            jkt,
+        } = root;
         let endpoint = match self.id_jag_resource(&w.jwt, resource) {
             Ok(e) => e,
             Err(e) => return Ok(Err(e)),
@@ -584,6 +639,7 @@ impl SanMateo {
                 w.trust.expires_in_ms,
                 now,
                 Some(actor),
+                jkt,
             )
             .await?;
         if let McpApproval::Grant { integrations, .. } = &approval {
@@ -609,6 +665,7 @@ impl SanMateo {
         &self,
         env: &str,
         request: McpTokenRequest,
+        jkt: Option<String>,
     ) -> Result<std::result::Result<McpToken, McpTokenError>> {
         if request
             .requested_token_type
@@ -637,7 +694,8 @@ impl SanMateo {
         let now = self.now();
         match request.subject_token_type.as_deref() {
             Some(ACCESS_TOKEN_TYPE) if subject.starts_with(GRANT_TOKEN_PREFIX) => {
-                self.exchange_grant(env, &request, subject, resource.as_deref(), now)
+                let target = (resource.as_deref(), jkt.as_deref());
+                self.exchange_grant(env, &request, subject, target, now)
                     .await
             }
             Some(JWT_TOKEN_TYPE) => {
@@ -652,15 +710,13 @@ impl SanMateo {
                         return Ok(Err(request_error(format!("subject_token: {why}"))));
                     }
                 };
-                self.workload_root(
-                    env,
-                    &w,
-                    resource.as_deref(),
-                    scope_param(&request),
-                    now,
-                    true,
-                )
-                .await
+                let root = Root {
+                    resource: resource.as_deref(),
+                    scopes: scope_param(&request),
+                    exchange: true,
+                    jkt: jkt.as_deref(),
+                };
+                self.workload_root(env, &w, root, now).await
             }
             Some(ACCESS_TOKEN_TYPE) => Ok(Err(request_error(
                 "an access token subject must be a grant token",
@@ -693,13 +749,17 @@ impl SanMateo {
             .map_err(|why| request_error(format!("actor_token: {why}")))
     }
 
-    /// Token exchange with a grant token as the subject.
+    /// Token exchange with a grant token as the subject. `target` is the
+    /// resource and the key of the DPoP proof of the request. A subject
+    /// grant that requires DPoP needs a proof of its key, so a stolen bound
+    /// token does not become an unbound child (ADR 0046). The child is
+    /// bound to the key of the proof.
     async fn exchange_grant(
         &self,
         env: &str,
         request: &McpTokenRequest,
         subject: &str,
-        resource: Option<&str>,
+        (resource, jkt): (Option<&str>, Option<&str>),
         now: DateTime<Utc>,
     ) -> Result<std::result::Result<McpToken, McpTokenError>> {
         if let Some(r) = resource
@@ -719,6 +779,9 @@ impl SanMateo {
         let Some(parent) = parent else {
             return Ok(Err(request_error("subject_token is not valid")));
         };
+        if let Err(e) = subject_key_check(&parent, jkt) {
+            return Ok(Err(e));
+        }
         let actor = match self.exchange_actor(env, request, now).await {
             Ok(a) => a,
             Err(e) => return Ok(Err(e)),
@@ -750,20 +813,7 @@ impl SanMateo {
                 "actor_token: the assertion was used before",
             )));
         }
-        let spec = NarrowSpec {
-            display_name: actor
-                .as_ref()
-                .map(|w| w.subject.chars().take(255).collect())
-                .unwrap_or_default(),
-            integrations: Some(integrations),
-            expires_in_ms: Some(
-                actor
-                    .as_ref()
-                    .map_or(DEFAULT_EXCHANGE_TTL_MS, |w| w.trust.expires_in_ms),
-            ),
-            max_uses: actor.as_ref().and_then(|w| w.trust.max_uses),
-            require_purpose: actor.as_ref().is_some_and(|w| w.trust.require_purpose),
-        };
+        let spec = exchange_spec(actor.as_ref(), integrations, jkt);
         let holder = actor.as_ref().map(Workload::actor);
         let created = match self.narrow_from(parent, spec, holder).await {
             Ok(c) => c,
@@ -785,16 +835,55 @@ impl SanMateo {
                 "token exchange: a workload holds a child grant"
             );
         }
-        let left_ms = (created.grant.expires_at - now).num_milliseconds();
-        Ok(Ok(McpToken {
-            access_token: created.token,
-            expires_in: u64::try_from(left_ms).unwrap_or(0) / 1000,
-            access_id: created.grant.id,
-            scope: Some(integration_scopes(&created.grant.integrations)),
-            refresh_token: None,
-            issued_token_type: Some(ACCESS_TOKEN_TYPE),
-        }))
+        Ok(Ok(exchange_reply(created, now)))
     }
+}
+
+/// The token reply of a token exchange: the new child grant as an access
+/// token of the type [`ACCESS_TOKEN_TYPE`].
+fn exchange_reply(created: super::GrantCreated, now: DateTime<Utc>) -> McpToken {
+    let left_ms = (created.grant.expires_at - now).num_milliseconds();
+    McpToken {
+        access_token: created.token,
+        expires_in: u64::try_from(left_ms).unwrap_or(0) / 1000,
+        access_id: created.grant.id,
+        scope: Some(integration_scopes(&created.grant.integrations)),
+        refresh_token: None,
+        issued_token_type: Some(ACCESS_TOKEN_TYPE),
+        authorization_details: Some(super::to_authorization_details(&created.grant.integrations)),
+        dpop_jkt: created.grant.dpop_jkt,
+    }
+}
+
+/// Checks the DPoP key of a token exchange against its subject grant
+/// (ADR 0046). A grant that requires DPoP needs a proof, and a bound grant
+/// needs a proof of its key.
+fn subject_key_check(
+    parent: &GrantRow,
+    jkt: Option<&str>,
+) -> std::result::Result<(), McpTokenError> {
+    let wrong_key = match (&parent.dpop_jkt, jkt) {
+        (Some(bound), Some(key)) => bound != key,
+        _ => parent.require_dpop && jkt.is_none(),
+    };
+    if wrong_key {
+        Err(token_error(
+            "invalid_dpop_proof",
+            "the subject grant needs a DPoP proof of its key",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// What a workload root token is for: the resource, the scopes to keep,
+/// a token exchange (`true`) or the JWT bearer grant, and the key of the
+/// DPoP proof of the request.
+struct Root<'a> {
+    resource: Option<&'a str>,
+    scopes: Option<Vec<String>>,
+    exchange: bool,
+    jkt: Option<&'a str>,
 }
 
 #[cfg(test)]
@@ -802,10 +891,7 @@ mod tests {
     use super::*;
 
     fn gi(key: &str, write: bool) -> GrantIntegration {
-        GrantIntegration {
-            key: key.to_owned(),
-            write,
-        }
+        GrantIntegration::new(key, write)
     }
 
     fn spire() -> TrustedWorkload {
@@ -869,6 +955,29 @@ mod tests {
             vec![gi("github", false), gi("slack", true)]
         );
         assert!(exchanged_integrations(&[], Some(&actor), None).is_empty());
+    }
+
+    #[test]
+    fn an_exchange_keeps_the_finer_rules_of_the_parent_and_the_actor() {
+        let s = |v: &[&str]| Some(v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>());
+        let parent = vec![GrantIntegration {
+            methods: s(&["GET", "POST"]),
+            paths: s(&["/repos/**"]),
+            ..gi("github", true)
+        }];
+        let mut actor = spire();
+        actor.integrations = vec![GrantIntegration {
+            methods: s(&["GET"]),
+            ..gi("github", true)
+        }];
+        let out = exchanged_integrations(&parent, Some(&actor), None);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].methods, s(&["GET"]));
+        assert_eq!(out[0].paths, s(&["/repos/**"]));
+        assert!(out[0].write);
+        // Without an actor, the rules of the parent hold as they are.
+        let out = exchanged_integrations(&parent, None, None);
+        assert_eq!(out[0].methods, s(&["GET", "POST"]));
     }
 
     #[test]
