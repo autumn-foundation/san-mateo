@@ -75,10 +75,7 @@ async fn grant_with(h: &Harness, write: bool, approval: ApprovalMode) -> (uuid::
             GrantSpec {
                 display_name: "support-agent".to_owned(),
                 end_user_id: "user-1".to_owned(),
-                integrations: vec![GrantIntegration {
-                    key: "crm".to_owned(),
-                    write,
-                }],
+                integrations: vec![GrantIntegration::new("crm", write)],
                 expires_in_ms: 86_400_000,
                 max_uses: Some(5),
                 require_purpose: false,
@@ -484,4 +481,49 @@ fn the_builder_refuses_a_bad_authzen_url() {
     .build()
     .unwrap_err();
     assert_eq!(e.code(), "invalid_body");
+}
+
+#[tokio::test]
+async fn a_deny_refuses_a_tool_call_before_the_charge() {
+    let h = hooked(authzen).await;
+    pdp_says(&h, false);
+    let created = h
+        .san
+        .create_grant(
+            "dev",
+            GrantSpec {
+                display_name: "tool-agent".to_owned(),
+                end_user_id: "user-1".to_owned(),
+                integrations: vec![GrantIntegration {
+                    tools: Some(vec!["create-note".to_owned()]),
+                    ..GrantIntegration::new("crm", true)
+                }],
+                expires_in_ms: 86_400_000,
+                max_uses: Some(5),
+                require_purpose: false,
+                approval: ApprovalMode::None,
+                require_dpop: false,
+                dpop_jkt: None,
+            },
+        )
+        .await
+        .unwrap();
+    let e = h
+        .san
+        .grant_tool(
+            created.token.expose(),
+            "crm",
+            "create-note",
+            json!({}),
+            CallPurpose::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, Error::GrantRefused(policy::GRANT_POLICY_DENIED)),
+        "{e:?}"
+    );
+    assert_eq!(uses(&h, created.grant.id).await, 0);
+    let body = &pdp_bodies(&h)[0];
+    assert_eq!(body["action"]["name"], "write");
 }

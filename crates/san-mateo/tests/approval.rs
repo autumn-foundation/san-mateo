@@ -465,10 +465,7 @@ async fn grant_caller(h: &Harness) -> GrantCaller {
             san_mateo::service::GrantSpec {
                 display_name: "agent".to_owned(),
                 end_user_id: "user-1".to_owned(),
-                integrations: vec![san_mateo::store::GrantIntegration {
-                    key: "crm".to_owned(),
-                    write: true,
-                }],
+                integrations: vec![san_mateo::store::GrantIntegration::new("crm", true)],
                 expires_in_ms: 86_400_000,
                 max_uses: None,
                 require_purpose: false,
@@ -728,4 +725,66 @@ async fn the_mcp_proxy_tool_asks_for_the_approval() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.get("error").is_some(), "{body}");
+}
+
+#[tokio::test]
+async fn a_tool_call_waits_for_the_approval_of_its_input() {
+    let h = ready().await;
+    connect_crm(&h, "at-1", None, None).await;
+    let created = h
+        .san
+        .create_grant(
+            "dev",
+            san_mateo::service::GrantSpec {
+                display_name: "agent".to_owned(),
+                end_user_id: "user-1".to_owned(),
+                integrations: vec![san_mateo::store::GrantIntegration {
+                    tools: Some(vec!["create-note".to_owned()]),
+                    ..san_mateo::store::GrantIntegration::new("crm", true)
+                }],
+                expires_in_ms: 86_400_000,
+                max_uses: None,
+                require_purpose: false,
+                approval: ApprovalMode::Writes,
+                require_dpop: false,
+                dpop_jkt: None,
+            },
+        )
+        .await
+        .unwrap();
+    let token = created.token.expose().to_owned();
+    let tool = |input: Value| {
+        let san = h.san.clone();
+        let token = token.clone();
+        async move {
+            san.grant_tool(
+                &token,
+                "crm",
+                "create-note",
+                input,
+                san_mateo::CallPurpose::default(),
+            )
+            .await
+        }
+    };
+    // A tool call can change something, so it waits.
+    let e = tool(json!({"text": "a"})).await.unwrap_err();
+    let Error::ApprovalPending(ticket) = e else {
+        panic!("{e:?}")
+    };
+    san_mateo_approve(&h, ticket.id).await;
+    // The approved call passes the approval step. The crm has no such
+    // action, so the call fails after the approval, not at it.
+    let e = tool(json!({"text": "a"})).await.unwrap_err();
+    assert!(
+        !matches!(e, Error::ApprovalPending(_) | Error::GrantRefused(_)),
+        "{e:?}"
+    );
+    // Another input is another call: it waits for its own approval.
+    let e = tool(json!({"text": "b"})).await.unwrap_err();
+    assert!(matches!(e, Error::ApprovalPending(_)), "{e:?}");
+}
+
+async fn san_mateo_approve(h: &Harness, id: Uuid) {
+    h.san.decide_grant_approval("dev", id, true).await.unwrap();
 }
