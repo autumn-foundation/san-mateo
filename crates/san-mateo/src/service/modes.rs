@@ -483,8 +483,14 @@ impl SanMateo {
         query: &BTreeMap<String, String>,
         session: Option<&ConnectSession>,
     ) -> Result<Connection> {
-        if let Some(denied) = query.get("denied") {
-            return Err(provider_error("authorization_denied", None, denied.clone()));
+        // `denied` holds the temporary token. Keep it out of the message: the
+        // message goes to the result page and to the failure webhook.
+        if query.contains_key("denied") {
+            return Err(provider_error(
+                "authorization_denied",
+                None,
+                "the user denied the authorization",
+            ));
         }
         if let Some(e) = redirect_error(query) {
             return Err(e);

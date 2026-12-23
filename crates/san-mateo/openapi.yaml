@@ -427,8 +427,10 @@ paths:
       description: >-
         The browser must send the flow cookie that `GET /oauth/connect/{key}`
         set. A callback from another browser gets `invalid_oauth_state` and
-        does not use the state (RFC 9700, section 4.7.1). An `error` from
-        the provider, for example when the end user says no, gives 400
+        does not use the state (RFC 9700, section 4.7.1). An `OAUTH1`
+        callback has no `state`: `oauth_token` finds the flow, or `denied`
+        when the provider sends only that parameter on a denial. An `error`
+        from the provider, for example when the end user says no, gives 400
         `authorization_denied`. The errors `server_error` and
         `temporarily_unavailable` are failures of the provider: they give
         502 `authorization_failed`.
@@ -437,6 +439,9 @@ paths:
         - { name: code, in: query, schema: { type: string } }
         - { name: state, in: query, schema: { type: string } }
         - { name: error, in: query, schema: { type: string } }
+        - { name: oauth_token, in: query, schema: { type: string } }
+        - { name: oauth_verifier, in: query, schema: { type: string } }
+        - { name: denied, in: query, schema: { type: string } }
       responses:
         "200":
           description: The result page.
@@ -2203,6 +2208,7 @@ paths:
       description: |
         Gives the grant and each grant that was narrowed from it, depth
         first, the children of a grant in the order of their creation.
+        Each node has the fields of `GET /grants/{id}`.
         `standing` is the state of the grant alone: `live`, `revoked`,
         `expired` or `exhausted`. `effective_standing` and
         `effective_calls_left` look at the full chain, ancestors above the
@@ -3151,38 +3157,18 @@ components:
             nodes:
               type: array
               items:
-                type: object
-                properties:
-                  id: { type: string, format: uuid }
-                  parent_id: { type: [string, "null"], format: uuid }
-                  depth: { type: integer }
-                  display_name: { type: string }
-                  integrations:
-                    type: array
-                    items:
-                      type: object
-                      properties:
-                        key: { type: string }
-                        write: { type: boolean }
-                  expires_at: { type: string, format: date-time }
-                  last_used_at: { type: [string, "null"], format: date-time }
-                  actor:
-                    description: "The workload that holds the grant (ADR 0048), or null."
-                    oneOf:
-                      - type: "null"
-                      - type: object
-                        properties:
-                          issuer: { type: string }
-                          subject: { type: string }
-                  uses: { type: integer }
-                  max_uses: { type: [integer, "null"] }
-                  calls_left: { type: [integer, "null"], description: The calls that the grant alone has left. Null with no limit. }
-                  standing: { type: string, enum: [live, revoked, expired, exhausted] }
-                  effective_standing: { type: string, enum: [live, revoked, expired, exhausted] }
-                  effective_calls_left: { type: [integer, "null"], description: The fewest calls left of a grant in the full chain. Null with no limit. }
-                  children: { type: integer }
-                  promised: { type: integer }
-                  oversubscribed: { type: boolean }
+                allOf:
+                  - $ref: "#/components/schemas/Grant"
+                  - type: object
+                    properties:
+                      depth: { type: integer }
+                      calls_left: { type: [integer, "null"], description: The calls that the grant alone has left. Null with no limit. }
+                      standing: { type: string, enum: [live, revoked, expired, exhausted] }
+                      effective_standing: { type: string, enum: [live, revoked, expired, exhausted] }
+                      effective_calls_left: { type: [integer, "null"], description: The fewest calls left of a grant in the full chain. Null with no limit. }
+                      children: { type: integer }
+                      promised: { type: integer }
+                      oversubscribed: { type: boolean }
     GrantRunway:
       type: object
       properties:
