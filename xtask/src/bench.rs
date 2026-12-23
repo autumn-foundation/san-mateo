@@ -26,6 +26,7 @@ const WORKLOADS: &[(&str, &str)] = &[
     ("proxy_load", "san-mateo"),
     ("records_page", "san-mateo"),
     ("records_save", "san-mateo"),
+    ("sync_run", "san-mateo"),
 ];
 
 /// Arguments of `cargo xtask bench`.
