@@ -44,10 +44,7 @@ async fn grant(h: &Harness, name: &str) -> String {
             GrantSpec {
                 display_name: name.to_owned(),
                 end_user_id: end_user().id,
-                integrations: vec![GrantIntegration {
-                    key: "crm".to_owned(),
-                    write: false,
-                }],
+                integrations: vec![GrantIntegration::new("crm", false)],
                 expires_in_ms: 60_000,
                 max_uses: None,
                 require_purpose: false,
