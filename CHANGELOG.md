@@ -28,6 +28,11 @@ version change can break the API.
 
 ### Security
 
+- **A `null` does not release a grant.** `POST /grant/release` and the
+  `grant_release` MCP tool read `{"grant_id": null}` as no `grant_id`,
+  and ended the grant of the caller and each grant below it. Now a `null`
+  `grant_id` or a `null` body gives 400 `invalid_body` and ends nothing.
+  To end your own grant, send no body or `{}`.
 - **A revoked grant ends its MCP sign-in.** A grant sign-in refreshed to a
   new grant after the owner revoked the current one, or after the holder
   released it. Now that refresh revokes the sign-in and gives
@@ -259,15 +264,16 @@ version change can break the API.
   `Store` still compiles (`docs/perf/ledger/README.md`).
 ### Fixed
 
-- **`RemoteClient` keeps a failed token refresh.** A hosted San Mateo
-  answered `refresh_failed`, and `RemoteClient` gave `Error::Upstream`
-  (`UpstreamError` in Python) with the code `upstream_error`. Now it gives
-  the same `Error::Provider` (`ProviderError`) as `GrantCaller`, with the
-  same code and the same `is_retryable`. The other provider codes and
-  `invalid_template` keep their kind too. For this, the body of a provider
-  error has a new optional field, `error.upstream_status`: the HTTP status
-  that the provider gave. A reply of an older server has no such field,
-  and the error is then retryable, as before (issue #73).
+- **A reconnect keeps the last read of a connection.** A reconnect, or an
+  import over a stored connection, set `last_fetched_at` to null. The
+  health report then counted the idle time from the creation, so a
+  connection that a caller read one day ago was `idle` with the next step
+  `review`. Now only a read changes `last_fetched_at`, in each store, and
+  `GET /connection/{id}` shows the last read after a reconnect. A token
+  refresh or a metadata change at the same time as a read also keeps the
+  read time. For an app with its own `Store`: `upsert_connection` on a
+  stored connection and `update_connection` must keep the stored
+  `last_fetched_at` (the conformance suite checks it). No migration.
 - **A denied `OAUTH1` connect tells the integrator.** X/Twitter sends a
   denial back with only `denied=<request token>`. The callback found no
   flow, so the end user saw `invalid_oauth_state` and no `auth` webhook
@@ -278,6 +284,15 @@ version change can break the API.
   `effective_calls_left` near 2^64, not `null`. Its children counted in
   the `promised` calls of their parent, so a tree with no limit at all
   said `oversubscribed`. `POST /grant/check` gave `null`.
+- **`RemoteClient` keeps a failed token refresh.** A hosted San Mateo
+  answered `refresh_failed`, and `RemoteClient` gave `Error::Upstream`
+  (`UpstreamError` in Python) with the code `upstream_error`. Now it gives
+  the same `Error::Provider` (`ProviderError`) as `GrantCaller`, with the
+  same code and the same `is_retryable`. The other provider codes and
+  `invalid_template` keep their kind too. For this, the body of a provider
+  error has a new optional field, `error.upstream_status`: the HTTP status
+  that the provider gave. A reply of an older server has no such field,
+  and the error is then retryable, as before (issue #73).
 - **The grant tree holds each field of a grant.** `GET /grants/{id}/tree`
   and `GET /grant/tree` left out `end_user_id`, `require_purpose`,
   `created_at`, `revoked_at`, `approval`, `require_dpop`, `dpop_jkt` and
@@ -285,6 +300,15 @@ version change can break the API.
   `GET /grants/{id}`, as ADR 0039 says (#113).
 ### Changed
 
+- **The connect pages tell the person what to do next.** Each error page
+  and each form error has a next step, such as "Go back to the app to get
+  a new link". A provider error shows no developer text, and the code has
+  its own line. The OAuth result page names the integration by its display
+  name. A form error marks the field with `aria-invalid`. A form success
+  closes the popup, as the OAuth flow does, and a form with an expired
+  connect session sends `AUTHORIZATION_FAILED` to the opener. The message
+  for a config value that fails its pattern has the pattern and the
+  catalog example, also in the JSON error. (#86)
 - **A SQLite record save writes only a pruned record with the same
   data.** `SqliteStore` and `DoStore` sent `UPDATE ... AND data = ''`
   for each record of a save batch with the same data, to put back the
