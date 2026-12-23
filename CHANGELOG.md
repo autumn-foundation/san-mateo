@@ -281,6 +281,15 @@ version change can break the API.
   `GET /grants/{id}`, as ADR 0039 says (#113).
 ### Changed
 
+- **The connect pages tell the person what to do next.** Each error page
+  and each form error has a next step, such as "Go back to the app to get
+  a new link". A provider error shows no developer text, and the code has
+  its own line. The OAuth result page names the integration by its display
+  name. A form error marks the field with `aria-invalid`. A form success
+  closes the popup, as the OAuth flow does, and a form with an expired
+  connect session sends `AUTHORIZATION_FAILED` to the opener. The message
+  for a config value that fails its pattern has the pattern and the
+  catalog example, also in the JSON error. (#86)
 - **A SQLite record save writes only a pruned record with the same
   data.** `SqliteStore` and `DoStore` sent `UPDATE ... AND data = ''`
   for each record of a save batch with the same data, to put back the

@@ -45,13 +45,14 @@ const STYLE: &str = "body{font-family:system-ui,sans-serif;max-width:40rem;margi
 section{border:1px solid #ddd;border-radius:8px;padding:1rem;margin:1rem 0}\
 label{display:block;margin:.5rem 0}input{width:100%;padding:.4rem;box-sizing:border-box}\
 button,a.button{display:inline-block;margin-top:.5rem;padding:.5rem 1rem;border-radius:6px;border:0;background:#222;color:#fff;text-decoration:none;cursor:pointer}\
-.error{color:#a00}.ok{color:#070}";
+.error{color:#a00}.error::first-letter{text-transform:uppercase}.ok{color:#070}\
+input[aria-invalid]{outline:2px solid #a00}";
 
 fn page(san: &SanMateo, status: StatusCode, title: &str, body: &str, script: &str) -> Response {
     let nonce = san.random_token(16);
     let html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>{}</title><style nonce=\"{nonce}\">{STYLE}</style></head><body>{body}<script nonce=\"{nonce}\">{script}</script></body></html>",
+         <title>{}</title><style nonce=\"{nonce}\">{STYLE}</style></head><body><main>{body}</main><script nonce=\"{nonce}\">{script}</script></body></html>",
         escape(title)
     );
     let csp = format!(
@@ -71,12 +72,78 @@ fn page(san: &SanMateo, status: StatusCode, title: &str, body: &str, script: &st
         .into_response()
 }
 
-/// The HTML error page. It tells the opener with `AUTHORIZATION_FAILED`.
-pub(crate) fn error_page(san: &SanMateo, e: &Error) -> Response {
+/// Where a person sees an error page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ErrorPlace {
+    /// Before the provider: the form of the connect page is one step back.
+    Start,
+    /// On the connect page itself, or after the provider. The person can
+    /// only start again from the app.
+    Result,
+}
+
+/// The next step for an error that has no step of its own.
+const TRY_AGAIN: &str =
+    "Go back to the app and try again. If it fails again, contact the support of the app.";
+
+/// The next step for a connect session that is not valid.
+const NEW_LINK: &str =
+    "This link expired or is not complete. Go back to the app to get a new link.";
+
+/// The next step for each error code of a JSON form. The person is still on
+/// the form, so a step can ask for a change of the fields.
+const FORM_STEPS: [(&str, &str); 4] = [
+    (
+        "connection_test_failed",
+        "Check what you typed, then connect again.",
+    ),
+    ("invalid_body", "Correct the value, then connect again."),
+    ("missing_field", "Fill in each field, then connect again."),
+    ("invalid_connect_session", NEW_LINK),
+];
+
+/// The next step for a person who sees the error page.
+const fn next_step(e: &Error, place: ErrorPlace) -> &'static str {
+    match (e, place) {
+        (Error::InvalidConnectSession, _) => NEW_LINK,
+        (Error::InvalidOAuthState, _) => {
+            "This page works one time, for a short time, in the browser that started the \
+             connection. If the app does not show the connection, go back to the app and \
+             start the connection again."
+        }
+        (Error::Provider { code, .. }, _) if matches!(code.as_bytes(), b"authorization_denied") => {
+            "To connect, go back to the app, start again and allow the access. If you did \
+             allow it, contact the support of the app."
+        }
+        (Error::Invalid(_), ErrorPlace::Start) => {
+            "Use the Back button of the browser, correct the value, then connect again."
+        }
+        _ => TRY_AGAIN,
+    }
+}
+
+/// The error text for a person. A provider error has no code in the text:
+/// the page shows the code on its own line.
+fn person_message(e: &Error) -> String {
+    match e {
+        Error::Provider {
+            code: "authorization_denied",
+            message,
+            ..
+        } => format!("the provider did not give access: {message}"),
+        Error::Provider { message, .. } => format!("the provider gave an error: {message}"),
+        other => other.public_message(),
+    }
+}
+
+/// The HTML error page. It names the next step for the person, and tells
+/// the opener with `AUTHORIZATION_FAILED`.
+pub(crate) fn error_page(san: &SanMateo, e: &Error, place: ErrorPlace) -> Response {
     let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_REQUEST);
     let body = format!(
-        "<h1>The connection did not complete</h1><p class=\"error\">{}</p><p><code>{}</code></p>",
-        escape(&e.public_message()),
+        "<h1>The connection did not complete</h1><p class=\"error\">{}</p><p>{}</p><p>Error code: <code>{}</code></p>",
+        escape(&person_message(e)),
+        escape(next_step(e, place)),
         escape(e.code())
     );
     let msg = json!({"type": "san-mateo:auth", "eventType": "AUTHORIZATION_FAILED", "error": {"type": e.code()}});
@@ -144,10 +211,10 @@ pub(crate) async fn oauth_callback(
 ) -> Response {
     let query: BTreeMap<String, String> = query_pairs(q.as_deref()).into_iter().collect();
     let Some(binding) = san.oauth_browser_binding(&query) else {
-        return error_page(&san, &Error::InvalidOAuthState);
+        return error_page(&san, &Error::InvalidOAuthState, ErrorPlace::Result);
     };
     if !has_flow_cookie(&headers, &binding) {
-        return error_page(&san, &Error::InvalidOAuthState);
+        return error_page(&san, &Error::InvalidOAuthState, ErrorPlace::Result);
     }
     let clear = format!(
         "{}=; Max-Age=0; {}",
@@ -174,13 +241,19 @@ async fn callback_page(san: &SanMateo, query: &BTreeMap<String, String>) -> Resp
                 "if (window.opener) {{ window.opener.postMessage({}, '*'); window.close(); }}",
                 script_json(&msg)
             );
+            // The connection is saved. A failed read of its name must not make
+            // the page tell of a failure.
+            let name = san
+                .get_integration(&c.environment, &c.provider_config_key)
+                .await
+                .map_or(c.provider, |i| i.display_name);
             let body = format!(
                 "<h1>Connected</h1><p class=\"ok\">The connection to {} is ready. You can close this window.</p>",
-                escape(&c.provider)
+                escape(&name)
             );
             page(san, StatusCode::OK, "Connected", &body, &script)
         }
-        Err(e) => error_page(san, &e),
+        Err(e) => error_page(san, &e, ErrorPlace::Result),
     }
 }
 
@@ -305,7 +378,12 @@ fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provid
 }
 
 /// Opens each `.sm-oauth` form as a link. Posts each `.sm-json` form as JSON
-/// and shows the result.
+/// and shows the result with the next step.
+///
+/// A person can correct a refused form, so the opener gets no failure event
+/// for it: an app that closes the popup on `AUTHORIZATION_FAILED` would stop
+/// the person. A connect session that is not valid is final, so the opener
+/// gets the event. A success closes the popup, as on the OAuth result page.
 const FORM_SCRIPT: &str = "document.querySelectorAll('form.sm-oauth').forEach(function (f) {\
   f.addEventListener('submit', function (e) {\
     e.preventDefault();\
@@ -315,6 +393,7 @@ const FORM_SCRIPT: &str = "document.querySelectorAll('form.sm-oauth').forEach(fu
     window.location.assign(f.dataset.action + (s ? '&' + s : ''));\
   });\
 });\
+function tell(m) { if (window.opener) { m.type = 'san-mateo:auth'; window.opener.postMessage(m, '*'); } }\
 document.querySelectorAll('form.sm-json').forEach(function (f) {\
   f.addEventListener('submit', async function (e) {\
     e.preventDefault();\
@@ -322,14 +401,38 @@ document.querySelectorAll('form.sm-json').forEach(function (f) {\
     new FormData(f).forEach(function (v, k) { var m = /^params\\[(.+)\\]$/.exec(k); if (m) { cfg[m[1]] = v; } else { body[k] = v; } });\
     body.connection_config = cfg;\
     var out = f.querySelector('.result');\
+    var fail = function (text, step) { out.className = 'result error'; out.textContent = text + '. ' + step; };\
+    f.querySelectorAll('input').forEach(function (i) { i.removeAttribute('aria-invalid'); });\
     try {\
       var r = await fetch(f.dataset.action, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });\
       var j = await r.json();\
-      if (r.ok) { out.className = 'result ok'; out.textContent = 'Connected.'; if (window.opener) { window.opener.postMessage({ type: 'san-mateo:auth', eventType: 'AUTHORIZATION_SUCEEDED', connectionId: j.connectionId, providerConfigKey: j.providerConfigKey }, '*'); } }\
-      else { out.className = 'result error'; out.textContent = (j.error && j.error.message) || 'The connection failed.'; }\
-    } catch (err) { out.className = 'result error'; out.textContent = 'The connection failed.'; }\
+      if (r.ok) {\
+        out.className = 'result ok'; out.textContent = 'Connected. You can close this window.';\
+        f.querySelector('button').disabled = true;\
+        tell({ eventType: 'AUTHORIZATION_SUCEEDED', connectionId: j.connectionId, providerConfigKey: j.providerConfigKey });\
+        if (window.opener) { window.close(); }\
+        return;\
+      }\
+      var err = j.error || {}; var code = err.code; var text = err.message || 'The connection failed';\
+      fail(text.replace('provider error (' + code + '): ', ''), STEPS[code] || TRY_AGAIN);\
+      f.querySelectorAll('input').forEach(function (i) {\
+        var m = /^params\\[(.+)\\]$/.exec(i.name);\
+        if (m ? text.includes('connection config ' + m[1] + ' ') : code === 'connection_test_failed') { i.setAttribute('aria-invalid', 'true'); }\
+      });\
+      if (code === 'invalid_connect_session') { tell({ eventType: 'AUTHORIZATION_FAILED', error: { type: code } }); }\
+    } catch (err) { fail('The connection failed', 'Check your network connection, then connect again.'); }\
   });\
 });";
+
+/// The script of the connect page: the next steps, then [`FORM_SCRIPT`].
+fn form_script() -> String {
+    let steps: BTreeMap<&str, &str> = FORM_STEPS.into_iter().collect();
+    format!(
+        "var STEPS = {}; var TRY_AGAIN = {};{FORM_SCRIPT}",
+        script_json(&json!(steps)),
+        script_json(&json!(TRY_AGAIN)),
+    )
+}
 
 /// `GET /connect?session_token=...`: the hosted connect page.
 pub(crate) async fn connect_page(State(san): State<SanMateo>, RawQuery(q): RawQuery) -> Response {
@@ -340,11 +443,11 @@ pub(crate) async fn connect_page(State(san): State<SanMateo>, RawQuery(q): RawQu
         .to_owned();
     let session = match san.connect_session(&token).await {
         Ok(s) => s,
-        Err(e) => return error_page(&san, &e),
+        Err(e) => return error_page(&san, &e, ErrorPlace::Result),
     };
     let integrations = match san.list_integrations(&session.environment).await {
         Ok(list) => list,
-        Err(e) => return error_page(&san, &e),
+        Err(e) => return error_page(&san, &e, ErrorPlace::Result),
     };
     let allowed = |key: &str| match &session.reconnect {
         Some(k) => k.provider_config_key == key,
@@ -370,7 +473,7 @@ pub(crate) async fn connect_page(State(san): State<SanMateo>, RawQuery(q): RawQu
         StatusCode::OK,
         "Connect an account",
         &body,
-        FORM_SCRIPT,
+        &form_script(),
     )
 }
 
