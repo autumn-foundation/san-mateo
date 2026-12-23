@@ -576,29 +576,61 @@ async fn oauth1_errors() {
             ..
         })
     ));
-    h.http.reply(
-        "POST",
-        "https://o1.example.com/oauth/request_token",
-        HttpResponse::new(200, "oauth_token=t2&oauth_token_secret=s2"),
-    );
-    h.san
-        .oauth_start(&token, "o1", ConnectOptions::default())
-        .await
-        .unwrap();
-    // The user said no.
-    let denied = BTreeMap::from([
-        ("oauth_token".to_owned(), "t2".to_owned()),
-        ("denied".to_owned(), "t2".to_owned()),
-    ]);
-    assert!(matches!(
-        h.san.oauth_callback(&denied).await,
-        Err(Error::Provider {
-            code: "authorization_denied",
-            ..
-        })
-    ));
-    h.san.flush().await;
-    let hooks = webhooks_sent(&h);
-    assert_eq!(hooks.last().unwrap()["success"], false);
-    assert_eq!(hooks.last().unwrap()["authMode"], "OAUTH1");
+}
+
+/// A provider names a denied request token in one of two shapes. X/Twitter
+/// sends only `denied`. Each shape ends the flow and tells the integrator.
+#[tokio::test]
+async fn an_oauth1_denial_ends_the_flow_in_each_callback_shape() {
+    for shape in [&["denied"][..], &["oauth_token", "denied"][..]] {
+        let h = modes().await;
+        let token = session(&h).await;
+        h.http.reply(
+            "POST",
+            "https://o1.example.com/oauth/request_token",
+            HttpResponse::new(200, "oauth_token=t2&oauth_token_secret=s2"),
+        );
+        h.san
+            .oauth_start(&token, "o1", ConnectOptions::default())
+            .await
+            .unwrap();
+        let callback = |t: &str| -> BTreeMap<String, String> {
+            shape
+                .iter()
+                .map(|k| ((*k).to_owned(), t.to_owned()))
+                .collect()
+        };
+
+        // An unknown or empty request token finds no flow.
+        for t in ["other", ""] {
+            assert!(
+                matches!(
+                    h.san.oauth_callback(&callback(t)).await,
+                    Err(Error::InvalidOAuthState)
+                ),
+                "{shape:?} {t:?}"
+            );
+        }
+
+        // The user said no.
+        let denied = h.san.oauth_callback(&callback("t2")).await;
+        let Err(Error::Provider { code, message, .. }) = denied else {
+            panic!("{shape:?} did not give a provider error");
+        };
+        assert_eq!(code, "authorization_denied", "{shape:?}");
+        assert!(!message.contains("t2"), "the message has the request token");
+
+        h.san.flush().await;
+        let hooks = webhooks_sent(&h);
+        assert_eq!(hooks.len(), 1, "{shape:?}");
+        assert_eq!(hooks[0]["success"], false);
+        assert_eq!(hooks[0]["authMode"], "OAUTH1");
+        assert_eq!(hooks[0]["error"]["type"], "authorization_denied");
+
+        // The denial used the flow.
+        assert!(matches!(
+            h.san.oauth_callback(&callback("t2")).await,
+            Err(Error::InvalidOAuthState)
+        ));
+    }
 }
