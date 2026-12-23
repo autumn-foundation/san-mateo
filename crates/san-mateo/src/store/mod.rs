@@ -806,7 +806,9 @@ pub trait Store: Send + Sync + 'static {
     async fn delete_integration(&self, env: &str, key: &str) -> Result<bool>;
 
     /// Adds or replaces a connection, by (environment, integration, connection
-    /// id). A replace keeps `id` and `created_at` and adds one to `version`.
+    /// id). A replace keeps `id`, `created_at` and `last_fetched_at`, and adds
+    /// one to `version`. A reconnect is not a read, so it does not change the
+    /// read time.
     async fn upsert_connection(&self, row: ConnectionRow) -> Result<Upserted>;
     /// Reads a connection.
     async fn get_connection(
@@ -867,7 +869,8 @@ pub trait Store: Send + Sync + 'static {
     }
     /// Writes a connection when its `version` is the stored version. Returns
     /// the stored row (with `version + 1`), or `None` when the version is
-    /// stale or the row is gone.
+    /// stale or the row is gone. It keeps the stored `last_fetched_at`, so a
+    /// writer with an older row does not undo a [`Store::touch_connection`].
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>>;
     /// Sets `last_fetched_at` of a connection. It does not change `version`,
     /// so a read does not make a compare-and-set write fail. A missing row

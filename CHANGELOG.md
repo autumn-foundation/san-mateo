@@ -264,6 +264,16 @@ version change can break the API.
   `Store` still compiles (`docs/perf/ledger/README.md`).
 ### Fixed
 
+- **A reconnect keeps the last read of a connection.** A reconnect, or an
+  import over a stored connection, set `last_fetched_at` to null. The
+  health report then counted the idle time from the creation, so a
+  connection that a caller read one day ago was `idle` with the next step
+  `review`. Now only a read changes `last_fetched_at`, in each store, and
+  `GET /connection/{id}` shows the last read after a reconnect. A token
+  refresh or a metadata change at the same time as a read also keeps the
+  read time. For an app with its own `Store`: `upsert_connection` on a
+  stored connection and `update_connection` must keep the stored
+  `last_fetched_at` (the conformance suite checks it). No migration.
 - **A denied `OAUTH1` connect tells the integrator.** X/Twitter sends a
   denial back with only `denied=<request token>`. The callback found no
   flow, so the end user saw `invalid_oauth_state` and no `auth` webhook

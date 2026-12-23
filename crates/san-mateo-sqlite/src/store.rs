@@ -936,8 +936,8 @@ impl Store for SqliteStore {
                 &new.connection_id,
             )?
             .is_none();
-            // A replace keeps `id` and `created_at`, and adds one to
-            // `version`.
+            // A replace keeps `id`, `created_at` and `last_fetched_at`, and
+            // adds one to `version`.
             let stored = tx.query_row(
                 &format!(
                     "INSERT INTO sm_connections ({CONNECTION_COLUMNS}) VALUES \
@@ -1038,8 +1038,9 @@ impl Store for SqliteStore {
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>> {
         let new = ConnectionDb::from_row(row)?;
         self.write(move |c| {
-            // `?21` is the version that the caller read. Parameter `?14`
-            // (`created_at`) is not used: a write keeps it.
+            // `?21` is the version that the caller read. Parameters `?14`
+            // (`created_at`) and `?16` (`last_fetched_at`) are not used: a
+            // write keeps them.
             c.query_row(
                 &format!(
                     "UPDATE sm_connections SET {}, version = ?21 + 1 \
@@ -2730,7 +2731,12 @@ mod tests {
         for (column, n) in rows::CHANGE_COLUMNS {
             assert_eq!(columns[usize::from(n) - 1], column);
         }
-        for (n, column) in [(1, "id"), (14, "created_at"), (21, "version")] {
+        for (n, column) in [
+            (1, "id"),
+            (14, "created_at"),
+            (16, "last_fetched_at"),
+            (21, "version"),
+        ] {
             assert_eq!(columns[n - 1], column);
         }
     }
