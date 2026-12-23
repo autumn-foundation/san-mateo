@@ -16,9 +16,10 @@ use san_mateo::records::{
 };
 use san_mateo::store::{
     ApiKeyRow, ApprovalMode, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
-    EnvironmentStateRow, GrantActor, GrantApprovalRow, GrantCallRow, GrantRow, IntegrationRow,
-    McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow,
-    RecordRow, RecordWrite, SealedChange, SealedColumn, SealedValue, Store, SyncStateRow, Upserted,
+    EnvironmentStateRow, GrantActor, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow,
+    GrantWindowRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow,
+    McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, SealedChange, SealedColumn,
+    SealedValue, Store, SyncStateRow, Upserted, charge_window,
 };
 use san_mateo::{Error, Result};
 use uuid::Uuid;
@@ -515,6 +516,15 @@ fn connection_list_sql(env: &str, filter: &ConnectionFilter) -> (String, Vec<Str
             "SELECT {CONNECTION_COLUMNS} FROM sm_connection_routes AS r \
              CROSS JOIN sm_connections ON sm_connections.id = r.connection \
              WHERE r.key = ? AND r.value = ? AND environment = ?"
+        )
+    } else if filter.end_user_id.is_some() && filter.connection_id.is_none() {
+        // An end user has few connections. Without `INDEXED BY`, SQLite
+        // takes a list index for the `ORDER BY` and reads each connection
+        // of the integration or of the environment. The sort of the few
+        // rows of the end user costs less.
+        format!(
+            "SELECT {CONNECTION_COLUMNS} FROM sm_connections \
+             INDEXED BY sm_connections_end_user WHERE environment = ?"
         )
     } else {
         format!("SELECT {CONNECTION_COLUMNS} FROM sm_connections WHERE environment = ?")
@@ -2085,11 +2095,12 @@ impl Store for SqliteStore {
         Ok(n > 0)
     }
 
-    async fn charge_grants(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<bool> {
-        let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+    async fn charge_grants(&self, charges: &[GrantCharge], at: DateTime<Utc>) -> Result<bool> {
+        let charges = charges.to_vec();
         self.write(move |c| {
             let tx = write_tx(c)?;
-            for id in &ids {
+            for charge in &charges {
+                let id = charge.id.to_string();
                 let n = tx.execute(
                     "UPDATE sm_grants SET uses = uses + 1, last_used_at = ?2 \
                      WHERE id = ?1 AND revoked_at IS NULL \
@@ -2100,9 +2111,67 @@ impl Store for SqliteStore {
                     // Dropping the transaction rolls back the charges so far.
                     return Ok(false);
                 }
+                let Some(rate) = &charge.rate else {
+                    continue;
+                };
+                let row = tx
+                    .query_row(
+                        "SELECT window_start, uses FROM sm_grant_windows \
+                         WHERE grant_id = ?1 AND integration = ?2",
+                        params![id, rate.integration],
+                        |r| {
+                            let uses: i64 = r.get(1)?;
+                            Ok(GrantWindowRow {
+                                grant_id: charge.id,
+                                integration: rate.integration.clone(),
+                                window_start: get_time(r, 0)?,
+                                uses: u64::try_from(uses).unwrap_or(0),
+                            })
+                        },
+                    )
+                    .optional()?;
+                // The kernel decides. The write transaction holds the grant
+                // row, so no other charge moves the window in between.
+                let Some((start, uses)) = charge_window(row.as_ref(), rate.window, at) else {
+                    return Ok(false);
+                };
+                tx.execute(
+                    "INSERT INTO sm_grant_windows (grant_id, integration, window_start, uses) \
+                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT (grant_id, integration) \
+                     DO UPDATE SET window_start = excluded.window_start, uses = excluded.uses",
+                    params![id, rate.integration, us(start), count(uses)],
+                )?;
             }
             tx.commit()?;
             Ok(true)
+        })
+        .await
+    }
+
+    async fn list_grant_windows(&self, ids: &[Uuid]) -> Result<Vec<GrantWindowRow>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let args: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        let marks = (1..=args.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT grant_id, integration, window_start, uses FROM sm_grant_windows \
+                 WHERE grant_id IN ({marks}) ORDER BY grant_id, integration"
+            ))?
+            .query_map(rusqlite::params_from_iter(args), |r| {
+                let uses: i64 = r.get(3)?;
+                Ok(GrantWindowRow {
+                    grant_id: get_uuid(r, 0)?,
+                    integration: r.get(1)?,
+                    window_start: get_time(r, 2)?,
+                    uses: u64::try_from(uses).unwrap_or(0),
+                })
+            })?
+            .collect()
         })
         .await
     }
@@ -2751,6 +2820,44 @@ mod tests {
         assert!(!text.contains("SCAN sm_connections"), "{text}");
     }
 
+    /// The connections of an end user (the grant calls, `GET /grant` and
+    /// `GET /connections?endUserId=`) come from `sm_connections_end_user`:
+    /// a few rows. The list indexes give the order of the list, but they
+    /// read each connection of the integration or of the environment.
+    #[test]
+    fn the_end_user_lookup_reads_the_end_user_index() {
+        for key in [None, Some("crm".to_owned())] {
+            let filter = ConnectionFilter {
+                provider_config_key: key,
+                end_user_id: Some("user-1".to_owned()),
+                ..ConnectionFilter::default()
+            };
+            let text = list_plan(&filter).join("\n");
+            assert!(
+                text.contains(
+                    "SEARCH sm_connections USING INDEX sm_connections_end_user \
+                     (environment=? AND end_user_id=?)"
+                ),
+                "{text}"
+            );
+        }
+        // A connection id with its integration is one row of the unique key.
+        let filter = ConnectionFilter {
+            provider_config_key: Some("crm".to_owned()),
+            connection_id: Some("acct-1".to_owned()),
+            end_user_id: Some("user-1".to_owned()),
+            ..ConnectionFilter::default()
+        };
+        let text = list_plan(&filter).join("\n");
+        assert!(
+            text.contains(
+                "SEARCH sm_connections USING INDEX sqlite_autoindex_sm_connections_2 \
+                 (environment=? AND provider_config_key=? AND connection_id=?)"
+            ),
+            "{text}"
+        );
+    }
+
     #[test]
     fn records_and_sync_states_cascade_from_connections() {
         let sql = full_migrations_sql();
@@ -2792,25 +2899,16 @@ mod tests {
 
     #[test]
     fn the_connection_list_of_an_integration_reads_the_index_order() {
-        for filter in [
-            ConnectionFilter {
-                provider_config_key: Some("crm".into()),
-                ..ConnectionFilter::default()
-            },
-            ConnectionFilter {
-                provider_config_key: Some("crm".into()),
-                end_user_id: Some("u1".into()),
-                ..ConnectionFilter::default()
-            },
-        ] {
-            let plan = list_plan(&filter);
-            assert!(
-                plan.iter()
-                    .any(|l| l.contains("USING INDEX sm_connections_list")),
-                "{plan:?}"
-            );
-            assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
-        }
+        let plan = list_plan(&ConnectionFilter {
+            provider_config_key: Some("crm".into()),
+            ..ConnectionFilter::default()
+        });
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("USING INDEX sm_connections_list")),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
     }
 
     #[test]

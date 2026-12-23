@@ -9,15 +9,19 @@ use camel_component_api::{
     ProducerContext, RuntimeObservability,
 };
 use san_mateo::SanMateo;
+use san_mateo::caller::ProviderCaller;
 
 use crate::options::{EndpointOptions, Operation, uri_options};
-use crate::producer::Producer;
+use crate::producer::{Backend, Producer};
 use crate::webhook::WebhookProducer;
 use crate::{DEFAULT_MAX_BODY_SIZE, SCHEME};
 
 /// The `san-mateo:` camel component. It is producer-only. An endpoint calls
 /// the proxy, or with `operation=webhook` sends an event into the inbound
 /// webhook path.
+///
+/// A component has a [`SanMateo`] ([`SanMateoComponent::new`]) or the caller
+/// of one grant ([`SanMateoComponent::with_caller`]).
 ///
 /// ```no_run
 /// # fn demo(san: san_mateo::SanMateo) {
@@ -27,7 +31,7 @@ use crate::{DEFAULT_MAX_BODY_SIZE, SCHEME};
 /// ```
 #[derive(Debug, Clone)]
 pub struct SanMateoComponent {
-    san: SanMateo,
+    backend: Backend,
     environment: Option<String>,
     max_body_size: usize,
 }
@@ -37,14 +41,52 @@ impl SanMateoComponent {
     /// environment, so each URI must set `environment`.
     #[must_use]
     pub const fn new(san: SanMateo) -> Self {
+        Self::with_backend(Backend::Service(san))
+    }
+
+    /// Makes a component that calls through a grant (ADR 0053): a
+    /// [`GrantCaller`] in the same process, or a [`RemoteClient`] of a hosted
+    /// San Mateo. The routes are the same for both.
+    ///
+    /// The grant picks the environment and the connection, so the component
+    /// acts for one end user. An endpoint with `connectionId`,
+    /// `environment`, `baseUrlOverride` or `operation=webhook` fails at route
+    /// start.
+    ///
+    /// ```no_run
+    /// # fn demo(
+    /// #     token: san_mateo::Secret,
+    /// #     net: std::sync::Arc<dyn san_mateo::HttpTransport>,
+    /// # ) -> san_mateo::Result<()> {
+    /// use std::sync::Arc;
+    /// use san_mateo::caller::RemoteClient;
+    /// use san_mateo_camel::SanMateoComponent;
+    ///
+    /// let caller = RemoteClient::new("https://sm.example.com", token, net)?;
+    /// let component = SanMateoComponent::with_caller(Arc::new(caller));
+    /// # let _ = component;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`GrantCaller`]: san_mateo::caller::GrantCaller
+    /// [`RemoteClient`]: san_mateo::caller::RemoteClient
+    #[must_use]
+    pub const fn with_caller(caller: Arc<dyn ProviderCaller>) -> Self {
+        Self::with_backend(Backend::Caller(caller))
+    }
+
+    const fn with_backend(backend: Backend) -> Self {
         Self {
-            san,
+            backend,
             environment: None,
             max_body_size: DEFAULT_MAX_BODY_SIZE,
         }
     }
 
-    /// Sets the environment for URIs with no `environment` option.
+    /// Sets the environment for URIs with no `environment` option. A
+    /// component with a caller takes no environment: each endpoint then
+    /// fails at route start.
     #[must_use]
     pub fn environment(mut self, environment: impl Into<String>) -> Self {
         self.environment = Some(environment.into());
@@ -65,17 +107,29 @@ impl SanMateoComponent {
     /// # Errors
     ///
     /// [`CamelError::InvalidUri`] for a URI problem. [`CamelError::Config`]
-    /// when no environment is set or the environment does not exist.
+    /// when no environment is set or the environment does not exist, and
+    /// when a component with a caller has an environment.
     pub fn endpoint_options(&self, uri: &str) -> Result<EndpointOptions, CamelError> {
-        let options = EndpointOptions::parse(uri, self.environment.as_deref(), self.max_body_size)?;
         // Fail at route start, not at the first message.
-        self.san.environment(&options.environment).map_err(|_| {
-            CamelError::Config(format!(
-                "the San Mateo environment '{}' does not exist",
-                options.environment
-            ))
-        })?;
-        Ok(options)
+        match &self.backend {
+            Backend::Service(san) => {
+                let options =
+                    EndpointOptions::parse(uri, self.environment.as_deref(), self.max_body_size)?;
+                san.environment(&options.environment).map_err(|_| {
+                    CamelError::Config(format!(
+                        "the San Mateo environment '{}' does not exist",
+                        options.environment
+                    ))
+                })?;
+                Ok(options)
+            }
+            Backend::Caller(_) if self.environment.is_some() => Err(CamelError::Config(
+                "SanMateoComponent::environment does not work with \
+                 SanMateoComponent::with_caller: the grant has the environment"
+                    .to_owned(),
+            )),
+            Backend::Caller(_) => EndpointOptions::parse_for_caller(uri, self.max_body_size),
+        }
     }
 }
 
@@ -106,9 +160,12 @@ impl Component for SanMateoComponent {
         _ctx: &dyn ComponentContext,
     ) -> Result<Box<dyn Endpoint>, CamelError> {
         let options = Arc::new(self.endpoint_options(uri)?);
-        let send = match options.operation {
-            Operation::Proxy => Send::Proxy(Producer::new(self.san.clone(), options)),
-            Operation::Webhook => Send::Webhook(WebhookProducer::new(self.san.clone(), options)),
+        let send = match (&self.backend, options.operation) {
+            (Backend::Service(san), Operation::Webhook) => {
+                Send::Webhook(WebhookProducer::new(san.clone(), options))
+            }
+            // `endpoint_options` refuses a webhook endpoint with a caller.
+            (backend, _) => Send::Proxy(Producer::new(backend.clone(), options)),
         };
         Ok(Box::new(SanMateoEndpoint {
             uri: uri.to_owned(),

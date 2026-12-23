@@ -445,8 +445,10 @@ async fn fit_drops_what_the_agent_never_used_and_keeps_each_past_call() {
     assert_eq!(
         f["integrations"],
         json!([
-            {"key": "crm", "write": true, "calls": 2, "writes": 0, "fit": "read"},
-            {"key": "zen", "write": false, "calls": 0, "writes": 0, "fit": "drop"},
+            {"key": "crm", "write": true, "calls": 2, "writes": 0, "fit": "read",
+             "methods": null, "fit_methods": null, "tools": null, "fit_tools": null},
+            {"key": "zen", "write": false, "calls": 0, "writes": 0, "fit": "drop",
+             "methods": null, "fit_methods": null, "tools": null, "fit_tools": null},
         ])
     );
     assert_eq!(
@@ -508,7 +510,8 @@ async fn fit_keeps_write_after_a_write_by_a_child() {
     assert_eq!(f["change"], "none");
     assert_eq!(
         f["integrations"],
-        json!([{"key": "crm", "write": true, "calls": 1, "writes": 1, "fit": "write"}])
+        json!([{"key": "crm", "write": true, "calls": 1, "writes": 1, "fit": "write",
+                "methods": null, "fit_methods": null, "tools": null, "fit_tools": null}])
     );
     assert_eq!(
         f["narrow"],
