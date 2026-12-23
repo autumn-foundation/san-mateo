@@ -3661,7 +3661,6 @@ proof fn lemma_narrowed_grant_keeps_dpop(
 /// Spec of [`grant_narrow_dpop`], for the lemma.
 pub open spec fn grant_narrow_dpop_spec(parent: bool, asked: bool) -> bool {
     parent || asked
-{
 }
 
 // ------------------------------------------------------------ catalog diff
