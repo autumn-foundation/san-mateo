@@ -28,6 +28,8 @@
 //!   connections and 40 known ones (new credentials), as a migration from
 //!   another system does it. It shows the write cost of the
 //!   `sm_connections` indexes.
+//! - The reads with a `(time, id)` cursor: record pages, record prunes, the
+//!   audit export and the refresh sweep. See `ledger/cursor_reads.rs`.
 //!
 //! The counters do not use the clock:
 //!
@@ -82,6 +84,9 @@ use san_mateo_sqlite::rusqlite::trace::{TraceEvent, TraceEventCodes};
 use san_mateo_sqlite::rusqlite::{self, Connection, StatementStatus};
 use serde_json::{Map, json};
 use tower::ServiceExt as _;
+
+#[path = "ledger/cursor_reads.rs"]
+mod cursor_reads;
 
 const PROD: &str = "prod";
 const DEV: &str = "dev";
@@ -737,6 +742,45 @@ impl Probe {
             }
         }
         out
+    }
+
+    /// The plan of one statement text of a profile, with its parameters
+    /// open: `EXPLAIN QUERY PLAN`, or `EXPLAIN (GENERIC_PLAN)`.
+    async fn plan_of(&self, sql: &str) -> String {
+        match self {
+            Self::Sqlite { path } => {
+                let c = Connection::open(path).unwrap();
+                let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                let mut rows = q.raw_query();
+                let mut out = String::new();
+                while let Some(r) = rows.next().unwrap() {
+                    writeln!(out, "{}", r.get::<_, String>(3).unwrap()).unwrap();
+                }
+                out
+            }
+            Self::Postgres { url } => {
+                let mut c = AsyncPgConnection::establish(url).await.unwrap();
+                // `EXPLAIN` of a text with open parameters does not go
+                // through the extended protocol, so a function sends it.
+                c.batch_execute(
+                    "CREATE FUNCTION pg_temp.plan_of(q text) RETURNS SETOF text \
+                     LANGUAGE plpgsql AS $f$ BEGIN RETURN QUERY EXECUTE \
+                     'EXPLAIN (GENERIC_PLAN, COSTS OFF) ' || q; END $f$",
+                )
+                .await
+                .unwrap();
+                let lines: Vec<PlanLine> =
+                    diesel::sql_query("SELECT l AS \"QUERY PLAN\" FROM pg_temp.plan_of($1) AS l")
+                        .bind::<Text, _>(sql)
+                        .load(&mut c)
+                        .await
+                        .unwrap();
+                lines.into_iter().fold(String::new(), |mut out, l| {
+                    writeln!(out, "{}", l.line).unwrap();
+                    out
+                })
+            }
+        }
     }
 }
 
@@ -1542,6 +1586,8 @@ struct Counts {
     record_reads: u64,
     restores: u64,
     hook_cost: u64,
+    record_pages: cursor_reads::Reads,
+    audit_pages: cursor_reads::Reads,
 }
 
 async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
@@ -1592,6 +1638,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     let grant_targets = grant_targets(&san).await;
     let grants_m = measure(probe, || grants(&san, &clock, &grant_targets)).await;
     let (end_user_calls, end_user_cost) = end_user_lists(&grants_m.profile);
+    let cursor = cursor_reads::run(probe, &san, &clock, total, unit).await;
     let mut out = String::new();
     writeln!(
         out,
@@ -1689,6 +1736,8 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         "\nend-user connection lists: {end_user_calls} statements, {end_user_cost} {unit}"
     )
     .unwrap();
+    out.push('\n');
+    out.push_str(&cursor.report);
     let counts = Counts {
         reads,
         work,
@@ -1697,6 +1746,8 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         record_reads,
         restores,
         hook_cost,
+        record_pages: cursor.records,
+        audit_pages: cursor.audit,
     };
     (out, counts)
 }
@@ -1775,6 +1826,8 @@ async fn main() {
                 record_reads,
                 restores,
                 hook_cost,
+                record_pages,
+                audit_pages,
             } = counts;
             // Write the profile before the checks: a failed check also shows
             // the profile.
@@ -1802,7 +1855,26 @@ async fn main() {
                 "{} sent {record_reads} record state reads for {RECORD_BATCHES} record batches",
                 probe.name()
             );
+            // A page costs the rows of the page, at each place of the
+            // cursor: not the rows before the cursor.
+            let limit = match probe {
+                Probe::Sqlite { .. } => 2_000,
+                Probe::Postgres { .. } => 130,
+            };
+            assert!(
+                record_pages.cost <= record_pages.calls * limit,
+                "{}: {} record pages cost {}",
+                probe.name(),
+                record_pages.calls,
+                record_pages.cost
+            );
             if matches!(probe, Probe::Postgres { .. }) {
+                assert!(
+                    audit_pages.cost <= audit_pages.calls * 1_200,
+                    "Postgres read {} buffers for {} audit pages",
+                    audit_pages.cost,
+                    audit_pages.calls
+                );
                 // The webhook routing reads the route table: a few buffers
                 // for each webhook at each size, not all connections of the
                 // integration.
