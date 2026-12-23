@@ -238,6 +238,15 @@ version change can break the API.
   said `oversubscribed`. `POST /grant/check` gave `null`.
 ### Changed
 
+- **The connect pages tell the person what to do next.** Each error page
+  and each form error has a next step, such as "Go back to the app to get
+  a new link". A provider error shows no developer text, and the code has
+  its own line. The OAuth result page names the integration by its display
+  name. A form error marks the field with `aria-invalid`. A form success
+  closes the popup, as the OAuth flow does, and a form with an expired
+  connect session sends `AUTHORIZATION_FAILED` to the opener. The message
+  for a config value that fails its pattern has the pattern and the
+  catalog example, also in the JSON error. (#86)
 - **A SQLite record batch reads its records with one statement.**
   `SqliteStore` and `DoStore` read the state of each record of a save or
   delete batch with its own `SELECT`. Now one statement reads the states
