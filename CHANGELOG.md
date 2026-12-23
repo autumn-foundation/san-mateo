@@ -268,11 +268,21 @@ version change can break the API.
   `policy::GRANT_INVALID_REQUEST`, `SanMateo::log_invalid_grant_call`,
   `CallPurpose::valid_texts` and `CallPurpose::valid_from_headers`.
   ADR 0023.
+- **A denied `OAUTH1` connect tells the integrator.** X/Twitter sends a
+  denial back with only `denied=<request token>`. The callback found no
+  flow, so the end user saw `invalid_oauth_state` and no `auth` webhook
+  went out. Now it gives `authorization_denied` and sends the failure
+  webhook. The message no longer holds the request token. Issue #123.
 - **The grant tree shows no limit for a used grant with no limit.**
   `GET /grants/{id}/tree` gave such a grant a `calls_left` and an
   `effective_calls_left` near 2^64, not `null`. Its children counted in
   the `promised` calls of their parent, so a tree with no limit at all
   said `oversubscribed`. `POST /grant/check` gave `null`.
+- **The grant tree holds each field of a grant.** `GET /grants/{id}/tree`
+  and `GET /grant/tree` left out `end_user_id`, `require_purpose`,
+  `created_at`, `revoked_at`, `approval`, `require_dpop`, `dpop_jkt` and
+  `authorization_details`. Now each node has the fields of
+  `GET /grants/{id}`, as ADR 0039 says (#113).
 ### Changed
 
 - **A SQLite record save writes only a pruned record with the same

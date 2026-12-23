@@ -398,32 +398,23 @@ fn runway_json(r: &GrantRunway) -> Value {
     }})
 }
 
-/// The reply of a tree route. It holds no token.
+/// The reply of a tree route. Each node is the grant as [`grant_json`]
+/// gives it, with its place in the tree. It holds no token.
 fn tree_json(t: &GrantTree) -> Value {
     let nodes: Vec<Value> = t
         .nodes
         .iter()
         .map(|n| {
-            let g = &n.grant;
-            json!({
-                "id": g.id,
-                "parent_id": g.parent_id,
-                "depth": n.depth,
-                "display_name": g.display_name,
-                "integrations": g.integrations,
-                "expires_at": rfc3339(g.expires_at),
-                "last_used_at": g.last_used_at.map(rfc3339),
-                "actor": g.actor,
-                "uses": g.uses,
-                "max_uses": g.max_uses,
-                "calls_left": n.calls_left,
-                "standing": standing_name(n.standing),
-                "effective_standing": standing_name(n.effective_standing),
-                "effective_calls_left": n.effective_calls_left,
-                "children": n.children,
-                "promised": n.promised,
-                "oversubscribed": n.oversubscribed(),
-            })
+            let mut v = grant_json(&n.grant);
+            v["depth"] = json!(n.depth);
+            v["calls_left"] = json!(n.calls_left);
+            v["standing"] = json!(standing_name(n.standing));
+            v["effective_standing"] = json!(standing_name(n.effective_standing));
+            v["effective_calls_left"] = json!(n.effective_calls_left);
+            v["children"] = json!(n.children);
+            v["promised"] = json!(n.promised);
+            v["oversubscribed"] = json!(n.oversubscribed());
+            v
         })
         .collect();
     json!({ "data": {
