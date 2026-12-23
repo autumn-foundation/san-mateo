@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-08
+- Amended by: ADR 0053 (a component with a caller has no webhook)
 
 ## Context
 

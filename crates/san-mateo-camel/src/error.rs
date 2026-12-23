@@ -7,17 +7,21 @@
 //! |---|---|---|
 //! | `invalid_body`, `missing_field`, `invalid_template`, `conflict`, `upstream_body_too_large` | `ValidationError` | no |
 //! | `unknown_provider`, `unknown_provider_config`, `unknown_connection`, `unknown_function`, `unsupported_auth_mode`, `decryption_failed`, `server_error`, `function_failed` | `Config` | no |
-//! | `forbidden_host`, `integration_not_allowed` | `Unauthorized` | no |
-//! | `unauthorized`, `invalid_connect_session`, `invalid_oauth_state`, `connection_refresh_exhausted` | `Unauthenticated` | no |
+//! | `forbidden_host`, `integration_not_allowed`, `approval_pending`, a grant refusal (`grant_revoked`, `grant_read_only`, ...) | `Unauthorized` | no |
+//! | `unknown_grant`, a DPoP refusal (`dpop_required`, ...), `unauthorized`, `invalid_connect_session`, `invalid_oauth_state`, `connection_refresh_exhausted` | `Unauthenticated` | no |
 //! | provider error with a 4xx or 5xx status | `HttpOperationFailed` with that status | 5xx, 408, 425, 429 |
 //! | provider error with no status, `connection_refresh_backoff` | `AuthProviderUnavailable` | yes |
-//! | `upstream_error`, `store_error` | `Io` | yes |
+//! | `upstream_error`, `store_error`, `grant_policy_unavailable` | `Io` | yes |
 //!
 //! A provider error with a status outside 4xx and 5xx follows the core:
 //! `AuthProviderUnavailable` when it is retryable, else `Unauthenticated`.
+//!
+//! A grant gives `unknown_provider_config` for a missing integration and for
+//! a missing connection. It is `Config`, as from a connection call.
 
 use camel_api::CamelError;
 use san_mateo::Error;
+use san_mateo::caller::needs_connection;
 
 /// Maps a [`san_mateo::Error`] to a camel error.
 ///
@@ -33,7 +37,11 @@ pub fn to_camel_error(err: &Error, method: &str, url: &str) -> CamelError {
         | Error::Template(_)
         | Error::Conflict(_)
         | Error::UpstreamTooLarge => CamelError::ValidationError(message),
-        Error::ForbiddenHost(_) | Error::IntegrationNotAllowed(_) => {
+        Error::ForbiddenHost(_) | Error::IntegrationNotAllowed(_) | Error::ApprovalPending(_) => {
+            CamelError::Unauthorized(message)
+        }
+        // A retryable refusal and a missing connection have the arms below.
+        Error::GrantRefused(_) if !err.is_retryable() && !needs_connection(err) => {
             CamelError::Unauthorized(message)
         }
         Error::Provider {
@@ -58,6 +66,8 @@ pub fn to_camel_error(err: &Error, method: &str, url: &str) -> CamelError {
         | Error::InvalidConnectSession
         | Error::InvalidOAuthState
         | Error::RefreshExhausted
+        | Error::UnknownGrant(_)
+        | Error::DpopRefused(_)
         | Error::Provider { .. } => CamelError::Unauthenticated(message),
         _ if err.is_retryable() => CamelError::Io(message),
         // Unknown items, bad keys and internal faults: the same call fails
@@ -118,6 +128,8 @@ pub(crate) const fn reason(status: u16) -> &'static str {
 pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use san_mateo::policy;
+
     use super::*;
 
     /// A copy of `harvest_camel::is_retryable` (harvest-camel `route.rs`).
@@ -173,6 +185,24 @@ pub(crate) mod tests {
             (Error::Function(s()), "Config"),
             (Error::ForbiddenHost(s()), "Unauthorized"),
             (Error::IntegrationNotAllowed(s()), "Unauthorized"),
+            (Error::GrantRefused(policy::GRANT_REVOKED), "Unauthorized"),
+            (Error::GrantRefused(policy::GRANT_READ_ONLY), "Unauthorized"),
+            (
+                Error::GrantRefused(policy::GRANT_POLICY_DENIED),
+                "Unauthorized",
+            ),
+            (
+                Error::GrantRefused(policy::GRANT_APPROVAL_DENIED),
+                "Unauthorized",
+            ),
+            (Error::GrantRefused(policy::GRANT_NO_INTEGRATION), "Config"),
+            (Error::GrantRefused(policy::GRANT_OTHER_END_USER), "Config"),
+            (Error::GrantRefused(policy::GRANT_POLICY_UNAVAILABLE), "Io"),
+            (Error::UnknownGrant(s()), "Unauthenticated"),
+            (
+                Error::DpopRefused(policy::SENDER_NEEDS_DPOP),
+                "Unauthenticated",
+            ),
             (Error::Unauthorized(s()), "Unauthenticated"),
             (Error::InvalidConnectSession, "Unauthenticated"),
             (Error::InvalidOAuthState, "Unauthenticated"),
