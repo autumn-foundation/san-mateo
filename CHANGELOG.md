@@ -259,6 +259,13 @@ version change can break the API.
   `Store` still compiles (`docs/perf/ledger/README.md`).
 ### Fixed
 
+- **`san-mateo plan` makes no SQLite file.** With a `sqlite://` path that
+  did not exist, the plan made an empty database file and failed with
+  `no such table`. Now the plan opens the file read-only
+  (`SqliteStore::open_read_only`). When the SQLite file or the tables do
+  not exist, on SQLite and on Postgres, it gives a warning and shows each
+  integration as new. New `SqliteStore::is_migrated` and
+  `PgStore::is_migrated`.
 - **The grant tree shows no limit for a used grant with no limit.**
   `GET /grants/{id}/tree` gave such a grant a `calls_left` and an
   `effective_calls_left` near 2^64, not `null`. Its children counted in

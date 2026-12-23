@@ -474,8 +474,10 @@ async fn show_plan(san: &SanMateo, file: &str) -> san_mateo::Result<()> {
 ```
 
 The server does the same with `san-mateo plan`. Run it with the
-environment of the server. It runs no migration. The exit code is 0 when
-apply can run and 3 when apply would fail:
+environment of the server. It runs no migration and makes no database
+file. When the SQLite file or the tables do not exist yet, a warning on
+stderr says so, and the plan shows each integration as new. The exit code
+is 0 when apply can run and 3 when apply would fail:
 
 ```text
 plan for environment prod

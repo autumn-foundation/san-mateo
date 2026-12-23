@@ -34,6 +34,8 @@ use crate::schema::MIGRATIONS;
 #[cfg(test)]
 use crate::schema::full_migrations_sql;
 
+mod read_only;
+
 /// The longest wait for the write lock of the file.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -464,6 +466,25 @@ impl SqliteStore {
         })
         .await
         .map_err(db)?
+    }
+
+    /// Returns `true` when [`SqliteStore::migrate`] ran on the database, also
+    /// when it ran in an older version. `false` means that the database has
+    /// no San Mateo tables. It writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`san_mateo::Error::Store`] when SQLite cannot read the file.
+    pub async fn is_migrated(&self) -> Result<bool> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema \
+                 WHERE type = 'table' AND name = 'sm_schema_migrations')",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .await
     }
 
     /// Applies the migrations that are not applied yet. Returns the versions
