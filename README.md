@@ -1065,8 +1065,10 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   Each rule only takes calls away: refusals are `grant_method`,
   `grant_path`, `grant_tool` (403) and `grant_rate_limited` (429). A path
   with a dot segment or an encoded dot, slash or backslash matches no
-  pattern. A narrowing keeps the rule of the parent where the request
-  omits it. `POST /grants` also takes the integrations as RFC 9396
+  pattern. A call that asks the provider for another method, for example
+  with `X-HTTP-Method-Override` or `?_method=`, gets `grant_method`, also
+  with no method list. A narrowing keeps the rule of the parent where the
+  request omits it. `POST /grants` also takes the integrations as RFC 9396
   `authorization_details`, and each grant reply has both. Verus proves
   that a narrowed rule never widens and that a rate window never holds
   more than its calls. See [ADR 0047](docs/adr/0047-finer-grants.md).

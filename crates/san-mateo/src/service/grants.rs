@@ -33,7 +33,9 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::grant_rules::{GrantCall, call_path, checked_rules, narrow_rules, rules_verdict};
+use super::grant_rules::{
+    GrantCall, call_path, checked_rules, narrow_rules, overrides_method, rules_verdict,
+};
 use super::transmitter::GrantEnd;
 use super::txn_token::{SignedTxnToken, TXN_TOKEN_HEADER, TxnCall, TxnTokens};
 use super::{GetOptions, Principal, SanMateo, invalid};
@@ -42,9 +44,10 @@ use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
 use crate::policy::{
     GRANT_ALLOW, GRANT_APPROVAL_DENIED, GRANT_APPROVAL_PENDING, GRANT_EXHAUSTED, GRANT_EXPIRED,
-    GRANT_INVALID_REQUEST, GRANT_OTHER_END_USER, GRANT_RATE_LIMITED, PDP_DENY, PDP_ERROR,
-    PDP_PERMIT, approval_check, approval_live, approval_needed, grant_check, grant_narrow_approval,
-    grant_narrow_purpose, policy_hook_verdict, purpose_check, rate_window_charge,
+    GRANT_INVALID_REQUEST, GRANT_METHOD, GRANT_OTHER_END_USER, GRANT_RATE_LIMITED, PDP_DENY,
+    PDP_ERROR, PDP_PERMIT, approval_check, approval_live, approval_needed, grant_check,
+    grant_narrow_approval, grant_narrow_purpose, policy_hook_verdict, purpose_check,
+    rate_window_charge,
 };
 use crate::proxy::{ProxyRequest, ProxyResponse};
 use crate::purpose::CallPurpose;
@@ -727,7 +730,10 @@ impl SanMateo {
     /// and each send counts against their rate windows (ADR 0047). A path
     /// that the URL parser changes, for example one with a dot segment, is
     /// refused with [`crate::policy::GRANT_PATH`], so the hook, the call
-    /// log and the provider get the same path (ADR 0049).
+    /// log and the provider get the same path (ADR 0049). A header or a
+    /// query parameter that asks the provider for another method, for
+    /// example `X-HTTP-Method-Override` or `_method`, is refused with
+    /// [`crate::policy::GRANT_METHOD`] (ADR 0047).
     ///
     /// For an integration that the environment lists in
     /// [`super::TxnTokenConfig`], the call carries a signed transaction
@@ -968,6 +974,11 @@ impl SanMateo {
         };
         if verdict != GRANT_ALLOW {
             return refuse(log, verdict).await;
+        }
+        // The grant allows the method of the request. A provider that obeys
+        // a method override runs another one (ADR 0047).
+        if request.as_deref().is_some_and(overrides_method) {
+            return refuse(log, GRANT_METHOD).await;
         }
         let Some(connection) = connection else {
             return refuse(log, GRANT_OTHER_END_USER).await;
