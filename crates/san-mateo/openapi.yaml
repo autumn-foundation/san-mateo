@@ -417,6 +417,8 @@ paths:
         "400": { $ref: "#/components/responses/BrowserError" }
         "401": { $ref: "#/components/responses/BrowserError" }
         "403": { $ref: "#/components/responses/BrowserError" }
+        "404": { $ref: "#/components/responses/BrowserError" }
+        "502": { $ref: "#/components/responses/BrowserError" }
   /oauth/callback:
     get:
       tags: [Connect]
@@ -427,7 +429,11 @@ paths:
         set. A callback from another browser gets `invalid_oauth_state` and
         does not use the state (RFC 9700, section 4.7.1). An `OAUTH1`
         callback has no `state`: `oauth_token` finds the flow, or `denied`
-        when the provider sends only that parameter on a denial.
+        when the provider sends only that parameter on a denial. An `error`
+        from the provider, for example when the end user says no, gives 400
+        `authorization_denied`. The errors `server_error` and
+        `temporarily_unavailable` are failures of the provider: they give
+        502 `authorization_failed`.
         The cookie is on the host of the server URL. When an environment has
         a callback URL on another host or path, a callback with no cookie
         gets one redirect to `/oauth/callback` of the server URL.
@@ -453,11 +459,11 @@ paths:
           description: >-
             Redirect to the callback of the server URL, with the same query
             and `sm_returned=1`.
-        "400":
-          description: The result page with an error.
-          content:
-            text/html:
-              schema: { type: string }
+        "400": { $ref: "#/components/responses/ResultPageError" }
+        "401": { $ref: "#/components/responses/ResultPageError" }
+        "403": { $ref: "#/components/responses/ResultPageError" }
+        "404": { $ref: "#/components/responses/ResultPageError" }
+        "502": { $ref: "#/components/responses/ResultPageError" }
   /oauth2/auth/{key}:
     post:
       tags: [Connect]
@@ -3024,6 +3030,13 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
+    ResultPageError:
+      description: >-
+        The result page with an error. It is always HTML, and it sends
+        `AUTHORIZATION_FAILED` to the window opener.
+      content:
+        text/html:
+          schema: { type: string }
     BrowserError:
       description: >-
         An error. A request with an `Accept` header that names `text/html`

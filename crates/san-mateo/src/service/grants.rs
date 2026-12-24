@@ -33,7 +33,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::grant_rules::{GrantCall, checked_rules, narrow_rules, rules_verdict};
+use super::grant_rules::{GrantCall, call_path, checked_rules, narrow_rules, rules_verdict};
 use super::transmitter::GrantEnd;
 use super::txn_token::{SignedTxnToken, TXN_TOKEN_HEADER, TxnCall, TxnTokens};
 use super::{Principal, SanMateo, invalid};
@@ -718,7 +718,10 @@ impl SanMateo {
     /// intent of `request.purpose`, which never go upstream. A grant with
     /// `require_purpose` refuses a call without them (ADR 0023). The method
     /// and the path must pass the finer rules of each grant of the chain,
-    /// and each send counts against their rate windows (ADR 0047).
+    /// and each send counts against their rate windows (ADR 0047). A path
+    /// that the URL parser changes, for example one with a dot segment, is
+    /// refused with [`crate::policy::GRANT_PATH`], so the hook, the call
+    /// log and the provider get the same path (ADR 0049).
     ///
     /// For an integration that the environment lists in
     /// [`super::TxnTokenConfig`], the call carries a signed transaction
@@ -742,11 +745,9 @@ impl SanMateo {
         mut request: ProxyRequest,
     ) -> Result<ProxyResponse> {
         let grant = self.grant_by_token(token).await?;
-        let path = request
-            .endpoint
-            .split_once('?')
-            .map_or(request.endpoint.as_str(), |(p, _)| p)
-            .to_owned();
+        // The hook, the call log and the approval get the path that goes
+        // upstream. The rules refuse a path that the URL parser changes.
+        let path = call_path(&request.endpoint).into_owned();
         let method = request.method.clone();
         let call = GrantCall::Proxy {
             method: &method,
@@ -1161,7 +1162,7 @@ impl SanMateo {
                         GrantCall::Tool { .. } => TOOL_CALL_METHOD.to_owned(),
                     },
                     path: match call {
-                        GrantCall::Proxy { path, .. } => path.map(str::to_owned),
+                        GrantCall::Proxy { path, .. } => path.map(|p| call_path(p).into_owned()),
                         GrantCall::Tool { name } => Some(name.to_owned()),
                     },
                     write: call.needs_write(),

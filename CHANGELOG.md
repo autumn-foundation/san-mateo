@@ -91,6 +91,13 @@ version change can break the API.
   `proxy.allowed_hosts`. This needs a catalog entry whose host is a free
   config value with no pattern. The built-in catalog and the Nango catalog
   have no such `OAUTH1` entry.
+- **The call policy hook and the provider get the same path.** The hook
+  (ADR 0049) and the call log got the path as the agent sent it, and the
+  URL parser then removed its dot segments. Thus `/repos/acme/../../admin`
+  passed a rule for `/repos/acme/`, and the provider served `/admin`. Now a
+  grant call whose path the URL parser changes (`..`, `%2e%2e`, `\`, `#`)
+  gets 403 `grant_path`, with or without a hook. The hook is not in a
+  release yet. (#145)
 - **A grant holder cannot end other grants through SSF signals.** The
   `session-revoked` event of a release or a last call named the end user,
   and a San Mateo receiver ends each grant of a named person. Thus a
@@ -108,6 +115,9 @@ version change can break the API.
 
 ### Upgrade
 
+- A grant call with a dot segment, a `\` or a `#` in its path now gets 403
+  `grant_path`. Send the resolved path. In Rust, the endpoint of
+  `SanMateo::grant_proxy` must be a path, not a full URL.
 - Run the new migration `20261220053945_grant_windows` (Postgres and
   SQLite). It adds `sm_grant_windows`.
 - `Store::charge_grants` takes `&[GrantCharge]` instead of `&[Uuid]`
@@ -325,6 +335,14 @@ version change can break the API.
   `effective_calls_left` near 2^64, not `null`. Its children counted in
   the `promised` calls of their parent, so a tree with no limit at all
   said `oversubscribed`. `POST /grant/check` gave `null`.
+- **A denied consent is a 400, not a 502.** When the end user says no at
+  the provider, `GET /oauth/callback` showed the correct page with status
+  502, so a normal choice counted as a server error. The code stays
+  `authorization_denied`. A provider that reports its own failure in the
+  redirect (`server_error`, `temporarily_unavailable`) still gives 502,
+  now with the new code `authorization_failed`, also in the `auth`
+  webhook. `openapi.yaml` lists each error status of the callback and of
+  `GET /oauth/connect/{key}`.
 - **`san-mateo plan` makes no SQLite file.** With a `sqlite://` path that
   did not exist, the plan made an empty database file and failed with
   `no such table`. Now the plan opens the file read-only
