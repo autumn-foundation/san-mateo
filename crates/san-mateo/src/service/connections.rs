@@ -103,8 +103,10 @@ fn as_map(v: &Value) -> Map<String, Value> {
 /// send webhooks that San Mateo accepts as verified. The key is removed,
 /// not masked: when a client writes the listed metadata back, the secret
 /// goes away and the webhooks fail closed. They do not get a known value.
-fn list_metadata(v: &Value) -> Map<String, Value> {
-    let mut m = as_map(v);
+fn list_metadata(v: Value) -> Map<String, Value> {
+    let Value::Object(mut m) = v else {
+        return Map::new();
+    };
     m.remove(crate::inbound::SHARED_SECRET_METADATA);
     m
 }
@@ -222,7 +224,7 @@ impl SanMateo {
             .into_iter()
             .map(|r| ConnectionSummary {
                 id: r.id,
-                metadata: list_metadata(&r.metadata),
+                metadata: list_metadata(r.metadata),
                 provider_config_key: r.provider_config_key,
                 connection_id: r.connection_id,
                 provider: r.provider,
