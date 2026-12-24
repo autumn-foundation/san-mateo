@@ -18,7 +18,7 @@ use san_mateo::call_policy::{AuthzenConfig, CallPolicy, PolicyCall, PolicyDecisi
 use san_mateo::caller::{GrantCaller, ProviderCaller};
 use san_mateo::clock::ManualClock;
 use san_mateo::functions::Registry;
-use san_mateo::service::{GrantSpec, SanMateoBuilder};
+use san_mateo::service::{GrantCall, GrantSpec, SanMateoBuilder};
 use san_mateo::store::{ApprovalMode, GrantIntegration};
 use san_mateo::transport::{HttpResponse, HttpTransport, MemoryTransport};
 use san_mateo::{CallPurpose, Error, MemoryStore, ProxyRequest, policy};
@@ -526,4 +526,114 @@ async fn a_deny_refuses_a_tool_call_before_the_charge() {
     assert_eq!(uses(&h, created.grant.id).await, 0);
     let body = &pdp_bodies(&h)[0];
     assert_eq!(body["action"]["name"], "write");
+}
+
+/// A path that the URL parser changes before the send. The hook would
+/// decide on one resource and the provider would serve another (#145).
+const REWRITTEN: [&str; 10] = [
+    "/v3/x/../notes",
+    "/v3/./notes",
+    "/v3/%2e%2e/v3/notes",
+    "/v3/x/.%2E/notes",
+    "/../v3/notes",
+    "/v3/x\\..\\notes",
+    "/v3/notes#/admin",
+    "/v3/x/.\t./notes",
+    "/v3/notes/.. ",
+    "https://api.crm.example.com/v3/notes",
+];
+
+#[tokio::test]
+async fn a_path_that_the_url_parser_changes_never_reaches_the_hook() {
+    let h = hooked(authzen).await;
+    pdp_says(&h, true);
+    let (id, token) = grant(&h, false).await;
+    for path in REWRITTEN {
+        let before = h.http.requests().len();
+        let e = h
+            .san
+            .grant_proxy(&token, "crm", ProxyRequest::new("GET", path))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, Error::GrantRefused(policy::GRANT_PATH)),
+            "{path}: {e:?}"
+        );
+        // The preflight gives the same verdict.
+        let check = h
+            .san
+            .grant_preflight_call(
+                &token,
+                "crm",
+                GrantCall::Proxy {
+                    method: "GET",
+                    path: Some(path),
+                },
+                CallPurpose::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(check.verdict, policy::GRANT_PATH, "{path}");
+        assert_eq!(h.http.requests().len(), before, "{path}: nothing is sent");
+        // The log shows the path of the refused attempt.
+        // All rows have the time of the manual clock, so look for the path.
+        let log = h.san.grant_calls("dev", id, 100).await.unwrap();
+        let row = log.iter().find(|c| c.path == path).unwrap();
+        assert_eq!(row.verdict, policy::GRANT_PATH, "{path}");
+    }
+    assert_eq!(uses(&h, id).await, 0);
+}
+
+/// The hook, the call log and the provider get the same path, also for a
+/// path with extra leading slashes or none, and for encoded characters
+/// that the URL parser keeps.
+#[tokio::test]
+async fn the_hook_the_log_and_the_provider_see_one_path() {
+    let h = hooked(authzen).await;
+    pdp_says(&h, true);
+    for (sent, seen) in [
+        ("/v3/notes", "/v3/notes"),
+        ("//v3/notes?a=../b", "/v3/notes"),
+        ("v3/notes", "/v3/notes"),
+        ("/v3/projects/a%2Fb", "/v3/projects/a%2Fb"),
+        ("/v3//notes", "/v3//notes"),
+        ("/v3/notes;v=1/a%2ejson", "/v3/notes;v=1/a%2ejson"),
+    ] {
+        let url = format!("https://api.crm.example.com{seen}");
+        h.http
+            .reply("GET", &url, HttpResponse::json(200, &json!([])));
+        let (id, token) = grant(&h, false).await;
+        h.san
+            .grant_proxy(&token, "crm", ProxyRequest::new("GET", sent))
+            .await
+            .unwrap();
+        let last = h.http.requests().pop().unwrap();
+        let upstream = last.url.split_once('?').map_or(&*last.url, |(p, _)| p);
+        assert_eq!(upstream, url, "{sent}");
+        let body = pdp_bodies(&h).pop().unwrap();
+        assert_eq!(body["resource"]["properties"]["path"], seen, "{sent}");
+        let log = h.san.grant_calls("dev", id, 1).await.unwrap();
+        assert_eq!(log[0].path, seen, "{sent}");
+    }
+}
+
+#[tokio::test]
+async fn the_grant_route_refuses_a_dot_segment() {
+    let h = hooked(authzen).await;
+    pdp_says(&h, true);
+    let (_, token) = grant(&h, false).await;
+    for path in ["/v3/x/../notes", "/v3/x/%2e%2e/notes"] {
+        let res = san_mateo::api::router(h.san.clone())
+            .oneshot(
+                Request::get(format!("/grant/proxy/crm{path}"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    assert!(pdp_bodies(&h).is_empty());
+    assert!(h.http.requests_to(NOTES).is_empty());
 }
