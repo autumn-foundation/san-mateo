@@ -307,7 +307,7 @@ impl Store for Flaky {
     async fn list_environment_grant_calls(
         &self,
         env: &str,
-        after: Option<(DateTime<Utc>, Uuid)>,
+        after: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>> {
         self.inner

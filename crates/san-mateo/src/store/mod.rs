@@ -747,6 +747,13 @@ pub struct GrantCallRow {
     pub intent: Option<String>,
 }
 
+/// The error of [`Store::list_environment_grant_calls`] for an `after` that
+/// is not in the call log of the environment.
+#[must_use]
+pub fn unknown_grant_call() -> crate::Error {
+    crate::Error::Invalid("the cursor names no call in the log of this environment".to_owned())
+}
+
 /// Stored settings of an environment that change at run time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvironmentStateRow {
@@ -1152,13 +1159,25 @@ pub trait Store: Send + Sync + 'static {
         grant_id: Uuid,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>>;
-    /// Lists the call log of an environment, oldest first: sorted by
-    /// `(at, id)`, with only the rows after `after`, at most `limit` rows.
-    /// The OCSF export pages with it (ADR 0022).
+    /// Lists the call log of an environment in the order in which
+    /// [`Store::insert_grant_call`] added the rows, at most `limit` rows.
+    /// `after`: only the rows that came after the row with this id. The OCSF
+    /// export pages with it (ADR 0022).
+    ///
+    /// The order is not the order of `at`: a row comes after its call ended.
+    /// When a reader sees a row, each row before it must be visible too, and
+    /// no later insert may go before it. So a store with more than one
+    /// writer numbers the rows in the order of their commits.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Invalid`] when `after` is not a row of `env`
+    /// ([`unknown_grant_call`]). An empty page would tell a collector that
+    /// nothing is new.
     async fn list_environment_grant_calls(
         &self,
         env: &str,
-        after: Option<(DateTime<Utc>, Uuid)>,
+        after: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>>;
     /// Adds an approval request. [`crate::Error::Conflict`] when one has the

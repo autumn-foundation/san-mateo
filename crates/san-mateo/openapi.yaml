@@ -2287,11 +2287,12 @@ paths:
       summary: Exports the grant call log as OCSF API Activity events.
       description: |
         Each call through a grant is one OCSF 1.3.0 event of the class API
-        Activity (`class_uid` 6003). The events come oldest first, in the
-        order of the store. Send `next_cursor` as `cursor` to read the next
-        page. An event never holds a body, a header, a query string or a
-        token. A call that the grant refused is a Failure of severity
-        Medium. See ADR 0022.
+        Activity (`class_uid` 6003). The events come in the order in which
+        the calls ended, so `time`, the start of a call, can go back. Send
+        `next_cursor` as `cursor` to read the next page. A cursor of a call
+        that is not in the log gives 400. An event never holds a body, a
+        header, a query string or a token. A call that the grant refused is a
+        Failure of severity Medium. See ADR 0022.
       parameters:
         - name: cursor
           in: query
