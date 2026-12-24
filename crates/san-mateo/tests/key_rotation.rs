@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -24,6 +24,8 @@ use tokio::sync::{Notify, Semaphore};
 const TOKEN_URL: &str = "https://auth.crm.example.com/token";
 /// More than one page of the re-seal.
 const NOTES: usize = 130;
+/// The new key. Each ring with `k2` in one test run has the same bytes.
+static K2: LazyLock<[u8; 32]> = LazyLock::new(random_key);
 
 /// Saves [`NOTES`] records and a checkpoint.
 struct Notes;
@@ -60,7 +62,7 @@ fn rotated() -> KeyRing {
 
 /// The ring of a server that knows `k2` and still seals with `k1`.
 fn both() -> KeyRing {
-    keys().with_key("k2", [7; 32]).unwrap()
+    keys().with_key("k2", *K2).unwrap()
 }
 
 /// Another process on the store of `h`.
@@ -158,7 +160,7 @@ async fn a_reseal_moves_each_kind_of_value_and_frees_the_old_key() {
 
     // No value needs `k1`: a ring without it opens each value. Its lookup
     // hashes differ, so no token of `k1` works in it.
-    let fresh = KeyRing::new("k2", [7; 32]).unwrap();
+    let fresh = KeyRing::new("k2", *K2).unwrap();
     let only = with_ring(&h, fresh);
     assert_eq!(access_token(&only, &conn).await.unwrap(), "at-1");
     let page = only
@@ -223,7 +225,7 @@ async fn the_report_names_unused_missing_and_unknown_keys() {
     let h = ready().await;
     let conn = connect_crm(&h, "at-1", None, None).await.key();
     // `k3` is in the ring and seals nothing.
-    let ring = rotated().with_key("k3", [9; 32]).unwrap();
+    let ring = rotated().with_key("k3", random_key()).unwrap();
     let report = with_ring(&h, ring).encryption_keys().await.unwrap();
     assert_eq!(key(&report, "k3").state, KeyState::Unused);
     assert!(
@@ -234,7 +236,7 @@ async fn the_report_names_unused_missing_and_unknown_keys() {
     );
 
     // An operator removed `k1` too early.
-    let lost = with_ring(&h, KeyRing::new("k2", [7; 32]).unwrap());
+    let lost = with_ring(&h, KeyRing::new("k2", *K2).unwrap());
     let done = lost.reseal().await.unwrap();
     assert_eq!(done.resealed, 0);
     assert_eq!(done.unreadable, key(&done.keys, "k1").total());
