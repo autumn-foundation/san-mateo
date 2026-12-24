@@ -35,13 +35,13 @@ use uuid::Uuid;
 
 use super::grant_rules::{GrantCall, checked_rules, narrow_rules, rules_verdict};
 use super::transmitter::GrantEnd;
-use super::txn_token::{TXN_TOKEN_HEADER, TxnCall};
+use super::txn_token::{SignedTxnToken, TXN_TOKEN_HEADER, TxnCall, TxnTokens};
 use super::{Principal, SanMateo, invalid};
 use crate::call_policy::{PolicyCall, PolicyDecision};
 use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
 use crate::policy::{
-    GRANT_ALLOW, GRANT_APPROVAL_DENIED, GRANT_APPROVAL_PENDING, GRANT_EXHAUSTED,
+    GRANT_ALLOW, GRANT_APPROVAL_DENIED, GRANT_APPROVAL_PENDING, GRANT_EXHAUSTED, GRANT_EXPIRED,
     GRANT_INVALID_REQUEST, GRANT_OTHER_END_USER, GRANT_RATE_LIMITED, PDP_DENY, PDP_ERROR,
     PDP_PERMIT, approval_check, approval_live, approval_needed, grant_check, grant_narrow_approval,
     grant_narrow_purpose, policy_hook_verdict, purpose_check, rate_window_charge,
@@ -723,7 +723,9 @@ impl SanMateo {
     /// [`super::TxnTokenConfig`], the call carries a signed transaction
     /// token in the `Txn-Token` header, with the end user, the grant and
     /// the grants above it (ADR 0045). A `Txn-Token` header of the agent
-    /// never goes upstream.
+    /// never goes upstream. Each retry carries a new token with the same
+    /// `txn`. In the last part-second of the chain no token can be live, so
+    /// the grant refuses the call as expired.
     ///
     /// # Errors
     ///
@@ -753,7 +755,13 @@ impl SanMateo {
         let purpose = self
             .purpose_or_log(&grant, integration, &call, purpose)
             .await?;
-        let (connection, charges, mut log) = self
+        let Admitted {
+            connection,
+            charges,
+            mut log,
+            chain,
+            txn,
+        } = self
             .admit_grant_call(
                 &grant,
                 integration,
@@ -764,9 +772,17 @@ impl SanMateo {
             .await?;
         request.base_url_override = None;
         let key = ConnectionKey::new(integration, &connection.connection_id);
+        let txn = txn.map(|current| TxnTokens {
+            chain: &chain,
+            call: txn_call(&log, call.needs_write()),
+            current,
+        });
         let result = self
-            .proxy_charged(&grant.environment, &key, request, &charges)
+            .proxy_charged(&grant.environment, &key, request, &charges, txn)
             .await;
+        if let Err(Error::GrantRefused(verdict)) = &result {
+            log.verdict = *verdict;
+        }
         log.status = result.as_ref().ok().map(|r| r.status);
         self.log_grant_call(log).await;
         result
@@ -803,7 +819,11 @@ impl SanMateo {
         let purpose = self
             .purpose_or_log(&grant, integration, &call, purpose)
             .await?;
-        let (connection, _charges, mut log) = self
+        let Admitted {
+            connection,
+            mut log,
+            ..
+        } = self
             .admit_grant_call(&grant, integration, &call, purpose, (None, Some(&input)))
             .await?;
         let key = ConnectionKey::new(integration, &connection.connection_id);
@@ -901,17 +921,17 @@ impl SanMateo {
 
     /// Checks one call against the chain of `grant` and charges it. On a
     /// refusal it writes the call log entry and gives
-    /// [`Error::GrantRefused`]. Otherwise it gives the connection, the
-    /// charges for retries, and the call log entry to finish. A proxy call
-    /// gives its `request`, which gets the transaction token (ADR 0045).
+    /// [`Error::GrantRefused`]. Otherwise it gives the [`Admitted`] call. A
+    /// proxy call gives its `request`, which loses the `Txn-Token` header of
+    /// the agent (ADR 0045).
     async fn admit_grant_call(
         &self,
         grant: &GrantRow,
         integration: &str,
         call: &GrantCall<'_>,
         purpose: CallPurpose,
-        (mut request, tool_input): (Option<&mut ProxyRequest>, Option<&Value>),
-    ) -> Result<(ConnectionRow, Vec<GrantCharge>, GrantCallRow)> {
+        parts: (Option<&mut ProxyRequest>, Option<&Value>),
+    ) -> Result<Admitted> {
         let env = grant.environment.clone();
         let chain = self.grant_chain(grant).await?;
         let connection = self.grant_connection(grant, integration).await?;
@@ -941,12 +961,15 @@ impl SanMateo {
         };
         // Only San Mateo signs a transaction token, so the token of the agent
         // never goes upstream (ADR 0045). The token is made before the
-        // approval and the charge, so a key that fails uses neither. A tool
+        // approval and the charge, so a key that fails uses neither, and
+        // neither does a chain that ends before a token can be live. A tool
         // call sends no request of the agent, so it carries no token. The
         // hash of the call is taken before the new token goes in, so the
         // same call sent again has the same hash (ADR 0050).
-        let (txn, hash) =
-            self.sign_and_hash(&chain, &log, call, (request.as_deref_mut(), tool_input))?;
+        let (txn, hash) = match self.sign_and_hash(&chain, &log, call, parts) {
+            Err(Error::GrantRefused(verdict)) => return refuse(log, verdict).await,
+            signed => signed?,
+        };
         let ids: Vec<Uuid> = chain.iter().map(|g| g.id).collect();
         // The hook decides after the chain and before the charge, so a
         // refused call costs no call of the budget (ADR 0049). It decides
@@ -976,9 +999,6 @@ impl SanMateo {
             self.log_grant_call(log).await;
             return Err(e);
         }
-        if let (Some(request), Some(token)) = (request, txn) {
-            request.headers.push((TXN_TOKEN_HEADER.to_owned(), token));
-        }
         let charges = chain_charges(&chain, integration);
         if !self.inner.store.charge_grants(&charges, now).await? {
             // Another call took the last call or the last window slot. Say
@@ -992,7 +1012,13 @@ impl SanMateo {
             return refuse(log, verdict).await;
         }
         self.signal_exhausted(&env, &ids).await?;
-        Ok((connection, charges, log))
+        Ok(Admitted {
+            connection,
+            charges,
+            log,
+            chain,
+            txn,
+        })
     }
 
     /// The transaction token of a proxy call and the approval hash of the
@@ -1004,7 +1030,7 @@ impl SanMateo {
         log: &GrantCallRow,
         call: &GrantCall<'_>,
         (request, tool_input): (Option<&mut ProxyRequest>, Option<&Value>),
-    ) -> Result<(Option<String>, String)> {
+    ) -> Result<(Option<SignedTxnToken>, String)> {
         let Some(request) = request else {
             let tool = tool_call_request(&log.path, tool_input);
             return Ok((None, self.approval_call_hash(&log.integration, &tool)));
@@ -1012,19 +1038,7 @@ impl SanMateo {
         request
             .headers
             .retain(|(name, _)| !name.eq_ignore_ascii_case(TXN_TOKEN_HEADER));
-        let txn = self.txn_token(
-            &log.environment,
-            chain,
-            &TxnCall {
-                id: log.id,
-                integration: &log.integration,
-                method: &log.method,
-                path: &log.path,
-                write: call.needs_write(),
-                intent: log.intent.as_deref(),
-                at: log.at,
-            },
-        )?;
+        let txn = self.txn_token(&log.environment, chain, &txn_call(log, call.needs_write()))?;
         Ok((txn, self.approval_call_hash(&log.integration, request)))
     }
 
@@ -1113,6 +1127,14 @@ impl SanMateo {
         );
         if verdict == GRANT_ALLOW && connection.is_none() {
             verdict = GRANT_OTHER_END_USER;
+        }
+        // The same check as the call: a proxy call needs a live transaction
+        // token (ADR 0045).
+        if verdict == GRANT_ALLOW
+            && matches!(call, GrantCall::Proxy { .. })
+            && !self.txn_token_can_live(&grant.environment, &chain, integration, ms(now))?
+        {
+            verdict = GRANT_EXPIRED;
         }
         if verdict == GRANT_ALLOW
             && let Some(c) = &connection
@@ -1414,6 +1436,34 @@ fn window_calls_left(
         .iter()
         .filter_map(|g| window_left(g, integration, now, windows))
         .min()
+}
+
+/// A grant call that passed each check and is charged.
+struct Admitted {
+    /// The connection that makes the call.
+    connection: ConnectionRow,
+    /// The charges for each retry.
+    charges: Vec<GrantCharge>,
+    /// The call log entry to finish.
+    log: GrantCallRow,
+    /// The grants of the call, root first.
+    chain: Vec<GrantRow>,
+    /// The transaction token of the first send, when the integration gets
+    /// one.
+    txn: Option<SignedTxnToken>,
+}
+
+/// The facts of the call of `log` for its transaction tokens.
+fn txn_call(log: &GrantCallRow, write: bool) -> TxnCall<'_> {
+    TxnCall {
+        id: log.id,
+        integration: &log.integration,
+        method: &log.method,
+        path: &log.path,
+        write,
+        intent: log.intent.as_deref(),
+        at: log.at,
+    }
 }
 
 /// `true` when a rate window of the chain refuses a call now.

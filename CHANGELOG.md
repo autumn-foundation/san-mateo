@@ -80,6 +80,11 @@ version change can break the API.
   `proxy.allowed_hosts`. This needs a catalog entry whose host is a free
   config value with no pattern. The built-in catalog and the Nango catalog
   have no such `OAUTH1` entry.
+- **A token exchange binds its subject grant.** The first good DPoP proof
+  binds a grant with `require_dpop` and no `dpop_jkt`. A token exchange
+  bound only the child, so another key could still take the subject grant.
+  Now it binds the subject grant too. DPoP grants are not in a release
+  yet. (#159)
 
 ### Upgrade
 
@@ -336,6 +341,14 @@ version change can break the API.
   call. Now it gives `allowed: false` with `connection_refresh_backoff` or
   `connection_refresh_exhausted`. `refresh_first` and `refresh_on_401` are
   `false` while a refresh cannot start. Issue #84.
+- **A grant retry carries a live transaction token.** The grant proxy made
+  the `Txn-Token` one time, so a retry after a wait longer than its life
+  went out with an expired token. Now each retry, and the send after a
+  token refresh, has a new token with the same `txn`. `exp` has whole
+  seconds: a call in the last part-second of a grant now gives
+  `grant_expired`, and a retry that would go out after the grant ends is
+  not sent or charged. New in Rust: `policy::txn_token_live`, with Verus
+  proofs. ADR 0045. Issue #165.
 
 ### Changed
 
@@ -404,17 +417,15 @@ version change can break the API.
   the uses before that one. `cargo xtask bench webhook_receive` (a GitHub
   `push` of 5 KiB): instructions -21.7 %, heap blocks -43.4 % for each
   call (`docs/perf/webhook_receive/README.md`).
-- **A page of records or of the audit export starts at its cursor.** The
-  stores asked for the rows after a cursor with `time > ? OR (time = ? AND
-  id > ?)`. The index had no start bound, so each page read all rows
-  before its cursor again. Now they compare `(time, id) > (?, ?)`:
-  `GET /records` in `PgStore`, `SqliteStore` and `DoStore`, and
-  `GET /audit/ocsf` in `PgStore`. In the ledger profile at 8,000
-  connections (307 record pages, 53 audit pages), record pages go from
-  3,120,451 to 485,584 VM steps on SQLite (-84 %) and from 37,926 to 7,032
-  buffers on Postgres (-81 %), and audit pages from 983,720 to 31,448
-  buffers on Postgres (-97 %), with the same results. No schema change.
-  See `docs/perf/ledger/cursor-reads-*`.
+- **A page of records starts at its cursor.** The stores asked for the
+  records after a cursor with `updated_at > ? OR (updated_at = ? AND id >
+  ?)`. The index had no start bound, so each page of `GET /records` read
+  all rows before its cursor again. Now `PgStore`, `SqliteStore` and
+  `DoStore` compare `(updated_at, id) > (?, ?)`. In the ledger profile at
+  8,000 connections (307 record pages), they go from 3,120,451 to 485,584
+  VM steps on SQLite (-84 %) and from 37,926 to 7,032 buffers on Postgres
+  (-81 %), with the same results. No schema change. See
+  `docs/perf/ledger/cursor-reads-*`.
 
 ### Fixed
 
@@ -423,6 +434,22 @@ version change can break the API.
   feature of `serde_json`, the parse can give a different `f64` for some
   numbers: a save of `4.02378584955572e-28` came back as
   `4.0237858495557197e-28`. `SanMateo::list_records` still parses.
+- **The audit export gives each call to a collector that keeps its
+  cursor.** `GET /audit/ocsf` paged on the start time of the calls, but a
+  call enters the log when it ends. A collector whose cursor passed the
+  start of a slow call never got that call. Now the export pages in the
+  order in which the calls entered the log, so `time` can go back between
+  two events. A cursor from before the upgrade still works. A cursor that
+  names no call of the environment gives 400. Calls that a collector missed
+  before the upgrade do not come again: read the export once with no
+  cursor, and drop the known `metadata.uid` values. **Breaking for a
+  `Store` of your own:** `after` of `list_environment_grant_calls` is the
+  id of a row, and the rows come in the order of their inserts. The
+  database stores add the migration `20261224013728_grant_call_seq`. It
+  writes each row of `sm_grant_calls` once and holds the lock of the table
+  on Postgres, so plan for it with a large log. On SQLite, stop each
+  process of the older version first: its new rows get no place in the
+  export. ADR 0022, issue #164.
 
 ## 2026-12-17 release
 

@@ -42,6 +42,7 @@ use san_mateo::store::{
     EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow, GrantWindowRow,
     IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation,
     OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted, charge_window,
+    unknown_grant_call,
 };
 use san_mateo::{Error, Result};
 use serde_json::Value;
@@ -131,6 +132,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     (
         "20261220054626_dpop",
         include_str!("../migrations/20261220054626_dpop/up.sql"),
+    ),
+    (
+        "20261224013728_grant_call_seq",
+        include_str!("../migrations/20261224013728_grant_call_seq/up.sql"),
     ),
 ];
 
@@ -2222,26 +2227,28 @@ impl Store for PgStore {
     async fn list_environment_grant_calls(
         &self,
         env: &str,
-        after: Option<(DateTime<Utc>, Uuid)>,
+        after: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>> {
         use schema::sm_grant_calls::dsl as k;
         let mut c = self.conn().await?;
         let mut query = k::sm_grant_calls
             .filter(k::environment.eq(env))
-            .order((k::at.asc(), k::id.asc()))
+            .order(k::seq.asc())
             .limit(i64::from(limit))
             .select(rows::GrantCallDb::as_select())
             .into_boxed();
-        if let Some((at, id)) = after {
-            // A bound of `sm_grant_calls_env_at`, as in `list_records`.
-            query = query.filter(
-                diesel::dsl::sql::<Bool>("(at, id) > (")
-                    .bind::<Timestamptz, _>(at)
-                    .sql(", ")
-                    .bind::<diesel::sql_types::Uuid, _>(id)
-                    .sql(")"),
-            );
+        if let Some(id) = after {
+            let seq: i64 = k::sm_grant_calls
+                .filter(k::environment.eq(env))
+                .filter(k::id.eq(id))
+                .select(k::seq)
+                .first(&mut c)
+                .await
+                .optional()
+                .map_err(db)?
+                .ok_or_else(unknown_grant_call)?;
+            query = query.filter(k::seq.gt(seq));
         }
         let rows: Vec<rows::GrantCallDb> = query.load(&mut c).await.map_err(db)?;
         Ok(rows.into_iter().map(rows::GrantCallDb::into_row).collect())
