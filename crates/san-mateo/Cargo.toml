@@ -136,5 +136,9 @@ name = "webhook_receive"
 harness = false
 
 [[bench]]
+name = "grant_proxy"
+harness = false
+
+[[bench]]
 name = "grant_mcp"
 harness = false

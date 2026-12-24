@@ -244,6 +244,19 @@ impl SanMateo {
         options: GetOptions,
     ) -> Result<Connection> {
         let row = self.connection_row(env, key).await?;
+        self.connection_from_row(env, key, row, options).await
+    }
+
+    /// Does [`Self::get_connection`] for `row`, the stored row of `key`
+    /// that the caller has already read. It opens the credentials,
+    /// refreshes them as `options` tells, and records the read time.
+    pub(crate) async fn connection_from_row(
+        &self,
+        env: &str,
+        key: &ConnectionKey,
+        row: ConnectionRow,
+        options: GetOptions,
+    ) -> Result<Connection> {
         let creds = self.open_credentials(&row)?;
         let mode = if options.force_refresh {
             Some(RefreshMode::Force)
