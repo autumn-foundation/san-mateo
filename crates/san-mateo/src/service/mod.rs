@@ -1198,6 +1198,11 @@ impl SanMateo {
         let Ok(mut settings) = self.environment(env).map(|e| e.webhooks.clone()) else {
             return;
         };
+        // With no URL, or with the event type off, nothing goes out: do not
+        // read the rotated signing key.
+        if !event.sends(&settings, url_override.as_deref()) {
+            return;
+        }
         let sender = self.inner.webhooks.clone();
         let san = self.clone();
         let env = env.to_owned();

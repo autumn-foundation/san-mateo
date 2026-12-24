@@ -285,6 +285,12 @@ impl WebhookEvent {
         }
     }
 
+    /// Returns `true` when [`WebhookSender::deliver`] sends this event to
+    /// one or more URLs: the settings want its type, and there is a URL.
+    pub(crate) fn sends(&self, settings: &WebhookSettings, url_override: Option<&str>) -> bool {
+        self.wanted(settings) && !targets(settings, url_override).is_empty()
+    }
+
     const fn wanted(&self, settings: &WebhookSettings) -> bool {
         match self {
             Self::Auth(_) => settings.send_auth,
@@ -292,6 +298,21 @@ impl WebhookEvent {
             Self::Forward(_) => settings.send_forward,
         }
     }
+}
+
+/// Returns the URLs that get an event. `url_override` replaces both
+/// environment URLs. An empty environment URL gets no event.
+fn targets<'a>(settings: &'a WebhookSettings, url_override: Option<&'a str>) -> Vec<&'a str> {
+    url_override.map_or_else(
+        || {
+            [&settings.primary_url, &settings.secondary_url]
+                .into_iter()
+                .filter_map(|u| u.as_deref())
+                .filter(|u| !u.is_empty())
+                .collect()
+        },
+        |u| vec![u],
+    )
 }
 
 /// Returns the hex HMAC-SHA256 of `body` with `secret`.
@@ -367,16 +388,7 @@ impl WebhookSender {
         if !event.wanted(settings) {
             return Vec::new();
         }
-        let urls: Vec<&str> = url_override.map_or_else(
-            || {
-                [&settings.primary_url, &settings.secondary_url]
-                    .into_iter()
-                    .filter_map(|u| u.as_deref())
-                    .filter(|u| !u.is_empty())
-                    .collect()
-            },
-            |u| vec![u],
-        );
+        let urls = targets(settings, url_override);
         let body = event.body();
         let mut request = HttpRequest::new("POST", "")
             .header("content-type", "application/json")
@@ -561,6 +573,58 @@ mod tests {
             retries: 2,
             initial_backoff_ms: 0,
             ..WebhookSettings::default()
+        }
+    }
+
+    /// `sends` is `true` exactly when `deliver` sends a request. The
+    /// service reads the rotated signing key only then.
+    #[tokio::test]
+    async fn sends_says_whether_deliver_sends() {
+        let none = WebhookSettings::default();
+        let blank = WebhookSettings {
+            primary_url: Some(String::new()),
+            ..WebhookSettings::default()
+        };
+        let auth_off = WebhookSettings {
+            send_auth: false,
+            ..settings()
+        };
+        let secondary = WebhookSettings {
+            primary_url: None,
+            ..settings()
+        };
+        let cases = [
+            (&none, None, false),
+            (&blank, None, false),
+            (&none, Some("https://override.example.com/x"), true),
+            (&auth_off, None, false),
+            (&auth_off, Some("https://override.example.com/x"), false),
+            (&secondary, None, true),
+            (&settings(), None, true),
+        ];
+        for (s, url, want) in cases {
+            assert_eq!(WebhookEvent::sends(&auth(), s, url), want, "{url:?}");
+            let t = MemoryTransport::new();
+            t.reply(
+                "POST",
+                "https://override.example.com/x",
+                HttpResponse::new(200, ""),
+            );
+            t.reply(
+                "POST",
+                "https://hooks.example.com/a",
+                HttpResponse::new(200, ""),
+            );
+            t.reply(
+                "POST",
+                "https://hooks.example.com/b",
+                HttpResponse::new(200, ""),
+            );
+            let sender =
+                WebhookSender::new(Arc::new(t.clone()), Arc::new(crate::runtime::TokioRuntime));
+            let sent = !sender.deliver(s, url, &auth()).await.is_empty();
+            assert_eq!(sent, want, "{url:?}");
+            assert_eq!(!t.requests().is_empty(), want, "{url:?}");
         }
     }
 
