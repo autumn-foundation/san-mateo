@@ -766,8 +766,8 @@ impl Store for DoStore {
                 &new.connection_id,
             )?
             .is_none();
-            // A replace keeps `id` and `created_at`, and adds one to
-            // `version`.
+            // A replace keeps `id`, `created_at` and `last_fetched_at`, and
+            // adds one to `version`.
             let stored = tx.query_row(
                 &format!(
                     "INSERT INTO sm_connections ({CONNECTION_COLUMNS}) VALUES \
@@ -868,8 +868,9 @@ impl Store for DoStore {
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>> {
         let new = ConnectionDb::from_row(row)?;
         self.write(move |c| {
-            // `?21` is the version that the caller read. Parameter `?14`
-            // (`created_at`) is not used: a write keeps it.
+            // `?21` is the version that the caller read. Parameters `?14`
+            // (`created_at`) and `?16` (`last_fetched_at`) are not used: a
+            // write keeps them.
             c.query_row(
                 &format!(
                     "UPDATE sm_connections SET {}, version = ?21 + 1 \
@@ -1890,6 +1891,19 @@ impl Store for DoStore {
                  ORDER BY created_at, id"
             ))?
             .query_map([env], read_grant)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
+        let (env, end_user) = (env.to_owned(), end_user_id.to_owned());
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {GRANT_COLUMNS} FROM sm_grants WHERE environment = ?1 \
+                 AND end_user_id = ?2 ORDER BY created_at, id"
+            ))?
+            .query_map(params![env, end_user], read_grant)?
             .collect()
         })
         .await

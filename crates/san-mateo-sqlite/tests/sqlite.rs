@@ -71,6 +71,60 @@ async fn migrations_apply_once_and_are_idempotent(kind: Kind) {
     assert!(a.migrate().await.unwrap().is_empty());
 }
 
+/// The name and the bytes of each file in `dir`, other than the `-shm`
+/// file, which holds only locks and an index of the WAL.
+fn dir_bytes(dir: &std::path::Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| !e.file_name().to_string_lossy().ends_with("-shm"))
+        .map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_read_only_store_needs_a_file_and_makes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = SqliteStore::open_read_only(db_path(&dir)).unwrap_err();
+    assert!(err.to_string().contains("sm.db"), "{err}");
+    assert!(dir_bytes(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn a_read_only_store_changes_no_closed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    // The name has each character that a URI must escape.
+    let path = dir.path().join("a %3f?b#c.db");
+    let s = SqliteStore::open(&path).unwrap();
+    assert!(!s.is_migrated().await.unwrap());
+    s.migrate().await.unwrap();
+    drop(s);
+    let before = dir_bytes(dir.path());
+    assert_eq!(before.len(), 1, "SQLite removes the WAL at the last close");
+
+    let r = SqliteStore::open_read_only(&path).unwrap();
+    assert!(r.is_migrated().await.unwrap());
+    assert!(r.list_integrations("dev").await.unwrap().is_empty());
+    assert!(r.upsert_connection(row("dev", "c1")).await.is_err());
+    drop(r);
+    assert_eq!(dir_bytes(dir.path()), before);
+    let files = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(files, 1, "no -shm file");
+}
+
+#[tokio::test]
+async fn a_read_only_store_reads_the_wal_of_an_open_store_and_keeps_it() {
+    let (s, dir) = store(Kind::Open).await;
+    let before = dir_bytes(dir.path());
+    assert!(before.len() > 1, "the open store has a WAL");
+    let r = SqliteStore::open_read_only(db_path(&dir)).unwrap();
+    // The migrations are only in the WAL.
+    assert!(r.is_migrated().await.unwrap());
+    drop(r);
+    assert_eq!(dir_bytes(dir.path()), before);
+    drop(s);
+}
+
 async fn a_store_without_migrations_gives_a_store_error(kind: Kind) {
     let dir = tempfile::tempdir().unwrap();
     let s = open(kind, &db_path(&dir));

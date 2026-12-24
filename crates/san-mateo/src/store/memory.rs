@@ -193,6 +193,7 @@ impl Store for MemoryStore {
         if let Some(old) = existing {
             row.id = old.id;
             row.created_at = old.created_at;
+            row.last_fetched_at = old.last_fetched_at;
             row.version = old.version + 1;
         }
         g.by_key.insert(key, row.id);
@@ -263,6 +264,7 @@ impl Store for MemoryStore {
         }
         let old_key = key_of(stored);
         let mut next = row.clone();
+        next.last_fetched_at = stored.last_fetched_at;
         next.version = row.version + 1;
         g.by_key.remove(&old_key);
         g.by_key.insert(key_of(&next), next.id);
