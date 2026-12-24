@@ -295,6 +295,13 @@ version change can break the API.
   `effective_calls_left` near 2^64, not `null`. Its children counted in
   the `promised` calls of their parent, so a tree with no limit at all
   said `oversubscribed`. `POST /grant/check` gave `null`.
+- **`san-mateo plan` makes no SQLite file.** With a `sqlite://` path that
+  did not exist, the plan made an empty database file and failed with
+  `no such table`. Now the plan opens the file read-only
+  (`SqliteStore::open_read_only`). When the SQLite file or the tables do
+  not exist, on SQLite and on Postgres, it gives a warning and shows each
+  integration as new. New `SqliteStore::is_migrated` and
+  `PgStore::is_migrated`.
 - **`RemoteClient` keeps a failed token refresh.** A hosted San Mateo
   answered `refresh_failed`, and `RemoteClient` gave `Error::Upstream`
   (`UpstreamError` in Python) with the code `upstream_error`. Now it gives
