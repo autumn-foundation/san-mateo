@@ -965,19 +965,33 @@ impl Store for MemoryStore {
             .collect())
     }
 
-    async fn insert_grant_approval(&self, row: GrantApprovalRow) -> Result<()> {
+    async fn park_grant_approval(&self, row: GrantApprovalRow) -> Result<GrantApprovalRow> {
         let mut g = self.lock();
-        if g.grant_approvals.contains_key(&row.id) {
-            return Err(Error::Conflict(format!("approval {} exists", row.id)));
-        }
         if g.grants
             .get(&row.grant_id)
             .is_none_or(|p| p.environment != row.environment)
         {
             return Err(Error::UnknownGrant(row.grant_id.to_string()));
         }
-        g.grant_approvals.insert(row.id, row);
-        Ok(())
+        let live = g
+            .grant_approvals
+            .values()
+            .filter(|a| {
+                a.environment == row.environment
+                    && a.grant_id == row.grant_id
+                    && a.call_hash == row.call_hash
+                    && a.used_at.is_none()
+                    && a.expires_at > row.created_at
+            })
+            .max_by_key(|a| (a.created_at, a.id));
+        if let Some(live) = live {
+            return Ok(live.clone());
+        }
+        if g.grant_approvals.contains_key(&row.id) {
+            return Err(Error::Conflict(format!("approval {} exists", row.id)));
+        }
+        g.grant_approvals.insert(row.id, row.clone());
+        Ok(row)
     }
 
     async fn get_grant_approval(&self, env: &str, id: Uuid) -> Result<Option<GrantApprovalRow>> {

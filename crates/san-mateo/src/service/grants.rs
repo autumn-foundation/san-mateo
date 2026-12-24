@@ -1176,48 +1176,46 @@ impl SanMateo {
     ) -> Result<()> {
         let env = &grant.environment;
         let now = self.now();
-        let found = self
+        let mut live = self
             .inner
             .store
             .find_grant_approval(env, grant.id, &hash)
-            .await?;
-        let live = found
-            .as_ref()
+            .await?
             .filter(|a| approval_live(a.used_at.is_some(), ms(now), ms(a.expires_at)));
-        let verdict = approval_check(
-            true,
-            live.is_some(),
-            live.map_or(crate::policy::APPROVAL_PENDING, |a| a.state.policy()),
-        );
-        match (verdict, live) {
-            (GRANT_ALLOW, Some(a)) => {
-                if self.inner.store.use_grant_approval(env, a.id, now).await? {
-                    return Ok(());
+        // Each turn after the first one means that an equal call used an
+        // approval in between, so the loop ends when those calls end.
+        loop {
+            if let Some(a) = &live {
+                match approval_check(true, true, a.state.policy()) {
+                    GRANT_ALLOW => {
+                        if self.inner.store.use_grant_approval(env, a.id, now).await? {
+                            return Ok(());
+                        }
+                        // Another call used the approval first. This call
+                        // waits for the next request.
+                    }
+                    GRANT_APPROVAL_PENDING => {
+                        return Err(Error::ApprovalPending(Box::new(self.approval_ticket(a)?)));
+                    }
+                    _ => return Err(Error::GrantRefused(GRANT_APPROVAL_DENIED)),
                 }
-                // Another call used the approval first. This call waits
-                // for a new one.
             }
-            (GRANT_APPROVAL_PENDING, Some(a)) => {
-                return Err(Error::ApprovalPending(Box::new(self.approval_ticket(a)?)));
-            }
-            (GRANT_APPROVAL_PENDING | GRANT_ALLOW, None) => {}
-            _ => return Err(Error::GrantRefused(GRANT_APPROVAL_DENIED)),
+            // An equal call can add its request after the read above. Then
+            // the store gives that request, which can also be decided.
+            live = Some(
+                self.park_approval(
+                    grant,
+                    integration,
+                    &log.method,
+                    &log.path,
+                    hash.clone(),
+                    log.goal.clone(),
+                    log.intent.clone(),
+                    now,
+                )
+                .await?,
+            );
         }
-        let row = self
-            .new_approval(
-                grant,
-                integration,
-                &log.method,
-                &log.path,
-                hash,
-                log.goal.clone(),
-                log.intent.clone(),
-                now,
-            )
-            .await?;
-        Err(Error::ApprovalPending(Box::new(
-            self.approval_ticket(&row)?,
-        )))
     }
 
     /// The verdict of the call policy hook for `call`: [`GRANT_ALLOW`]

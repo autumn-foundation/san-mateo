@@ -1144,10 +1144,19 @@ pub trait Store: Send + Sync + 'static {
         after: Option<(DateTime<Utc>, Uuid)>,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>>;
-    /// Adds an approval request. [`crate::Error::Conflict`] when one has the
-    /// same id. [`crate::Error::UnknownGrant`] when `grant_id` names no grant
-    /// of the same environment.
-    async fn insert_grant_approval(&self, row: GrantApprovalRow) -> Result<()>;
+    /// Finds the live approval request of the call of `row`, or adds `row`,
+    /// in one atomic step. Returns the request that the call has now.
+    ///
+    /// A request is live at `row.created_at` when it has the same
+    /// environment, grant and `call_hash`, no call used it, and its
+    /// `expires_at` is after that time. Of many live requests, the newest
+    /// one counts. Of two equal calls that race, one adds its row and the
+    /// other gets that row, so a person never sees two requests for them.
+    ///
+    /// [`crate::Error::Conflict`] when no request is live and a request has
+    /// the same id. [`crate::Error::UnknownGrant`] when `grant_id` names no
+    /// grant of the same environment.
+    async fn park_grant_approval(&self, row: GrantApprovalRow) -> Result<GrantApprovalRow>;
     /// Reads an approval request of an environment.
     async fn get_grant_approval(&self, env: &str, id: Uuid) -> Result<Option<GrantApprovalRow>>;
     /// Finds the newest approval request of `grant_id` with `call_hash`:
