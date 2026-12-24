@@ -6,7 +6,53 @@ version change can break the API.
 
 ## Unreleased
 
+### Added
+
+- **Revocation signals (SSF receiver).** An environment can list SSF
+  transmitters (`signal_issuers`, `[[san_mateo.signal_issuer]]`). The
+  identity provider pushes Security Event Tokens to `POST /ssf/{env}/push`
+  (RFC 8935). A CAEP `session-revoked`, a CAEP `credential-change` that
+  revokes or deletes a credential, and a RISC `account-disabled`,
+  `account-purged`, `credential-compromise` or `sessions-revoked` event
+  revoke each live grant of the end user that the subject names.
+  `policy::set_check` decides each SET, and the Verus spec proves it.
+  ADR 0044.
+- **Revocation signals (SSF transmitter).** With `signal_transmitter`
+  (`[san_mateo.signal_transmitter]`), an environment signs an RS256 SET
+  when a grant is revoked, released, revoked by a security event or uses
+  its last call (CAEP `session-revoked`, also for each live grant below
+  it), and when a connection is deleted (CAEP `credential-change`). It
+  pushes each SET to its streams, with retries. The key set is at
+  `GET /ssf/{env}/jwks.json`, the metadata at
+  `GET /.well-known/ssf-configuration/ssf/{env}`. New `sig::rs256_public`.
+
+### Fixed
+
+- **A callback URL on another host or path connects again.** In an
+  environment whose OAuth callback URL (`SAN_MATEO_<ENV>_CALLBACK_URL`,
+  `callback_url`) is not below the server URL, each `OAUTH2`, `OAUTH1` and
+  `APP` connect gave `invalid_oauth_state`: the browser holds the flow
+  cookie for the server URL only. Now such a callback goes to
+  `<server URL>/oauth/callback` with one redirect, and the flow ends there.
+  A browser that did not start the flow still gets `invalid_oauth_state`,
+  and the server logs a warning. (#99)
+
 ### Security
+
+- **A `null` does not release a grant.** `POST /grant/release` and the
+  `grant_release` MCP tool read `{"grant_id": null}` as no `grant_id`,
+  and ended the grant of the caller and each grant below it. Now a `null`
+  `grant_id` or a `null` body gives 400 `invalid_body` and ends nothing.
+  To end your own grant, send no body or `{}`.
+- **A revoked grant ends its MCP sign-in.** A grant sign-in refreshed to a
+  new grant after the owner revoked the current one, or after the holder
+  released it. Now that refresh revokes the sign-in and gives
+  `invalid_grant`.
+- **A security event ends a sign-in whose access token is expired.** The
+  SSF receiver skipped each expired grant. Thus an agent that had only its
+  refresh token when the event arrived got a new grant with the next
+  refresh. Now the event ends that sign-in too. The receiver is not in a
+  release yet.
 
 - **A grant retry uses the call budget.** The grant proxy charged one call
   and then sent the retries that the grant holder asked for with `Retries`
@@ -15,6 +61,15 @@ version change can break the API.
   Now the proxy charges each grant of the chain before each retry, and
   sends no retry when a grant has no call left. The send after a token
   refresh is not charged.
+- **An import cannot send the client secret to a host of the caller.**
+  `POST /connections` and `SanMateo::import_connection` now check the
+  connection config as the connect flow does. Each value must fit its
+  catalog schema (`pattern`, `allowed`). A value that sets the host of a
+  token or refresh URL needs a catalog rule that fixes the domain, or a
+  host in the allowed hosts of the proxy. Before, a key with only
+  `environment:connections:create` could import a connection with, for
+  example, the Salesforce `hostname` set to its own host. The next
+  refresh then sent the client secret of the integration to that host.
 - **An `OAUTH1` consumer secret goes only to a permitted host.** San
   Mateo signs each `OAUTH1` request with the consumer secret, and a
   `PLAINTEXT` signature is the consumer secret. An end user could set the
@@ -40,8 +95,45 @@ version change can break the API.
 
 ### Upgrade
 
+- Run the new migration `20261220053945_grant_windows` (Postgres and
+  SQLite). It adds `sm_grant_windows`.
+- `Store::charge_grants` takes `&[GrantCharge]` instead of `&[Uuid]`
+  (`GrantCharge::plain(id)` is the old charge), and `Store` has a new
+  method, `list_grant_windows`. A store outside this repository must
+  move the rate window in the charge transaction with
+  `store::charge_window`.
+- `GrantIntegration` has four new fields and refuses an unknown field.
+  Build one with `GrantIntegration::new(key, write)`. A request body
+  with a misspelled rule now gives 400. `GrantIntegrationView` has
+  `rules`, `GrantCheck` has `window_calls_left`, `IntegrationFit` has
+  the method and tool fields, and `McpToken` has
+  `authorization_details`.
+- `GrantSpec`, `NarrowSpec`, `Grant`, `GrantRow`, `GrantCheck`,
+  `TrustedIssuer`, `TrustedWorkload` and `McpApproval::Grant` have a new `approval` (or
+  `needs_approval`) field. A struct literal must set it:
+  `ApprovalMode::None` keeps the old behaviour. `ProviderCaller` has a new
+  method, `approval`. A `Store` implementation needs the six new grant
+  approval methods. Run the migrations.
+- `GrantRow`, `GrantSpec`, `NarrowSpec` and `Grant` have the new fields
+  `require_dpop` and `dpop_jkt`. Set `require_dpop: false, dpop_jkt: None`
+  in a struct literal for the old behaviour. A `Store` of your own needs
+  the new method `bind_grant_key`. The database stores add the migration
+  `20261220054626_dpop`. The new error `Error::DpopRefused` gives 401.
+- `ApiKeyRow` and `McpRefreshFamilyRow` have the new field `dpop_jkt`,
+  `McpToken` has `dpop_jkt`, and `McpTokenRequest` has `dpop_proof` and
+  `dpop_urls`. Set `None` (or an empty `Vec`) for the old behaviour.
+  `SanMateo::authorize` refuses an API key from a DPoP sign-in: use
+  `SanMateo::authorize_sender` with the proof.
+- Run migration `20261220053551_grant_actor`. The server metadata of each
+  token endpoint now lists the token exchange grant. `McpToken` has a new
+  field, `issued_token_type`, and `McpTokenRequest` has the token
+  exchange fields: a struct literal of either needs them.
 - An agent that asks for retries uses more of its grant budget: one call
   for each send. Give such a grant a larger `max_uses`.
+- An import (`POST /connections`) with a value that fails its schema, or
+  that sets a token URL host with no domain rule, now gets 400
+  (`invalid_body`). Add such hosts to `allowed_hosts`. Values for other URLs, such as the
+  Salesforce `instance_url` of the proxy, do not change.
 - A custom `OAUTH1` provider whose request token URL or proxy
   base URL takes its host from a config value with no pattern now refuses
   an end-user or import value for it (400 `invalid_body`). Give the value
@@ -55,6 +147,108 @@ version change can break the API.
 
 ### Added
 
+- **Camel steps through a grant.** `SanMateoComponent::with_caller` takes a
+  `ProviderCaller` in place of a `SanMateo`, so a `san-mateo:` step calls
+  through a grant, in the same process or against a hosted San Mateo. The
+  new endpoint options `goal` and `intent`, and the headers `SanMateoGoal`
+  and `SanMateoIntent`, go to the call log. An option that the grant picks
+  (`connectionId`, `environment`, `baseUrlOverride`) and
+  `operation=webhook` fail the route at start. `to_camel_error` now gives
+  `Unauthorized` for a grant refusal and a pending approval, and
+  `Unauthenticated` for an unknown grant and a DPoP refusal. All of them
+  gave `Config` before. ADR 0053. (#129)
+- **Finer grants.** Each integration of a grant can carry `methods`,
+  `paths` (patterns such as `/repos/acme/*/issues/**`), `tools` and a
+  `rate` window (`calls` in `window_ms`). Each rule only takes calls
+  away, with the new refusals `grant_method`, `grant_path`, `grant_tool`
+  (403) and `grant_rate_limited` (429). `POST /grant/tools/{key}/{name}`
+  and the grant MCP tool `tool_call` call a tool that the grant names.
+  `POST /grant/check` takes `path` or `tool`, and gives
+  `window_calls_left`. `POST /grants`, `POST /grants/narrow` and an
+  ID-JAG claim take RFC 9396 `authorization_details`, and each grant
+  reply and grant token reply has them. The fit suggests `fit_methods`
+  and `fit_tools`. `verus/policy.rs` proves that a narrowed method mask,
+  path pattern list or tool list never widens, and that a rate window
+  never holds more than its calls. New in Rust: `SanMateo::grant_tool`,
+  `SanMateo::grant_preflight_call`, `GrantCall`, `AuthorizationDetail`.
+  ADR 0047.
+- **Approval-gated grants.** A grant can hold a call until a person
+  approves it: `approval` is `none` (the default), `writes` or `all` on
+  `POST /grants`, `POST /grants/narrow`, an MCP sign-in grant approval,
+  `[[san_mateo.trusted_issuer]]` and `[[san_mateo.trusted_workload]]`. A
+  child keeps the stricter mode, and so does a token exchange. A held
+  call gives 403 `approval_pending` with `error.approval` (the request id
+  and the link to `grant_approval_url`, `SAN_MATEO_<ENV>_GRANT_APPROVAL_URL`).
+  The app decides with `POST /grant-approvals/{id}/approve` or `/deny`
+  (scope `environment:grant_approvals:write`) and lists with
+  `GET /grant-approvals`. The agent waits with `GET /grant/approvals/{id}`
+  (`?wait_ms=` long poll), then sends the same call again: it goes
+  through once. A denial gives `approval_denied`. The grant MCP server
+  opens the approval page with a URL elicitation and has a
+  `grant_approval` tool. `POST /grant/check` tells `needs_approval`. In
+  Rust: `caller::call_when_approved`, `ProviderCaller::approval`,
+  `Error::ApprovalPending` and `Error::UnknownApproval`. Five policy
+  functions with Verus proofs. Migration `20261220054540_grant_approvals`
+  in both database stores. ADR 0050.
+- **DPoP on grant tokens.** A grant with `"require_dpop": true` takes
+  only `Authorization: DPoP` requests with a DPoP proof (RFC 9449) of the
+  key of its holder, so a stolen token alone does not use it. Give the
+  key thumbprint (`dpop_jkt`, RFC 7638) at creation, or let the first
+  good proof bind the grant. Each holder route checks the proof, a `jti`
+  is good once, and a narrowed grant keeps DPoP. New in Rust:
+  `dpop::DpopKey`, `RemoteClient::with_dpop`, `SanMateo::grant_sender`.
+  The Verus spec proves that a DPoP grant never takes a bearer request.
+  ADR 0046.
+- **DPoP on MCP sign-in tokens.** `POST /oauth2/{env}/token` takes a
+  `DPoP` proof. The new access token (an API key for `/mcp`, a grant for
+  `/grant/mcp`) and the refresh token are bound to the key of the client,
+  and the reply has `token_type` `DPoP`. A bound API key takes only DPoP
+  requests with a proof of its key. A bound refresh token needs a proof
+  of its key, else the sign-in is revoked. An ID-JAG with `cnf.jkt` now
+  works with a proof of that key, where it was refused before. New in
+  Rust: `SanMateo::authorize_sender` and `TokenPresentation`. ADR 0046.
+- **Call policy hook.** An outside policy engine can refuse a grant call.
+  San Mateo asks it after the grant chain allows the call and before it
+  charges the call. The built-in engine speaks the OpenID AuthZEN
+  Authorization API 1.0: `SanMateoBuilder::authzen(AuthzenConfig)`, or
+  `SAN_MATEO_AUTHZEN_URL`, `SAN_MATEO_AUTHZEN_TOKEN` and
+  `SAN_MATEO_AUTHZEN_TIMEOUT_MS` on the server. An app can give its own
+  engine with `SanMateoBuilder::call_policy` and the `CallPolicy` trait.
+  The preflight check asks the engine too. A deny gives
+  `grant_policy_denied` (403). An error or a time out (default 2 seconds)
+  gives `grant_policy_unavailable` (503, retryable): the hook fails
+  closed. The call log names them `policy_denied` and
+  `policy_unavailable`. `policy::policy_hook_verdict`, proved in Verus to
+  allow a call only on a permit. ADR 0049.
+- **Workload identity and token exchange** (ADR 0048). An environment can
+  trust workload issuers (`EnvironmentConfig::trusted_workloads`,
+  `[[san_mateo.trusted_workload]]`): SPIRE with a SPIFFE `trust_domain`, a
+  CI token service, a cloud workload token. A workload sends its assertion
+  to `/oauth2/{env}/token` with the JWT bearer grant (the MCP workload
+  identity federation shape, no client secret) and gets a grant or an API
+  key. The token endpoint also takes RFC 8693 token exchange: a grant
+  token as `subject_token` and a workload assertion as `actor_token` give
+  a child grant that the workload holds. Each integration of the child
+  gets the lowest access of the parent, the actor issuer and `scope`
+  (`policy::exchange_access`, with Verus proofs that an exchange never
+  widens the parent or the actor). A grant now has `actor` (`issuer`,
+  `subject`) in `GET /grants`, `GET /grants/{id}` and the grant tree.
+  Migration `20261220053551_grant_actor` (both stores) adds
+  `actor_issuer` and `actor_subject` to `sm_grants`.
+- **Delegation chains that a downstream can read.** For each integration
+  that the owner lists in `EnvironmentConfig::txn_tokens` (or the
+  `[san_mateo.txn_token]` table, with the key in the variable of
+  `key_env`), a grant call carries a signed transaction token in the
+  `Txn-Token` header: `typ` `txntoken+jwt`, RS256, `sub` the end user,
+  `act` the grant of the call, `actchain` the grants above it, root
+  first, and `txn` the `metadata.uid` of the OCSF event of the call.
+  `intent = true` adds `agentic_ctx.intent`. The public keys are at the
+  open route `GET /txn-token/{env}/jwks`. A token lives at most 5
+  minutes and never past its grant chain: `policy::txn_token_expiry_ms`,
+  proved in Verus. The OCSF export adds `unmapped.san_mateo.act` and
+  `unmapped.san_mateo.actchain` to each event. New in Rust:
+  `TxnTokenConfig`, `ocsf_event_in_chain`, `ActChain` and
+  `sig::rs256_public`. ADR 0045.
 - **Provider catalogs in TOML.** A catalog file can now be TOML, with the
   keys of the Nango `providers.yaml` format: one table for each provider,
   `alias` and `inbound_webhook` included. A `.toml` name gives TOML, and
@@ -88,6 +282,11 @@ version change can break the API.
   stopped. The grant MCP server has a `grant_release` tool.
   `SanMateo::release_grant` and `GrantRelease` in Rust.
   `policy::grant_release_reaches`, proved in Verus. ADR 0040.
+- **`Store::list_end_user_grants`.** The grant tree, the grant runway, the
+  grant fit, a grant release and a security event read all grants of the
+  environment to find those of one end user. Now they read only the grants
+  of that end user. The method has a default that filters `list_grants`,
+  so a store of your own still compiles. No migration.
 - **`Store::list_connection_keys` and `Store::get_connections`.** The sync
   scheduler and `GET /sync/status` read only the id and the connection id
   of each connection of an integration, not the full rows. The scheduler
@@ -98,13 +297,90 @@ version change can break the API.
   `Store` still compiles (`docs/perf/ledger/README.md`).
 ### Fixed
 
+- **A reconnect keeps the last read of a connection.** A reconnect, or an
+  import over a stored connection, set `last_fetched_at` to null. The
+  health report then counted the idle time from the creation, so a
+  connection that a caller read one day ago was `idle` with the next step
+  `review`. Now only a read changes `last_fetched_at`, in each store, and
+  `GET /connection/{id}` shows the last read after a reconnect. A token
+  refresh or a metadata change at the same time as a read also keeps the
+  read time. For an app with its own `Store`: `upsert_connection` on a
+  stored connection and `update_connection` must keep the stored
+  `last_fetched_at` (the conformance suite checks it). No migration.
+- **A denied `OAUTH1` connect tells the integrator.** X/Twitter sends a
+  denial back with only `denied=<request token>`. The callback found no
+  flow, so the end user saw `invalid_oauth_state` and no `auth` webhook
+  went out. Now it gives `authorization_denied` and sends the failure
+  webhook. The message no longer holds the request token. Issue #123.
 - **The grant tree shows no limit for a used grant with no limit.**
   `GET /grants/{id}/tree` gave such a grant a `calls_left` and an
   `effective_calls_left` near 2^64, not `null`. Its children counted in
   the `promised` calls of their parent, so a tree with no limit at all
   said `oversubscribed`. `POST /grant/check` gave `null`.
+- **`san-mateo plan` makes no SQLite file.** With a `sqlite://` path that
+  did not exist, the plan made an empty database file and failed with
+  `no such table`. Now the plan opens the file read-only
+  (`SqliteStore::open_read_only`). When the SQLite file or the tables do
+  not exist, on SQLite and on Postgres, it gives a warning and shows each
+  integration as new. New `SqliteStore::is_migrated` and
+  `PgStore::is_migrated`.
+- **`RemoteClient` keeps a failed token refresh.** A hosted San Mateo
+  answered `refresh_failed`, and `RemoteClient` gave `Error::Upstream`
+  (`UpstreamError` in Python) with the code `upstream_error`. Now it gives
+  the same `Error::Provider` (`ProviderError`) as `GrantCaller`, with the
+  same code and the same `is_retryable`. The other provider codes and
+  `invalid_template` keep their kind too. For this, the body of a provider
+  error has a new optional field, `error.upstream_status`: the HTTP status
+  that the provider gave. A reply of an older server has no such field,
+  and the error is then retryable, as before (issue #73).
+- **The grant tree holds each field of a grant.** `GET /grants/{id}/tree`
+  and `GET /grant/tree` left out `end_user_id`, `require_purpose`,
+  `created_at`, `revoked_at`, `approval`, `require_dpop`, `dpop_jkt` and
+  `authorization_details`. Now each node has the fields of
+  `GET /grants/{id}`, as ADR 0039 says (#113).
+- **The grant call log has each refused call.** A grant call that San
+  Mateo refuses because it cannot read it was not in the log: a bad goal
+  or intent, a bad `Retries` or `Retry-On` header, a tool body that is not
+  valid, or a body that is too large. Now `GET /grants/{id}/calls` and
+  `GET /audit/ocsf` have it, with the new verdict `invalid_request`. The
+  reply does not change. The entry keeps no bad text. New in Rust:
+  `policy::GRANT_INVALID_REQUEST`, `SanMateo::log_invalid_grant_call`,
+  `CallPurpose::valid_texts` and `CallPurpose::valid_from_headers`.
+  ADR 0023.
+- **The proxy explain asks the refresh gate.** After a failed token
+  refresh, `/explain/proxy/{path}` said `allowed: true` and
+  `refresh_first: true` for an expired token, but the proxy refused the
+  call. Now it gives `allowed: false` with `connection_refresh_backoff` or
+  `connection_refresh_exhausted`. `refresh_first` and `refresh_on_401` are
+  `false` while a refresh cannot start. Issue #84.
+
 ### Changed
 
+- **An MCP tool call does not build the REST router again.** Each tool call
+  of `POST /mcp` and `POST /grant/mcp` made all the routes of the API, used
+  one of them and dropped them. Now an API router keeps one REST router for
+  its tool calls. The first tool call makes it. A `proxy` tool call with a
+  4 KiB reply uses 48.2 % fewer instructions and 50.9 % fewer heap blocks.
+  The replies do not change. See `docs/perf/grant_mcp/`.
+- **The connect pages tell the person what to do next.** Each error page
+  and each form error has a next step, such as "Go back to the app to get
+  a new link". A provider error shows no developer text, and the code has
+  its own line. The OAuth result page names the integration by its display
+  name. A form error marks the field with `aria-invalid`. A form success
+  closes the popup, as the OAuth flow does, and a form with an expired
+  connect session sends `AUTHORIZATION_FAILED` to the opener. The message
+  for a config value that fails its pattern has the pattern and the
+  catalog example, also in the JSON error. (#86)
+- **A SQLite record save writes only a pruned record with the same
+  data.** `SqliteStore` and `DoStore` sent `UPDATE ... AND data = ''`
+  for each record of a save batch with the same data, to put back the
+  data of a pruned record. For a record that is not pruned, the update
+  changed no row. Now the read of the record also tells if it is pruned
+  (as in `PgStore`), and the store sends the update only for a pruned
+  record. In the ledger profile (20 save batches of 100 records and 20
+  delete batches of 20), the statements go from 4,880 to 3,795 (-22 %)
+  and the VM steps from 119,405 to 107,628 (-9.9 %), with the same
+  results. See `docs/perf/ledger/record-restore-*`.
 - **A SQLite record batch reads its records with one statement.**
   `SqliteStore` and `DoStore` read the state of each record of a save or
   delete batch with its own `SELECT`. Now one statement reads the states
@@ -127,6 +403,24 @@ version change can break the API.
   directly, not into a `String` for each field first. The bytes do not
   change. `cargo xtask bench records_page`: instructions -12.1 %, heap
   blocks -44.0 % for each call (`docs/perf/records_page/README.md`).
+- **A SQLite sync state write is one statement.** `SqliteStore` and
+  `DoStore` wrote a sync state in a write transaction of five statements:
+  `BEGIN IMMEDIATE`, a check that the connection exists, a read of the
+  stored state, the upsert and `COMMIT`. Now they send one upsert. Its
+  `json_set` keeps the stored `paused`, `frequency_override_ms` and
+  `checkpoint`, as the `PgStore` upsert does. An unknown connection still
+  gives `Error::UnknownConnection`. In the ledger profile of one tick at
+  8,000 connections, statements go from 2,023 to 1,239 and write
+  transactions from 197 to 1, with the same results and the same page
+  writes. See `docs/perf/ledger/sqlite-sync-write-*`.
+- **An inbound webhook makes no copy of the payload for its forward event.**
+  `WebhookEvent::body` writes a `forward` event from the payload in its
+  place, not from a new `Value` that `to_json` made. The bytes and the
+  signature do not change. `receive_webhook` gives the payload to its last
+  use (the last forward event or webhook handler) and copies it only for
+  the uses before that one. `cargo xtask bench webhook_receive` (a GitHub
+  `push` of 5 KiB): instructions -21.7 %, heap blocks -43.4 % for each
+  call (`docs/perf/webhook_receive/README.md`).
 
 ### Fixed
 
@@ -238,20 +532,6 @@ and for unverified webhooks, and more fixes below. Upgrade soon.
 
 ### Security
 
-- **An import cannot send the client secret to a host of the caller.**
-  `POST /connections` and `SanMateo::import_connection` now check the
-  connection config as the connect flow does. Each value must fit its
-  catalog schema (`pattern`, `allowed`). A value that sets the host of a
-  token or refresh URL needs a catalog rule that fixes the domain, or a
-  host in the allowed hosts of the proxy. Before, a key with only
-  `environment:connections:create` could import a connection with, for
-  example, the Salesforce `hostname` set to its own host. The next
-  refresh then sent the client secret of the integration to that host.
-
-  Upgrade: an import with a value that fails its schema, or that sets a
-  token URL host with no domain rule, now gets 400 (`invalid_body`). Add
-  such hosts to `allowed_hosts`. Values for other URLs, such as the
-  Salesforce `instance_url` of the proxy, do not change.
 - **The OAuth callback needs the browser that started the flow.**
   `GET /oauth/connect/{key}` sets a cookie for the flow, and
   `GET /oauth/callback` refuses a browser without it
@@ -575,16 +855,6 @@ and for unverified webhooks, and more fixes below. Upgrade soon.
   error. On the connect page, each form result has `role="status"` and
   each field names it with `aria-describedby`, so a screen reader reads
   the result. See issue #86.
-- **A SQLite record save writes only a pruned record with the same
-  data.** `SqliteStore` and `DoStore` sent `UPDATE ... AND data = ''`
-  for each record of a save batch with the same data, to put back the
-  data of a pruned record. For a record that is not pruned, the update
-  changed no row. Now the read of the record also tells if it is pruned
-  (as in `PgStore`), and the store sends the update only for a pruned
-  record. In the ledger profile (20 save batches of 100 records and 20
-  delete batches of 20), the statements go from 4,880 to 3,795 (-22 %)
-  and the VM steps from 119,405 to 107,628 (-9.9 %), with the same
-  results. See `docs/perf/ledger/record-restore-*`.
 - **A Postgres sync state write is one statement.** `PgStore` wrote a
   sync state in a transaction of four statements: `BEGIN`, a
   `SELECT ... FOR KEY SHARE` on the connection row, the upsert and

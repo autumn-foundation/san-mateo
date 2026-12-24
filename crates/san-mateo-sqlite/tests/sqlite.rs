@@ -71,6 +71,60 @@ async fn migrations_apply_once_and_are_idempotent(kind: Kind) {
     assert!(a.migrate().await.unwrap().is_empty());
 }
 
+/// The name and the bytes of each file in `dir`, other than the `-shm`
+/// file, which holds only locks and an index of the WAL.
+fn dir_bytes(dir: &std::path::Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| !e.file_name().to_string_lossy().ends_with("-shm"))
+        .map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_read_only_store_needs_a_file_and_makes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = SqliteStore::open_read_only(db_path(&dir)).unwrap_err();
+    assert!(err.to_string().contains("sm.db"), "{err}");
+    assert!(dir_bytes(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn a_read_only_store_changes_no_closed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    // The name has each character that a URI must escape.
+    let path = dir.path().join("a %3f?b#c.db");
+    let s = SqliteStore::open(&path).unwrap();
+    assert!(!s.is_migrated().await.unwrap());
+    s.migrate().await.unwrap();
+    drop(s);
+    let before = dir_bytes(dir.path());
+    assert_eq!(before.len(), 1, "SQLite removes the WAL at the last close");
+
+    let r = SqliteStore::open_read_only(&path).unwrap();
+    assert!(r.is_migrated().await.unwrap());
+    assert!(r.list_integrations("dev").await.unwrap().is_empty());
+    assert!(r.upsert_connection(row("dev", "c1")).await.is_err());
+    drop(r);
+    assert_eq!(dir_bytes(dir.path()), before);
+    let files = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(files, 1, "no -shm file");
+}
+
+#[tokio::test]
+async fn a_read_only_store_reads_the_wal_of_an_open_store_and_keeps_it() {
+    let (s, dir) = store(Kind::Open).await;
+    let before = dir_bytes(dir.path());
+    assert!(before.len() > 1, "the open store has a WAL");
+    let r = SqliteStore::open_read_only(db_path(&dir)).unwrap();
+    // The migrations are only in the WAL.
+    assert!(r.is_migrated().await.unwrap());
+    drop(r);
+    assert_eq!(dir_bytes(dir.path()), before);
+    drop(s);
+}
+
 async fn a_store_without_migrations_gives_a_store_error(kind: Kind) {
     let dir = tempfile::tempdir().unwrap();
     let s = open(kind, &db_path(&dir));
@@ -515,6 +569,89 @@ async fn the_route_migration_fills_the_table_for_old_connections() {
     assert!(find("x", "42").await.is_empty());
 }
 
+/// Reads the stored JSON of the sync state `s` with plain SQL.
+fn raw_sync_data(dir: &tempfile::TempDir, conn: Uuid) -> serde_json::Value {
+    let raw = rusqlite::Connection::open(db_path(dir)).unwrap();
+    let text: String = raw
+        .query_row(
+            "SELECT data FROM sm_sync_states WHERE connection = ?1 AND sync_name = 's'",
+            [conn.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+async fn sync_state_writes_keep_json_types_and_old_rows(kind: Kind) {
+    let (s, dir) = store(kind).await;
+    let conn = new_connection(&s).await;
+    let mut first = sync_state(conn);
+    first.last_error = Some("caf\u{e9} \"quoted\" \\ / \u{1f600}".into());
+    s.put_sync_state(first.clone()).await.unwrap();
+    assert_eq!(s.get_sync_state(conn, "s").await.unwrap(), Some(first));
+    // A row from before `frequency_override_ms` and `checkpoint` has no key
+    // for them. Its pause is on.
+    let raw = rusqlite::Connection::open(db_path(&dir)).unwrap();
+    raw.execute_batch("PRAGMA busy_timeout = 5000;").unwrap();
+    raw.execute(
+        "UPDATE sm_sync_states SET data = ?2 WHERE connection = ?1 AND sync_name = 's'",
+        rusqlite::params![
+            conn.to_string(),
+            json!({
+                "status": "SUCCESS",
+                "frequency_ms": 60_000,
+                "paused": true,
+                "last_started_at": null,
+                "last_finished_at": null,
+                "last_success_at": null,
+                "last_error": null,
+                "last_counts": {"added": 1, "updated": 2, "deleted": 3}
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    // The end of a run keeps the pause, and the missing keys read as none.
+    let mut run = sync_state(conn);
+    run.status = san_mateo::store::SyncStatus::Error;
+    run.last_error = Some("boom".into());
+    s.put_sync_state(run.clone()).await.unwrap();
+    let got = s.get_sync_state(conn, "s").await.unwrap().unwrap();
+    assert!(got.paused);
+    assert_eq!(got.status, san_mateo::store::SyncStatus::Error);
+    assert_eq!(got.last_error.as_deref(), Some("boom"));
+    assert_eq!(got.frequency_override_ms, None);
+    assert_eq!(got.checkpoint, None);
+    let data = raw_sync_data(&dir, conn);
+    assert_eq!(data["paused"], json!(true), "the pause is a JSON boolean");
+    assert_eq!(data["frequency_override_ms"], json!(null));
+    assert_eq!(data["checkpoint"], json!(null));
+    // Each single-field write keeps the JSON type of its field.
+    s.set_sync_paused(sync_state(conn)).await.unwrap();
+    s.set_sync_frequency(san_mateo::store::SyncStateRow {
+        frequency_override_ms: Some(120_000),
+        ..sync_state(conn)
+    })
+    .await
+    .unwrap();
+    s.set_sync_checkpoint(san_mateo::store::SyncStateRow {
+        checkpoint: Some("sm1.k.cp".into()),
+        ..sync_state(conn)
+    })
+    .await
+    .unwrap();
+    let data = raw_sync_data(&dir, conn);
+    assert_eq!(data["paused"], json!(false));
+    assert_eq!(data["frequency_override_ms"], json!(120_000));
+    assert_eq!(data["checkpoint"], json!("sm1.k.cp"));
+    assert_eq!(data["status"], json!("ERROR"));
+    assert_eq!(data["last_error"], json!("boom"));
+    let got = s.get_sync_state(conn, "s").await.unwrap().unwrap();
+    assert!(!got.paused);
+    assert_eq!(got.frequency_override_ms, Some(120_000));
+    assert_eq!(got.checkpoint.as_deref(), Some("sm1.k.cp"));
+}
+
 on_each_kind!(
     a_file_store_passes_the_conformance_suite,
     migrations_apply_once_and_are_idempotent,
@@ -530,4 +667,5 @@ on_each_kind!(
     results_come_back_in_input_order,
     the_schema_cascades_connection_deletes,
     the_service_runs_on_sqlite,
+    sync_state_writes_keep_json_types_and_old_rows,
 );

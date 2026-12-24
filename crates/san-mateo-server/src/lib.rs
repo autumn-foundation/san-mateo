@@ -15,10 +15,11 @@
 //! | `SAN_MATEO_LOOKUP_KEY_ID` | Key id for lookup hashes. Default: the active key. Required with old keys. |
 //! | `SAN_MATEO_ENVIRONMENTS` | Environment ids, comma separated. Default `dev`. |
 //! | `SAN_MATEO_<ENV>_SECRET_KEY` | Secret key of each environment. Required. |
-//! | `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. |
+//! | `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. Default: `<server URL>/oauth/callback`. Another host or path must get to that route. |
 //! | `SAN_MATEO_<ENV>_WEBHOOK_URL`, `..._WEBHOOK_URL_SECONDARY` | Webhook URLs. |
 //! | `SAN_MATEO_<ENV>_WEBHOOK_SECRET` | Webhook signing secret. |
 //! | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. |
+//! | `SAN_MATEO_<ENV>_GRANT_APPROVAL_URL` | The page of the app where a person approves a held grant call (ADR 0050). |
 //! | `SAN_MATEO_<ENV>_OAUTH_LOGIN_URL` | The login page of the app for MCP sign-in (ADR 0018). |
 //! | `SAN_MATEO_PROVIDERS_FILE` | A provider catalog file: TOML for a `.toml` name, else Nango-format YAML. It adds to the built-in catalog. |
 //! | `SAN_MATEO_ALLOWED_HOSTS` | Extra hosts for `Base-Url-Override` and end-user host values, comma separated. |
@@ -26,6 +27,9 @@
 //! | `SAN_MATEO_BACKGROUND` | Run the refresh sweep, the sync scheduler and the session purge. Default `true`. |
 //! | `SAN_MATEO_TICK_SECS` | Seconds between background ticks. Default `30`. |
 //! | `SAN_MATEO_CONFIG` | A TOML file with a `[san_mateo]` table: integrations, `bind` and `catalog`. See below. |
+//! | `SAN_MATEO_AUTHZEN_URL` | The AuthZEN Access Evaluation endpoint of a policy engine that can refuse a grant call, for example `https://pdp.example.com/access/v1/evaluation`. See ADR 0049. |
+//! | `SAN_MATEO_AUTHZEN_TOKEN` | The bearer token for that endpoint. |
+//! | `SAN_MATEO_AUTHZEN_TIMEOUT_MS` | The time limit of one decision. Default `2000`. A slower decision refuses the call. |
 //! | `SAN_MATEO_TLS_KEY_EXCHANGE` | Outbound TLS key exchange: `prefer-post-quantum` (default), `post-quantum-only` or `cnsa2`. See ADR 0009. |
 //!
 //! ## The config file
@@ -37,12 +41,15 @@
 //! start. `SAN_MATEO_BIND` wins over `bind`. A relative `catalog` path starts
 //! at the directory of the file. The `catalog` adds to
 //! `SAN_MATEO_PROVIDERS_FILE`. A server is not a client of another server,
-//! so the file cannot have `remote`.
+//! so the file cannot have `remote`. A `[san_mateo.txn_token]` table
+//! signs a transaction token on the grant calls to its integrations (ADR
+//! 0045). Its `key_env` names the variable that holds the PEM key.
 //!
 //! `san-mateo plan` reads the same variables and writes the plan of the
 //! file to stdout: what the next start would do to each integration, and
 //! the connections that lack a scope of the file. It runs no migration and
-//! writes nothing. The exit code is 0 when apply can run, 3 when apply
+//! writes nothing. When the SQLite file or the tables do not exist, a
+//! warning says so and the plan is for an empty store. The exit code is 0 when apply can run, 3 when apply
 //! would fail. See [`plan`] and ADR 0030.
 //!
 //! ```toml
@@ -68,6 +75,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use san_mateo::call_policy::{AuthzenConfig, DEFAULT_POLICY_TIMEOUT};
 use san_mateo::{
     BackgroundSettings, Catalog, EnvironmentConfig, Error, IntegrationsPlan, KeyExchange, KeyRing,
     MemoryStore, ProxySettings, Result, SanMateo, Secret, Settings, Store, WebhookSettings,
@@ -107,6 +115,10 @@ pub struct ServerConfig {
     pub tick_secs: u64,
     /// The key exchange of outbound TLS.
     pub tls_key_exchange: KeyExchange,
+    /// The AuthZEN policy engine that can refuse a grant call (ADR 0049).
+    pub authzen: Option<AuthzenConfig>,
+    /// The time limit of one decision of `authzen`.
+    pub authzen_timeout: Duration,
     /// The `[san_mateo]` table of `SAN_MATEO_CONFIG`. Its `catalog` path
     /// is absolute or starts at the working directory.
     pub settings: Option<Settings>,
@@ -122,6 +134,35 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
         (self.0)(name)
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
+    }
+
+    /// The AuthZEN hook and its time limit (ADR 0049).
+    fn authzen(&self) -> Result<(Option<AuthzenConfig>, Duration)> {
+        let authzen = match self.get("SAN_MATEO_AUTHZEN_URL") {
+            Some(url) => {
+                let mut c = AuthzenConfig::new(url);
+                c.token = self.get("SAN_MATEO_AUTHZEN_TOKEN").map(Secret::new);
+                c.validate()
+                    .map_err(|_| bad("SAN_MATEO_AUTHZEN_URL", "must be an http(s) URL"))?;
+                Some(c)
+            }
+            None if self.get("SAN_MATEO_AUTHZEN_TOKEN").is_some() => {
+                return Err(bad(
+                    "SAN_MATEO_AUTHZEN_TOKEN",
+                    "needs SAN_MATEO_AUTHZEN_URL",
+                ));
+            }
+            None => None,
+        };
+        let name = "SAN_MATEO_AUTHZEN_TIMEOUT_MS";
+        let timeout = self.get(name).map_or(Ok(DEFAULT_POLICY_TIMEOUT), |t| {
+            t.parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .map(Duration::from_millis)
+                .ok_or_else(|| bad(name, "must be a positive whole number"))
+        })?;
+        Ok((authzen, timeout))
     }
 
     fn required(&self, name: &str) -> Result<String> {
@@ -204,6 +245,7 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
                 let mut env = EnvironmentConfig::new(id, self.required(&format!("{p}SECRET_KEY"))?);
                 env.callback_url = self.get(&format!("{p}CALLBACK_URL"));
                 env.grant_connect_url = self.get(&format!("{p}GRANT_CONNECT_URL"));
+                env.grant_approval_url = self.get(&format!("{p}GRANT_APPROVAL_URL"));
                 env.oauth_login_url = self.get(&format!("{p}OAUTH_LOGIN_URL"));
                 env.webhooks = WebhookSettings {
                     primary_url: self.get(&format!("{p}WEBHOOK_URL")),
@@ -255,6 +297,7 @@ impl ServerConfig {
                 .filter(|n| *n > 0)
                 .ok_or_else(|| bad("SAN_MATEO_TICK_SECS", "must be a positive whole number"))
         })?;
+        let (authzen, authzen_timeout) = v.authzen()?;
         let service = san_mateo::Config {
             server_url: v
                 .get("SAN_MATEO_SERVER_URL")
@@ -290,30 +333,68 @@ impl ServerConfig {
                     )
                 })?
                 .unwrap_or_default(),
+            authzen,
+            authzen_timeout,
             settings,
             integration_secrets,
         };
         let mut config = config;
         config.check_keys()?;
-        if let Some(s) = &config.settings {
-            let issuers = s
-                .trusted_issuers()
-                .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
-            let Some(env) = config
-                .service
-                .environments
-                .iter_mut()
-                .find(|e| e.id == s.environment())
-            else {
-                return Err(bad(
-                    "SAN_MATEO_CONFIG",
-                    "san_mateo.environment must be in SAN_MATEO_ENVIRONMENTS",
-                ));
-            };
-            // The ID-JAG issuers of the file go to its environment (ADR 0021).
-            env.trusted_issuers = issuers;
-        }
+        config.apply_file(&v)?;
         Ok(config)
+    }
+
+    /// Gives the environment of the config file its trusted issuers, its
+    /// transaction tokens and its SSF parts. Each key comes from the
+    /// variable that the file names.
+    fn apply_file<F: Fn(&str) -> Option<String>>(&mut self, v: &Vars<F>) -> Result<()> {
+        let Some(s) = &self.settings else {
+            return Ok(());
+        };
+        let issuers = s
+            .trusted_issuers()
+            .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+        let workloads = s
+            .trusted_workloads()
+            .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+        // An `authorization_env` error names the variable, never its
+        // value.
+        let transmitters = s
+            .signal_issuers(|k| v.get(k))
+            .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+        let signal_out = s
+            .signal_transmitter
+            .as_ref()
+            .map(|t| t.to_transmitter(|k| v.get(k)))
+            .transpose()
+            .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+        let Some(env) = self
+            .service
+            .environments
+            .iter_mut()
+            .find(|e| e.id == s.environment())
+        else {
+            return Err(bad(
+                "SAN_MATEO_CONFIG",
+                "san_mateo.environment must be in SAN_MATEO_ENVIRONMENTS",
+            ));
+        };
+        // The ID-JAG issuers of the file go to its environment (ADR 0021).
+        env.trusted_issuers = issuers;
+        // The workload issuers of the file go there too (ADR 0048).
+        env.trusted_workloads = workloads;
+        // So do its transaction tokens (ADR 0045). The key comes from
+        // the variable that `key_env` names.
+        env.txn_tokens = s
+            .txn_token
+            .as_ref()
+            .map(|t| t.to_config(|name| v.get(name)))
+            .transpose()
+            .map_err(|e| bad("SAN_MATEO_CONFIG", &e.to_string()))?;
+        // The SSF transmitters of the file go there too (ADR 0044).
+        env.signal_issuers = transmitters;
+        env.signal_transmitter = signal_out;
+        Ok(())
     }
 
     /// Checks that key ids are unique and that the lookup key id names a key.
@@ -420,6 +501,9 @@ pub async fn build(config: &ServerConfig) -> Result<SanMateo> {
 /// `SAN_MATEO_CONFIG`, and the connections that lack a scope of the file.
 /// It runs no migration and writes nothing. `None` when no file is set.
 ///
+/// When the SQLite file or the tables do not exist, the plan is for an
+/// empty store, because [`build`] makes them.
+///
 /// # Errors
 ///
 /// The errors of [`build`] other than those of apply, and the errors of
@@ -443,8 +527,99 @@ fn integration_secret(config: &ServerConfig, var: &str) -> Option<String> {
         .map(|s| s.expose().to_owned())
 }
 
+/// The error for a SQLite URL in a build with no SQLite store.
+#[cfg(not(feature = "sqlite"))]
+fn no_sqlite() -> Error {
+    bad(
+        "SAN_MATEO_DATABASE_URL",
+        "this build has no SQLite store: build san-mateo-server with the sqlite feature",
+    )
+}
+
+/// Opens the store of `url` and applies the database migrations.
+async fn open_store(url: Option<StoreUrl>) -> Result<Arc<dyn Store>> {
+    match url {
+        Some(StoreUrl::Postgres(url)) => {
+            let pg = PgStore::connect(&url, 16)?;
+            let applied = pg.migrate().await?;
+            tracing::info!(count = applied.len(), "database migrations applied");
+            Ok(Arc::new(pg))
+        }
+        #[cfg(feature = "sqlite")]
+        Some(StoreUrl::Sqlite(path)) => {
+            let sqlite = if let Some(path) = &path {
+                san_mateo_sqlite::SqliteStore::open(path)?
+            } else {
+                tracing::warn!("sqlite::memory: data stays in memory and is lost at exit");
+                san_mateo_sqlite::SqliteStore::open_in_memory()?
+            };
+            let applied = sqlite.migrate().await?;
+            tracing::info!(count = applied.len(), "database migrations applied");
+            Ok(Arc::new(sqlite))
+        }
+        #[cfg(not(feature = "sqlite"))]
+        Some(StoreUrl::Sqlite(_)) => Err(no_sqlite()),
+        None => {
+            tracing::warn!("no SAN_MATEO_DATABASE_URL: data stays in memory and is lost at exit");
+            Ok(Arc::new(MemoryStore::new()))
+        }
+    }
+}
+
+/// Opens the store of `url` for [`plan`]. It writes nothing.
+///
+/// The next start makes a missing SQLite file and the missing tables. So
+/// the plan of a database with no San Mateo tables is the plan of an empty
+/// store. A warning names the missing file, because the cause can also be
+/// a wrong path.
+async fn open_plan_store(url: Option<StoreUrl>) -> Result<Arc<dyn Store>> {
+    match url {
+        Some(StoreUrl::Postgres(url)) => {
+            let pg = PgStore::connect(&url, 16)?;
+            if pg.is_migrated().await? {
+                return Ok(Arc::new(pg));
+            }
+            tracing::warn!(
+                "the Postgres database has no San Mateo tables: the plan is for an empty store"
+            );
+        }
+        #[cfg(feature = "sqlite")]
+        Some(StoreUrl::Sqlite(Some(path))) => {
+            // A start cannot make the file when its directory is missing.
+            // Then the open below gives the error.
+            let start_makes_it = !path.exists()
+                && path
+                    .parent()
+                    .is_some_and(|dir| dir.as_os_str().is_empty() || dir.is_dir());
+            if start_makes_it {
+                tracing::warn!(
+                    path = %path.display(),
+                    "the SQLite file does not exist: the plan is for an empty store"
+                );
+            } else {
+                let sqlite = san_mateo_sqlite::SqliteStore::open_read_only(&path)?;
+                if sqlite.is_migrated().await? {
+                    return Ok(Arc::new(sqlite));
+                }
+                tracing::warn!(
+                    path = %path.display(),
+                    "the SQLite file has no San Mateo tables: the plan is for an empty store"
+                );
+            }
+        }
+        #[cfg(not(feature = "sqlite"))]
+        Some(StoreUrl::Sqlite(_)) => return Err(no_sqlite()),
+        // Each start with a store in memory is empty.
+        #[cfg(feature = "sqlite")]
+        Some(StoreUrl::Sqlite(None)) => {}
+        None => {}
+    }
+    Ok(Arc::new(MemoryStore::new()))
+}
+
 /// Opens the service: the catalog, the store and the key ring. With
-/// `migrate`, it applies the database migrations.
+/// `migrate`, it applies the database migrations. Without it, it writes
+/// nothing.
 async fn open(config: &ServerConfig, migrate: bool) -> Result<SanMateo> {
     let mut catalog = Catalog::builtin()?;
     if let Some(path) = &config.providers_file {
@@ -458,49 +633,24 @@ async fn open(config: &ServerConfig, migrate: bool) -> Result<SanMateo> {
         .as_ref()
         .map(|u| parse_store_url(u.expose()))
         .transpose()?;
-    let store: Arc<dyn Store> = match url {
-        Some(StoreUrl::Postgres(url)) => {
-            let pg = PgStore::connect(&url, 16)?;
-            if migrate {
-                let applied = pg.migrate().await?;
-                tracing::info!(count = applied.len(), "database migrations applied");
-            }
-            Arc::new(pg)
-        }
-        #[cfg(feature = "sqlite")]
-        Some(StoreUrl::Sqlite(path)) => {
-            let sqlite = if let Some(path) = &path {
-                san_mateo_sqlite::SqliteStore::open(path)?
-            } else {
-                tracing::warn!("sqlite::memory: data stays in memory and is lost at exit");
-                san_mateo_sqlite::SqliteStore::open_in_memory()?
-            };
-            if migrate {
-                let applied = sqlite.migrate().await?;
-                tracing::info!(count = applied.len(), "database migrations applied");
-            }
-            Arc::new(sqlite)
-        }
-        #[cfg(not(feature = "sqlite"))]
-        Some(StoreUrl::Sqlite(_)) => {
-            return Err(bad(
-                "SAN_MATEO_DATABASE_URL",
-                "this build has no SQLite store: build san-mateo-server with the sqlite feature",
-            ));
-        }
-        None => {
-            tracing::warn!("no SAN_MATEO_DATABASE_URL: data stays in memory and is lost at exit");
-            Arc::new(MemoryStore::new())
-        }
+    let store = if migrate {
+        open_store(url).await?
+    } else {
+        open_plan_store(url).await?
     };
     tracing::info!(key_exchange = %config.tls_key_exchange, "outbound TLS key exchange");
-    let san = SanMateo::builder()
+    let mut builder = SanMateo::builder()
         .config(config.service.clone())
         .catalog(catalog)
         .store(store)
         .key_ring(config.key_ring()?)
         .tls_key_exchange(config.tls_key_exchange)
-        .build()?;
+        .call_policy_timeout(config.authzen_timeout);
+    if let Some(authzen) = &config.authzen {
+        tracing::info!("grant calls ask an AuthZEN policy engine");
+        builder = builder.authzen(authzen.clone());
+    }
+    let san = builder.build()?;
     Ok(san)
 }
 

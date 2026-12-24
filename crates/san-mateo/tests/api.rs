@@ -1324,9 +1324,11 @@ async fn the_route_list_matches_the_router() {
             spec.method
         };
         let r = call(&h, method, &path, &[], None).await;
-        assert_ne!(
-            r.status,
-            StatusCode::NOT_FOUND,
+        // A route can answer 404 for a missing resource, with an error
+        // body. The router answers 404 with no body when no route matches.
+        let routed = !r.body.is_empty();
+        assert!(
+            r.status != StatusCode::NOT_FOUND || routed,
             "{} {}",
             spec.method,
             spec.path
@@ -2126,4 +2128,108 @@ async fn the_connect_page_announces_each_form_result() {
     assert!(html.contains(
         "name=\"password\" type=\"password\" required aria-describedby=\"result-basic\""
     ));
+}
+
+/// Runs a browser OAuth flow for `key` up to the callback. `query` goes to
+/// the callback with the state.
+async fn browser_callback(h: &Harness, key: &str, query: &str) -> Reply {
+    let token = session_token(h, json!({"end_user": {"id": "u1"}})).await;
+    let uri = format!("/oauth/connect/{key}?connect_session_token={token}");
+    let r = call(h, "GET", &uri, &[("accept", BROWSER_ACCEPT)], None).await;
+    assert_eq!(r.status, StatusCode::FOUND, "{}", r.text());
+    let state = query_of(r.header("location").unwrap())["state"].clone();
+    let cookie = r.header("set-cookie").unwrap().split(';').next().unwrap();
+    call(
+        h,
+        "GET",
+        &format!("/oauth/callback?{query}&state={state}"),
+        &[("cookie", cookie), ("accept", BROWSER_ACCEPT)],
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn each_error_page_tells_how_to_recover() {
+    // Issue #86, F3 and F6 to F9: the page named the error and no next step.
+    let h = ready().await;
+    let token = session_token(&h, json!({"end_user": {"id": "u1"}})).await;
+    let page = async |uri: String| {
+        call(&h, "GET", &uri, &[("accept", BROWSER_ACCEPT)], None)
+            .await
+            .text()
+    };
+    // F3: the value is wrong, and the page tells the form that is right.
+    let html = page(format!(
+        "/oauth/connect/zen?connect_session_token={token}&params[subdomain]=ACME!"
+    ))
+    .await;
+    assert!(html.contains("correct the value"), "{html}");
+    assert!(html.contains("does not match its pattern ^"), "{html}");
+    // F6: the person denied the access.
+    let html = browser_callback(&h, "crm", "error=access_denied")
+        .await
+        .text();
+    assert!(html.contains("allow the access"), "{html}");
+    assert!(html.contains("access_denied"), "{html}");
+    assert!(html.contains("<code>authorization_denied</code>"), "{html}");
+    assert!(!html.contains("provider error ("), "{html}");
+    // F7: the token exchange failed.
+    h.http.reply(
+        "POST",
+        "https://auth.crm.example.com/token",
+        HttpResponse::new(400, "{}"),
+    );
+    let html = browser_callback(&h, "crm", "code=c1").await.text();
+    assert!(html.contains("contact the support of the app"), "{html}");
+    assert!(html.contains("HTTP 400"), "{html}");
+    assert!(!html.contains("provider error ("), "{html}");
+    // A callback with a missing value: the person has no value to correct.
+    let html = browser_callback(&h, "crm", "x=y").await.text();
+    assert!(html.contains("<code>invalid_body</code>"), "{html}");
+    assert!(!html.contains("correct the value"), "{html}");
+    // F8: the connect session is not valid.
+    let html = page("/connect?session_token=smcs_bad".to_owned()).await;
+    assert!(html.contains("get a new link"), "{html}");
+    // F9: the state is not valid.
+    let html = page("/oauth/callback?code=c&state=bad".to_owned()).await;
+    assert!(html.contains("start the connection again"), "{html}");
+}
+
+#[tokio::test]
+async fn the_success_page_names_the_integration_as_the_person_knows_it() {
+    // Issue #86: the page named the provider id.
+    let h = ready().await;
+    h.http.reply(
+        "POST",
+        "https://auth.crm.example.com/token",
+        token_reply("at-1", Some("rt-1"), Some(3_600)),
+    );
+    let r = browser_callback(&h, "crm", "code=c1").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let html = r.text();
+    assert!(
+        html.contains("The connection to Test CRM is ready"),
+        "{html}"
+    );
+}
+
+#[tokio::test]
+async fn the_connect_page_has_a_recovery_step_for_each_form_error() {
+    // Issue #86, F1, F4 and F5. The script picks the step by error code.
+    let h = ready().await;
+    let token = session_token(&h, json!({"end_user": {"id": "u1"}})).await;
+    let uri = format!("/connect?session_token={token}");
+    let html = call(&h, "GET", &uri, &[], None).await.text();
+    assert!(html.contains("<main>") && html.contains("</main>"));
+    for code in [
+        "connection_test_failed",
+        "invalid_body",
+        "missing_field",
+        "invalid_connect_session",
+    ] {
+        assert!(html.contains(&format!("\"{code}\":\"")), "{code}: {html}");
+    }
+    assert!(html.contains("Check your network connection"), "{html}");
+    assert!(html.contains("aria-invalid"), "{html}");
 }

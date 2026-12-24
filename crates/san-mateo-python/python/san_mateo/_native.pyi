@@ -84,6 +84,10 @@ class Grant:
     @property
     def require_purpose(self) -> bool: ...
     @property
+    def require_dpop(self) -> bool: ...
+    @property
+    def dpop_jkt(self) -> str | None: ...
+    @property
     def uses(self) -> int: ...
     @property
     def revoked_at(self) -> datetime.datetime | None: ...
@@ -122,6 +126,8 @@ class GrantCaller:
         expires_in: _Life | None = None,
         max_uses: int | None = None,
         require_purpose: bool = False,
+        require_dpop: bool = False,
+        dpop_jkt: str | None = None,
     ) -> GrantCaller: ...
 
 class RemoteClient:
@@ -159,6 +165,8 @@ class RemoteClient:
         expires_in: _Life | None = None,
         max_uses: int | None = None,
         require_purpose: bool = False,
+        require_dpop: bool = False,
+        dpop_jkt: str | None = None,
     ) -> RemoteClient: ...
 
 class Server:
@@ -182,6 +190,8 @@ class SanMateo:
         catalog_yaml: str | None = None,
         catalog_toml: str | None = None,
         grant_connect_url: str | None = None,
+        authzen_url: str | None = None,
+        authzen_token: str | None = None,
         transport: FakeTransport | None = None,
     ) -> SanMateo: ...
     @staticmethod
@@ -245,6 +255,8 @@ class SanMateo:
         display_name: str,
         max_uses: int | None = None,
         require_purpose: bool = False,
+        require_dpop: bool = False,
+        dpop_jkt: str | None = None,
     ) -> GrantCreated: ...
     async def list_grants(self) -> list[Grant]: ...
     async def get_grant(self, grant_id: str) -> Grant: ...

@@ -48,6 +48,18 @@ pub enum Error {
     /// [`crate::policy::grant_check`].
     #[error("the grant refuses the call ({})", grant_reason(*.0))]
     GrantRefused(u8),
+    /// A grant of the chain holds the call until a person approves it
+    /// (ADR 0050). Wait for the request of the ticket, then send the same
+    /// call again.
+    #[error("the call waits until a person approves it")]
+    ApprovalPending(Box<crate::service::ApprovalTicket>),
+    /// No approval request has this id for the grant or the environment.
+    #[error("unknown approval request: {0}")]
+    UnknownApproval(String),
+    /// The DPoP check of a grant request failed (ADR 0046). The value is a
+    /// `SENDER_*` verdict of [`crate::policy::sender_check`].
+    #[error("the DPoP check failed ({})", dpop_reason(*.0))]
+    DpopRefused(u8),
     /// The API key does not have the scope for the route.
     #[error("forbidden: {0}")]
     Forbidden(String),
@@ -122,9 +134,42 @@ const fn grant_reason(verdict: u8) -> &'static str {
         crate::policy::GRANT_READ_ONLY => "read only",
         crate::policy::GRANT_EXHAUSTED => "no calls left",
         crate::policy::GRANT_NO_PURPOSE => "the grant needs a goal and an intent",
+        crate::policy::GRANT_METHOD => "the grant does not allow this method",
+        crate::policy::GRANT_PATH => "the grant does not allow this path",
+        crate::policy::GRANT_TOOL => "the grant does not name this tool",
+        crate::policy::GRANT_RATE_LIMITED => "no calls left in the rate window",
+        crate::policy::GRANT_POLICY_DENIED => "the call policy refused the call",
+        crate::policy::GRANT_POLICY_UNAVAILABLE => "the call policy gave no decision",
+        crate::policy::GRANT_APPROVAL_PENDING => "the call waits for an approval",
+        crate::policy::GRANT_APPROVAL_DENIED => "a person denied the call",
+        crate::policy::GRANT_INVALID_REQUEST => "the request is not valid",
         // Another end user and a missing integration look the same, so a
         // caller cannot learn which connections exist.
         _ => "no such integration",
+    }
+}
+
+/// The reason text of a `SENDER_*` verdict.
+const fn dpop_reason(verdict: u8) -> &'static str {
+    match verdict {
+        crate::policy::SENDER_NEEDS_DPOP => {
+            "the grant takes only DPoP requests: send Authorization: DPoP and a DPoP proof"
+        }
+        crate::policy::SENDER_WRONG_KEY => "the proof is signed with another key than the grant",
+        crate::policy::SENDER_NOT_BOUND => {
+            "the grant does not take DPoP: send Authorization: Bearer"
+        }
+        _ => "the DPoP proof is missing, not valid, too old or used before",
+    }
+}
+
+/// The API code of a `SENDER_*` verdict.
+const fn dpop_code(verdict: u8) -> &'static str {
+    match verdict {
+        crate::policy::SENDER_NEEDS_DPOP => "dpop_required",
+        crate::policy::SENDER_WRONG_KEY => "dpop_wrong_key",
+        crate::policy::SENDER_NOT_BOUND => "dpop_not_required",
+        _ => "invalid_dpop_proof",
     }
 }
 
@@ -136,6 +181,15 @@ const fn grant_code(verdict: u8) -> &'static str {
         crate::policy::GRANT_READ_ONLY => "grant_read_only",
         crate::policy::GRANT_EXHAUSTED => "grant_exhausted",
         crate::policy::GRANT_NO_PURPOSE => "grant_no_purpose",
+        crate::policy::GRANT_METHOD => "grant_method",
+        crate::policy::GRANT_PATH => "grant_path",
+        crate::policy::GRANT_TOOL => "grant_tool",
+        crate::policy::GRANT_RATE_LIMITED => "grant_rate_limited",
+        crate::policy::GRANT_POLICY_DENIED => "grant_policy_denied",
+        crate::policy::GRANT_POLICY_UNAVAILABLE => "grant_policy_unavailable",
+        crate::policy::GRANT_APPROVAL_PENDING => "approval_pending",
+        crate::policy::GRANT_APPROVAL_DENIED => "approval_denied",
+        crate::policy::GRANT_INVALID_REQUEST => "invalid_body",
         _ => "unknown_provider_config",
     }
 }
@@ -144,9 +198,16 @@ const fn grant_code(verdict: u8) -> &'static str {
 const fn grant_status(verdict: u8) -> u16 {
     match verdict {
         crate::policy::GRANT_REVOKED | crate::policy::GRANT_EXPIRED => 401,
-        crate::policy::GRANT_READ_ONLY => 403,
-        crate::policy::GRANT_EXHAUSTED => 429,
-        crate::policy::GRANT_NO_PURPOSE => 400,
+        crate::policy::GRANT_READ_ONLY
+        | crate::policy::GRANT_POLICY_DENIED
+        | crate::policy::GRANT_METHOD
+        | crate::policy::GRANT_PATH
+        | crate::policy::GRANT_TOOL
+        | crate::policy::GRANT_APPROVAL_PENDING
+        | crate::policy::GRANT_APPROVAL_DENIED => 403,
+        crate::policy::GRANT_EXHAUSTED | crate::policy::GRANT_RATE_LIMITED => 429,
+        crate::policy::GRANT_NO_PURPOSE | crate::policy::GRANT_INVALID_REQUEST => 400,
+        crate::policy::GRANT_POLICY_UNAVAILABLE => 503,
         _ => 404,
     }
 }
@@ -174,6 +235,9 @@ impl Error {
             Self::UnknownGrant(_) => "unknown_grant",
             Self::UnknownSignIn(_) => "unknown_mcp_sign_in",
             Self::GrantRefused(v) => grant_code(*v),
+            Self::ApprovalPending(_) => "approval_pending",
+            Self::UnknownApproval(_) => "unknown_approval",
+            Self::DpopRefused(v) => dpop_code(*v),
             Self::Invalid(_) => "invalid_body",
             Self::MissingField(_) => "missing_field",
             Self::UnsupportedAuthMode(_) => "unsupported_auth_mode",
@@ -198,14 +262,20 @@ impl Error {
     #[must_use]
     pub const fn status(&self) -> u16 {
         match self {
-            Self::Unauthorized(_) | Self::InvalidConnectSession | Self::WebhookRejected => 401,
+            Self::Unauthorized(_)
+            | Self::InvalidConnectSession
+            | Self::WebhookRejected
+            | Self::DpopRefused(_) => 401,
             Self::InvalidOAuthState
             | Self::Invalid(_)
             | Self::AmbiguousConnection(_)
             | Self::MissingField(_)
             | Self::UnsupportedAuthMode(_)
             | Self::Template(_) => 400,
-            Self::IntegrationNotAllowed(_) | Self::ForbiddenHost(_) | Self::Forbidden(_) => 403,
+            Self::IntegrationNotAllowed(_)
+            | Self::ForbiddenHost(_)
+            | Self::Forbidden(_)
+            | Self::ApprovalPending(_) => 403,
             // As in Nango: a failed credential check is a client error.
             Self::Provider { code, .. } if matches!(code.as_bytes(), b"connection_test_failed") => {
                 400
@@ -216,6 +286,7 @@ impl Error {
             | Self::UnknownApiKey(_)
             | Self::UnknownGrant(_)
             | Self::UnknownSignIn(_)
+            | Self::UnknownApproval(_)
             | Self::UnknownFunction(_) => 404,
             Self::GrantRefused(v) => grant_status(*v),
             Self::Conflict(_) => 409,
@@ -235,11 +306,34 @@ impl Error {
         }
     }
 
+    /// Returns the API body: `{"error": {"code", "message"}}`. A held call
+    /// adds `approval`, the ticket to wait for (ADR 0050). A provider error
+    /// adds `upstream_status`, the HTTP status of the provider, when the
+    /// provider gave one. A remote caller needs it for
+    /// [`Error::is_retryable`].
+    #[must_use]
+    pub fn body_json(&self) -> serde_json::Value {
+        let mut error = serde_json::json!({"code": self.code(), "message": self.public_message()});
+        if let Self::ApprovalPending(ticket) = self {
+            error["approval"] = ticket.to_json();
+        }
+        if let Self::Provider {
+            status: Some(status),
+            ..
+        } = self
+        {
+            error["upstream_status"] = serde_json::json!(status);
+        }
+        serde_json::json!({ "error": error })
+    }
+
     /// Returns `true` when a later attempt can succeed.
     #[must_use]
     pub const fn is_retryable(&self) -> bool {
         match self {
             Self::Upstream(_) | Self::RefreshCooldown | Self::Store(_) => true,
+            // The engine can answer at a later try. A deny is final.
+            Self::GrantRefused(v) => *v == crate::policy::GRANT_POLICY_UNAVAILABLE,
             Self::Provider { status, .. } => match status {
                 Some(s) => *s >= 500 || *s == 408 || *s == 425 || *s == 429,
                 None => true,
@@ -258,6 +352,10 @@ mod tests {
         let cases: Vec<(Error, &str, u16)> = vec![
             (Error::Unauthorized("x".into()), "unauthorized", 401),
             (Error::InvalidConnectSession, "invalid_connect_session", 401),
+            (Error::DpopRefused(1), "dpop_required", 401),
+            (Error::DpopRefused(2), "invalid_dpop_proof", 401),
+            (Error::DpopRefused(3), "dpop_wrong_key", 401),
+            (Error::DpopRefused(5), "dpop_not_required", 401),
             (Error::InvalidOAuthState, "invalid_oauth_state", 400),
             (Error::UnknownProvider("x".into()), "unknown_provider", 404),
             (
@@ -272,6 +370,22 @@ mod tests {
             ),
             (Error::Invalid("x".into()), "invalid_body", 400),
             (Error::UnknownSignIn("x".into()), "unknown_mcp_sign_in", 404),
+            (Error::UnknownApproval("x".into()), "unknown_approval", 404),
+            (
+                Error::GrantRefused(crate::policy::GRANT_APPROVAL_DENIED),
+                "approval_denied",
+                403,
+            ),
+            (
+                Error::ApprovalPending(Box::new(crate::service::ApprovalTicket {
+                    id: uuid::Uuid::nil(),
+                    grant_id: uuid::Uuid::nil(),
+                    expires_at: chrono::DateTime::<chrono::Utc>::MIN_UTC,
+                    approval_url: None,
+                })),
+                "approval_pending",
+                403,
+            ),
             (
                 Error::AmbiguousConnection("x".into()),
                 "ambiguous_connection",

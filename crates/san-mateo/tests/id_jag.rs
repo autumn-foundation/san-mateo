@@ -21,7 +21,7 @@ use san_mateo::provider::Catalog;
 use san_mateo::proxy::ProxySettings;
 use san_mateo::service::{
     CLIENT_ASSERTION_TYPE, EndUserClaim, EnvironmentConfig, JWT_BEARER_GRANT, SanMateo,
-    TrustedIssuer,
+    TOKEN_EXCHANGE_GRANT, TrustedIssuer,
 };
 use san_mateo::store::{GrantIntegration, MemoryStore};
 use san_mateo::transport::{HttpResponse, MemoryTransport};
@@ -46,10 +46,7 @@ struct Fixture {
 }
 
 fn gi(key: &str, write: bool) -> GrantIntegration {
-    GrantIntegration {
-        key: key.to_owned(),
-        write,
-    }
+    GrantIntegration::new(key, write)
 }
 
 /// `dev` has a login page and trusts the identity provider with an inline
@@ -284,7 +281,12 @@ async fn metadata_lists_the_grant_profile() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         dev["grant_types_supported"],
-        json!(["authorization_code", "refresh_token", JWT_BEARER_GRANT])
+        json!([
+            "authorization_code",
+            "refresh_token",
+            JWT_BEARER_GRANT,
+            TOKEN_EXCHANGE_GRANT
+        ])
     );
     assert_eq!(
         dev["token_endpoint_auth_methods_supported"],
@@ -310,7 +312,10 @@ async fn metadata_lists_the_grant_profile() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(corp["issuer"], json!(CORP));
-    assert_eq!(corp["grant_types_supported"], json!([JWT_BEARER_GRANT]));
+    assert_eq!(
+        corp["grant_types_supported"],
+        json!([JWT_BEARER_GRANT, TOKEN_EXCHANGE_GRANT])
+    );
     assert_eq!(corp["response_types_supported"], json!([]));
     assert!(corp.get("authorization_endpoint").is_none());
     assert!(corp.get("revocation_endpoint").is_none());
@@ -551,7 +556,8 @@ async fn each_bad_id_jag_is_an_invalid_grant() {
         (with(&f, "iat", json!(now + 120)), "future"),
         (with(&f, "exp", json!(now)), "expired"),
         (with(&f, "exp", json!(now + 601)), "too long"),
-        (with(&f, "cnf", json!({"jkt": "x"})), "sender-constrained"),
+        (with(&f, "cnf", json!({"jkt": "x"})), "send a DPoP proof"),
+        (with(&f, "cnf", json!({"x5t#S256": "x"})), "no jkt"),
         (without(&f, "jti"), "needs sub, jti, iat and exp"),
         (without(&f, "sub"), "needs sub, jti, iat and exp"),
         (without(&f, "iat"), "needs sub, jti, iat and exp"),
@@ -780,4 +786,86 @@ async fn bad_issuer_settings_stop_the_build() {
     auth.trusted_issuers = vec![t];
     let e = build(auth).err().unwrap();
     assert!(e.to_string().contains("auth or requests"), "{e}");
+}
+
+/// A DPoP proof of `key` for the token endpoint of `dev`.
+fn token_proof(f: &Fixture, key: &SigningKey) -> String {
+    key.sign(
+        &json!({"typ": "dpop+jwt", "jwk": key.jwk()}),
+        &json!({"jti": f.jti(), "htm": "POST", "htu": format!("{DEV}/token"), "iat": f.now_s()}),
+    )
+}
+
+/// A JWT bearer token request to `dev` with a DPoP proof.
+async fn dpop_token(f: &Fixture, id_jag: &str, proof: &str) -> (StatusCode, Value) {
+    let ca = f.client_assertion(DEV);
+    let body = form(&[
+        ("grant_type", JWT_BEARER_GRANT),
+        ("assertion", id_jag),
+        ("client_assertion_type", CLIENT_ASSERTION_TYPE),
+        ("client_assertion", &ca),
+        ("resource", GRANT_MCP),
+    ]);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/oauth2/dev/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("dpop", proof)
+        .body(Body::from(body))
+        .unwrap();
+    let res = san_mateo::api::router(f.h.san.clone())
+        .oneshot(req)
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn a_sender_constrained_id_jag_needs_a_proof_of_its_key() {
+    let f = fixture().await;
+    let agent = SigningKey::p256("agent");
+    let jkt = san_mateo::jwt::PublicJwk::from_value(&agent.jwk())
+        .unwrap()
+        .thumbprint()
+        .to_owned();
+    let bound = |f: &Fixture| {
+        let mut c = f.claims(DEV);
+        c["cnf"] = json!({"jkt": jkt});
+        f.id_jag(&c)
+    };
+
+    // The proof of another key fails.
+    let thief = SigningKey::p256("thief");
+    let reply = dpop_token(&f, &bound(&f), &token_proof(&f, &thief)).await;
+    let (error, description) = error_of(&reply);
+    assert_eq!(error, "invalid_grant");
+    assert!(description.contains("not of the key"), "{description}");
+
+    // The proof of the key gives a grant bound to it.
+    let (status, body) = dpop_token(&f, &bound(&f), &token_proof(&f, &agent)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["token_type"], "DPoP");
+    let grant = body["access_token"].as_str().unwrap();
+    let (status, _) = http(&f.h, "GET", "/grant", Some(grant), "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "a bearer request fails");
+    let row =
+        f.h.san
+            .list_grants("dev")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|g| g.dpop_jkt.as_deref() == Some(jkt.as_str()));
+    assert!(row.is_some_and(|g| g.require_dpop));
+
+    // An ID-JAG with no cnf and a proof gives a bound token too.
+    let (status, body) = dpop_token(&f, &f.id_jag(&f.claims(DEV)), &token_proof(&f, &thief)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["token_type"], "DPoP");
 }

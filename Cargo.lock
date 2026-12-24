@@ -5252,6 +5252,7 @@ name = "san-mateo-camel"
 version = "0.3.0"
 dependencies = [
  "async-trait",
+ "axum",
  "camel-api",
  "camel-builder",
  "camel-component-api",
@@ -5321,7 +5322,9 @@ name = "san-mateo-server"
 version = "0.3.1"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "diesel",
  "diesel-async",

@@ -15,11 +15,14 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::txn_token::grant_actor;
 use super::{SanMateo, invalid};
 use crate::error::Result;
 use crate::policy::{
-    GRANT_ALLOW, GRANT_EXHAUSTED, GRANT_EXPIRED, GRANT_NO_INTEGRATION, GRANT_NO_PURPOSE,
-    GRANT_OTHER_END_USER, GRANT_READ_ONLY, GRANT_REVOKED, OCSF_INFORMATIONAL, OCSF_LOW,
+    GRANT_ALLOW, GRANT_APPROVAL_DENIED, GRANT_APPROVAL_PENDING, GRANT_EXHAUSTED, GRANT_EXPIRED,
+    GRANT_INVALID_REQUEST, GRANT_METHOD, GRANT_NO_INTEGRATION, GRANT_NO_PURPOSE,
+    GRANT_OTHER_END_USER, GRANT_PATH, GRANT_POLICY_DENIED, GRANT_POLICY_UNAVAILABLE,
+    GRANT_RATE_LIMITED, GRANT_READ_ONLY, GRANT_REVOKED, GRANT_TOOL, OCSF_INFORMATIONAL, OCSF_LOW,
     OCSF_MEDIUM, OCSF_SUCCESS, ocsf_outcome,
 };
 use crate::store::{GrantCallRow, GrantRow};
@@ -52,6 +55,15 @@ pub const fn verdict_name(verdict: u8) -> &'static str {
         GRANT_READ_ONLY => "read_only",
         GRANT_EXHAUSTED => "exhausted",
         GRANT_NO_PURPOSE => "no_purpose",
+        GRANT_POLICY_DENIED => "policy_denied",
+        GRANT_POLICY_UNAVAILABLE => "policy_unavailable",
+        GRANT_METHOD => "method",
+        GRANT_PATH => "path",
+        GRANT_TOOL => "tool",
+        GRANT_RATE_LIMITED => "rate_limited",
+        GRANT_APPROVAL_PENDING => "approval_pending",
+        GRANT_APPROVAL_DENIED => "approval_denied",
+        GRANT_INVALID_REQUEST => "invalid_request",
         _ => "unknown",
     }
 }
@@ -96,8 +108,34 @@ fn decode_cursor(cursor: &str) -> Result<(DateTime<Utc>, Uuid)> {
 
 /// Maps one call of the log to an OCSF API Activity event. `grant` adds
 /// the end user and the name of the grant, when the grant still exists.
+/// The event has no actor chain: [`ocsf_event_in_chain`] adds it.
 #[must_use]
 pub fn ocsf_event(call: &GrantCallRow, grant: Option<&GrantRow>) -> Value {
+    ocsf_event_in_chain(call, grant, &ActChain::default())
+}
+
+/// The grants above the grant of a call, root first (ADR 0045).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActChain {
+    /// The ids of the grants above the grant of the call, root first.
+    pub above: Vec<Uuid>,
+    /// `true` when a grant of the chain is no longer in the store, so the
+    /// chain lacks the grants above it.
+    pub truncated: bool,
+}
+
+/// Maps one call of the log to an OCSF API Activity event, with the
+/// delegation chain of the call in `unmapped.san_mateo` (ADR 0045).
+///
+/// `act` is the grant of the call and `actchain` holds the grants above
+/// it, root first, in the shape of the transaction token of the call. Its
+/// `txn` claim is the `metadata.uid` of the event.
+#[must_use]
+pub fn ocsf_event_in_chain(
+    call: &GrantCallRow,
+    grant: Option<&GrantRow>,
+    chain: &ActChain,
+) -> Value {
     let (activity_id, activity_name) = activity(&call.method);
     let (status_id, severity_id) = ocsf_outcome(
         call.verdict,
@@ -151,9 +189,18 @@ pub fn ocsf_event(call: &GrantCallRow, grant: Option<&GrantRow>) -> Value {
             "san_mateo": {
                 "environment": call.environment,
                 "verdict": call.verdict,
+                "act": {"sub": grant_actor(call.grant_id)},
+                "actchain": chain
+                    .above
+                    .iter()
+                    .map(|id| json!({"sub": grant_actor(*id)}))
+                    .collect::<Vec<_>>(),
             },
         },
     });
+    if chain.truncated {
+        event["unmapped"]["san_mateo"]["actchain_truncated"] = json!(true);
+    }
     if let Some(code) = call.status {
         event["http_response"] = json!({"code": code});
         event["status_code"] = json!(code.to_string());
@@ -208,14 +255,22 @@ impl SanMateo {
         let more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
         rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
         let mut grants: HashMap<Uuid, Option<GrantRow>> = HashMap::new();
+        let mut chains: HashMap<Uuid, ActChain> = HashMap::new();
         for row in &rows {
-            if let Entry::Vacant(slot) = grants.entry(row.grant_id) {
-                slot.insert(self.inner.store.get_grant(env, row.grant_id).await?);
+            if let Entry::Vacant(slot) = chains.entry(row.grant_id) {
+                slot.insert(self.act_chain(env, row.grant_id, &mut grants).await?);
             }
         }
+        let no_chain = ActChain::default();
         let events = rows
             .iter()
-            .map(|r| ocsf_event(r, grants.get(&r.grant_id).and_then(Option::as_ref)))
+            .map(|r| {
+                ocsf_event_in_chain(
+                    r,
+                    grants.get(&r.grant_id).and_then(Option::as_ref),
+                    chains.get(&r.grant_id).unwrap_or(&no_chain),
+                )
+            })
             .collect();
         let next_cursor = rows
             .last()
@@ -225,6 +280,47 @@ impl SanMateo {
             events,
             next_cursor,
         })
+    }
+}
+
+impl SanMateo {
+    /// The grants above the grant `id`, root first. `cache` keeps each
+    /// grant that a page reads, so a page reads each grant one time only.
+    async fn act_chain(
+        &self,
+        env: &str,
+        id: Uuid,
+        cache: &mut HashMap<Uuid, Option<GrantRow>>,
+    ) -> Result<ActChain> {
+        let mut above = Vec::new();
+        let mut truncated = false;
+        let mut next = Some(id);
+        while let Some(at) = next {
+            let row = match cache.entry(at) {
+                Entry::Occupied(slot) => slot.get().clone(),
+                Entry::Vacant(slot) => slot
+                    .insert(self.inner.store.get_grant(env, at).await?)
+                    .clone(),
+            };
+            let Some(row) = row else {
+                // The grant of the call itself can be gone. Then the chain
+                // is not known at all.
+                truncated = true;
+                break;
+            };
+            if at != id {
+                above.push(at);
+            }
+            // A chain is at most MAX_GRANT_DEPTH long. A longer walk is a
+            // loop in the store, so the walk stops.
+            if above.len() >= super::MAX_GRANT_DEPTH {
+                truncated = true;
+                break;
+            }
+            next = row.parent_id;
+        }
+        above.reverse();
+        Ok(ActChain { above, truncated })
     }
 }
 
@@ -307,8 +403,31 @@ mod tests {
     }
 
     #[test]
+    fn the_event_names_the_actor_and_its_chain_root_first() {
+        let bare = ocsf_event(&call("GET", GRANT_ALLOW, Some(200)), None);
+        let sm = &bare["unmapped"]["san_mateo"];
+        assert_eq!(sm["act"]["sub"], grant_actor(Uuid::from_u128(9)));
+        assert_eq!(sm["actchain"], json!([]));
+        assert!(sm.get("actchain_truncated").is_none());
+        let chain = ActChain {
+            above: vec![Uuid::from_u128(1), Uuid::from_u128(2)],
+            truncated: true,
+        };
+        let e = ocsf_event_in_chain(&call("GET", GRANT_ALLOW, Some(200)), None, &chain);
+        let sm = &e["unmapped"]["san_mateo"];
+        assert_eq!(
+            sm["actchain"],
+            json!([
+                {"sub": grant_actor(Uuid::from_u128(1))},
+                {"sub": grant_actor(Uuid::from_u128(2))},
+            ])
+        );
+        assert_eq!(sm["actchain_truncated"], true);
+    }
+
+    #[test]
     fn each_verdict_has_a_name() {
-        for v in 0..=GRANT_NO_PURPOSE {
+        for v in 0..=GRANT_INVALID_REQUEST {
             assert_ne!(verdict_name(v), "unknown");
         }
         assert_eq!(verdict_name(200), "unknown");

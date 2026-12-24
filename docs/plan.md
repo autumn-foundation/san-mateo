@@ -258,7 +258,9 @@ and the shared calls of each grant in its chain, ADR 0039), and
 below it, ADR 0040), `/grant/tree` (the holder of a grant token
 sees the tree below its grant, ADR 0041), and `/grants/:id/runway` and
 `/grant/runway` (when a grant stops, at its expiry or when the calls of
-its chain run out at a recent rate, ADR 0042).
+its chain run out at a recent rate, ADR 0042), and
+`/grant/tools/:key/:name` (a tool call with a grant that names the tool,
+ADR 0047).
 San Mateo also has `/health`, `/openapi.yaml` (the OpenAPI 3.1 document; `tests/openapi.rs` checks it against `api::ROUTES`) and the
 connect page `/connect`. `api::ROUTES` lists all routes. Differences are in
 `README.md`.
@@ -290,7 +292,7 @@ connect page `/connect`. `api::ROUTES` lists all routes. Differences are in
 - **AC19 Standalone server.** The `san-mateo` binary reads env config. It uses memory or Postgres. It runs the refresh sweep, the scheduler and the session purge. It stops cleanly on a signal. `/health` works.
 - **AC20 autumn plugin.** `SanMateoPlugin` implements `Plugin`. One call installs it. It declares a contract for autumn-web 0.8 and the `[san_mateo]` config section. It mounts the API at a builder prefix and declares the routes. It adds a health indicator. `SanMateoService::from_state` gives handlers the service.
 - **AC21 harvest integration.** Activities: proxy, refresh, run sync, run action. They read `SanMateo` from harvest state. `proxy_from_activity` maps 5xx, 408, 425 and 429 to retryable `ActivityFailure` and other 4xx to non-retryable. A non-idempotent call stays non-retryable after a 5xx, 408, 425 or a network error, unless it forwards the idempotency key or lists the status in `retry_on`. Actions run at most once. A paused sync does not run. A sync workflow loops with `timer` and `continue_as_new`. Tests use the harvest testing tools.
-- **AC22 camel component.** `san-mateo:<integration>?connectionId=..&method=..&path=..` producer. Exchange body and `SanMateoProxy-*` headers go upstream. Headers replace `connectionId`, `method` and `path` only with `allowHeaderOverrides=true` (default `false`). The reply sets the body and `CamelHttpResponseCode`. Errors map to camel errors. A test runs a real camel route.
+- **AC22 camel component.** `san-mateo:<integration>?connectionId=..&method=..&path=..` producer. Exchange body and `SanMateoProxy-*` headers go upstream. Headers replace `connectionId`, `method` and `path` only with `allowHeaderOverrides=true` (default `false`). The reply sets the body and `CamelHttpResponseCode`. Errors map to camel errors. A test runs a real camel route. With `SanMateoComponent::with_caller`, a step calls through a grant, embedded or hosted, with `goal` and `intent` (ADR 0053).
 - **AC23 Connect page.** `GET /connect?session_token=...` shows the allowed integrations. OAuth integrations link to the OAuth start. API key and basic integrations show a form. The page escapes all text.
 - **AC24 Quality.** `cargo fmt`, clippy pedantic and nursery with `-D warnings`, `unsafe_code = "forbid"`, no `unwrap` or `expect` in `src/`. Unit, property and integration tests pass. Line coverage is 85% or more. CI runs fmt, clippy, tests with Postgres, coverage and Verus.
 - **AC25 Verus.** `verus/policy.rs` states the policy invariants. Proofs pass. `policy::verus_bodies_match` fails when `src/policy.rs` drifts from the spec.

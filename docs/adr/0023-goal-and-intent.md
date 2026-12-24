@@ -36,6 +36,19 @@ the user (the task, in the words of the user) and the intent of the agent
   each grant of the chain, so a child of such a grant requires them too.
   A narrowed grant also shows the flag: `policy::grant_narrow_purpose`
   keeps it on. A refused call is in the log, as each refused call is.
+- **A call that San Mateo cannot read is in the log.** ADR 0014 says that
+  each refused call is in the log. A bad goal or intent, a bad `Retries` or
+  `Retry-On` header, a tool body that is not valid and a body that is too
+  large are refused before the grant check. The reply stays as it was
+  (400 `invalid_body`, or 413). The log gets an entry with the verdict
+  `GRANT_INVALID_REQUEST` (`invalid_request`), for `/grant/proxy`,
+  `/grant/tools`, the grant MCP tools and the Rust API. The entry keeps a
+  valid text and drops a bad one, so a line break still cannot fake a log
+  line. It has no connection, because San Mateo did not look for one. No
+  grant is charged. These refusals write no entry: a request with no valid
+  grant token or DPoP proof, because no holder is known; `POST
+  /grant/check`, because it is not a call; and MCP arguments that do not
+  fit the tool schema, because they make no call.
 - **Stored with the call.** The call log has the new columns `goal` and
   `intent`. `GET /grants/{id}/calls` returns them.
 - **In the OCSF export.** An event has `api.request.data.goal` and
@@ -49,6 +62,7 @@ mirrors.
 - A grant that requires a purpose never allows a call with no goal or no
   intent.
 - A grant that does not require a purpose never refuses a call for it.
+- An `invalid_request` call is never an OCSF Success.
 - A narrowed grant of a grant that requires a purpose requires it too.
 
 ## Consequences

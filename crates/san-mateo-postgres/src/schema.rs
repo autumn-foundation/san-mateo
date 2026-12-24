@@ -116,6 +116,7 @@ diesel::table! {
         created_at -> Timestamptz,
         last_used_at -> Nullable<Timestamptz>,
         expires_at -> Nullable<Timestamptz>,
+        dpop_jkt -> Nullable<Text>,
     }
 }
 
@@ -153,6 +154,7 @@ diesel::table! {
         created_at -> Timestamptz,
         expires_at -> Timestamptz,
         revoked_at -> Nullable<Timestamptz>,
+        dpop_jkt -> Nullable<Text>,
     }
 }
 
@@ -196,6 +198,30 @@ diesel::table! {
         revoked_at -> Nullable<Timestamptz>,
         last_used_at -> Nullable<Timestamptz>,
         require_purpose -> Bool,
+        require_dpop -> Bool,
+        dpop_jkt -> Nullable<Text>,
+        actor_issuer -> Nullable<Text>,
+        actor_subject -> Nullable<Text>,
+        approval -> Text,
+    }
+}
+
+diesel::table! {
+    sm_grant_approvals (id) {
+        id -> Uuid,
+        environment -> Text,
+        grant_id -> Uuid,
+        integration -> Text,
+        method -> Text,
+        path -> Text,
+        call_hash -> Text,
+        goal -> Nullable<Text>,
+        intent -> Nullable<Text>,
+        state -> Text,
+        created_at -> Timestamptz,
+        expires_at -> Timestamptz,
+        decided_at -> Nullable<Timestamptz>,
+        used_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -213,6 +239,15 @@ diesel::table! {
         at -> Timestamptz,
         goal -> Nullable<Text>,
         intent -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
+    sm_grant_windows (grant_id, integration) {
+        grant_id -> Uuid,
+        integration -> Text,
+        window_start -> Timestamptz,
+        uses -> Int8,
     }
 }
 

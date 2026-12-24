@@ -257,7 +257,7 @@ impl SanMateo {
                     Err(e)
                         if m == RefreshMode::IfExpired
                             && !matches!(e, Error::UnknownConnection(_))
-                            && creds.expires_at().is_some_and(|t| t > self.now()) =>
+                            && self.still_valid(&creds) =>
                     {
                         tracing::debug!(
                             code = e.code(),
@@ -314,6 +314,31 @@ impl SanMateo {
                 policy::token_expired(now, exp, buffer) && !in_first_half(row, exp, now)
             }
         })
+    }
+
+    /// Returns `true` when the token has an expiry time that is not past.
+    /// Such a token is good for a call when its refresh fails.
+    pub(super) fn still_valid(&self, creds: &Credentials) -> bool {
+        creds.expires_at().is_some_and(|t| t > self.now())
+    }
+
+    /// Checks that a refresh of the row can start now. It writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RefreshCooldown`] and [`Error::RefreshExhausted`].
+    pub(super) fn check_refresh_gate(&self, row: &ConnectionRow, mode: RefreshMode) -> Result<()> {
+        match policy::refresh_gate(
+            mode == RefreshMode::Force,
+            row.refresh_exhausted,
+            row.last_refresh_failure.map(crate::clock::to_ms),
+            self.now_ms(),
+            policy::REFRESH_COOLDOWN_MS,
+        ) {
+            Gate::Proceed => Ok(()),
+            Gate::Cooldown => Err(Error::RefreshCooldown),
+            Gate::Exhausted => Err(Error::RefreshExhausted),
+        }
     }
 
     /// Returns `true` when the row needs no refresh for this call. For an
@@ -380,18 +405,7 @@ impl SanMateo {
         if self.refresh_done(&row, &creds, mode, started)? {
             return Ok((row, creds));
         }
-        let gate = policy::refresh_gate(
-            mode == RefreshMode::Force,
-            row.refresh_exhausted,
-            row.last_refresh_failure.map(crate::clock::to_ms),
-            self.now_ms(),
-            policy::REFRESH_COOLDOWN_MS,
-        );
-        match gate {
-            Gate::Proceed => {}
-            Gate::Cooldown => return Err(Error::RefreshCooldown),
-            Gate::Exhausted => return Err(Error::RefreshExhausted),
-        }
+        self.check_refresh_gate(&row, mode)?;
         let ttl = self.lease_ttl_ms();
         if !self
             .inner
@@ -725,6 +739,15 @@ impl SanMateo {
         let auth_mode = self.provider_of(&row).map_or_else(
             |_| "unknown".to_owned(),
             |p| p.auth_mode.as_str().to_owned(),
+        );
+        self.emit_signals(
+            env,
+            &[super::transmitter::OutEvent::connection_deleted(
+                &row.provider_config_key,
+                &row.connection_id,
+                row.end_user.as_ref().map(|u| u.id.as_str()),
+                self.now(),
+            )],
         );
         self.spawn_webhook(
             env,

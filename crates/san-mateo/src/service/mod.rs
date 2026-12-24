@@ -11,6 +11,9 @@ use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::call_policy::{
+    AuthzenConfig, AuthzenPolicy, CallPolicy, DEFAULT_POLICY_TIMEOUT, PolicyHook,
+};
 use crate::clock::{Clock, Entropy, OsEntropy, SystemClock};
 use crate::credentials::Credentials;
 use crate::crypto::KeyRing;
@@ -30,17 +33,25 @@ use crate::webhook::{WebhookEvent, WebhookSender, WebhookSettings};
 mod api_keys;
 mod audit;
 pub use audit::{
-    AuditPage, MAX_AUDIT_PAGE, OCSF_API_ACTIVITY, OCSF_VERSION, ocsf_event, verdict_name,
+    ActChain, AuditPage, MAX_AUDIT_PAGE, OCSF_API_ACTIVITY, OCSF_VERSION, ocsf_event,
+    ocsf_event_in_chain, verdict_name,
 };
 mod connect;
 mod connections;
 mod functions;
+mod grant_rules;
+pub use grant_rules::{
+    AuthorizationDetail, GRANT_DETAIL_TYPE, GrantCall, MAX_PATH_PATTERN, MAX_RULES, MAX_TOOL_NAME,
+    MIN_RATE_WINDOW_MS, call_segments, from_authorization_details, method_bit, path_allowed,
+    to_authorization_details,
+};
 mod grants;
 mod inbound;
 pub use api_keys::{API_KEY_PREFIX, ApiKey, ApiKeyCreated, Principal};
 pub use grants::{
     GRANT_TOKEN_PREFIX, Grant, GrantCheck, GrantCreated, GrantIntegrationView, GrantSpec,
-    GrantView, MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, NarrowSpec, method_needs_write,
+    GrantView, MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, NarrowSpec, TOOL_CALL_METHOD,
+    method_needs_write,
 };
 pub use inbound::{CONNECTION_QUERY, InboundReply, InboundReport, RoutedBy};
 mod id_jag;
@@ -51,10 +62,27 @@ pub use id_jag::{
 };
 mod integrations;
 mod mcp_auth;
+mod signals;
+mod transmitter;
+mod workload;
 pub use mcp_auth::{
     CLIENT_DOC_TTL_MS, MAX_CLIENT_DOC_BYTES, MCP_CODE_PREFIX, MCP_CODE_TTL_MS, MCP_REFRESH_PREFIX,
     MCP_REQUEST_TTL_MS, McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest, McpEndpoint,
     McpSignIn, McpSignInStatus, McpToken, McpTokenError, McpTokenRequest,
+};
+pub use signals::{
+    CAEP_CREDENTIAL_CHANGE, CAEP_SESSION_REVOKED, MAX_SET_AGE_MS, REVOKING_EVENTS,
+    RISC_ACCOUNT_DISABLED, RISC_ACCOUNT_PURGED, RISC_CREDENTIAL_COMPROMISE, RISC_SESSIONS_REVOKED,
+    SET_MEDIA_TYPE, SET_SKEW_MS, SET_TYP, SSF_VERIFICATION, SignalError, SignalIssuer,
+    SignalOutcome, SignalSubject,
+};
+pub use transmitter::{
+    PUSH_DELIVERY, SIGNAL_PUSH_RETRIES, SSF_SPEC_VERSION, SignalStream, SignalTransmitter,
+    TRANSMITTED_EVENTS,
+};
+pub use workload::{
+    ACCESS_TOKEN_TYPE, DEFAULT_EXCHANGE_TTL_MS, DEFAULT_WORKLOAD_ASSERTION_LIFE_MS, JWT_TOKEN_TYPE,
+    MAX_WORKLOAD_ASSERTION_LIFE_MS, TOKEN_EXCHANGE_GRANT, TrustedWorkload,
 };
 mod modes;
 mod plan;
@@ -78,16 +106,28 @@ pub use webhook_explain::{
 };
 mod scope_gaps;
 pub use scope_gaps::IntegrationScopeGaps;
+mod grant_dpop;
+pub use grant_dpop::TokenPresentation;
 mod grant_fit;
 pub use grant_fit::{FitChange, GrantFit, IntegrationFit, MAX_NOT_GRANTED};
 mod grant_tree;
 pub use grant_tree::{GrantTree, GrantTreeNode};
 mod grant_release;
 pub use grant_release::GrantRelease;
+mod grant_approval;
 mod grant_runway;
+pub use grant_approval::{
+    APPROVAL_USE_MS, APPROVAL_WAIT_MS, ApprovalStatus, ApprovalTicket, GrantApproval,
+    MAX_APPROVAL_POLL_MS, MAX_GRANT_APPROVALS,
+};
+mod txn_token;
 pub use grant_runway::{
     DEFAULT_RUNWAY_WINDOW_MS, GrantRunway, MAX_RUNWAY_WINDOW_MS, MIN_RUNWAY_WINDOW_MS, RunwayEnd,
     RunwayLink, check_runway_window,
+};
+pub use txn_token::{
+    DEFAULT_TXN_TOKEN_TTL_MS, GRANT_ACTOR_PREFIX, TXN_TOKEN_HEADER, TXN_TOKEN_TYP,
+    TXN_TOKEN_WORKLOAD, TxnCall, TxnTokenAudience, TxnTokenConfig, grant_actor, txn_token_claims,
 };
 mod records;
 pub(crate) use records::RecordsText;
@@ -102,7 +142,10 @@ pub struct EnvironmentConfig {
     pub id: String,
     /// The secret key for the API.
     pub secret_key: Secret,
-    /// The OAuth callback URL. Default: `<server_url>/oauth/callback`.
+    /// The OAuth callback URL. Default: `<server_url>/oauth/callback`. It
+    /// can have another host or path, if that URL gets to the callback route
+    /// of this server. The route then sends the browser to the default URL,
+    /// where the browser has the flow cookie.
     pub callback_url: Option<String>,
     /// Webhook settings.
     pub webhooks: WebhookSettings,
@@ -112,6 +155,13 @@ pub struct EnvironmentConfig {
     /// end user before it makes a connect session. `None`: a grant gives
     /// no connect link.
     pub grant_connect_url: Option<String>,
+    /// The page of the app where a person approves or denies a grant call
+    /// that waits (ADR 0050). San Mateo adds `approval_id` and `grant_id`
+    /// to its query. The page must sign in the person, show the call, and
+    /// decide with `POST /grant-approvals/{id}/approve` or `/deny`. `None`:
+    /// a held call gives no approval link, and the app finds held calls with
+    /// `GET /grant-approvals`.
+    pub grant_approval_url: Option<String>,
     /// The login page of the app for MCP sign-in (ADR 0018). San Mateo
     /// sends the browser there with `request_id` only. The page must sign
     /// in the person, show the client, and approve or deny the request.
@@ -120,6 +170,20 @@ pub struct EnvironmentConfig {
     /// The identity providers whose ID-JAGs the token endpoint accepts (ADR 0021). An
     /// environment with one has MCP sign-in, also with no login page.
     pub trusted_issuers: Vec<TrustedIssuer>,
+    /// The workload issuers whose assertions the token endpoint accepts,
+    /// with the JWT bearer grant and with token exchange (ADR 0048). An
+    /// environment with one has a token endpoint, also with no login page.
+    pub trusted_workloads: Vec<TrustedWorkload>,
+    /// The transaction tokens that grant calls carry upstream (ADR 0045).
+    /// `None`: no grant call carries one.
+    pub txn_tokens: Option<TxnTokenConfig>,
+    /// The transmitters whose security events `POST /ssf/{env}/push`
+    /// accepts (ADR 0044). A revoking event ends the grants of its end
+    /// user.
+    pub signal_issuers: Vec<SignalIssuer>,
+    /// The SSF transmitter (ADR 0044): it signs a SET when a grant ends
+    /// early or a connection is deleted, and pushes it to each stream.
+    pub signal_transmitter: Option<SignalTransmitter>,
 }
 
 impl EnvironmentConfig {
@@ -132,10 +196,58 @@ impl EnvironmentConfig {
             callback_url: None,
             webhooks: WebhookSettings::default(),
             grant_connect_url: None,
+            grant_approval_url: None,
             oauth_login_url: None,
             trusted_issuers: Vec::new(),
+            trusted_workloads: Vec::new(),
+            txn_tokens: None,
+            signal_issuers: Vec::new(),
+            signal_transmitter: None,
         }
     }
+
+    /// `true` when the environment has a token endpoint: a login page, a
+    /// trusted issuer or a trusted workload issuer.
+    #[must_use]
+    pub const fn has_token_endpoint(&self) -> bool {
+        self.oauth_login_url.is_some()
+            || !self.trusted_issuers.is_empty()
+            || !self.trusted_workloads.is_empty()
+    }
+}
+/// Checks the parts of an environment that hold keys or trust issuers:
+/// the trusted ID-JAG issuers, the trusted workload issuers, the SSF
+/// transmitters and the transaction tokens.
+fn check_keys_and_issuers(env: &EnvironmentConfig) -> Result<()> {
+    if let Some(t) = &env.txn_tokens {
+        t.validate()?;
+    }
+    let mut issuers = std::collections::BTreeSet::new();
+    for t in &env.trusted_issuers {
+        t.validate()?;
+        if !issuers.insert(t.issuer.as_str()) {
+            return Err(invalid("a trusted issuer is listed twice"));
+        }
+    }
+    TrustedWorkload::validate_all(&env.trusted_workloads)?;
+    check_signal_issuers(&env.signal_issuers)?;
+    if let Some(t) = &env.signal_transmitter {
+        t.validate()?;
+    }
+    Ok(())
+}
+
+/// Checks the transmitters of an environment: each one valid, no issuer
+/// twice.
+fn check_signal_issuers(list: &[SignalIssuer]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for t in list {
+        t.validate()?;
+        if !seen.insert(t.issuer.as_str()) {
+            return Err(invalid("a signal issuer is listed twice"));
+        }
+    }
+    Ok(())
 }
 
 /// Returns `true` for a page of the app: an `http(s)` URL with a host, no
@@ -547,6 +659,37 @@ pub struct SanMateoBuilder {
     clock: Arc<dyn Clock>,
     entropy: Arc<dyn Entropy>,
     registry: Registry,
+    policy: PolicySource,
+    policy_timeout: std::time::Duration,
+}
+
+/// Where the call policy hook of a builder comes from.
+#[derive(Default)]
+enum PolicySource {
+    /// No hook: the grant chain alone decides.
+    #[default]
+    None,
+    /// An engine of the app.
+    Custom(Arc<dyn CallPolicy>),
+    /// An AuthZEN PDP, over the transport of the service.
+    Authzen(AuthzenConfig),
+}
+
+impl PolicySource {
+    /// The hook of the service, if any. An AuthZEN hook sends through
+    /// `transport`.
+    fn hook(
+        self,
+        transport: &Arc<dyn HttpTransport>,
+        timeout: std::time::Duration,
+    ) -> Result<Option<PolicyHook>> {
+        let policy: Arc<dyn CallPolicy> = match self {
+            Self::None => return Ok(None),
+            Self::Custom(p) => p,
+            Self::Authzen(c) => Arc::new(AuthzenPolicy::new(c, transport.clone())?),
+        };
+        Ok(Some(PolicyHook { policy, timeout }))
+    }
 }
 
 impl std::fmt::Debug for SanMateoBuilder {
@@ -571,6 +714,8 @@ impl Default for SanMateoBuilder {
             clock: Arc::new(SystemClock),
             entropy: Arc::new(OsEntropy),
             registry: Registry::default(),
+            policy: PolicySource::None,
+            policy_timeout: DEFAULT_POLICY_TIMEOUT,
         }
     }
 }
@@ -687,6 +832,35 @@ impl SanMateoBuilder {
         self
     }
 
+    /// Sets an outside engine that can refuse a grant call (ADR 0049).
+    ///
+    /// San Mateo asks it after the grant chain allows a call, before it
+    /// charges the call. The hook fails closed: an error or a time out
+    /// refuses the call. It replaces a hook of [`Self::authzen`].
+    #[must_use]
+    pub fn call_policy(mut self, policy: Arc<dyn CallPolicy>) -> Self {
+        self.policy = PolicySource::Custom(policy);
+        self
+    }
+
+    /// Asks an AuthZEN Policy Decision Point about each grant call
+    /// (ADR 0049). The requests go through the transport of the service.
+    /// It replaces a hook of [`Self::call_policy`].
+    #[must_use]
+    pub fn authzen(mut self, config: AuthzenConfig) -> Self {
+        self.policy = PolicySource::Authzen(config);
+        self
+    }
+
+    /// Sets the time limit of one decision of the call policy. Default
+    /// [`DEFAULT_POLICY_TIMEOUT`], 2 seconds. A decision that takes longer
+    /// refuses the call.
+    #[must_use]
+    pub const fn call_policy_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.policy_timeout = timeout;
+        self
+    }
+
     /// Builds the service.
     ///
     /// # Errors
@@ -696,7 +870,9 @@ impl SanMateoBuilder {
     /// - there is no key ring or no environment,
     /// - an environment id or a secret key is empty or repeats,
     /// - a grant connect URL is not valid,
+    /// - a transaction token configuration is not valid,
     /// - the server URL is not valid,
+    /// - the AuthZEN URL is not valid,
     /// - there is no runtime and no `tokio` feature,
     /// - there is no transport and no `reqwest` feature.
     pub fn build(self) -> Result<SanMateo> {
@@ -715,31 +891,24 @@ impl SanMateoBuilder {
             if env.secret_key.is_empty() {
                 return Err(invalid("each environment needs a secret key"));
             }
-            if let Some(page) = &env.grant_connect_url
-                && !app_page_ok(page)
-            {
-                return Err(invalid("the grant connect URL is not a valid http(s) URL"));
-            }
-            if let Some(page) = &env.oauth_login_url
-                && !app_page_ok(page)
-            {
-                return Err(invalid("the OAuth login URL is not a valid http(s) URL"));
+            for (page, name) in [
+                (&env.grant_connect_url, "grant connect URL"),
+                (&env.grant_approval_url, "grant approval URL"),
+                (&env.oauth_login_url, "OAuth login URL"),
+            ] {
+                if page.as_deref().is_some_and(|p| !app_page_ok(p)) {
+                    return Err(invalid(format!("the {name} is not a valid http(s) URL")));
+                }
             }
             // `/oauth2/auth/{key}` and `/oauth2/requests/{id}` use these
             // names, so a sign-in issuer cannot.
-            let sign_in = env.oauth_login_url.is_some() || !env.trusted_issuers.is_empty();
+            let sign_in = env.has_token_endpoint();
             if sign_in && matches!(env.id.as_str(), "auth" | "requests") {
                 return Err(invalid(
                     "an environment with MCP sign-in cannot have the id auth or requests",
                 ));
             }
-            let mut issuers = std::collections::BTreeSet::new();
-            for t in &env.trusted_issuers {
-                t.validate()?;
-                if !issuers.insert(t.issuer.as_str()) {
-                    return Err(invalid("a trusted issuer is listed twice"));
-                }
-            }
+            check_keys_and_issuers(env)?;
             if env_by_hash
                 .insert(keys.lookup_hash(env.secret_key.expose()), i)
                 .is_some()
@@ -773,6 +942,7 @@ impl SanMateoBuilder {
         let transport = self
             .transport
             .ok_or_else(|| invalid("a transport is required without the reqwest feature"))?;
+        let policy = self.policy.hook(&transport, self.policy_timeout)?;
         let owner = self.entropy.uuid().to_string();
         Ok(SanMateo {
             inner: Arc::new(Inner {
@@ -796,6 +966,7 @@ impl SanMateoBuilder {
                 key_sets: std::sync::Mutex::new(HashMap::new()),
                 tasks: TaskTracker::new(),
                 owner,
+                policy,
             }),
         })
     }
@@ -833,6 +1004,9 @@ pub(crate) struct Inner {
     pub(crate) tasks: TaskTracker,
     /// The lease owner id of this process.
     pub(crate) owner: String,
+    /// The call policy hook (ADR 0049). `None`: the grant chain alone
+    /// decides.
+    pub(crate) policy: Option<PolicyHook>,
 }
 
 /// The San Mateo service. A clone is cheap and shares the state.
