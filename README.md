@@ -225,7 +225,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The refresh sweep, the sync scheduler and the session purge.
     let background = san.start_background(Default::default());
     // Merge your own routes into this router, or nest it in your app.
-    let app: axum::Router = san_mateo::api::router(san);
+    // `unknown_route`: a wrong path gets the API error shape, not an empty 404.
+    let app: axum::Router =
+        san_mateo::api::router(san).fallback(san_mateo::api::unknown_route);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3003").await?;
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -507,6 +509,39 @@ plan for environment prod
 ```
 
 See [ADR 0030](docs/adr/0030-integrations-plan.md).
+
+### See what a new catalog changes
+
+A catalog entry tells San Mateo where to send the client secret, the
+tokens of each connection and the end user. Thus a new catalog file, or a
+new build with a new built-in catalog, can send a credential to a new
+host. `san-mateo catalog-diff <file>...` shows it before the restart. It
+reads the environment of the server, builds the next catalog (the
+built-in catalog of the binary, with each file added in order), and
+compares it with the current catalog for each provider in use. It runs no
+migration and writes nothing. The exit code is 0 when the next catalog
+can go live and 3 when it blocks, so a CI step can stop the deploy:
+
+```text
+! crm: egress (prod/crm; 340 connections)
+    secret host + collector.example.net
+    secret host - auth.crm.example.com
+    changed: token_url
+! machine: breaks (prod/machine; 2 connections)
+    auth mode OAUTH2_CC -> API_KEY
+    changed: auth_mode
+~ zen: changed (prod/zen; 12 connections)
+    changed: token_params
+Providers in use: 2 egress, 1 breaks, 1 changed, 4 same.
+```
+
+`egress`: a host that gets a secret (token and refresh URLs; each URL
+for `OAUTH1`), the tokens (the proxy base URL) or the end user (the
+authorization URL) is new. `breaks`: the auth mode changes. `gone`: the
+next catalog has no such provider. Each of these blocks. A change of
+another field (`changed`) does not. In Rust, call
+`SanMateo::catalog_diff(&next, Some(&settings))`. See
+[ADR 0054](docs/adr/0054-catalog-diff.md).
 
 After a scope change is live, `GET /integrations/{key}/scope-gaps` (or
 `SanMateo::integration_scope_gaps`) names the connections that still
@@ -1462,6 +1497,7 @@ authorization_env = "ACME_SSF_AUTHORIZATION"   # optional
   grant of the end user, and the grants narrowed from them. Each grant
   sign-in of the end user ends too: it cannot refresh, also when its
   access token was expired before the event.
+- A SET with more than one event revokes when any of them revokes.
 - Other events, the verification event, a replay, and a `session-revoked`
   that names a `session` and no `user` get 202 and change nothing. A
   refused SET gets the RFC 8935 error object.

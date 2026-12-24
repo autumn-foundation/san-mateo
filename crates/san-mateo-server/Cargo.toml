@@ -38,6 +38,8 @@ harness = false
 required-features = ["sqlite"]
 
 [dev-dependencies]
+# The tests make each key at run time: CodeQL reports a key in the source.
+rand.workspace = true
 tower.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true

@@ -16,6 +16,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
+use std::sync::LazyLock;
+
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -68,7 +70,7 @@ async fn service() -> SanMateo {
         .environment(EnvironmentConfig::new("dev", SECRET))
         .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
         .store(Arc::new(MemoryStore::new()))
-        .key_ring(KeyRing::new("k1", [42; 32]).unwrap())
+        .key_ring(KeyRing::new("k1", *TEST_KEY).unwrap())
         .build()
         .unwrap();
     san.create_integration(
@@ -146,3 +148,8 @@ fn main() {
         println!("records_page: {calls} calls, {bytes} body bytes");
     });
 }
+
+/// The key ring key of the tests in this file, random for each process.
+/// `CodeQL` (`rust/hard-coded-cryptographic-value`) reports a key in the
+/// source, also in a test.
+static TEST_KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);

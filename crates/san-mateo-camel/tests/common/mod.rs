@@ -9,6 +9,8 @@
     clippy::result_large_err
 )]
 
+use std::sync::LazyLock;
+
 use std::sync::Arc;
 
 use camel_api::{BoxProcessor, CamelError, Exchange, Message};
@@ -112,7 +114,7 @@ pub async fn harness() -> Harness {
         .environment(EnvironmentConfig::new("prod", "sk_test_prod_0123456789"))
         .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
         .store(Arc::new(MemoryStore::new()))
-        .key_ring(KeyRing::new("k1", [42; 32]).unwrap())
+        .key_ring(KeyRing::new("k1", *TEST_KEY).unwrap())
         .transport(Arc::new(http.clone()))
         .clock(Arc::new(ManualClock::new(from_ms(1_700_000_000_000))))
         .entropy(Arc::new(SeqEntropy::default()))
@@ -213,3 +215,8 @@ pub fn harvest_retryable(err: &CamelError) -> bool {
         _ => true,
     }
 }
+
+/// The key ring key of the tests in this file, random for each process.
+/// `CodeQL` (`rust/hard-coded-cryptographic-value`) reports a key in the
+/// source, also in a test.
+static TEST_KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);

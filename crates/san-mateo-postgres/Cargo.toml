@@ -25,6 +25,8 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# The tests make each key at run time: CodeQL reports a key in the source.
+rand.workspace = true
 san-mateo = { workspace = true, features = ["test-support"] }
 futures.workspace = true
 url.workspace = true
