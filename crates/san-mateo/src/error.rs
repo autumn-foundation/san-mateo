@@ -307,12 +307,22 @@ impl Error {
     }
 
     /// Returns the API body: `{"error": {"code", "message"}}`. A held call
-    /// adds `approval`, the ticket to wait for (ADR 0050).
+    /// adds `approval`, the ticket to wait for (ADR 0050). A provider error
+    /// adds `upstream_status`, the HTTP status of the provider, when the
+    /// provider gave one. A remote caller needs it for
+    /// [`Error::is_retryable`].
     #[must_use]
     pub fn body_json(&self) -> serde_json::Value {
         let mut error = serde_json::json!({"code": self.code(), "message": self.public_message()});
         if let Self::ApprovalPending(ticket) = self {
             error["approval"] = ticket.to_json();
+        }
+        if let Self::Provider {
+            status: Some(status),
+            ..
+        } = self
+        {
+            error["upstream_status"] = serde_json::json!(status);
         }
         serde_json::json!({ "error": error })
     }
