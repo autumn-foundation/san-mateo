@@ -1,8 +1,10 @@
 //! The OCSF export of the grant call log (ADR 0022).
 //!
 //! Each call through a grant is one OCSF 1.3.0 event of the class API
-//! Activity (6003). The events come oldest first, in the order `(at, id)`
-//! of the store. An opaque cursor holds the `(at, id)` of the last event.
+//! Activity (6003). The events come in the order in which the calls entered
+//! the log. The order of their start times does not do: a slow call enters
+//! the log after a collector passed its start. An opaque cursor names the
+//! last event.
 //! The export adds no body, no query string and no token: it reads only the
 //! log, which holds none of them.
 
@@ -20,10 +22,10 @@ use super::{SanMateo, invalid};
 use crate::error::Result;
 use crate::policy::{
     GRANT_ALLOW, GRANT_APPROVAL_DENIED, GRANT_APPROVAL_PENDING, GRANT_EXHAUSTED, GRANT_EXPIRED,
-    GRANT_METHOD, GRANT_NO_INTEGRATION, GRANT_NO_PURPOSE, GRANT_OTHER_END_USER, GRANT_PATH,
-    GRANT_POLICY_DENIED, GRANT_POLICY_UNAVAILABLE, GRANT_RATE_LIMITED, GRANT_READ_ONLY,
-    GRANT_REVOKED, GRANT_TOOL, OCSF_INFORMATIONAL, OCSF_LOW, OCSF_MEDIUM, OCSF_SUCCESS,
-    ocsf_outcome,
+    GRANT_INVALID_REQUEST, GRANT_METHOD, GRANT_NO_INTEGRATION, GRANT_NO_PURPOSE,
+    GRANT_OTHER_END_USER, GRANT_PATH, GRANT_POLICY_DENIED, GRANT_POLICY_UNAVAILABLE,
+    GRANT_RATE_LIMITED, GRANT_READ_ONLY, GRANT_REVOKED, GRANT_TOOL, OCSF_INFORMATIONAL, OCSF_LOW,
+    OCSF_MEDIUM, OCSF_SUCCESS, ocsf_outcome,
 };
 use crate::store::{GrantCallRow, GrantRow};
 
@@ -37,7 +39,7 @@ pub const MAX_AUDIT_PAGE: u32 = 1_000;
 /// One page of the OCSF export.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditPage {
-    /// The events, oldest first.
+    /// The events, in the order in which the calls entered the log.
     pub events: Vec<Value>,
     /// The cursor of the next page. `None` when no more rows exist now.
     pub next_cursor: Option<String>,
@@ -63,6 +65,7 @@ pub const fn verdict_name(verdict: u8) -> &'static str {
         GRANT_RATE_LIMITED => "rate_limited",
         GRANT_APPROVAL_PENDING => "approval_pending",
         GRANT_APPROVAL_DENIED => "approval_denied",
+        GRANT_INVALID_REQUEST => "invalid_request",
         _ => "unknown",
     }
 }
@@ -87,7 +90,10 @@ const fn severity_name(id: u8) -> &'static str {
     }
 }
 
-/// The cursor of a row: base64url of `<nanoseconds>.<id>`.
+/// The cursor of a row: base64url of `<nanoseconds>.<id>`. Only the id
+/// gives the place in the log. The time stays, so that a cursor of an older
+/// server works here, and a cursor of this server works there during an
+/// upgrade.
 fn encode_cursor(at: DateTime<Utc>, id: Uuid) -> String {
     let nanos = at
         .timestamp_nanos_opt()
@@ -95,14 +101,14 @@ fn encode_cursor(at: DateTime<Utc>, id: Uuid) -> String {
     URL_SAFE_NO_PAD.encode(format!("{nanos}.{id}"))
 }
 
-fn decode_cursor(cursor: &str) -> Result<(DateTime<Utc>, Uuid)> {
+/// The id of the row that `cursor` names.
+fn decode_cursor(cursor: &str) -> Result<Uuid> {
     let bad = || invalid("the cursor is not valid");
     let text = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| bad())?;
     let text = String::from_utf8(text).map_err(|_| bad())?;
     let (nanos, id) = text.split_once('.').ok_or_else(bad)?;
-    let nanos: i64 = nanos.parse().map_err(|_| bad())?;
-    let id = Uuid::parse_str(id).map_err(|_| bad())?;
-    Ok((DateTime::from_timestamp_nanos(nanos), id))
+    nanos.parse::<i64>().map_err(|_| bad())?;
+    Uuid::parse_str(id).map_err(|_| bad())
 }
 
 /// Maps one call of the log to an OCSF API Activity event. `grant` adds
@@ -231,10 +237,15 @@ impl SanMateo {
     /// environment (`GET /audit/ocsf`). `cursor` is the `next_cursor` of the
     /// page before. `limit` is 1 to [`MAX_AUDIT_PAGE`].
     ///
+    /// The events come in the order in which the calls entered the log. So a
+    /// call that is still in flight comes after each cursor given out
+    /// before it ended.
+    ///
     /// # Errors
     ///
-    /// [`crate::Error::Invalid`] for an unknown environment, a bad cursor or
-    /// a bad limit, and store errors.
+    /// [`crate::Error::Invalid`] for an unknown environment, a bad
+    /// cursor, a cursor of a call that is not in the log of `env` or a bad
+    /// limit, and store errors.
     pub async fn audit_ocsf(
         &self,
         env: &str,
@@ -426,7 +437,7 @@ mod tests {
 
     #[test]
     fn each_verdict_has_a_name() {
-        for v in 0..=GRANT_APPROVAL_DENIED {
+        for v in 0..=GRANT_INVALID_REQUEST {
             assert_ne!(verdict_name(v), "unknown");
         }
         assert_eq!(verdict_name(200), "unknown");
@@ -466,7 +477,7 @@ mod tests {
     fn cursors_round_trip_with_nanoseconds() {
         let at = Utc.timestamp_opt(1_700_000_000, 123_456_789).unwrap();
         let id = Uuid::new_v4();
-        assert_eq!(decode_cursor(&encode_cursor(at, id)).unwrap(), (at, id));
+        assert_eq!(decode_cursor(&encode_cursor(at, id)).unwrap(), id);
         for bad in [
             "",
             "!!",

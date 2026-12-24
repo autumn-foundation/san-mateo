@@ -80,8 +80,38 @@ spec proves:
   live token of an expired grant;
 - `lemma_txn_token_is_short`: a token never lives longer than
   `MAX_TXN_TOKEN_TTL_MS` (5 minutes), whatever the configuration asks;
-- `lemma_txn_token_live_while_the_chain_is_live`: the proxy never sends a
-  token that is already expired.
+- `lemma_txn_token_live_while_the_chain_is_live`: a new token of a live
+  chain expires later than it is made, in milliseconds.
+
+The `exp` claim has whole seconds, so a token ends at the start of the
+second of its expiry. `policy::txn_token_live(now, expiry)` checks that,
+and the grant proxy asks it before each send. The Verus spec proves:
+
+- `lemma_new_txn_token_is_live_to_the_last_second`: a new token is live
+  exactly while `now` is before the last whole second of the chain;
+- `lemma_live_txn_token_has_a_live_chain`: a token that passes the check
+  has a live chain.
+
+### One token for each send
+
+A wait can be longer than the life of a token: the proxy obeys a
+`Retry-After` of up to 60 seconds, and the default life is 60 seconds.
+Thus each retry, and the send after a token refresh, carries a new token
+with a new `iat` and `exp`. The other claims do not change: `txn` still
+names the one call log entry. The first send gets a new token too when the
+policy hook or the read of the connection took longer than the token
+lives.
+
+When the chain ends before the next whole second, no token can be live:
+
+- a new call is refused as `grant_expired`, before the approval and the
+  charge, and the preflight says the same;
+- a retry is not sent and not charged. The agent gets the last reply, for
+  example the 429.
+
+We did not limit the wait of a retry to the life of the token. A provider
+that asks for a long wait would then refuse calls that can go through, and
+a short `ttl_ms` would turn the retries off.
 
 ### The OCSF export
 
@@ -102,8 +132,11 @@ No `Store` method and no migration. The chain is the walk of `parent_id`.
   grants above it, the end user and the call, and can refuse or log on
   them. It can also refuse a call with no token.
 - A token is a bearer token. It is bound to one audience, one path and
-  one method, and lives at most 5 minutes. A retry of the same call uses
-  the same token.
+  one method, and lives at most 5 minutes. A retry of the same call has a
+  new token with the same `txn`, so an upstream must not refuse a second
+  token of one `txn` as a replay.
+- For an integration with transaction tokens, a grant ends up to 1 second
+  before its `expires_at`: at its last whole second.
 - The token names grants by id. The owner reads the names with
   `GET /grants/{id}`. When a grant gets a workload actor (token exchange,
   RFC 8693), each entry can carry it as `iss` and `sub`.

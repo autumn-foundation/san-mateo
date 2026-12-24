@@ -175,7 +175,7 @@ The server reads these variables:
 | `SAN_MATEO_LOOKUP_KEY_ID` | Key id for lookup hashes. Default: the active key. Required with old keys. |
 | `SAN_MATEO_ENVIRONMENTS` | Environment ids, comma separated. Default `dev`. |
 | `SAN_MATEO_<ENV>_SECRET_KEY` | Secret key of each environment. Required. |
-| `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. |
+| `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. Default: `<server URL>/oauth/callback`. Another host or path must get to that route, through a proxy or a redirect. The browser then goes to the default URL to end the flow. |
 | `SAN_MATEO_<ENV>_WEBHOOK_URL`, `..._WEBHOOK_URL_SECONDARY` | Webhook URLs. |
 | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. See [Grants for agents](#grants-for-agents). |
 | `SAN_MATEO_<ENV>_GRANT_APPROVAL_URL` | The page of the app where a person approves a held grant call. See [Approval-gated grants](#approval-gated-grants). |
@@ -474,8 +474,10 @@ async fn show_plan(san: &SanMateo, file: &str) -> san_mateo::Result<()> {
 ```
 
 The server does the same with `san-mateo plan`. Run it with the
-environment of the server. It runs no migration. The exit code is 0 when
-apply can run and 3 when apply would fail:
+environment of the server. It runs no migration and makes no database
+file. When the SQLite file or the tables do not exist yet, a warning on
+stderr says so, and the plan shows each integration as new. The exit code
+is 0 when apply can run and 3 when apply would fail:
 
 ```text
 plan for environment prod
@@ -557,7 +559,8 @@ config are `REDACTED`:
 ```
 
 A refused call gives `allowed: false` and the `refusal` of the proxy, for
-example `forbidden_host`. See [ADR 0034](docs/adr/0034-proxy-explain.md).
+example `forbidden_host`, or `connection_refresh_backoff` when the token
+has expired and its refresh failed a short time ago. See [ADR 0034](docs/adr/0034-proxy-explain.md).
 
 Why does a provider webhook get 401, or go to no connection? Send the same
 raw body, headers and query to `POST /explain/webhook/{key}` (scope
@@ -956,17 +959,21 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   grant of it. A revoked grant stops each grant under it.
 - **Call log.** `GET /grants/{id}/calls` lists each call, allowed or
   refused, with its verdict. It holds no body, header or query string.
+  A call that San Mateo cannot read (a bad goal, intent, header or body)
+  has the verdict `invalid_request`, and the log keeps no bad text.
 - **Fit.** `GET /grants/{id}/fit` reads the call log of the grant and of
   its children, and gives the narrowest grant that allows each past call:
   each integration is `drop` (no call), `read` (no write) or `write`.
   `narrow` is a body for `POST /grants/narrow`. The fit never adds write
   access. See [ADR 0038](docs/adr/0038-grant-fit.md).
 - **Tree.** `GET /grants/{id}/tree` shows the grant and each grant that
-  was narrowed from it, depth first. Each node has its own `standing`
-  and its `effective_standing` in the full chain (`live`, `revoked`,
-  `expired` or `exhausted`), and the calls left of both. The children
-  share the calls of their parent: `oversubscribed` is true when the
-  live children were promised more calls than the parent has left. See
+  was narrowed from it, depth first. Each node has the fields of
+  `GET /grants/{id}`, for example `require_purpose` and `revoked_at`. It
+  also has its own `standing` and its `effective_standing` in the full
+  chain (`live`, `revoked`, `expired` or `exhausted`), and the calls left
+  of both. The children share the calls of their parent:
+  `oversubscribed` is true when the live children were promised more
+  calls than the parent has left. See
   [ADR 0039](docs/adr/0039-grant-tree.md).
 - **Release.** `POST /grant/release` with the grant token ends the grant
   when the work is done. With `{"grant_id": "..."}` it ends a grant that
@@ -1232,6 +1239,9 @@ integrations = [{ key = "billing", audience = "billing.acme.example" }]
   of the upstream joins the audit export.
 - A token lives `ttl_ms` (default 1 minute, at most 5 minutes) and never
   past the first expiry of a grant of the chain. Verus proves both.
+- Each retry of a call carries a new token with the same `txn`. `exp` has
+  whole seconds, so a call in the last part-second of a grant gives
+  `grant_expired`.
 - `intent = true` adds `agentic_ctx.intent`. It is off by default: the
   intent is untrusted text of the agent. The goal never goes upstream.
 - A `Txn-Token` header of the agent never goes upstream.
@@ -1462,7 +1472,7 @@ the host to San Mateo. See
 
 San Mateo logs each grant call, with its verdict. `GET /audit/ocsf` returns
 that log as [OCSF](https://schema.ocsf.io/1.3.0/classes/api_activity) 1.3.0
-API Activity events, oldest first, for a SIEM. The key needs the scope
+API Activity events, for a SIEM. The key needs the scope
 `environment:audit:read`, and it reads no other data.
 
 ```text
@@ -1471,7 +1481,13 @@ GET /audit/ocsf?limit=500&cursor=<next_cursor>
 ```
 
 - The body is `{"data": [...], "next_cursor": "..."}`. A null cursor means
-  no more rows exist now. Keep the last cursor and ask again later.
+  no more rows exist now. Keep the last cursor and ask again later. Rows
+  after that cursor can come again: `metadata.uid` is the id of the call.
+- The events come in the order in which the calls ended. `time` is the
+  start of a call, so it can go back. A slow call comes after the calls
+  that ended before it, and a collector that keeps its cursor gets it.
+- A cursor of a call that is not in the log, for example after a restore of
+  an old backup, gives 400. Start again with no cursor.
 - `actor.user.uid` is the end user, `actor.session.uid` the grant, and
   `actor.app_name` the name of the grant.
 - A refused call is `Failure` with severity `Medium`. An allowed call with

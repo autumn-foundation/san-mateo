@@ -16,6 +16,7 @@ use super::{
     EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow, GrantWindowRow,
     IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation,
     OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted, charge_window,
+    unknown_grant_call,
 };
 use crate::error::{Error, Result};
 use crate::records::{
@@ -193,6 +194,7 @@ impl Store for MemoryStore {
         if let Some(old) = existing {
             row.id = old.id;
             row.created_at = old.created_at;
+            row.last_fetched_at = old.last_fetched_at;
             row.version = old.version + 1;
         }
         g.by_key.insert(key, row.id);
@@ -263,6 +265,7 @@ impl Store for MemoryStore {
         }
         let old_key = key_of(stored);
         let mut next = row.clone();
+        next.last_fetched_at = stored.last_fetched_at;
         next.version = row.version + 1;
         g.by_key.remove(&old_key);
         g.by_key.insert(key_of(&next), next.id);
@@ -1084,19 +1087,16 @@ impl Store for MemoryStore {
     async fn list_environment_grant_calls(
         &self,
         env: &str,
-        after: Option<(DateTime<Utc>, Uuid)>,
+        after: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>> {
-        let mut rows: Vec<GrantCallRow> = self
-            .lock()
-            .grant_calls
-            .iter()
-            .filter(|c| c.environment == env && after.is_none_or(|a| (c.at, c.id) > a))
-            .cloned()
-            .collect();
-        rows.sort_by_key(|a| (a.at, a.id));
-        rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-        Ok(rows)
+        let data = self.lock();
+        let mut rows = data.grant_calls.iter().filter(|c| c.environment == env);
+        if let Some(id) = after {
+            rows.find(|c| c.id == id).ok_or_else(unknown_grant_call)?;
+        }
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(rows.take(limit).cloned().collect())
     }
 
     async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {

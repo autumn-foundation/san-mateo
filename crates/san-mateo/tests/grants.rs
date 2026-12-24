@@ -5,6 +5,8 @@
 
 mod common;
 
+use std::collections::BTreeSet;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::*;
@@ -641,6 +643,72 @@ fn node<'a>(t: &'a Value, id: &str) -> &'a Value {
         .iter()
         .find(|nd| nd["id"] == id)
         .unwrap_or_else(|| panic!("no node {id} in {t}"))
+}
+
+/// The property names of a schema of the API reference, `allOf` and
+/// `$ref` included.
+fn documented(spec: &Value, schema: &Value) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    if let Some(r) = schema["$ref"].as_str() {
+        names.extend(documented(
+            spec,
+            spec.pointer(r.trim_start_matches('#')).unwrap(),
+        ));
+    }
+    for part in schema["allOf"].as_array().into_iter().flatten() {
+        names.extend(documented(spec, part));
+    }
+    names.extend(
+        schema["properties"]
+            .as_object()
+            .into_iter()
+            .flat_map(|p| p.keys().cloned()),
+    );
+    names
+}
+
+#[tokio::test]
+async fn tree_holds_what_the_grant_read_holds_for_each_grant() {
+    let h = ready().await;
+    let (root, root_token) = new_grant(&h, crm_grant("user-1", false)).await;
+    let (strict, _) = narrow(
+        &h,
+        &root_token,
+        json!({"display_name": "strict", "require_purpose": true}),
+    )
+    .await;
+    let (gone, _) = narrow(&h, &root_token, json!({"display_name": "gone"})).await;
+    let r = call(&h, "DELETE", &format!("/grants/{gone}"), &[AUTH], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+
+    let t = tree(&h, &root).await;
+    for id in [&root, &strict, &gone] {
+        let r = call(&h, "GET", &format!("/grants/{id}"), &[AUTH], None).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let grant = r.json()["data"].clone();
+        let nd = node(&t, id);
+        for (key, value) in grant.as_object().unwrap() {
+            assert_eq!(nd.get(key), Some(value), "{key} of {id}");
+        }
+    }
+    assert_eq!(node(&t, &root)["end_user_id"], "user-1");
+    assert_eq!(node(&t, &root)["require_purpose"], false);
+    assert_eq!(node(&t, &root)["revoked_at"], Value::Null);
+    assert_eq!(node(&t, &strict)["require_purpose"], true);
+    assert!(node(&t, &gone)["revoked_at"].is_string());
+
+    // The API reference lists each field of a node, and no other.
+    let spec: Value = serde_norway::from_str(include_str!("../openapi.yaml")).unwrap();
+    let schema = spec
+        .pointer("/components/schemas/GrantTree/properties/data/properties/nodes/items")
+        .unwrap();
+    let sent: BTreeSet<String> = node(&t, &root)
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(documented(&spec, schema), sent);
 }
 
 #[tokio::test]

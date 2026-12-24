@@ -19,7 +19,7 @@ use san_mateo::store::{
     EnvironmentStateRow, GrantActor, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow,
     GrantWindowRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow,
     McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
-    charge_window,
+    charge_window, unknown_grant_call,
 };
 use san_mateo::{Error, Result};
 use uuid::Uuid;
@@ -33,6 +33,8 @@ use crate::rows::{self, ConnectionDb, SessionData, SyncData};
 use crate::schema::MIGRATIONS;
 #[cfg(test)]
 use crate::schema::full_migrations_sql;
+
+mod read_only;
 
 /// The longest wait for the write lock of the file.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -464,6 +466,25 @@ impl SqliteStore {
         })
         .await
         .map_err(db)?
+    }
+
+    /// Returns `true` when [`SqliteStore::migrate`] ran on the database, also
+    /// when it ran in an older version. `false` means that the database has
+    /// no San Mateo tables. It writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`san_mateo::Error::Store`] when SQLite cannot read the file.
+    pub async fn is_migrated(&self) -> Result<bool> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema \
+                 WHERE type = 'table' AND name = 'sm_schema_migrations')",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .await
     }
 
     /// Applies the migrations that are not applied yet. Returns the versions
@@ -936,8 +957,8 @@ impl Store for SqliteStore {
                 &new.connection_id,
             )?
             .is_none();
-            // A replace keeps `id` and `created_at`, and adds one to
-            // `version`.
+            // A replace keeps `id`, `created_at` and `last_fetched_at`, and
+            // adds one to `version`.
             let stored = tx.query_row(
                 &format!(
                     "INSERT INTO sm_connections ({CONNECTION_COLUMNS}) VALUES \
@@ -1038,8 +1059,9 @@ impl Store for SqliteStore {
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>> {
         let new = ConnectionDb::from_row(row)?;
         self.write(move |c| {
-            // `?21` is the version that the caller read. Parameter `?14`
-            // (`created_at`) is not used: a write keeps it.
+            // `?21` is the version that the caller read. Parameters `?14`
+            // (`created_at`) and `?16` (`last_fetched_at`) are not used: a
+            // write keeps them.
             c.query_row(
                 &format!(
                     "UPDATE sm_connections SET {}, version = ?21 + 1 \
@@ -2065,6 +2087,19 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
+        let (env, end_user) = (env.to_owned(), end_user_id.to_owned());
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {GRANT_COLUMNS} FROM sm_grants WHERE environment = ?1 \
+                 AND end_user_id = ?2 ORDER BY created_at, id"
+            ))?
+            .query_map(params![env, end_user], read_grant)?
+            .collect()
+        })
+        .await
+    }
+
     async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
         let env = env.to_owned();
         let n = self
@@ -2324,11 +2359,14 @@ impl Store for SqliteStore {
     }
 
     async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {
+        // SQLite has one writer at a time, so the rows commit in the order
+        // of `seq`. No code deletes a row, so `MAX(seq)` never goes back.
         self.write(move |c| {
             c.execute(
                 "INSERT INTO sm_grant_calls (id, environment, grant_id, integration, \
-                 connection_id, method, path, status, verdict, at, goal, intent) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 connection_id, method, path, status, verdict, at, goal, intent, seq) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, \
+                 (SELECT COALESCE(MAX(seq), 0) + 1 FROM sm_grant_calls WHERE environment = ?2))",
                 params![
                     row.id.to_string(),
                     row.environment,
@@ -2370,21 +2408,32 @@ impl Store for SqliteStore {
     async fn list_environment_grant_calls(
         &self,
         env: &str,
-        after: Option<(DateTime<Utc>, Uuid)>,
+        after: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>> {
+        // No cursor: the first row of all. `seq` starts at 1.
+        let seq: i64 = if let Some(id) = after {
+            let env = env.to_owned();
+            self.read(move |c| {
+                c.query_row(
+                    "SELECT seq FROM sm_grant_calls WHERE id = ?1 AND environment = ?2",
+                    params![id.to_string(), env],
+                    |r| r.get(0),
+                )
+                .optional()
+            })
+            .await?
+            .ok_or_else(unknown_grant_call)?
+        } else {
+            0
+        };
         let env = env.to_owned();
-        // No cursor: the first row of all. A text id sorts as its bytes.
-        let (after_at, after_id) = after.map_or((i64::MIN, String::new()), |(at, id)| {
-            (us(at), id.to_string())
-        });
         self.read(move |c| {
             c.prepare(&format!(
                 "SELECT {GRANT_CALL_COLUMNS} FROM sm_grant_calls \
-                 WHERE environment = ?1 AND (at > ?2 OR (at = ?2 AND id > ?3)) \
-                 ORDER BY at, id LIMIT ?4"
+                 WHERE environment = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3"
             ))?
-            .query_map(params![env, after_at, after_id, limit], read_grant_call)?
+            .query_map(params![env, seq, limit], read_grant_call)?
             .collect()
         })
         .await
@@ -2730,7 +2779,12 @@ mod tests {
         for (column, n) in rows::CHANGE_COLUMNS {
             assert_eq!(columns[usize::from(n) - 1], column);
         }
-        for (n, column) in [(1, "id"), (14, "created_at"), (21, "version")] {
+        for (n, column) in [
+            (1, "id"),
+            (14, "created_at"),
+            (16, "last_fetched_at"),
+            (21, "version"),
+        ] {
             assert_eq!(columns[n - 1], column);
         }
     }
