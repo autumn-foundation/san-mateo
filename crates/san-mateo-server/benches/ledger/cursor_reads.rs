@@ -256,7 +256,10 @@ async fn feed_state(san: &SanMateo, readers: &[Reader]) -> String {
 /// same time, half with no intent.
 async fn seed_calls(san: &SanMateo, count: usize) {
     let mut rng = Rng(0xca11 + count as u64);
-    let grants = san.store().list_grants(PROD).await.unwrap();
+    // The grants of the `grants` workload: the year of grants of the `grant
+    // reads` workload makes no calls.
+    let mut grants = san.store().list_grants(PROD).await.unwrap();
+    grants.retain(|g| g.display_name.starts_with("agent for "));
     let mut at = t0() - chrono::Duration::days(365);
     let step = 365 * 86_400_000 / count as i64;
     for n in 0..count {

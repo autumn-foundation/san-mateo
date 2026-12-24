@@ -481,6 +481,9 @@ async fn the_route_migration_fills_the_table_for_old_connections() {
         .position(|(v, _)| *v == "20261212120000_connection_routes")
         .unwrap();
     let (before, after) = san_mateo_postgres::MIGRATIONS.split_at(at);
+    let empty = PgStore::connect(&scoped, 1).unwrap();
+    assert!(!empty.is_migrated().await.unwrap(), "the schema is empty");
+    drop(empty);
     let after: Vec<&str> = after.iter().map(|(v, _)| *v).collect();
     {
         let mut c = AsyncPgConnection::establish(&scoped).await.unwrap();
@@ -515,6 +518,7 @@ async fn the_route_migration_fills_the_table_for_old_connections() {
         .unwrap();
     }
     let s = PgStore::connect(&scoped, 2).unwrap();
+    assert!(s.is_migrated().await.unwrap(), "an older version migrated");
     assert_eq!(s.migrate().await.unwrap(), after);
     let find = async |key: &str, value: &str| {
         let filter = san_mateo::store::ConnectionFilter {
