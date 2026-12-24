@@ -430,18 +430,34 @@ paths:
       description: >-
         The browser must send the flow cookie that `GET /oauth/connect/{key}`
         set. A callback from another browser gets `invalid_oauth_state` and
-        does not use the state (RFC 9700, section 4.7.1).
+        does not use the state (RFC 9700, section 4.7.1). An `OAUTH1`
+        callback has no `state`: `oauth_token` finds the flow, or `denied`
+        when the provider sends only that parameter on a denial.
+        The cookie is on the host of the server URL. When an environment has
+        a callback URL on another host or path, a callback with no cookie
+        gets one redirect to `/oauth/callback` of the server URL.
       security: []
       parameters:
         - { name: code, in: query, schema: { type: string } }
         - { name: state, in: query, schema: { type: string } }
         - { name: error, in: query, schema: { type: string } }
+        - { name: oauth_token, in: query, schema: { type: string } }
+        - { name: oauth_verifier, in: query, schema: { type: string } }
+        - { name: denied, in: query, schema: { type: string } }
+        - name: sm_returned
+          in: query
+          description: Set by the redirect to the server URL. It stops a second redirect.
+          schema: { type: string }
       responses:
         "200":
           description: The result page.
           content:
             text/html:
               schema: { type: string }
+        "302":
+          description: >-
+            Redirect to the callback of the server URL, with the same query
+            and `sm_returned=1`.
         "400":
           description: The result page with an error.
           content:
@@ -1727,6 +1743,8 @@ paths:
         second release is not an error: it ends nothing and keeps the
         first `revoked_at`. `ended` is the number of grants that the grant
         proxy allowed before the release and refuses now (ADR 0040).
+        A `null` body or a `null` `grant_id` gives 400 `invalid_body` and
+        ends nothing.
       requestBody:
         required: false
         content:
@@ -2202,6 +2220,7 @@ paths:
       description: |
         Gives the grant and each grant that was narrowed from it, depth
         first, the children of a grant in the order of their creation.
+        Each node has the fields of `GET /grants/{id}`.
         `standing` is the state of the grant alone: `live`, `revoked`,
         `expired` or `exhausted`. `effective_standing` and
         `effective_calls_left` look at the full chain, ancestors above the
@@ -3071,7 +3090,7 @@ components:
                   refusal:
                     type: [object, "null"]
                     properties:
-                      code: { type: string, examples: [forbidden_host, invalid_template] }
+                      code: { type: string, examples: [forbidden_host, invalid_template, connection_refresh_backoff, connection_refresh_exhausted] }
                       message: { type: string }
                   headers:
                     type: array
@@ -3083,8 +3102,8 @@ components:
                         value: { type: string }
                         source: { type: string, enum: [provider, auth, caller] }
                   signature: { type: [string, "null"], enum: [oauth1, null] }
-                  refresh_first: { type: boolean }
-                  refresh_on_401: { type: boolean }
+                  refresh_first: { type: boolean, description: "False when a refresh is due but cannot start after a failed refresh." }
+                  refresh_on_401: { type: boolean, description: "False when a refresh cannot start after a failed refresh." }
                   idempotent: { type: boolean }
                   max_attempts: { type: integer, minimum: 1 }
                   retry_on: { type: array, items: { type: integer } }
@@ -3143,38 +3162,18 @@ components:
             nodes:
               type: array
               items:
-                type: object
-                properties:
-                  id: { type: string, format: uuid }
-                  parent_id: { type: [string, "null"], format: uuid }
-                  depth: { type: integer }
-                  display_name: { type: string }
-                  integrations:
-                    type: array
-                    items:
-                      type: object
-                      properties:
-                        key: { type: string }
-                        write: { type: boolean }
-                  expires_at: { type: string, format: date-time }
-                  last_used_at: { type: [string, "null"], format: date-time }
-                  actor:
-                    description: "The workload that holds the grant (ADR 0048), or null."
-                    oneOf:
-                      - type: "null"
-                      - type: object
-                        properties:
-                          issuer: { type: string }
-                          subject: { type: string }
-                  uses: { type: integer }
-                  max_uses: { type: [integer, "null"] }
-                  calls_left: { type: [integer, "null"], description: The calls that the grant alone has left. Null with no limit. }
-                  standing: { type: string, enum: [live, revoked, expired, exhausted] }
-                  effective_standing: { type: string, enum: [live, revoked, expired, exhausted] }
-                  effective_calls_left: { type: [integer, "null"], description: The fewest calls left of a grant in the full chain. Null with no limit. }
-                  children: { type: integer }
-                  promised: { type: integer }
-                  oversubscribed: { type: boolean }
+                allOf:
+                  - $ref: "#/components/schemas/Grant"
+                  - type: object
+                    properties:
+                      depth: { type: integer }
+                      calls_left: { type: [integer, "null"], description: The calls that the grant alone has left. Null with no limit. }
+                      standing: { type: string, enum: [live, revoked, expired, exhausted] }
+                      effective_standing: { type: string, enum: [live, revoked, expired, exhausted] }
+                      effective_calls_left: { type: [integer, "null"], description: The fewest calls left of a grant in the full chain. Null with no limit. }
+                      children: { type: integer }
+                      promised: { type: integer }
+                      oversubscribed: { type: boolean }
     GrantRunway:
       type: object
       properties:
@@ -3221,6 +3220,12 @@ components:
           properties:
             code: { type: string, examples: [unknown_connection, ambiguous_connection] }
             message: { type: string }
+            upstream_status:
+              type: integer
+              description: >-
+                The HTTP status that the provider gave, for a provider error
+                such as `refresh_failed`. Absent when the provider gave no
+                HTTP status.
     Tags:
       type: object
       additionalProperties: { type: string }
@@ -3366,7 +3371,8 @@ components:
         status: { type: [integer, "null"] }
         verdict:
           type: string
-          enum: [allow, revoked, expired, other_end_user, no_integration, read_only, exhausted, no_purpose, policy_denied, policy_unavailable, method, path, tool, rate_limited, approval_pending, approval_denied]
+          enum: [allow, revoked, expired, other_end_user, no_integration, read_only, exhausted, no_purpose, policy_denied, policy_unavailable, method, path, tool, rate_limited, approval_pending, approval_denied, invalid_request]
+          description: "`invalid_request` is a call that San Mateo refused before the grant check, for a bad goal, intent, header or body. Its goal and intent keep only valid text."
         at: { type: string, format: date-time }
         goal: { type: [string, "null"], description: "The task of the user, as the agent tells it. Untrusted text." }
         intent: { type: [string, "null"], description: "The reason of the agent for this call. Untrusted text." }

@@ -867,6 +867,82 @@ async fn plan_exit_codes() {
     assert!(text.contains("no such provider"), "{text}");
 }
 
+/// The name and the bytes of each file in `dir`.
+#[cfg(feature = "sqlite")]
+fn dir_bytes(dir: &std::path::Path) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()))
+        .collect()
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn plan_of_a_sqlite_database_with_no_tables_creates_each_integration() {
+    let path = temp_file("plan-empty", CONFIG_FILE);
+    let dir = std::path::Path::new(&path).parent().unwrap().to_owned();
+    std::fs::write(dir.join("empty.db"), "").unwrap();
+    let before = dir_bytes(&dir);
+    let empty = format!("sqlite://{}", dir.join("empty.db").display());
+    for url in [empty.as_str(), "sqlite::memory:"] {
+        let mut e = base();
+        e.extend([
+            ("SAN_MATEO_CONFIG", path.as_str()),
+            ("GH_CLIENT_SECRET", "gh-secret-value"),
+            ("SAN_MATEO_DATABASE_URL", url),
+        ]);
+        let (code, text) = run_plan(&e).await;
+        assert_eq!(code, 0, "{url}: {text}");
+        assert!(text.contains("1 to create"), "{url}: {text}");
+    }
+    assert_eq!(dir_bytes(&dir), before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The start makes a file but no directory, so it would fail here too.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn plan_fails_when_the_directory_of_the_sqlite_file_does_not_exist() {
+    let path = temp_file("plan-no-dir", CONFIG_FILE);
+    let dir = std::path::Path::new(&path).parent().unwrap().to_owned();
+    let url = format!("sqlite://{}", dir.join("no-such-dir/sm.db").display());
+    let mut e = base();
+    e.extend([
+        ("SAN_MATEO_CONFIG", path.as_str()),
+        ("GH_CLIENT_SECRET", "gh-secret-value"),
+        ("SAN_MATEO_DATABASE_URL", url.as_str()),
+    ]);
+    assert_eq!(run_plan(&e).await, (1, String::new()));
+    let error = san_mateo_server::plan(&ServerConfig::from_env(env(&e)).unwrap())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no-such-dir"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn plan_of_a_postgres_database_with_no_tables_creates_each_integration() {
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: the Postgres plan test does nothing");
+        return;
+    };
+    let path = temp_file("plan-postgres", CONFIG_FILE);
+    // The search path names a schema that does not exist, so the
+    // connection sees no San Mateo table.
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{sep}options=-csearch_path%3Dsm_plan_no_such_schema");
+    let mut e = base();
+    e.extend([
+        ("SAN_MATEO_CONFIG", path.as_str()),
+        ("GH_CLIENT_SECRET", "gh-secret-value"),
+        ("SAN_MATEO_DATABASE_URL", url.as_str()),
+    ]);
+    let (code, text) = run_plan(&e).await;
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("1 to create"), "{text}");
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn plan_reads_the_store_that_build_wrote_and_writes_nothing() {
@@ -879,15 +955,20 @@ async fn plan_reads_the_store_that_build_wrote_and_writes_nothing() {
         ("GH_CLIENT_SECRET", "gh-secret-value"),
         ("SAN_MATEO_DATABASE_URL", url.as_str()),
     ]);
-    // A plan runs no migration: a new file has no tables.
-    let (code, _) = run_plan(&e).await;
-    assert_eq!(code, 1);
+    // The next start makes the missing file, so each integration is new.
+    let before = dir_bytes(&dir);
+    let (code, text) = run_plan(&e).await;
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("+ gh (github): create"), "{text}");
+    assert_eq!(dir_bytes(&dir), before, "the plan made a file");
 
     build(&ServerConfig::from_env(env(&e)).unwrap())
         .await
         .unwrap();
+    let before = dir_bytes(&dir);
     let (code, text) = run_plan(&e).await;
     assert_eq!(code, 0, "{text}");
+    assert_eq!(dir_bytes(&dir), before, "the plan changed a file");
     assert!(
         text.contains("= gh (github): unchanged; secret same"),
         "{text}"
