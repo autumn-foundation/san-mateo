@@ -295,6 +295,15 @@ version change can break the API.
   `effective_calls_left` near 2^64, not `null`. Its children counted in
   the `promised` calls of their parent, so a tree with no limit at all
   said `oversubscribed`. `POST /grant/check` gave `null`.
+- **`RemoteClient` keeps a failed token refresh.** A hosted San Mateo
+  answered `refresh_failed`, and `RemoteClient` gave `Error::Upstream`
+  (`UpstreamError` in Python) with the code `upstream_error`. Now it gives
+  the same `Error::Provider` (`ProviderError`) as `GrantCaller`, with the
+  same code and the same `is_retryable`. The other provider codes and
+  `invalid_template` keep their kind too. For this, the body of a provider
+  error has a new optional field, `error.upstream_status`: the HTTP status
+  that the provider gave. A reply of an older server has no such field,
+  and the error is then retryable, as before (issue #73).
 - **The grant tree holds each field of a grant.** `GET /grants/{id}/tree`
   and `GET /grant/tree` left out `end_user_id`, `require_purpose`,
   `created_at`, `revoked_at`, `approval`, `require_dpop`, `dpop_jkt` and
