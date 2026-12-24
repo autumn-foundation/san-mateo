@@ -86,6 +86,13 @@ version change can break the API.
   `proxy.allowed_hosts`. This needs a catalog entry whose host is a free
   config value with no pattern. The built-in catalog and the Nango catalog
   have no such `OAUTH1` entry.
+- **The call policy hook and the provider get the same path.** The hook
+  (ADR 0049) and the call log got the path as the agent sent it, and the
+  URL parser then removed its dot segments. Thus `/repos/acme/../../admin`
+  passed a rule for `/repos/acme/`, and the provider served `/admin`. Now a
+  grant call whose path the URL parser changes (`..`, `%2e%2e`, `\`, `#`)
+  gets 403 `grant_path`, with or without a hook. The hook is not in a
+  release yet. (#145)
 - **A grant holder cannot end other grants through SSF signals.** The
   `session-revoked` event of a release or a last call named the end user,
   and a San Mateo receiver ends each grant of a named person. Thus a
@@ -103,6 +110,9 @@ version change can break the API.
 
 ### Upgrade
 
+- A grant call with a dot segment, a `\` or a `#` in its path now gets 403
+  `grant_path`. Send the resolved path. In Rust, the endpoint of
+  `SanMateo::grant_proxy` must be a path, not a full URL.
 - Run the new migration `20261220053945_grant_windows` (Postgres and
   SQLite). It adds `sm_grant_windows`.
 - `Store::charge_grants` takes `&[GrantCharge]` instead of `&[Uuid]`

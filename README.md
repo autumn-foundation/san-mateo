@@ -1205,11 +1205,19 @@ The request names the grant (`subject`, type `san_mateo_grant`), `read` or
 goal and intent (`context`). `X-Request-ID` is the id of the call log
 entry. The query string, the headers and the body never go to the engine.
 
+The path is the path that goes upstream, below the base URL of the
+provider. A grant call whose path the URL parser changes (a dot segment
+such as `..` or `%2e%2e`, a `\`, a `#`) gets `grant_path` (403) before the
+engine is asked, with or without an engine. The path is not
+percent-decoded: `/%61dmin` goes to the engine as it is. Decode it in your
+path rules.
+
 - A deny gives `grant_policy_denied` (403). An error, a time out, or a
   reply with no boolean `decision` gives `grant_policy_unavailable`
   (503, retryable). The hook fails closed, and a refused call is not
   charged.
-- `POST /grant/check` asks the engine too, with no path.
+- `POST /grant/check` asks the engine too, with the path when the check
+  has one.
 - In Rust: `SanMateo::builder().authzen(AuthzenConfig::new(url))`, or
   your own engine with `.call_policy(Arc<dyn CallPolicy>)`.
 
