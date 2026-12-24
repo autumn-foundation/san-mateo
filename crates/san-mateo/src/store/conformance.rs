@@ -12,7 +12,7 @@
     missing_docs
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -93,6 +93,8 @@ where
     grant_actor_round_trips(make().await).await;
     grant_approval_mode_round_trips(make().await).await;
     grant_approvals(make().await).await;
+    grant_approval_park_reads_the_decision(make().await).await;
+    grant_approval_equal_calls_share_one_request(make().await).await;
     environment_state(make().await).await;
     record_purge_removes_one_model(make().await).await;
     environments_are_isolated(make().await).await;
@@ -2507,28 +2509,37 @@ pub async fn grant_approvals(s: Arc<dyn Store>) {
     let g = grant(&e, None, 1, None);
     s.insert_grant(g.clone()).await.unwrap();
     let a = approval(&e, g.id, "h1", 10);
-    s.insert_grant_approval(a.clone()).await.unwrap();
+    assert_eq!(s.park_grant_approval(a.clone()).await.unwrap(), a);
     assert_eq!(
         s.get_grant_approval(&e, a.id).await.unwrap(),
         Some(a.clone())
     );
     assert_eq!(s.get_grant_approval(&env(), a.id).await.unwrap(), None);
+    let same_id = GrantApprovalRow {
+        id: a.id,
+        ..approval(&e, g.id, "h9", 10)
+    };
     assert!(matches!(
-        s.insert_grant_approval(a.clone()).await,
+        s.park_grant_approval(same_id).await,
         Err(Error::Conflict(_))
     ));
     // The grant must be in the same environment.
     let stray = approval(&env(), g.id, "h1", 10);
     assert!(matches!(
-        s.insert_grant_approval(stray).await,
+        s.park_grant_approval(stray).await,
         Err(Error::UnknownGrant(_))
     ));
 
-    // The newest request of a call wins.
-    let newer = approval(&e, g.id, "h1", 20);
-    let other_call = approval(&e, g.id, "h2", 30);
-    s.insert_grant_approval(newer.clone()).await.unwrap();
-    s.insert_grant_approval(other_call.clone()).await.unwrap();
+    // An equal call gets the live request. After its end, it gets a new
+    // one, and the newest request of a call wins.
+    let equal = approval(&e, g.id, "h1", 909);
+    assert_eq!(s.park_grant_approval(equal.clone()).await.unwrap(), a);
+    assert_eq!(s.get_grant_approval(&e, equal.id).await.unwrap(), None);
+    let newer = approval(&e, g.id, "h1", 910);
+    let other_call = approval(&e, g.id, "h2", 920);
+    for row in [&newer, &other_call] {
+        assert_eq!(s.park_grant_approval(row.clone()).await.unwrap(), *row);
+    }
     assert_eq!(
         s.find_grant_approval(&e, g.id, "h1").await.unwrap(),
         Some(newer.clone())
@@ -2629,6 +2640,72 @@ pub async fn grant_approvals(s: Arc<dyn Store>) {
     );
 }
 
+/// A decided request stays the request of its call until a call uses it or
+/// its time ends. Another grant has its own requests.
+pub async fn grant_approval_park_reads_the_decision(s: Arc<dyn Store>) {
+    let e = env();
+    let g = grant(&e, None, 1, None);
+    let other = grant(&e, None, 2, None);
+    s.insert_grant(g.clone()).await.unwrap();
+    s.insert_grant(other.clone()).await.unwrap();
+
+    let first = approval(&e, g.id, "h1", 10);
+    s.park_grant_approval(first.clone()).await.unwrap();
+    let elsewhere = approval(&e, other.id, "h1", 11);
+    assert_eq!(
+        s.park_grant_approval(elsewhere.clone()).await.unwrap(),
+        elsewhere
+    );
+    assert!(
+        s.decide_grant_approval(&e, first.id, ApprovalState::Approved, t(20), t(320))
+            .await
+            .unwrap()
+    );
+    let got = s
+        .park_grant_approval(approval(&e, g.id, "h1", 30))
+        .await
+        .unwrap();
+    assert_eq!((got.id, got.state), (first.id, ApprovalState::Approved));
+
+    // A used approval is not live.
+    assert!(s.use_grant_approval(&e, first.id, t(40)).await.unwrap());
+    let second = approval(&e, g.id, "h1", 50);
+    assert_eq!(s.park_grant_approval(second.clone()).await.unwrap(), second);
+
+    // A denial holds until its time ends.
+    assert!(
+        s.decide_grant_approval(&e, second.id, ApprovalState::Denied, t(60), t(360))
+            .await
+            .unwrap()
+    );
+    let got = s
+        .park_grant_approval(approval(&e, g.id, "h1", 359))
+        .await
+        .unwrap();
+    assert_eq!((got.id, got.state), (second.id, ApprovalState::Denied));
+    let third = approval(&e, g.id, "h1", 360);
+    assert_eq!(s.park_grant_approval(third.clone()).await.unwrap(), third);
+}
+
+/// Equal calls that race share one request (issue #157).
+pub async fn grant_approval_equal_calls_share_one_request(s: Arc<dyn Store>) {
+    let e = env();
+    let g = grant(&e, None, 1, None);
+    s.insert_grant(g.clone()).await.unwrap();
+    for round in 0..10 {
+        let hash = format!("h{round}");
+        let calls = (0..8).map(|_| s.park_grant_approval(approval(&e, g.id, &hash, 10)));
+        let ids: BTreeSet<Uuid> = futures::future::join_all(calls)
+            .await
+            .into_iter()
+            .map(|r| r.unwrap().id)
+            .collect();
+        assert_eq!(ids.len(), 1, "round {round}");
+    }
+    let rows = s.list_grant_approvals(&e, None, 100).await.unwrap();
+    assert_eq!(rows.len(), 10);
+}
+
 pub async fn grant_purpose_round_trips(s: Arc<dyn Store>) {
     let e = env();
     let g = GrantRow {
@@ -2699,14 +2776,12 @@ pub async fn environment_grant_calls_page_in_order(s: Arc<dyn Store>) {
         goal: None,
         intent: None,
     };
-    // Two calls at one time: the id breaks the tie. The ids are new on
-    // each run, because a Postgres test database keeps its rows.
-    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-    let (low, high) = if a < b { (a, b) } else { (b, a) };
+    // The times go back, as when a slow call ends after a fast one that
+    // started later. The order is the order of the inserts.
     let rows = [
         call(g2.id, 9, Uuid::new_v4()),
-        call(g1.id, 5, high),
-        call(g2.id, 5, low),
+        call(g1.id, 5, Uuid::new_v4()),
+        call(g2.id, 5, Uuid::new_v4()),
         call(g1.id, 7, Uuid::new_v4()),
     ];
     for r in &rows {
@@ -2719,35 +2794,37 @@ pub async fn environment_grant_calls_page_in_order(s: Arc<dyn Store>) {
     })
     .await
     .unwrap();
-    let want = vec![
-        rows[2].clone(),
-        rows[1].clone(),
-        rows[3].clone(),
-        rows[0].clone(),
-    ];
     assert_eq!(
         s.list_environment_grant_calls(&e, None, 10).await.unwrap(),
-        want
+        rows
     );
     // Page by two: no row repeats and none is skipped.
     let first = s.list_environment_grant_calls(&e, None, 2).await.unwrap();
-    assert_eq!(first, want[..2]);
-    let last = first.last().map(|r| (r.at, r.id));
+    assert_eq!(first, rows[..2]);
+    let last = Some(rows[1].id);
     let second = s.list_environment_grant_calls(&e, last, 2).await.unwrap();
-    assert_eq!(second, want[2..]);
-    let end = second.last().map(|r| (r.at, r.id));
+    assert_eq!(second, rows[2..]);
+    let end = Some(rows[3].id);
     assert!(
         s.list_environment_grant_calls(&e, end, 2)
             .await
             .unwrap()
             .is_empty()
     );
-    // The cursor of the low tie row gives the high one next.
-    let tie = Some((t(5), low));
+    // A call that started before each row, but ended now, comes after the
+    // cursor of the last row (issue 164).
+    let late = call(g1.id, 1, Uuid::new_v4());
+    s.insert_grant_call(late.clone()).await.unwrap();
     assert_eq!(
-        s.list_environment_grant_calls(&e, tie, 1).await.unwrap(),
-        want[1..2]
+        s.list_environment_grant_calls(&e, end, 2).await.unwrap(),
+        vec![late]
     );
+    // A cursor that names no call of the environment is an error, not an
+    // empty page.
+    for (env, id) in [(&e, Uuid::new_v4()), (&other, rows[0].id)] {
+        let got = s.list_environment_grant_calls(env, Some(id), 2).await;
+        assert!(matches!(got, Err(Error::Invalid(_))), "{got:?}");
+    }
     assert_eq!(
         s.list_environment_grant_calls(&other, None, 10)
             .await

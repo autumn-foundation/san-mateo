@@ -50,10 +50,6 @@ const DIFFERENT_FNS: &[(&str, &str)] = &[
         "the Debug output of SqliteStore names its connection source",
     ),
     ("us", "a Durable Object takes integers only up to 2^53 - 1"),
-    (
-        "list_environment_grant_calls",
-        "the first page starts at -JS_SAFE, not i64::MIN, on a Durable Object",
-    ),
     ("migrate", "the sql shim takes params![], not []"),
     ("read", "SqliteStore gets a connection from its source"),
     ("write", "SqliteStore gets a connection from its source"),

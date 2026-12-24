@@ -6,8 +6,10 @@
 //! checks the rules of a request, narrows the rules of a child grant, and
 //! reads and writes them as RFC 9396 `authorization_details`.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 
 use super::{MAX_GRANT_TTL_MS, invalid};
@@ -117,6 +119,47 @@ pub fn call_segments(path: &str) -> Option<Vec<&str>> {
     Some(segments)
 }
 
+/// The path of a proxy call in the form that the proxy sends: with no query
+/// string, and with one leading slash. The proxy cuts the leading slashes
+/// when it joins the path to the base URL, so `//admin` and `admin` both go
+/// upstream as `/admin`.
+///
+/// A full URL stays as it is: [`path_sent_unchanged`] refuses it.
+pub(super) fn call_path(endpoint: &str) -> Cow<'_, str> {
+    let path = endpoint.split_once('?').map_or(endpoint, |(p, _)| p);
+    let rest = path.trim_start_matches('/');
+    if path.len() == rest.len() + 1 || is_full_url(path) {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(format!("/{rest}"))
+    }
+}
+
+/// The proxy cuts the base URL from an endpoint that starts with it, so the
+/// text of a full URL is not the path that goes upstream.
+fn is_full_url(path: &str) -> bool {
+    !path.starts_with('/') && path.contains("://")
+}
+
+/// Returns `true` when the URL parser sends `path` as the same path.
+///
+/// The parser removes dot segments (also `%2e`) and tabs, reads `\` as `/`,
+/// and ends the path at a `#`. After such a change, the call policy hook,
+/// the call log and the person who approves the call see one path, and the
+/// provider serves another. The parser itself is the oracle here, so the
+/// check has no list of forms that can miss one. The check compares the
+/// percent-decoded paths, because the parser also encodes characters such
+/// as a space. That does not change the resource.
+#[must_use]
+pub fn path_sent_unchanged(path: &str) -> bool {
+    if is_full_url(path) {
+        return false;
+    }
+    let path = call_path(path);
+    url::Url::parse(&format!("https://upstream.invalid{path}"))
+        .is_ok_and(|url| percent_decode_str(url.path()).eq(percent_decode_str(&path)))
+}
+
 /// Gives each literal segment text one id, from 2 up. The wildcards are
 /// [`SEG_ONE`] and [`SEG_REST`].
 #[derive(Default)]
@@ -209,14 +252,16 @@ impl GrantCall<'_> {
 }
 
 /// The verdict of the finer rules of `entry` for `call`: [`GRANT_ALLOW`],
-/// or `GRANT_METHOD`, `GRANT_PATH` or `GRANT_TOOL`.
+/// or `GRANT_METHOD`, `GRANT_PATH` or `GRANT_TOOL`. A path that the URL
+/// parser changes gives `GRANT_PATH` also with no path list
+/// ([`path_sent_unchanged`]).
 #[must_use]
 pub fn rules_verdict(entry: &GrantIntegration, call: &GrantCall<'_>) -> u8 {
     match call {
         GrantCall::Proxy { method, path } => grant_detail_check(
             methods_mask(entry.methods.as_deref()),
             method_bit(method),
-            path.is_none_or(|p| path_allowed(entry.paths.as_deref(), p)),
+            path.is_none_or(|p| path_sent_unchanged(p) && path_allowed(entry.paths.as_deref(), p)),
         ),
         GrantCall::Tool { name } => tool_check(
             entry
@@ -543,6 +588,86 @@ mod tests {
         }
         assert!(path_allowed(p.as_deref(), "/repos/acme/x/"));
         assert!(path_allowed(p.as_deref(), "/repos/acme"));
+    }
+
+    #[test]
+    fn a_path_that_the_parser_changes_is_refused_with_no_path_list() {
+        let open = GrantIntegration::new("github", true);
+        for bad in [
+            "/a/../b",
+            "/a/./b",
+            "/a/..",
+            "/a/%2E%2e/b",
+            "/a/.%2e/b",
+            "/a\\b",
+            "/a#b",
+            "/a/.\t./b",
+            "/a/.. ",
+            "/a ",
+            "https://api.example.com/a",
+        ] {
+            assert_eq!(
+                rules_verdict(&open, &proxy("GET", bad)),
+                GRANT_PATH,
+                "{bad}"
+            );
+        }
+        for good in [
+            "",
+            "/",
+            "/a/",
+            "a/b",
+            "//a",
+            "/a//b",
+            "/a%2Fb",
+            "/a%2ejson",
+            "/...",
+            "/a b/c",
+            "/caf\u{e9}",
+            "/a;v=1",
+            "/a:b",
+            "/%zz",
+            "/%00",
+            "/x/https://e.com",
+        ] {
+            assert_eq!(
+                rules_verdict(&open, &proxy("GET", good)),
+                GRANT_ALLOW,
+                "{good}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_path_has_no_query_and_one_leading_slash() {
+        for (endpoint, path) in [
+            ("/a?b=/../c", "/a"),
+            ("//a", "/a"),
+            ("a/b", "/a/b"),
+            ("", "/"),
+            ("https://e.com/a?b", "https://e.com/a"),
+        ] {
+            assert_eq!(call_path(endpoint), path, "{endpoint}");
+        }
+    }
+
+    proptest::proptest! {
+        /// An allowed path goes upstream below the base URL, and as the
+        /// path that the hook and the log get.
+        #[test]
+        fn an_unchanged_path_stays_below_the_base(
+            path in r"(/|\\|\.|%2e|%2E|%2f|\t| |#|a|:|é){0,12}",
+        ) {
+            if path_sent_unchanged(&path) {
+                let sent = crate::proxy::join_url("https://e.com/v1", &path).unwrap();
+                let sent = url::Url::parse(&sent).unwrap();
+                let want = format!("/v1{}", call_path(&path));
+                proptest::prop_assert!(
+                    percent_decode_str(sent.path()).eq(percent_decode_str(&want)),
+                    "{path:?} went out as {sent}"
+                );
+            }
+        }
     }
 
     #[test]
