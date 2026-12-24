@@ -80,6 +80,11 @@ version change can break the API.
   `proxy.allowed_hosts`. This needs a catalog entry whose host is a free
   config value with no pattern. The built-in catalog and the Nango catalog
   have no such `OAUTH1` entry.
+- **A token exchange binds its subject grant.** The first good DPoP proof
+  binds a grant with `require_dpop` and no `dpop_jkt`. A token exchange
+  bound only the child, so another key could still take the subject grant.
+  Now it binds the subject grant too. DPoP grants are not in a release
+  yet. (#159)
 
 ### Upgrade
 
@@ -265,6 +270,11 @@ version change can break the API.
   stopped. The grant MCP server has a `grant_release` tool.
   `SanMateo::release_grant` and `GrantRelease` in Rust.
   `policy::grant_release_reaches`, proved in Verus. ADR 0040.
+- **`Store::list_end_user_grants`.** The grant tree, the grant runway, the
+  grant fit, a grant release and a security event read all grants of the
+  environment to find those of one end user. Now they read only the grants
+  of that end user. The method has a default that filters `list_grants`,
+  so a store of your own still compiles. No migration.
 - **`Store::list_connection_keys` and `Store::get_connections`.** The sync
   scheduler and `GET /sync/status` read only the id and the connection id
   of each connection of an integration, not the full rows. The scheduler
@@ -336,9 +346,23 @@ version change can break the API.
   sent the approved write up to 10 times. Now an approved call gets
   no retry, and the next send asks a person again. The send after a token
   refresh does not change. ADR 0050 (#158).
+- **A grant retry carries a live transaction token.** The grant proxy made
+  the `Txn-Token` one time, so a retry after a wait longer than its life
+  went out with an expired token. Now each retry, and the send after a
+  token refresh, has a new token with the same `txn`. `exp` has whole
+  seconds: a call in the last part-second of a grant now gives
+  `grant_expired`, and a retry that would go out after the grant ends is
+  not sent or charged. New in Rust: `policy::txn_token_live`, with Verus
+  proofs. ADR 0045. Issue #165.
 
 ### Changed
 
+- **An MCP tool call does not build the REST router again.** Each tool call
+  of `POST /mcp` and `POST /grant/mcp` made all the routes of the API, used
+  one of them and dropped them. Now an API router keeps one REST router for
+  its tool calls. The first tool call makes it. A `proxy` tool call with a
+  4 KiB reply uses 48.2 % fewer instructions and 50.9 % fewer heap blocks.
+  The replies do not change. See `docs/perf/grant_mcp/`.
 - **The connect pages tell the person what to do next.** Each error page
   and each form error has a next step, such as "Go back to the app to get
   a new link". A provider error shows no developer text, and the code has
@@ -406,6 +430,22 @@ version change can break the API.
   feature of `serde_json`, the parse can give a different `f64` for some
   numbers: a save of `4.02378584955572e-28` came back as
   `4.0237858495557197e-28`. `SanMateo::list_records` still parses.
+- **The audit export gives each call to a collector that keeps its
+  cursor.** `GET /audit/ocsf` paged on the start time of the calls, but a
+  call enters the log when it ends. A collector whose cursor passed the
+  start of a slow call never got that call. Now the export pages in the
+  order in which the calls entered the log, so `time` can go back between
+  two events. A cursor from before the upgrade still works. A cursor that
+  names no call of the environment gives 400. Calls that a collector missed
+  before the upgrade do not come again: read the export once with no
+  cursor, and drop the known `metadata.uid` values. **Breaking for a
+  `Store` of your own:** `after` of `list_environment_grant_calls` is the
+  id of a row, and the rows come in the order of their inserts. The
+  database stores add the migration `20261224013728_grant_call_seq`. It
+  writes each row of `sm_grant_calls` once and holds the lock of the table
+  on Postgres, so plan for it with a large log. On SQLite, stop each
+  process of the older version first: its new rows get no place in the
+  export. ADR 0022, issue #164.
 
 ## 2026-12-17 release
 

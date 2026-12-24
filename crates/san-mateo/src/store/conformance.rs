@@ -81,6 +81,7 @@ where
     mcp_refresh_revoke_and_purge(make().await).await;
     assertion_uses(make().await).await;
     grants(make().await).await;
+    end_user_grants_are_a_part_of_the_list(make().await).await;
     grant_charges_are_all_or_nothing(make().await).await;
     grant_rate_windows(make().await).await;
     grant_calls(make().await).await;
@@ -2033,6 +2034,56 @@ fn grant(env: &str, parent: Option<Uuid>, created: i64, max_uses: Option<u64>) -
     }
 }
 
+pub async fn end_user_grants_are_a_part_of_the_list(s: Arc<dyn Store>) {
+    let (e, other) = (env(), env());
+    // Ids that differ only in case, in a space at the end or in a wildcard
+    // are different end users. The rows go in out of creation order, and
+    // two of them have the same time: the id decides.
+    let users = ["owner-1", "Owner-1", "owner-1 ", "owner-%", "", "ünï"];
+    let mut rows = Vec::new();
+    for (i, created) in [7, 3, 5, 3].into_iter().enumerate() {
+        for user in users {
+            let mut g = grant(&e, None, created, None);
+            user.clone_into(&mut g.end_user_id);
+            // Revoked and expired grants are in the list too.
+            g.revoked_at = (i == 1).then(|| t(9));
+            if i == 2 {
+                g.expires_at = t(6);
+            }
+            s.insert_grant(g.clone()).await.unwrap();
+            rows.push(g);
+        }
+    }
+    let child = grant(&e, Some(rows[0].id), 8, Some(5));
+    s.insert_grant(child).await.unwrap();
+    let elsewhere = grant(&other, None, 1, None);
+    s.insert_grant(elsewhere.clone()).await.unwrap();
+
+    let all = s.list_grants(&e).await.unwrap();
+    assert_eq!(all.len(), 25);
+    for user in users {
+        let want: Vec<GrantRow> = all
+            .iter()
+            .filter(|g| g.end_user_id == user)
+            .cloned()
+            .collect();
+        assert_eq!(want.len(), if user == "owner-1" { 5 } else { 4 });
+        assert_eq!(s.list_end_user_grants(&e, user).await.unwrap(), want);
+    }
+    assert_eq!(
+        s.list_end_user_grants(&other, "owner-1").await.unwrap(),
+        vec![elsewhere]
+    );
+    assert_eq!(
+        s.list_end_user_grants(&e, "nobody").await.unwrap(),
+        Vec::new()
+    );
+    assert_eq!(
+        s.list_end_user_grants(&env(), "owner-1").await.unwrap(),
+        Vec::new()
+    );
+}
+
 pub async fn grants(s: Arc<dyn Store>) {
     let e = env();
     let other = env();
@@ -2615,14 +2666,12 @@ pub async fn environment_grant_calls_page_in_order(s: Arc<dyn Store>) {
         goal: None,
         intent: None,
     };
-    // Two calls at one time: the id breaks the tie. The ids are new on
-    // each run, because a Postgres test database keeps its rows.
-    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-    let (low, high) = if a < b { (a, b) } else { (b, a) };
+    // The times go back, as when a slow call ends after a fast one that
+    // started later. The order is the order of the inserts.
     let rows = [
         call(g2.id, 9, Uuid::new_v4()),
-        call(g1.id, 5, high),
-        call(g2.id, 5, low),
+        call(g1.id, 5, Uuid::new_v4()),
+        call(g2.id, 5, Uuid::new_v4()),
         call(g1.id, 7, Uuid::new_v4()),
     ];
     for r in &rows {
@@ -2635,35 +2684,37 @@ pub async fn environment_grant_calls_page_in_order(s: Arc<dyn Store>) {
     })
     .await
     .unwrap();
-    let want = vec![
-        rows[2].clone(),
-        rows[1].clone(),
-        rows[3].clone(),
-        rows[0].clone(),
-    ];
     assert_eq!(
         s.list_environment_grant_calls(&e, None, 10).await.unwrap(),
-        want
+        rows
     );
     // Page by two: no row repeats and none is skipped.
     let first = s.list_environment_grant_calls(&e, None, 2).await.unwrap();
-    assert_eq!(first, want[..2]);
-    let last = first.last().map(|r| (r.at, r.id));
+    assert_eq!(first, rows[..2]);
+    let last = Some(rows[1].id);
     let second = s.list_environment_grant_calls(&e, last, 2).await.unwrap();
-    assert_eq!(second, want[2..]);
-    let end = second.last().map(|r| (r.at, r.id));
+    assert_eq!(second, rows[2..]);
+    let end = Some(rows[3].id);
     assert!(
         s.list_environment_grant_calls(&e, end, 2)
             .await
             .unwrap()
             .is_empty()
     );
-    // The cursor of the low tie row gives the high one next.
-    let tie = Some((t(5), low));
+    // A call that started before each row, but ended now, comes after the
+    // cursor of the last row (issue 164).
+    let late = call(g1.id, 1, Uuid::new_v4());
+    s.insert_grant_call(late.clone()).await.unwrap();
     assert_eq!(
-        s.list_environment_grant_calls(&e, tie, 1).await.unwrap(),
-        want[1..2]
+        s.list_environment_grant_calls(&e, end, 2).await.unwrap(),
+        vec![late]
     );
+    // A cursor that names no call of the environment is an error, not an
+    // empty page.
+    for (env, id) in [(&e, Uuid::new_v4()), (&other, rows[0].id)] {
+        let got = s.list_environment_grant_calls(env, Some(id), 2).await;
+        assert!(matches!(got, Err(Error::Invalid(_))), "{got:?}");
+    }
     assert_eq!(
         s.list_environment_grant_calls(&other, None, 10)
             .await
