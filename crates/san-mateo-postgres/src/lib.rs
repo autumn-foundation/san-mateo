@@ -42,6 +42,7 @@ use san_mateo::store::{
     EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow, GrantWindowRow,
     IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation,
     OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted, charge_window,
+    unknown_grant_call,
 };
 use san_mateo::{Error, Result};
 use serde_json::Value;
@@ -131,6 +132,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     (
         "20261220054626_dpop",
         include_str!("../migrations/20261220054626_dpop/up.sql"),
+    ),
+    (
+        "20261224013728_grant_call_seq",
+        include_str!("../migrations/20261224013728_grant_call_seq/up.sql"),
     ),
 ];
 
@@ -265,6 +270,23 @@ impl PgStore {
         &self,
     ) -> Result<deadpool::managed::Object<AsyncDieselConnectionManager<AsyncPgConnection>>> {
         self.pool.get().await.map_err(db)
+    }
+
+    /// Returns `true` when [`PgStore::migrate`] ran on the database, also
+    /// when it ran in an older version. `false` means that the search path
+    /// of the connection has no San Mateo tables. It writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`san_mateo::Error::Store`] when the database gives an error.
+    pub async fn is_migrated(&self) -> Result<bool> {
+        let mut conn = self.conn().await?;
+        diesel::select(diesel::dsl::sql::<diesel::sql_types::Bool>(
+            "to_regclass('sm_schema_migrations') IS NOT NULL",
+        ))
+        .get_result(&mut conn)
+        .await
+        .map_err(db)
     }
 
     /// Applies the migrations that are not applied yet. Returns the versions
@@ -1876,6 +1898,20 @@ impl Store for PgStore {
         rows.into_iter().map(rows::GrantDb::into_row).collect()
     }
 
+    async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
+        use schema::sm_grants::dsl as g;
+        let mut c = self.conn().await?;
+        let rows: Vec<rows::GrantDb> = g::sm_grants
+            .filter(g::environment.eq(env))
+            .filter(g::end_user_id.eq(end_user_id))
+            .order((g::created_at.asc(), g::id.asc()))
+            .select(rows::GrantDb::as_select())
+            .load(&mut c)
+            .await
+            .map_err(db)?;
+        rows.into_iter().map(rows::GrantDb::into_row).collect()
+    }
+
     async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
         use diesel::dsl::sql;
         use diesel::sql_types::Nullable;
@@ -2185,19 +2221,28 @@ impl Store for PgStore {
     async fn list_environment_grant_calls(
         &self,
         env: &str,
-        after: Option<(DateTime<Utc>, Uuid)>,
+        after: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>> {
         use schema::sm_grant_calls::dsl as k;
         let mut c = self.conn().await?;
         let mut query = k::sm_grant_calls
             .filter(k::environment.eq(env))
-            .order((k::at.asc(), k::id.asc()))
+            .order(k::seq.asc())
             .limit(i64::from(limit))
             .select(rows::GrantCallDb::as_select())
             .into_boxed();
-        if let Some((at, id)) = after {
-            query = query.filter(k::at.gt(at).or(k::at.eq(at).and(k::id.gt(id))));
+        if let Some(id) = after {
+            let seq: i64 = k::sm_grant_calls
+                .filter(k::environment.eq(env))
+                .filter(k::id.eq(id))
+                .select(k::seq)
+                .first(&mut c)
+                .await
+                .optional()
+                .map_err(db)?
+                .ok_or_else(unknown_grant_call)?;
+            query = query.filter(k::seq.gt(seq));
         }
         let rows: Vec<rows::GrantCallDb> = query.load(&mut c).await.map_err(db)?;
         Ok(rows.into_iter().map(rows::GrantCallDb::into_row).collect())

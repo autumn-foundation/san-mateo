@@ -10,18 +10,23 @@ mod common;
 mod keys;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::*;
+use san_mateo::call_policy::{CallPolicy, PolicyCall, PolicyDecision, PolicyError};
 use san_mateo::clock::{ManualClock, SeqEntropy};
 use san_mateo::functions::Registry;
 use san_mateo::jwt::{Jwks, Jwt};
 use san_mateo::provider::Catalog;
 use san_mateo::proxy::ProxySettings;
+use san_mateo::runtime::{Runtime, Task};
 use san_mateo::service::{EnvironmentConfig, SanMateo, TxnTokenConfig, grant_actor};
 use san_mateo::store::MemoryStore;
-use san_mateo::transport::{HttpResponse, MemoryTransport};
+use san_mateo::transport::{
+    HttpRequest, HttpResponse, HttpTransport, MemoryTransport, TransportError,
+};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use uuid::Uuid;
@@ -33,6 +38,61 @@ const ISSUER: &str = "https://sm.example.com/txn-token/dev";
 /// A harness whose `dev` environment has the transaction tokens of
 /// `txn`, with one integration for each test provider.
 async fn harness_txn(txn: Option<TxnTokenConfig>) -> Harness {
+    harness_slow(txn, Slow::default()).await
+}
+
+/// The time that each send and each policy decision takes.
+#[derive(Clone, Copy, Default)]
+struct Slow {
+    send_ms: i64,
+    policy_ms: i64,
+}
+
+/// A runtime whose sleep moves the clock of the harness and ends at once.
+struct ClockRuntime(Arc<ManualClock>);
+
+impl Runtime for ClockRuntime {
+    fn spawn(&self, task: Task) {
+        drop(tokio::spawn(task));
+    }
+
+    fn sleep(&self, duration: Duration) -> Task {
+        let clock = self.0.clone();
+        Box::pin(async move { clock.advance(chrono::Duration::from_std(duration).unwrap()) })
+    }
+}
+
+/// A transport whose replies come `ms` after the send.
+struct SlowTransport {
+    http: MemoryTransport,
+    clock: Arc<ManualClock>,
+    ms: i64,
+}
+
+#[async_trait::async_trait]
+impl HttpTransport for SlowTransport {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let reply = self.http.send(request).await;
+        self.clock.advance(chrono::Duration::milliseconds(self.ms));
+        reply
+    }
+}
+
+/// A policy that permits each call after `ms`.
+struct SlowPolicy {
+    clock: Arc<ManualClock>,
+    ms: i64,
+}
+
+#[async_trait::async_trait]
+impl CallPolicy for SlowPolicy {
+    async fn decide(&self, _: &PolicyCall) -> Result<PolicyDecision, PolicyError> {
+        self.clock.advance(chrono::Duration::milliseconds(self.ms));
+        Ok(PolicyDecision::Permit)
+    }
+}
+
+async fn harness_slow(txn: Option<TxnTokenConfig>, slow: Slow) -> Harness {
     let http = MemoryTransport::new();
     http.reply("POST", HOOK, HttpResponse::new(200, ""));
     let clock = Arc::new(ManualClock::new(start()));
@@ -47,7 +107,16 @@ async fn harness_txn(txn: Option<TxnTokenConfig>) -> Harness {
         .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
         .store(memory.clone())
         .key_ring(common::keys())
-        .transport(Arc::new(http.clone()))
+        .transport(Arc::new(SlowTransport {
+            http: http.clone(),
+            clock: clock.clone(),
+            ms: slow.send_ms,
+        }))
+        .runtime(Arc::new(ClockRuntime(clock.clone())))
+        .call_policy(Arc::new(SlowPolicy {
+            clock: clock.clone(),
+            ms: slow.policy_ms,
+        }))
         .clock(clock.clone())
         .entropy(Arc::new(SeqEntropy::default()))
         .proxy_settings(ProxySettings {
@@ -472,4 +541,212 @@ async fn an_approved_call_carries_its_token_once() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{again}");
     assert_eq!(again["error"]["code"], "approval_pending");
     assert_eq!(h.http.requests_to(NOTES).len(), 1);
+}
+
+/// Makes a read grant on crm that lives `ttl_ms` and has `max_uses` calls.
+/// Returns its id and its bearer.
+async fn read_grant(h: &Harness, ttl_ms: u64, max_uses: u64) -> (String, String) {
+    let (status, _, body) = call(
+        h,
+        "POST",
+        "/grants",
+        &[("authorization", AUTH)],
+        Some(json!({
+            "display_name": "reader",
+            "end_user_id": "user-1",
+            "integrations": [{"key": "crm", "write": false}],
+            "expires_in_ms": ttl_ms,
+            "max_uses": max_uses,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    (
+        body["data"]["id"].as_str().unwrap().to_owned(),
+        format!("Bearer {}", body["data"]["token"].as_str().unwrap()),
+    )
+}
+
+async fn read_notes(h: &Harness, bearer: &str, retries: &str) -> (StatusCode, Value) {
+    let headers = [("authorization", bearer), ("retries", retries)];
+    let (status, _, body) = call(h, "GET", "/grant/proxy/crm/v3/notes", &headers, None).await;
+    (status, body)
+}
+
+/// The claims of each transaction token that went to the notes route.
+fn sent_claims(h: &Harness) -> Vec<Value> {
+    h.http
+        .requests_to(NOTES)
+        .iter()
+        .map(|r| {
+            let tokens: Vec<&str> = r
+                .headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("txn-token"))
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(tokens.len(), 1, "one token on each send");
+            claims_of(tokens[0])
+        })
+        .collect()
+}
+
+async fn uses(h: &Harness, id: &str) -> Value {
+    let uri = format!("/grants/{id}");
+    let (_, _, body) = call(h, "GET", &uri, &[("authorization", AUTH)], None).await;
+    body["data"]["uses"].clone()
+}
+
+fn crm_txn(ttl_ms: u64) -> TxnTokenConfig {
+    let mut txn = TxnTokenConfig::new(keys::rsa_pem(), "k").audience("crm", "crm.acme.example");
+    txn.ttl_ms = ttl_ms;
+    txn
+}
+
+fn rate_limited(retry_after: &str) -> HttpResponse {
+    HttpResponse::new(429, "slow down").header("retry-after", retry_after)
+}
+
+/// Issue #165: the wait of the retry is longer than the life of the token.
+#[tokio::test]
+async fn a_retry_carries_a_new_token_of_the_same_transaction() {
+    let h = harness_txn(Some(crm_txn(2_000))).await;
+    connect_crm(&h, "at-1", None, None).await;
+    let (_, bearer) = read_grant(&h, 600_000, 10).await;
+    h.http.reply("GET", NOTES, rate_limited("3"));
+    h.http
+        .reply("GET", NOTES, HttpResponse::json(200, &json!([])));
+    let t0 = now(&h).timestamp();
+    let (status, body) = read_notes(&h, &bearer, "1").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sent = sent_claims(&h);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        (&sent[0]["iat"], &sent[0]["exp"]),
+        (&json!(t0), &json!(t0 + 2))
+    );
+    assert_eq!(
+        (&sent[1]["iat"], &sent[1]["exp"]),
+        (&json!(t0 + 3), &json!(t0 + 5))
+    );
+    for claim in ["txn", "sub", "aud", "scope", "tctx", "act", "actchain"] {
+        assert_eq!(sent[0][claim], sent[1][claim], "{claim}");
+    }
+}
+
+/// No live token exists after the grant ends, so the proxy sends no retry
+/// then. The holder gets the 429 and pays for one call.
+#[tokio::test]
+async fn a_retry_after_the_end_of_the_grant_is_not_sent_or_charged() {
+    let h = harness_txn(Some(crm_txn(60_000))).await;
+    connect_crm(&h, "at-1", None, None).await;
+    let (id, bearer) = read_grant(&h, 2_500, 10).await;
+    h.http.reply("GET", NOTES, rate_limited("3"));
+    let (status, _) = read_notes(&h, &bearer, "1").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(sent_claims(&h).len(), 1);
+    assert_eq!(uses(&h, &id).await, 1);
+}
+
+/// `exp` is in whole seconds. In the last part-second of the grant, each
+/// token is dead at once, so the grant refuses the call as expired. The
+/// preflight gives the same verdict.
+#[tokio::test]
+async fn the_last_part_second_of_a_grant_refuses_the_call() {
+    let h = harness_txn(Some(crm_txn(60_000))).await;
+    connect_crm(&h, "at-1", None, None).await;
+    h.http
+        .reply("GET", NOTES, HttpResponse::json(200, &json!([])));
+    let (id, bearer) = read_grant(&h, 2_500, 10).await;
+    h.clock.advance(chrono::Duration::milliseconds(1_999));
+    let (status, body) = read_notes(&h, &bearer, "0").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    h.clock.advance(chrono::Duration::milliseconds(1));
+    let (status, body) = read_notes(&h, &bearer, "0").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"]["code"], "grant_expired");
+    assert_eq!(sent_claims(&h).len(), 1);
+    assert_eq!(uses(&h, &id).await, 1);
+    let token = bearer.strip_prefix("Bearer ").unwrap();
+    let check = h
+        .san
+        .grant_preflight(token, "crm", "GET", san_mateo::CallPurpose::default())
+        .await
+        .unwrap();
+    assert_eq!(check.verdict, san_mateo::policy::GRANT_EXPIRED);
+    let uri = format!("/grants/{id}/calls");
+    let (_, _, calls) = call(&h, "GET", &uri, &[("authorization", AUTH)], None).await;
+    assert_eq!(calls["data"][0]["verdict"], "expired", "{calls}");
+}
+
+/// An integration with no transaction token keeps the full life of the
+/// grant.
+#[tokio::test]
+async fn with_no_token_the_last_part_second_still_calls() {
+    let h = harness_txn(None).await;
+    connect_crm(&h, "at-1", None, None).await;
+    h.http
+        .reply("GET", NOTES, HttpResponse::json(200, &json!([])));
+    let (_, bearer) = read_grant(&h, 2_500, 10).await;
+    h.clock.advance(chrono::Duration::milliseconds(2_400));
+    let (status, body) = read_notes(&h, &bearer, "0").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// The call policy answers after the first token is dead.
+#[tokio::test]
+async fn a_slow_policy_does_not_send_a_dead_token() {
+    let slow = Slow {
+        policy_ms: 1_500,
+        ..Slow::default()
+    };
+    let h = harness_slow(Some(crm_txn(1_000)), slow).await;
+    connect_crm(&h, "at-1", None, None).await;
+    h.http
+        .reply("GET", NOTES, HttpResponse::json(200, &json!([])));
+    let (_, bearer) = read_grant(&h, 600_000, 10).await;
+    let t0 = now(&h).timestamp();
+    let (status, body) = read_notes(&h, &bearer, "0").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(sent_claims(&h)[0]["exp"], t0 + 2);
+
+    // The grant ends while the policy decides: nothing goes upstream.
+    let (id, bearer) = read_grant(&h, 1_200, 10).await;
+    let (status, body) = read_notes(&h, &bearer, "0").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"]["code"], "grant_expired");
+    assert_eq!(sent_claims(&h).len(), 1);
+    let uri = format!("/grants/{id}/calls");
+    let (_, _, calls) = call(&h, "GET", &uri, &[("authorization", AUTH)], None).await;
+    assert_eq!(calls["data"][0]["verdict"], "expired", "{calls}");
+}
+
+/// The send after a token refresh is a new send too.
+#[tokio::test]
+async fn the_send_after_a_refresh_carries_a_live_token() {
+    let slow = Slow {
+        send_ms: 700,
+        ..Slow::default()
+    };
+    let h = harness_slow(Some(crm_txn(1_000)), slow).await;
+    connect_crm(&h, "at-1", Some("rt-1"), None).await;
+    let (_, bearer) = read_grant(&h, 600_000, 10).await;
+    h.http.reply("GET", NOTES, HttpResponse::new(401, ""));
+    h.http
+        .reply("GET", NOTES, HttpResponse::json(200, &json!([])));
+    let t0 = now(&h).timestamp_millis();
+    let (status, body) = read_notes(&h, &bearer, "0").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sent = sent_claims(&h);
+    assert_eq!(sent.len(), 2);
+    // One send and one refresh, 700 ms each, are before the second send.
+    assert!(sent[1]["exp"].as_i64().unwrap() * 1_000 > t0 + 1_400);
+
+    // The grant ends during the refresh: the holder gets the 401.
+    let (_, bearer) = read_grant(&h, 2_000, 10).await;
+    h.http.reply("GET", NOTES, HttpResponse::new(401, ""));
+    h.clock.advance(chrono::Duration::milliseconds(700));
+    let (status, _) = read_notes(&h, &bearer, "0").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(sent_claims(&h).len(), 3);
 }

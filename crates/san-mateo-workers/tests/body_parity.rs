@@ -24,8 +24,10 @@ const DO_STORE: &str = include_str!("../src/store.rs");
 const DO_ROWS: &str = include_str!("../src/rows.rs");
 
 /// The functions that only `SqliteStore` has. They open, set up and hold
-/// its `rusqlite` connections.
+/// its `rusqlite` connections. `is_migrated` is for `san-mateo plan`, and a
+/// Durable Object has no plan command.
 const SQLITE_ONLY_FNS: &[&str] = &[
+    "is_migrated",
     "open",
     "open_in_memory",
     "prepare",
@@ -48,10 +50,6 @@ const DIFFERENT_FNS: &[(&str, &str)] = &[
         "the Debug output of SqliteStore names its connection source",
     ),
     ("us", "a Durable Object takes integers only up to 2^53 - 1"),
-    (
-        "list_environment_grant_calls",
-        "the first page starts at -JS_SAFE, not i64::MIN, on a Durable Object",
-    ),
     ("migrate", "the sql shim takes params![], not []"),
     ("read", "SqliteStore gets a connection from its source"),
     ("write", "SqliteStore gets a connection from its source"),
