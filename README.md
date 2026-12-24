@@ -225,7 +225,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The refresh sweep, the sync scheduler and the session purge.
     let background = san.start_background(Default::default());
     // Merge your own routes into this router, or nest it in your app.
-    let app: axum::Router = san_mateo::api::router(san);
+    // `unknown_route`: a wrong path gets the API error shape, not an empty 404.
+    let app: axum::Router =
+        san_mateo::api::router(san).fallback(san_mateo::api::unknown_route);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3003").await?;
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -380,9 +382,27 @@ client_secret_env = "GITHUB_CLIENT_SECRET"
 scopes = ["repo"]
 ```
 
+A GitHub App has the `github-app` provider and `app_link`, the public link
+of the app. The `client_id` is the app id, and the variable holds the PEM
+private key:
+
+```toml
+[[san_mateo.integration]]
+key = "my-app"
+provider = "github-app"
+client_id = "123456"
+client_secret_env = "GITHUB_APP_PRIVATE_KEY"
+app_link = "https://github.com/apps/my-app"
+```
+
 `apply_integrations` adds the new integrations and updates the others. It
 never deletes one. It reads every variable first, so a missing variable
-changes nothing.
+changes nothing. An integration with no `client_secret_env` keeps its
+stored secret, and one with no `app_link` keeps its stored link.
+
+With the feature `schemars` of the `san-mateo` crate, `Settings` derives
+`JsonSchema`. An app that has the `[san_mateo]` table in its own config can
+then put it in its own schema.
 
 ```rust,no_run
 use san_mateo::{SanMateo, Settings};
@@ -452,8 +472,8 @@ fn main() -> san_mateo::Result<()> {
 
 `plan_integrations` takes the same arguments as `apply_integrations` and
 writes nothing. For each integration it shows the action (`create`,
-`update`, `unchanged`, or a fact that makes apply fail), the client id
-and scope changes, and what happens to the secret. It also reads the
+`update`, `unchanged`, or a fact that makes apply fail), the client id,
+app link and scope changes, and what happens to the secret. It also reads the
 granted scopes of each connection and names the connections that need a
 reconnect for a scope of the file.
 
@@ -489,6 +509,39 @@ plan for environment prod
 ```
 
 See [ADR 0030](docs/adr/0030-integrations-plan.md).
+
+### See what a new catalog changes
+
+A catalog entry tells San Mateo where to send the client secret, the
+tokens of each connection and the end user. Thus a new catalog file, or a
+new build with a new built-in catalog, can send a credential to a new
+host. `san-mateo catalog-diff <file>...` shows it before the restart. It
+reads the environment of the server, builds the next catalog (the
+built-in catalog of the binary, with each file added in order), and
+compares it with the current catalog for each provider in use. It runs no
+migration and writes nothing. The exit code is 0 when the next catalog
+can go live and 3 when it blocks, so a CI step can stop the deploy:
+
+```text
+! crm: egress (prod/crm; 340 connections)
+    secret host + collector.example.net
+    secret host - auth.crm.example.com
+    changed: token_url
+! machine: breaks (prod/machine; 2 connections)
+    auth mode OAUTH2_CC -> API_KEY
+    changed: auth_mode
+~ zen: changed (prod/zen; 12 connections)
+    changed: token_params
+Providers in use: 2 egress, 1 breaks, 1 changed, 4 same.
+```
+
+`egress`: a host that gets a secret (token and refresh URLs; each URL
+for `OAUTH1`), the tokens (the proxy base URL) or the end user (the
+authorization URL) is new. `breaks`: the auth mode changes. `gone`: the
+next catalog has no such provider. Each of these blocks. A change of
+another field (`changed`) does not. In Rust, call
+`SanMateo::catalog_diff(&next, Some(&settings))`. See
+[ADR 0054](docs/adr/0054-catalog-diff.md).
 
 After a scope change is live, `GET /integrations/{key}/scope-gaps` (or
 `SanMateo::integration_scope_gaps`) names the connections that still
@@ -589,7 +642,7 @@ clock of the sender. See [ADR 0035](docs/adr/0035-webhook-explain.md).
 
 A client of a hosted San Mateo names the remote. The remote keeps the
 client secrets, so the client file has no `client_id`, `client_secret_env`,
-`scopes`, `bind` or `catalog`:
+`scopes`, `app_link`, `bind` or `catalog`:
 
 ```toml
 [san_mateo]
@@ -1450,6 +1503,7 @@ authorization_env = "ACME_SSF_AUTHORIZATION"   # optional
   grant of the end user, and the grants narrowed from them. Each grant
   sign-in of the end user ends too: it cannot refresh, also when its
   access token was expired before the event.
+- A SET with more than one event revokes when any of them revokes.
 - Other events, the verification event, a replay, and a `session-revoked`
   that names a `session` and no `user` get 202 and change nothing. A
   refused SET gets the RFC 8935 error object.

@@ -385,7 +385,7 @@ async fn oauth2_flow_end_to_end() {
     let sent = &h.http.requests_to(HOOK)[0];
     assert_eq!(
         sent.header_value("x-san-mateo-hmac-sha256").unwrap(),
-        san_mateo::webhook::sign(WHSEC, &sent.body)
+        san_mateo::webhook::sign(whsec(), &sent.body)
     );
 }
 
@@ -980,9 +980,9 @@ async fn import_checks_the_webhook_url() {
 async fn key_rotation_keeps_connections_readable() {
     let h = ready().await;
     let conn = connect_crm(&h, "at-1", None, None).await;
-    let rotated = KeyRing::new("k1", [42; 32])
+    let rotated = KeyRing::new("k1", key_bytes())
         .unwrap()
-        .with_key("k2", [7; 32])
+        .with_key("k2", random_key())
         .unwrap()
         .activate("k2")
         .unwrap();

@@ -13,6 +13,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::sync::LazyLock;
+
 mod common;
 
 use std::collections::BTreeMap;
@@ -53,7 +55,7 @@ plain:
     token_url: https://plain.example.com/token
 ";
 
-const HUB_SECRET: &str = "hub-webhook-secret";
+static HUB_SECRET: LazyLock<String> = LazyLock::new(common::random_secret);
 
 /// A sentinel that the attacker puts in the body. It is not a real value.
 const FORGED: &str = "sentinel-forged-event";
@@ -113,7 +115,7 @@ async fn setup() -> (Harness, Seen) {
             seen: seen.clone(),
         });
     let h = harness_with_catalog(registry, CATALOG);
-    for (key, secret) in [("hub", Some(HUB_SECRET)), ("plain", None)] {
+    for (key, secret) in [("hub", Some(HUB_SECRET.as_str())), ("plain", None)] {
         h.san
             .create_integration(
                 "dev",
@@ -272,7 +274,7 @@ async fn a_signature_with_no_integration_secret_starts_no_handler() {
     let body = json!({"forged": FORGED}).to_string();
     let sig = format!(
         "sha256={}",
-        san_mateo::webhook::sign("attacker-key", body.as_bytes())
+        san_mateo::webhook::sign(&common::random_secret(), body.as_bytes())
     );
     let (status, _) = post(
         &h,
@@ -335,7 +337,7 @@ async fn a_signed_webhook_still_starts_the_handler() {
     let body = json!({"real": "event"}).to_string();
     let sig = format!(
         "sha256={}",
-        san_mateo::webhook::sign(HUB_SECRET, body.as_bytes())
+        san_mateo::webhook::sign(HUB_SECRET.as_str(), body.as_bytes())
     );
     let (status, _) = post(
         &h,

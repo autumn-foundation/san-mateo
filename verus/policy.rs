@@ -3779,4 +3779,99 @@ pub open spec fn grant_narrow_dpop_spec(parent: bool, asked: bool) -> bool {
     parent || asked
 }
 
+// ------------------------------------------------------------ catalog diff
+
+/// Catalog diff: the new catalog changes nothing for the provider.
+pub const CATALOG_SAME: u8 = 0;
+/// Catalog diff: a field changes, but no host and no auth mode.
+pub const CATALOG_CHANGED: u8 = 1;
+/// Catalog diff: the auth mode changes. The connections stop.
+pub const CATALOG_BREAKS: u8 = 2;
+/// Catalog diff: a new host gets a secret, the tokens or the end user.
+pub const CATALOG_EGRESS: u8 = 3;
+/// Catalog diff: the new catalog has no such provider.
+pub const CATALOG_GONE: u8 = 4;
+
+/// The verdict of a new catalog for one provider in use (ADR 0054).
+pub open spec fn spec_catalog_change(gone: bool, egress: bool, mode: bool, changed: bool) -> u8 {
+    if gone {
+        CATALOG_GONE
+    } else if egress {
+        CATALOG_EGRESS
+    } else if mode {
+        CATALOG_BREAKS
+    } else if changed {
+        CATALOG_CHANGED
+    } else {
+        CATALOG_SAME
+    }
+}
+
+/// The verdicts that stop a new catalog until a person reads it.
+pub open spec fn spec_catalog_blocks(verdict: u8) -> bool {
+    verdict >= CATALOG_BREAKS
+}
+
+pub fn catalog_change(gone: bool, egress: bool, mode: bool, changed: bool) -> (r: u8)
+    ensures
+        r == spec_catalog_change(gone, egress, mode, changed),
+        r <= CATALOG_GONE,
+{
+    if gone {
+        CATALOG_GONE
+    } else if egress {
+        CATALOG_EGRESS
+    } else if mode {
+        CATALOG_BREAKS
+    } else if changed {
+        CATALOG_CHANGED
+    } else {
+        CATALOG_SAME
+    }
+}
+
+pub fn catalog_blocks(verdict: u8) -> (r: bool)
+    ensures
+        r == spec_catalog_blocks(verdict),
+{
+    verdict >= CATALOG_BREAKS
+}
+
+/// A new host that gets a secret, the tokens or the end user is never
+/// rated below egress: only a missing provider is rated above it.
+proof fn lemma_catalog_new_host_is_never_hidden(gone: bool, mode: bool, changed: bool)
+    ensures
+        spec_catalog_change(gone, true, mode, changed) >= CATALOG_EGRESS,
+        !gone ==> spec_catalog_change(gone, true, mode, changed) == CATALOG_EGRESS,
+{
+}
+
+/// The verdict is "same" only when no fact is true.
+proof fn lemma_catalog_same_only_when_nothing_changes(
+    gone: bool,
+    egress: bool,
+    mode: bool,
+    changed: bool,
+)
+    ensures
+        (spec_catalog_change(gone, egress, mode, changed) == CATALOG_SAME) == (!gone && !egress
+            && !mode && !changed),
+{
+}
+
+/// The gate blocks a new catalog exactly when a provider in use is gone,
+/// sends a secret, the tokens or the end user to a new host, or changes its
+/// auth mode. A change of another field never blocks.
+proof fn lemma_catalog_blocks_exactly_the_dangerous_facts(
+    gone: bool,
+    egress: bool,
+    mode: bool,
+    changed: bool,
+)
+    ensures
+        spec_catalog_blocks(spec_catalog_change(gone, egress, mode, changed)) == (gone || egress
+            || mode),
+{
+}
+
 } // verus!

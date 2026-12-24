@@ -8,6 +8,14 @@ version change can break the API.
 
 ### Added
 
+- **Error shape for a wrong path or method.** A wrong method on a known
+  path gives 405 with the error code `method_not_allowed` in the API error
+  shape; the `Allow` header stays. New `api::unknown_route`: the fallback
+  that gives 404 with the code `unknown_route` and a hint (the slash at the
+  end, `openapi.yaml`). The `san-mateo` server and the Python server use
+  it. `api::router` has no fallback, so a merge with an app fallback still
+  works; add `.fallback(san_mateo::api::unknown_route)` when San Mateo is
+  the whole app or a nested part of it.
 - **Revocation signals (SSF receiver).** An environment can list SSF
   transmitters (`signal_issuers`, `[[san_mateo.signal_issuer]]`). The
   identity provider pushes Security Event Tokens to `POST /ssf/{env}/push`
@@ -33,6 +41,17 @@ version change can break the API.
   /grants/narrow`: it allows each past call, and no path that the grant
   refuses. `verus/policy.rs` proves that a joined pattern loses no path.
   `IntegrationFit` has the new fields `paths` and `used_paths`. ADR 0055.
+- **A GitHub App in the `[san_mateo]` table.** `integration.app_link` is
+  the public link of the app. `apply_integrations` puts it in
+  `custom.app_link` and keeps the other custom keys. A file with no
+  `app_link` keeps the stored link. The plan shows a new link
+  (`IntegrationPlan::app_link_changes`), and the Python
+  `Settings.integrations` has the key. Code that builds
+  `IntegrationSettings` or `IntegrationPlan` with a struct literal needs
+  the new field. (#130)
+- **A JSON schema of the `[san_mateo]` table.** The new feature `schemars`
+  of `san-mateo` derives `JsonSchema` on `Settings` and each table below
+  it. It is off by default. (#130)
 
 ### Fixed
 
@@ -50,9 +69,24 @@ version change can break the API.
   store finds the live request or adds one in one step
   (`Store::park_grant_approval`). Approval-gated grants are not in a
   release yet. (#157)
+- **A security event token with two events revokes.** The SSF receiver
+  read only the first event of a SET, in the byte order of the event
+  URIs. Thus a CAEP `session-revoked` next to an event whose URI sorts
+  before it got 202 and revoked nothing. Now a SET revokes when any of its
+  events revokes. The receiver is not in a release yet. (#146)
 
 ### Security
 
+- **A remote grant call stays on the route of its integration.**
+  `RemoteClient` put the endpoint of a call after
+  `/grant/proxy/<integration>`, and the HTTP client then resolved the `..`
+  segments. An agent gives the endpoint, and the app holds the grant
+  token. Thus an endpoint such as `/../../../grants/narrow` gave the model
+  of a harvest `GrantTool::write` a child grant token, and `/../slack/...`
+  went past the integration list of the tool. Now `RemoteClient` refuses
+  an endpoint that leaves its integration (`invalid_body`), before it
+  sends. `GrantCaller` (San Mateo in the same process) did not have this
+  problem.
 - **A `null` does not release a grant.** `POST /grant/release` and the
   `grant_release` MCP tool read `{"grant_id": null}` as no `grant_id`,
   and ended the grant of the caller and each grant below it. Now a `null`
@@ -94,6 +128,18 @@ version change can break the API.
   `proxy.allowed_hosts`. This needs a catalog entry whose host is a free
   config value with no pattern. The built-in catalog and the Nango catalog
   have no such `OAUTH1` entry.
+- **A URL pattern does not fix the domain of a host value.** The
+  end-user host check said that a catalog pattern fixes the domain when it
+  rejects two bare probe hosts. A pattern for a full URL, such as
+  `^https://.*$` (the usual form of a URL value in a Nango catalog), rejects
+  them because they have no scheme, but it accepts each host. Thus an end
+  user in a connect session could set such a value to its own host. With a
+  token URL from that value, the token exchange sent the client secret
+  there; an import (`environment:connections:create`) did the same at the
+  refresh. With a proxy base URL from that value (in the Nango catalog,
+  some `API_KEY` and `BASIC` entries), the verification call and the proxy
+  went to that host. Now the check also tries the value with its domain
+  replaced by a probe host.
 - **The call policy hook and the provider get the same path.** The hook
   (ADR 0049) and the call log got the path as the agent sent it, and the
   URL parser then removed its dot segments. Thus `/repos/acme/../../admin`
@@ -118,6 +164,9 @@ version change can break the API.
 
 ### Upgrade
 
+- An app that gives an agent `GrantTool` with a `RemoteClient` must update.
+  `RemoteClient` still takes an endpoint with `..` that stays below its
+  integration: it sends the resolved path.
 - A grant call with a dot segment, a `\` or a `#` in its path now gets 403
   `grant_path`. Send the resolved path. In Rust, the endpoint of
   `SanMateo::grant_proxy` must be a path, not a full URL.
@@ -165,9 +214,26 @@ version change can break the API.
   an end-user or import value for it (400 `invalid_body`). Give the value
   a pattern or an `allowed` list, add the host to `proxy.allowed_hosts`,
   or set it in the session defaults.
+- A provider whose URL takes its host from a config value with a URL
+  pattern (such as `^https://.*$`) now refuses an end-user or import value
+  on a host that is not in `proxy.allowed_hosts` (400 `invalid_body`).
+  Add the host to `proxy.allowed_hosts`, give the value a pattern that
+  fixes the domain, or set it in the session defaults.
 
 ### Added
 
+- **Catalog diff.** `san-mateo catalog-diff <file>...` shows what a new
+  provider catalog changes for the integrations in use, before a restart
+  takes it: each host that gets a secret (token and refresh URLs; each
+  URL for `OAUTH1`), the tokens (the proxy base URL) or the end user (the
+  authorization URL) under the new catalog and not under the current
+  one, a new auth mode, a missing provider and the fields that change,
+  with the integrations and the count of their connections. The exit
+  code is 3 when a provider in use is gone, changes its auth mode or
+  gets a new host, so a deploy step can stop. It writes nothing.
+  `SanMateo::catalog_diff`, `CatalogDiff` and `CatalogVerdict` in Rust.
+  `policy::catalog_change` and `policy::catalog_blocks`, proved in Verus
+  never to hide a new host. ADR 0054.
 - **Camel steps through a grant.** `SanMateoComponent::with_caller` takes a
   `ProviderCaller` in place of a `SanMateo`, so a `san-mateo:` step calls
   through a grant, in the same process or against a hosted San Mateo. The
@@ -382,6 +448,11 @@ version change can break the API.
   call. Now it gives `allowed: false` with `connection_refresh_backoff` or
   `connection_refresh_exhausted`. `refresh_first` and `refresh_on_401` are
   `false` while a refresh cannot start. Issue #84.
+- **A grant fit or runway of exactly 1000 calls is complete.** With 1000
+  entries in a call log, `GET /grants/{id}/fit` and the runway routes read
+  each entry but gave `complete: false`. Now `complete` is `false` only
+  when the log has an entry that the read did not count. For the runway,
+  that entry must also be in the window. Issue #140.
 - **One approval sends one call.** An agent could add `Retries` and
   `Retry-On` to a call that a person approved. After a 5xx the proxy then
   sent the approved write up to 10 times. Now an approved call gets
@@ -398,6 +469,14 @@ version change can break the API.
 
 ### Changed
 
+- **The core uses the 0.11 generation of the RustCrypto hashes and AEAD.**
+  `hmac` 0.13, `sha1` 0.11, `sha2` 0.11 and `aes-gcm` 0.11, with no
+  default features that the core does not use. These crates are not in
+  the public API, and sealed values, lookup hashes and webhook signatures
+  have the same bytes (`tests/stored_formats.rs`). The core was the only
+  crate on the old generation, so the graph had each crate two times. The
+  duplicate crates (`cargo xtask deps`) go from 7 to 2 for the WebAssembly
+  core, from 13 to 7 for the server and from 43 to 32 for the workspace.
 - **An MCP tool call does not build the REST router again.** Each tool call
   of `POST /mcp` and `POST /grant/mcp` made all the routes of the API, used
   one of them and dropped them. Now an API router keeps one REST router for

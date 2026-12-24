@@ -7,6 +7,11 @@ info:
     The public REST API of San Mateo. The paths and JSON shapes follow the
     Nango public API for the core endpoints. The test `tests/openapi.rs`
     keeps this document and the router the same.
+
+    A wrong method on a path of this document gives 405 with the error
+    code `method_not_allowed` and the `Allow` header. The `san-mateo`
+    server gives 404 with the error code `unknown_route` for a path that
+    is not in this document. Both use the `Error` shape.
   license:
     name: Apache-2.0
     identifier: Apache-2.0
@@ -2848,6 +2853,7 @@ paths:
         event revoke each live grant of the end user that the subject
         names. Each MCP grant sign-in of that end user can then not
         refresh, also when its access token was expired before the event. A
+        SET with more than one event revokes when any of them revokes. A
         verification event, another event, a replayed `jti` and a
         `session-revoked` that names a `session` and no `user` also get
         202 and change nothing. A transmitter with an `authorization`

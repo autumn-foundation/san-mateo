@@ -73,7 +73,7 @@ pub const COVERAGE: Step = Step::cargo(&[
     "xtask",
     "--all-targets",
     "--features",
-    "san-mateo-server/sqlite,san-mateo-harvest/agent",
+    "san-mateo-server/sqlite,san-mateo-harvest/agent,san-mateo/schemars",
     "--fail-under-lines",
     "85",
     "--lcov",
@@ -153,7 +153,7 @@ pub const MSRV_CORE: Step = Step {
         "-p",
         "san-mateo-server",
         "--features",
-        "san-mateo-server/sqlite",
+        "san-mateo-server/sqlite,san-mateo/schemars",
     ],
 };
 
