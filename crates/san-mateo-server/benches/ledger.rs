@@ -28,10 +28,12 @@
 //!   connections and 40 known ones (new credentials), as a migration from
 //!   another system does it. It shows the write cost of the
 //!   `sm_connections` indexes.
-//! - The reads with a `(time, id)` cursor: record pages, record prunes, the
-//!   audit export and the refresh sweep. See `ledger/cursor_reads.rs`.
+//! - The reads with a `(time, id)` cursor: record pages, record prunes and
+//!   the audit export. See `ledger/cursor_reads.rs`.
 //! - `grant reads` and `security events`: the reads of the grants of an end
 //!   user (`ledger/grant_reads.rs`).
+//! - `refresh sweep`: one hour of refresh ticks, with expired tokens that
+//!   have no refresh token (`ledger/refresh_sweep.rs`).
 //!
 //! The counters do not use the clock:
 //!
@@ -93,6 +95,8 @@ use tower::ServiceExt as _;
 mod cursor_reads;
 #[path = "ledger/grant_reads.rs"]
 mod grant_reads;
+#[path = "ledger/refresh_sweep.rs"]
+mod refresh_sweep;
 
 const PROD: &str = "prod";
 const DEV: &str = "dev";
@@ -219,7 +223,10 @@ struct Upstream;
 
 #[async_trait]
 impl HttpTransport for Upstream {
-    async fn send(&self, _request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        if let Some(token) = refresh_sweep::token_reply(request.url.as_str()) {
+            return Ok(HttpResponse::json(200, &token));
+        }
         Ok(HttpResponse::json(
             200,
             &json!({"results": [{"id": "c-1"}], "next": null}),
@@ -1679,6 +1686,8 @@ struct Counts {
     key_reads: u64,
     /// The reads of all grants of the environment.
     grant_lists: u64,
+    /// The pages of the refresh sweep: statements and cost.
+    sweep_pages: (u64, u64),
 }
 
 async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
@@ -1742,6 +1751,12 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     let grant_lists = grant_reads::environment_lists(&grant_reads_m.profile)
         + grant_reads::environment_lists(&events_m.profile);
     let grant_plans = probe.grant_plans().await;
+    let sweep_note = refresh_sweep::seed(&san, total).await;
+    probe.analyze().await;
+    let sweep_m = measure(probe, &san, || refresh_sweep::sweep(&san, &clock)).await;
+    let sweep_state = refresh_sweep::state(&san).await;
+    let sweep_pages = refresh_sweep::pages(&sweep_m.profile);
+    let sweep_plan = refresh_sweep::plan(probe, &sweep_m.profile).await;
     let cursor = cursor_reads::run(probe, &san, &clock, total, unit).await;
     let all = [
         ("tick", &tick_m),
@@ -1754,6 +1769,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         ("grants", &grants_m),
         ("grant reads", &grant_reads_m),
         ("security events", &events_m),
+        ("refresh sweep", &sweep_m),
     ];
     let key_reads: u64 = all.iter().map(|(_, m)| self::key_reads(&m.profile)).sum();
     let key_line = all
@@ -1885,6 +1901,20 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     )
     .unwrap();
     out.push('\n');
+    out.push_str(&render(
+        "workload refresh sweep: 120 ticks of 30 s",
+        &sweep_m,
+        unit,
+    ));
+    writeln!(
+        out,
+        "\nsweep fixture: {sweep_note}\n\
+         connection state digest after the workload: {sweep_state}\n\
+         sweep pages: {} statements, {} {unit}\n\n\
+         ## plan of a sweep page with a cursor\n{sweep_plan}",
+        sweep_pages.0, sweep_pages.1
+    )
+    .unwrap();
     out.push_str(&cursor.report);
     writeln!(
         out,
@@ -1903,6 +1933,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         audit_pages: cursor.audit,
         key_reads,
         grant_lists,
+        sweep_pages,
     };
     (out, counts)
 }
@@ -1985,6 +2016,7 @@ async fn main() {
                 audit_pages,
                 key_reads,
                 grant_lists,
+                sweep_pages,
             } = counts;
             // Write the profile before the checks: a failed check also shows
             // the profile.
@@ -2040,6 +2072,19 @@ async fn main() {
                 probe.name(),
                 record_pages.calls,
                 record_pages.cost
+            );
+            // A page of the refresh sweep costs its own rows (up to 100),
+            // not the rows before its cursor.
+            let page_limit = match probe {
+                Probe::Sqlite { .. } => 4_000,
+                Probe::Postgres { .. } => 150,
+            };
+            assert!(
+                sweep_pages.1 <= sweep_pages.0 * page_limit,
+                "{}: {} pages of the refresh sweep cost {}",
+                probe.name(),
+                sweep_pages.0,
+                sweep_pages.1
             );
             if matches!(probe, Probe::Postgres { .. }) {
                 assert!(

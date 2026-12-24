@@ -12,11 +12,8 @@
 //! - `audit_export`: a log collector reads `GET /audit/ocsf`: one full
 //!   export of a year of grant calls (four for each `prod` connection) in
 //!   pages of 1,000, then 20 polls near the end.
-//! - `sweep`: 20 ticks of the refresh sweep in an outage of the token
-//!   endpoint: each token is due, and each refresh fails.
 
 use std::fmt::Write as _;
-use std::time::Duration;
 
 use san_mateo::clock::ManualClock;
 use san_mateo::store::{ConnectionFilter, GrantCallRow};
@@ -36,8 +33,6 @@ const BATCH: usize = 250;
 const POLL_TAILS: [usize; 5] = [0, 3, 10, 25, 60];
 /// The polls of the audit export.
 const AUDIT_POLLS: usize = 20;
-/// The ticks of the `sweep` workload.
-const SWEEPS: usize = 20;
 
 /// One connection and what its app keeps.
 struct Reader {
@@ -321,25 +316,6 @@ async fn audit_export(san: &SanMateo) -> (String, String) {
     )
 }
 
-async fn sweep(san: &SanMateo, clock: &ManualClock) -> (String, String) {
-    let mut text = String::new();
-    let mut failed = 0;
-    for _ in 0..SWEEPS {
-        clock.advance(chrono::Duration::seconds(30));
-        let r = san
-            .refresh_due(Duration::from_secs(30 * 60), 100)
-            .await
-            .unwrap();
-        failed += r.failed;
-        writeln!(text, "{} {} {}", r.refreshed, r.failed, r.skipped).unwrap();
-    }
-    san.flush().await;
-    (
-        digest(text.as_bytes()),
-        format!("ticks: {SWEEPS}; failed refreshes: {failed}"),
-    )
-}
-
 /// The report of these workloads, and the reads for the checks in `main`.
 pub struct Outcome {
     pub report: String,
@@ -349,8 +325,8 @@ pub struct Outcome {
     pub audit: Reads,
 }
 
-/// Runs the workloads on a filled store. They come last: `sweep` moves the
-/// clock by a day.
+/// Runs the workloads on a filled store. They come last: their rows are
+/// not in the other profiles.
 pub async fn run(
     probe: &Probe,
     san: &SanMateo,
@@ -366,8 +342,6 @@ pub async fn run(
     let prunes = measure(probe, san, || record_prunes(san, &readers)).await;
     let state = feed_state(san, &readers).await;
     let audit = measure(probe, san, || audit_export(san)).await;
-    clock.set(t0() + chrono::Duration::hours(25));
-    let sweeps = measure(probe, san, || sweep(san, clock)).await;
     let mut report = String::new();
     writeln!(
         report,
@@ -393,11 +367,6 @@ pub async fn run(
             "workload audit export: GET /audit/ocsf, full export + 20 polls",
             &audit,
             "sm_grant_calls",
-        ),
-        (
-            "workload refresh sweep: 20 ticks in an outage of the token endpoint",
-            &sweeps,
-            "sm_connections",
         ),
     ] {
         let r = cursor_reads(&m.profile, table);
