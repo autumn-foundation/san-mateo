@@ -625,6 +625,70 @@ async fn last_query(url: &str, pid: i32) -> String {
         .query
 }
 
+/// A page of the refresh sweep starts at its cursor in the partial index
+/// `sm_connections_expiry`. A cursor in a `Filter` line reads all rows
+/// before the cursor again for each page.
+#[tokio::test]
+async fn a_sweep_page_starts_at_its_cursor_in_the_index() {
+    use diesel::sql_types::Text;
+    use diesel_async::{RunQueryDsl as _, SimpleAsyncConnection as _};
+    #[derive(diesel::QueryableByName)]
+    struct Prepared {
+        #[diesel(sql_type = Text)]
+        name: String,
+    }
+    #[derive(diesel::QueryableByName)]
+    struct Line {
+        #[diesel(sql_type = Text, column_name = "QUERY PLAN")]
+        line: String,
+    }
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+        return;
+    };
+    // A pool of one connection keeps the prepared statement of the store. A
+    // query with an SQL literal is not kept: then this test finds none.
+    let s = PgStore::connect(&url, 1).unwrap();
+    s.migrate().await.unwrap();
+    let at = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+    let before = at + chrono::Duration::hours(1);
+    s.connections_expiring_before(before, Some((at, Uuid::nil())), 100)
+        .await
+        .unwrap();
+    let mut c = s.pool().get().await.unwrap();
+    let page: Prepared = diesel::sql_query(
+        "SELECT name FROM pg_prepared_statements \
+         WHERE statement LIKE 'SELECT \"sm_connections\"%LIMIT%'",
+    )
+    .get_result(&mut c)
+    .await
+    .unwrap();
+    // The test tables are small: with no `SET`, a scan and a sort is cheap.
+    // A plan for open parameters cannot use the partial index.
+    c.batch_execute(
+        "SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off; \
+         SET plan_cache_mode = force_custom_plan",
+    )
+    .await
+    .unwrap();
+    let lines: Vec<Line> = diesel::sql_query(format!(
+        "EXPLAIN (COSTS OFF) EXECUTE \"{}\"(false, '{before}', '{at}', '{}', 100)",
+        page.name,
+        Uuid::nil()
+    ))
+    .load(&mut c)
+    .await
+    .unwrap();
+    let plan: Vec<String> = lines.into_iter().map(|l| l.line).collect();
+    let plan = plan.join("\n");
+    assert!(plan.contains("using sm_connections_expiry on"), "{plan}");
+    assert!(
+        plan.contains("ROW(credentials_expires_at, id) > ROW("),
+        "{plan}"
+    );
+    assert!(!plan.contains("Filter:"), "{plan}");
+}
+
 /// A busy connection goes out with no check query, and an idle one gets
 /// the check (issue 91). `pg_stat_activity` shows the last statement of
 /// the pool connection after a checkout.

@@ -534,6 +534,15 @@ version change can break the API.
   the uses before that one. `cargo xtask bench webhook_receive` (a GitHub
   `push` of 5 KiB): instructions -21.7 %, heap blocks -43.4 % for each
   call (`docs/perf/webhook_receive/README.md`).
+- **A page of the refresh sweep starts at its cursor on Postgres.** Tokens
+  that expired and have no refresh token stay in the range of the sweep, so
+  each tick reads all of them in pages. `PgStore` asked for the rows after
+  the cursor with an `OR` that is no start bound of the index, so each page
+  read all rows before its cursor again. Now it compares
+  `(credentials_expires_at, id)` as one row. In the ledger profile at 8,000
+  connections (one hour of ticks), the pages go from 502,084 to 94,790
+  buffers (-81 %), with the same results. No schema change. See
+  `docs/perf/ledger/refresh-sweep-*`.
 
 ### Fixed
 
