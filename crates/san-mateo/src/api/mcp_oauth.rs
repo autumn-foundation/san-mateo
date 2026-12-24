@@ -1,17 +1,18 @@
 //! MCP sign-in routes (ADR 0018): the OAuth metadata, the authorize and
 //! token endpoints for MCP clients, and the request routes for the app.
 
-use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::tool_router::ToolRouter;
 use super::{ApiError, ApiResult, Caller, Env, body_json, query_get, query_pairs, rfc3339};
 use crate::error::Error;
 use crate::service::{
@@ -23,19 +24,25 @@ use crate::store::GrantIntegration;
 /// The two MCP endpoints, with the `WWW-Authenticate` layer, and the
 /// sign-in routes. The state comes later.
 pub(super) fn routes(san: &SanMateo) -> Router<SanMateo> {
+    let tools = ToolRouter::new(san.clone());
     Router::new()
         .route(
             "/mcp",
-            post(super::mcp::post_mcp).layer(axum::middleware::map_response_with_state(
-                san.clone(),
-                mcp_challenge,
-            )),
+            post(super::mcp::post_mcp)
+                .layer(Extension(tools.clone()))
+                .layer(axum::middleware::map_response_with_state(
+                    san.clone(),
+                    mcp_challenge,
+                )),
         )
         .route(
             "/grant/mcp",
-            post(super::grant_mcp::post_grant_mcp).layer(
-                axum::middleware::map_response_with_state(san.clone(), grant_challenge),
-            ),
+            post(super::grant_mcp::post_grant_mcp)
+                .layer(Extension(tools))
+                .layer(axum::middleware::map_response_with_state(
+                    san.clone(),
+                    grant_challenge,
+                )),
         )
         .route(
             "/.well-known/oauth-protected-resource/mcp",

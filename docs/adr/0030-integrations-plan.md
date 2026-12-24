@@ -57,6 +57,16 @@ only reads.
   the store without migrations, and writes the text to stdout. Exit
   codes: 0 can apply, 3 apply would fail, 1 the plan failed, 2 bad
   settings or no `SAN_MATEO_CONFIG`.
+- **No database yet.** The next start makes a missing SQLite file and the
+  missing tables. So the plan of a SQLite or Postgres database with no
+  San Mateo tables is the plan of an empty store: each integration is
+  `Create`. A warning on stderr names the missing file, because the cause
+  can also be a wrong path. When the directory of the file does not
+  exist, the start would fail, so the plan fails too (exit code 1).
+- **SQLite file.** The plan opens the file with
+  `SqliteStore::open_read_only`. It makes no file, sets no journal mode
+  and runs no checkpoint. A read-only directory is sufficient when no
+  server has the file open.
 
 The plan is not a new route and not a new `Store` method. It uses
 `list_integrations` and `list_connections`. No change to `policy.rs`:

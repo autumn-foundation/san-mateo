@@ -152,12 +152,12 @@ impl SanMateo {
     /// [`Error::UnknownGrant`]. Store errors.
     pub async fn grant_tree(&self, env: &str, id: Uuid) -> Result<GrantTree> {
         self.environment(env)?;
-        let rows = self.inner.store.list_grants(env).await?;
+        let rows = self.end_user_grants_of(env, id).await?;
         let by_id: HashMap<Uuid, &GrantRow> = rows.iter().map(|r| (r.id, r)).collect();
         let top = by_id
             .get(&id)
             .ok_or_else(|| Error::UnknownGrant(id.to_string()))?;
-        // `list_grants` sorts by creation time, so each list of children
+        // `end_user_grants_of` sorts by creation time, so each list of children
         // is in that order.
         let mut children: HashMap<Uuid, Vec<&GrantRow>> = HashMap::new();
         for r in &rows {

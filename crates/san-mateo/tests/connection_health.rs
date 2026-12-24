@@ -13,7 +13,10 @@ use chrono::Duration;
 use common::*;
 use san_mateo::credentials::OAuth2Credentials;
 use san_mateo::store::Store as _;
-use san_mateo::{Credentials, Error, GetOptions, HealthQuery, HealthState, ImportConnection};
+use san_mateo::{
+    ConnectOptions, ConnectSessionInput, Credentials, Error, GetOptions, HealthQuery, HealthState,
+    ImportConnection,
+};
 use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 
@@ -137,6 +140,94 @@ async fn with_no_idle_time_an_unread_connection_is_healthy() {
         .unwrap();
     assert_eq!((report.counts.healthy, report.counts.idle), (2, 0));
     assert_eq!(report.attention.len(), 3);
+}
+
+/// Reads a connection on day 40 and gives it new credentials on day 41.
+/// The report must keep the read, so the connection is not idle.
+async fn assert_reconnect_keeps_the_read(exhausted: bool) {
+    let h = ready().await;
+    let year = 365 * 86_400;
+    let key = connect_crm(&h, "at-1", Some("rt-1"), Some(year))
+        .await
+        .key();
+    h.clock.advance(Duration::days(40));
+    let read_at = now(&h);
+    h.san
+        .get_connection("dev", &key, GetOptions::default())
+        .await
+        .unwrap();
+    h.clock.advance(Duration::days(1));
+    if exhausted {
+        set_failures(&h, "crm", &key.connection_id, 4, true).await;
+    }
+
+    let session = h
+        .san
+        .create_reconnect_session("dev", &key, ConnectSessionInput::default())
+        .await
+        .unwrap();
+    h.http.reply(
+        "POST",
+        "https://auth.crm.example.com/token",
+        token_reply("at-2", Some("rt-2"), Some(year)),
+    );
+    let url = h
+        .san
+        .oauth_start(session.token.expose(), "crm", ConnectOptions::default())
+        .await
+        .unwrap();
+    let callback = BTreeMap::from([
+        ("code".to_owned(), "c2".to_owned()),
+        ("state".to_owned(), query_of(&url)["state"].clone()),
+    ]);
+    h.san.oauth_callback(&callback).await.unwrap();
+
+    let report = h
+        .san
+        .connection_health("dev", &HealthQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(ids(&report), []);
+    assert_eq!(report.counts.healthy, 1);
+    let row = h
+        .store
+        .get_connection("dev", "crm", &key.connection_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.last_fetched_at, Some(read_at));
+}
+
+#[tokio::test]
+async fn a_reconnect_keeps_the_last_read() {
+    assert_reconnect_keeps_the_read(false).await;
+}
+
+#[tokio::test]
+async fn a_reconnect_of_an_exhausted_connection_keeps_the_last_read() {
+    assert_reconnect_keeps_the_read(true).await;
+}
+
+#[tokio::test]
+async fn an_import_over_a_connection_keeps_the_last_read() {
+    let h = ready().await;
+    import(&h, "crm", "c1", None).await;
+    h.clock.advance(Duration::days(40));
+    h.san
+        .get_connection(
+            "dev",
+            &san_mateo::ConnectionKey::new("crm", "c1"),
+            GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    import(&h, "crm", "c1", None).await;
+    let report = h
+        .san
+        .connection_health("dev", &HealthQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(ids(&report), []);
 }
 
 #[tokio::test]
