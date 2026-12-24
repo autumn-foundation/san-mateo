@@ -1,5 +1,5 @@
-//! Token refresh under concurrency: leases, fences, lost callers, store
-//! errors, the sweep, 401 storms and short tokens.
+//! Concurrency. Token refresh: leases, fences, lost callers, store errors,
+//! the sweep, 401 storms and short tokens. Approvals: equal held calls.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
@@ -13,20 +13,22 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use common::*;
+use san_mateo::caller::{GrantCaller, ProviderCaller};
 use san_mateo::clock::OsEntropy;
 use san_mateo::credentials::OAuth2Credentials;
 use san_mateo::records::{Change, RecordQuery};
+use san_mateo::service::GrantSpec;
 use san_mateo::store::{
-    ApiKeyRow, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
-    EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow, GrantWindowRow,
-    IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation,
-    OAuthSessionRow, RecordRow, RecordWrite, SealedChange, SealedColumn, SealedValue, SyncStateRow,
-    Upserted,
+    ApiKeyRow, ApprovalMode, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
+    EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantCharge, GrantIntegration, GrantRow,
+    GrantWindowRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow,
+    McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, SealedChange, SealedColumn,
+    SealedValue, SyncStateRow, Upserted,
 };
 use san_mateo::transport::{HttpRequest, HttpResponse, TransportError};
 use san_mateo::{
     Credentials, Error, GetOptions, HttpTransport, ImportConnection, MemoryStore, MemoryTransport,
-    ProxyRequest, Registry, Result, SanMateo, Store,
+    ProxyRequest, ProxyResponse, Registry, Result, SanMateo, Secret, Store, policy,
 };
 use serde_json::json;
 use tokio::sync::{Notify, Semaphore};
@@ -128,13 +130,37 @@ impl HttpTransport for Net {
     }
 }
 
-/// A store that fails some connection writes.
+/// A store that fails some connection writes and holds some approval
+/// lookups.
 struct Flaky {
     inner: Arc<MemoryStore>,
     fail_updates: AtomicUsize,
+    /// The number of the next approval lookups to hold after their read.
+    hold_lookups: AtomicUsize,
+    held: Semaphore,
+    go: Semaphore,
 }
 
 impl Flaky {
+    fn new(inner: Arc<MemoryStore>) -> Self {
+        Self {
+            inner,
+            fail_updates: AtomicUsize::new(0),
+            hold_lookups: AtomicUsize::new(0),
+            held: Semaphore::new(0),
+            go: Semaphore::new(0),
+        }
+    }
+
+    fn hold_next_lookups(&self, n: usize) {
+        self.hold_lookups.store(n, Ordering::SeqCst);
+    }
+
+    /// Waits until `n` lookups are held.
+    async fn lookups_held(&self, n: u32) {
+        self.held.acquire_many(n).await.unwrap().forget();
+    }
+
     fn fail_next_updates(&self, n: usize) {
         self.fail_updates.store(n, Ordering::SeqCst);
     }
@@ -308,7 +334,7 @@ impl Store for Flaky {
     async fn list_environment_grant_calls(
         &self,
         env: &str,
-        after: Option<(DateTime<Utc>, Uuid)>,
+        after: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>> {
         self.inner
@@ -417,8 +443,8 @@ impl Store for Flaky {
     async fn list_grant_windows(&self, ids: &[Uuid]) -> Result<Vec<GrantWindowRow>> {
         self.inner.list_grant_windows(ids).await
     }
-    async fn insert_grant_approval(&self, row: GrantApprovalRow) -> Result<()> {
-        self.inner.insert_grant_approval(row).await
+    async fn park_grant_approval(&self, row: GrantApprovalRow) -> Result<GrantApprovalRow> {
+        self.inner.park_grant_approval(row).await
     }
     async fn get_grant_approval(&self, env: &str, id: Uuid) -> Result<Option<GrantApprovalRow>> {
         self.inner.get_grant_approval(env, id).await
@@ -429,9 +455,17 @@ impl Store for Flaky {
         grant_id: Uuid,
         call_hash: &str,
     ) -> Result<Option<GrantApprovalRow>> {
-        self.inner
+        let found = self
+            .inner
             .find_grant_approval(env, grant_id, call_hash)
-            .await
+            .await;
+        let left = self.hold_lookups.load(Ordering::SeqCst);
+        if left > 0 {
+            self.hold_lookups.store(left - 1, Ordering::SeqCst);
+            self.held.add_permits(1);
+            self.go.acquire().await.unwrap().forget();
+        }
+        found
     }
     async fn list_grant_approvals(
         &self,
@@ -770,10 +804,7 @@ async fn a_refresh_write_survives_store_errors() {
         Registry::new(),
         |http| Arc::new(http) as Arc<dyn HttpTransport>,
         |memory| {
-            let f = Arc::new(Flaky {
-                inner: memory,
-                fail_updates: AtomicUsize::new(0),
-            });
+            let f = Arc::new(Flaky::new(memory));
             flaky = Some(f.clone());
             f as Arc<dyn Store>
         },
@@ -1008,4 +1039,136 @@ async fn a_failed_refresh_keeps_a_token_that_is_still_valid() {
             .await
             .is_err()
     );
+}
+
+// ------------------------------------------------ equal held calls (#157)
+
+const NOTES: &str = "https://api.crm.example.com/v3/notes";
+
+/// A harness on a [`Flaky`] store, and the token of a grant that holds
+/// each write.
+async fn approval_harness() -> (Harness, Arc<Flaky>, Secret) {
+    let mut flaky = None;
+    let h = harness_on(
+        Registry::new(),
+        |http| Arc::new(http) as Arc<dyn HttpTransport>,
+        |memory| {
+            let f = Arc::new(Flaky::new(memory));
+            flaky = Some(f.clone());
+            f as Arc<dyn Store>
+        },
+    );
+    add_integrations(&h).await;
+    connect_crm(&h, "at-1", None, None).await;
+    h.http
+        .reply("POST", NOTES, HttpResponse::json(201, &json!({"id": 1})));
+    let created = h
+        .san
+        .create_grant(
+            "dev",
+            GrantSpec {
+                display_name: "agent".to_owned(),
+                end_user_id: "user-1".to_owned(),
+                integrations: vec![GrantIntegration::new("crm", true)],
+                expires_in_ms: 86_400_000,
+                max_uses: None,
+                require_purpose: false,
+                approval: ApprovalMode::Writes,
+                require_dpop: false,
+                dpop_jkt: None,
+            },
+        )
+        .await
+        .unwrap();
+    (h, flaky.unwrap(), created.token)
+}
+
+/// Starts one write through the grant. Each call of it is the same call.
+fn send_note(h: &Harness, token: &Secret) -> tokio::task::JoinHandle<Result<ProxyResponse>> {
+    let caller = GrantCaller::new(h.san.clone(), token.clone());
+    tokio::spawn(async move {
+        caller
+            .call("crm", ProxyRequest::new("POST", "/v3/notes"))
+            .await
+    })
+}
+
+fn pending_id(result: Result<ProxyResponse>) -> Uuid {
+    match result {
+        Err(Error::ApprovalPending(ticket)) => ticket.id,
+        other => panic!("not held: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn equal_held_calls_at_once_share_one_approval() {
+    let (h, flaky, token) = approval_harness().await;
+    flaky.hold_next_lookups(2);
+    let (a, b) = (send_note(&h, &token), send_note(&h, &token));
+    // Both calls read that no request exists. Then both go on.
+    flaky.lookups_held(2).await;
+    flaky.go.add_permits(2);
+    let (a, b) = (pending_id(a.await.unwrap()), pending_id(b.await.unwrap()));
+    assert_eq!(a, b, "one person sees one request");
+    let listed = h.san.list_grant_approvals("dev", None, 10).await.unwrap();
+    assert_eq!(listed.len(), 1);
+
+    // The approval lets the call through, once.
+    h.san.decide_grant_approval("dev", a, true).await.unwrap();
+    assert_eq!(send_note(&h, &token).await.unwrap().unwrap().status, 201);
+    assert_ne!(pending_id(send_note(&h, &token).await.unwrap()), a);
+    assert_eq!(h.http.requests_to(NOTES).len(), 1);
+}
+
+#[tokio::test]
+async fn a_late_call_obeys_the_decision_on_its_equal_call() {
+    for approve in [true, false] {
+        let (h, flaky, token) = approval_harness().await;
+        flaky.hold_next_lookups(1);
+        let late = send_note(&h, &token);
+        flaky.lookups_held(1).await;
+        // A person decides the equal call before the late call goes on.
+        let id = pending_id(send_note(&h, &token).await.unwrap());
+        h.san
+            .decide_grant_approval("dev", id, approve)
+            .await
+            .unwrap();
+        flaky.go.add_permits(1);
+        let got = late.await.unwrap();
+        if approve {
+            assert_eq!(got.unwrap().status, 201);
+        } else {
+            assert!(
+                matches!(got, Err(Error::GrantRefused(policy::GRANT_APPROVAL_DENIED))),
+                "{got:?}"
+            );
+        }
+        let listed = h.san.list_grant_approvals("dev", None, 10).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(h.http.requests_to(NOTES).len(), usize::from(approve));
+    }
+}
+
+#[tokio::test]
+async fn equal_calls_that_race_for_one_approval_send_one_call() {
+    let (h, flaky, token) = approval_harness().await;
+    let id = pending_id(send_note(&h, &token).await.unwrap());
+    h.san.decide_grant_approval("dev", id, true).await.unwrap();
+    flaky.hold_next_lookups(3);
+    let calls = [(); 3].map(|()| send_note(&h, &token));
+    flaky.lookups_held(3).await;
+    flaky.go.add_permits(3);
+    let mut sent = 0;
+    let mut waiting = Vec::new();
+    for call in calls {
+        match call.await.unwrap() {
+            Ok(_) => sent += 1,
+            held => waiting.push(pending_id(held)),
+        }
+    }
+    assert_eq!(sent, 1);
+    assert_eq!(waiting.len(), 2);
+    assert_eq!(waiting[0], waiting[1], "the losers share the new request");
+    assert_ne!(waiting[0], id);
+    assert_eq!(h.http.requests_to(NOTES).len(), 1);
 }

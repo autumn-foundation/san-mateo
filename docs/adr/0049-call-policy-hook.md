@@ -45,6 +45,15 @@ decision point before each grant call.
     Property: `method`.
   - `resource`: type `san_mateo_integration`, id the integration key.
     Properties: `connection_id`, and `path` with no query string.
+    The path is the one that goes upstream. The grant rules refuse a path
+    that the URL parser changes (dot segments, also as `%2e`, a `\`, a
+    `#`, a tab) with `GRANT_PATH` before the hook, for each grant call
+    (#145). Otherwise the engine permits `/repos/acme/../../admin` and
+    the provider serves `/admin`. San Mateo refuses and does not rewrite:
+    a path can also climb above the base URL of the provider, and the
+    path rules of ADR 0047 and the MCP proxy tool already refuse. The
+    parser itself is the check, so no form is missed. `%2F` and other
+    encoded characters stay as they are, on both sides.
   - `context`: `time` (RFC 3339, UTC), and `goal` and `intent` when the
     call has them.
   - Header `X-Request-ID`: the id of the call log entry, so an audit can
@@ -54,8 +63,8 @@ decision point before each grant call.
   refuses. A call that the hook refuses is not charged and does not go
   upstream. It gets an entry in the call log with its verdict.
 - The preflight (`POST /grant/check`, `grant_check` tool) asks the hook
-  too, with no `path`, so its verdict matches the proxy. It still charges
-  nothing and writes no log entry.
+  too, with the `path` when the check has one, so its verdict matches the
+  proxy. It still charges nothing and writes no log entry.
 - Two new verdicts:
   - `GRANT_POLICY_DENIED` (8): `grant_policy_denied`, 403, final. The
     log name is `policy_denied`.

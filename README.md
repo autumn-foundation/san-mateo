@@ -1088,7 +1088,9 @@ curl -s -X POST "$SM/grant/proxy/stripe/v1/refunds" \
 - **One call.** The approval binds the whole call: the integration, the
   method, the endpoint with its query, the headers and the body. It lets
   one call through, in the 5 minutes after the decision. Another call
-  asks again. A held call uses no call of the budget.
+  asks again. A held call uses no call of the budget. An approved call
+  gets no retry: San Mateo ignores `Retries` and `Retry-On` on it. After
+  a failure, the same call asks again.
 - **Time.** A person has 15 minutes to decide. A denial refuses the same
   call (403 `approval_denied`) for 5 minutes. After that, the same call
   asks again.
@@ -1203,11 +1205,19 @@ The request names the grant (`subject`, type `san_mateo_grant`), `read` or
 goal and intent (`context`). `X-Request-ID` is the id of the call log
 entry. The query string, the headers and the body never go to the engine.
 
+The path is the path that goes upstream, below the base URL of the
+provider. A grant call whose path the URL parser changes (a dot segment
+such as `..` or `%2e%2e`, a `\`, a `#`) gets `grant_path` (403) before the
+engine is asked, with or without an engine. The path is not
+percent-decoded: `/%61dmin` goes to the engine as it is. Decode it in your
+path rules.
+
 - A deny gives `grant_policy_denied` (403). An error, a time out, or a
   reply with no boolean `decision` gives `grant_policy_unavailable`
   (503, retryable). The hook fails closed, and a refused call is not
   charged.
-- `POST /grant/check` asks the engine too, with no path.
+- `POST /grant/check` asks the engine too, with the path when the check
+  has one.
 - In Rust: `SanMateo::builder().authzen(AuthzenConfig::new(url))`, or
   your own engine with `.call_policy(Arc<dyn CallPolicy>)`.
 
@@ -1239,6 +1249,9 @@ integrations = [{ key = "billing", audience = "billing.acme.example" }]
   of the upstream joins the audit export.
 - A token lives `ttl_ms` (default 1 minute, at most 5 minutes) and never
   past the first expiry of a grant of the chain. Verus proves both.
+- Each retry of a call carries a new token with the same `txn`. `exp` has
+  whole seconds, so a call in the last part-second of a grant gives
+  `grant_expired`.
 - `intent = true` adds `agentic_ctx.intent`. It is off by default: the
   intent is untrusted text of the agent. The goal never goes upstream.
 - A `Txn-Token` header of the agent never goes upstream.
@@ -1431,8 +1444,9 @@ authorization_env = "ACME_SSF_AUTHORIZATION"   # optional
   grant of the end user, and the grants narrowed from them. Each grant
   sign-in of the end user ends too: it cannot refresh, also when its
   access token was expired before the event.
-- Other events, the verification event and a replay get 202 and change
-  nothing. A refused SET gets the RFC 8935 error object.
+- Other events, the verification event, a replay, and a `session-revoked`
+  that names a `session` and no `user` get 202 and change nothing. A
+  refused SET gets the RFC 8935 error object.
 
 San Mateo can also be the transmitter. It signs a SET when a grant ends
 early (the owner revokes it, the holder releases it, a security event
@@ -1452,10 +1466,11 @@ authorization_env = "RP_SSF_AUTHORIZATION"      # optional
 - The issuer is `<server_url>/ssf/<env>`. The key set is at
   `/ssf/<env>/jwks.json`, the SSF metadata at
   `/.well-known/ssf-configuration/ssf/<env>`.
-- A grant gives a CAEP `session-revoked` with a `complex` subject: `user`
-  is the end user, `session` the grant. Each live grant below it gives one
-  too. A deleted connection gives a CAEP `credential-change` with
-  `change_type` `delete`.
+- A grant gives a CAEP `session-revoked` with a `complex` subject:
+  `session` is the grant. Each live grant below it gives one too. Only a
+  revocation of the owner also names the end user, as `user`: a San Mateo
+  receiver ends each grant of that person. A deleted connection gives a
+  CAEP `credential-change` with `change_type` `delete`.
 
 See [ADR 0044](docs/adr/0044-revocation-signals.md).
 
@@ -1469,7 +1484,7 @@ the host to San Mateo. See
 
 San Mateo logs each grant call, with its verdict. `GET /audit/ocsf` returns
 that log as [OCSF](https://schema.ocsf.io/1.3.0/classes/api_activity) 1.3.0
-API Activity events, oldest first, for a SIEM. The key needs the scope
+API Activity events, for a SIEM. The key needs the scope
 `environment:audit:read`, and it reads no other data.
 
 ```text
@@ -1478,7 +1493,13 @@ GET /audit/ocsf?limit=500&cursor=<next_cursor>
 ```
 
 - The body is `{"data": [...], "next_cursor": "..."}`. A null cursor means
-  no more rows exist now. Keep the last cursor and ask again later.
+  no more rows exist now. Keep the last cursor and ask again later. Rows
+  after that cursor can come again: `metadata.uid` is the id of the call.
+- The events come in the order in which the calls ended. `time` is the
+  start of a call, so it can go back. A slow call comes after the calls
+  that ended before it, and a collector that keeps its cursor gets it.
+- A cursor of a call that is not in the log, for example after a restore of
+  an old backup, gives 400. Start again with no cursor.
 - `actor.user.uid` is the end user, `actor.session.uid` the grant, and
   `actor.app_name` the name of the grant.
 - A refused call is `Failure` with severity `Medium`. An allowed call with

@@ -17,7 +17,7 @@ use san_mateo::store::{
     EnvironmentStateRow, GrantActor, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow,
     GrantWindowRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow,
     McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, SealedChange, SealedColumn,
-    SealedValue, Store, SyncStateRow, Upserted, charge_window,
+    SealedValue, Store, SyncStateRow, Upserted, charge_window, unknown_grant_call,
 };
 use san_mateo::{Error, Result};
 use uuid::Uuid;
@@ -2020,57 +2020,72 @@ impl Store for DoStore {
         .await
     }
 
-    async fn insert_grant_approval(&self, row: GrantApprovalRow) -> Result<()> {
-        let (id, grant_id) = (row.id, row.grant_id);
-        let outcome = self
-            .write(move |c| {
-                let tx = write_tx(c)?;
-                let found: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM sm_grants WHERE id = ?1 AND environment = ?2",
-                        params![row.grant_id.to_string(), row.environment],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if found.is_none() {
-                    return Ok(GrantInsert::UnknownParent);
-                }
-                let n = tx.execute(
-                    "INSERT INTO sm_grant_approvals (id, environment, grant_id, integration, \
-                     method, path, call_hash, goal, intent, state, created_at, expires_at, \
-                     decided_at, used_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
-                     ON CONFLICT DO NOTHING",
+    async fn park_grant_approval(&self, row: GrantApprovalRow) -> Result<GrantApprovalRow> {
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            let found: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM sm_grants WHERE id = ?1 AND environment = ?2",
+                    params![row.grant_id.to_string(), row.environment],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if found.is_none() {
+                return Ok(Err(Error::UnknownGrant(row.grant_id.to_string())));
+            }
+            // The transaction has the write lock, so no equal call adds
+            // a request between this read and the insert.
+            let live = tx
+                .query_row(
+                    &format!(
+                        "SELECT {GRANT_APPROVAL_COLUMNS} FROM sm_grant_approvals \
+                         WHERE environment = ?1 AND grant_id = ?2 AND call_hash = ?3 \
+                         AND used_at IS NULL AND expires_at > ?4 \
+                         ORDER BY created_at DESC, id DESC LIMIT 1"
+                    ),
                     params![
-                        row.id.to_string(),
                         row.environment,
                         row.grant_id.to_string(),
-                        row.integration,
-                        row.method,
-                        row.path,
                         row.call_hash,
-                        row.goal,
-                        row.intent,
-                        row.state.as_str(),
-                        us(row.created_at),
-                        us(row.expires_at),
-                        row.decided_at.map(us),
-                        row.used_at.map(us),
+                        us(row.created_at)
                     ],
-                )?;
-                tx.commit()?;
-                Ok(if n == 0 {
-                    GrantInsert::Conflict
-                } else {
-                    GrantInsert::Done
-                })
+                    read_grant_approval,
+                )
+                .optional()?;
+            if let Some(live) = live {
+                return Ok(Ok(live));
+            }
+            let n = tx.execute(
+                "INSERT INTO sm_grant_approvals (id, environment, grant_id, integration, \
+                 method, path, call_hash, goal, intent, state, created_at, expires_at, \
+                 decided_at, used_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                 ON CONFLICT DO NOTHING",
+                params![
+                    row.id.to_string(),
+                    row.environment,
+                    row.grant_id.to_string(),
+                    row.integration,
+                    row.method,
+                    row.path,
+                    row.call_hash,
+                    row.goal,
+                    row.intent,
+                    row.state.as_str(),
+                    us(row.created_at),
+                    us(row.expires_at),
+                    row.decided_at.map(us),
+                    row.used_at.map(us),
+                ],
+            )?;
+            tx.commit()?;
+            Ok(if n == 0 {
+                Err(Error::Conflict(format!("approval {} exists", row.id)))
+            } else {
+                Ok(row)
             })
-            .await?;
-        match outcome {
-            GrantInsert::Done => Ok(()),
-            GrantInsert::Conflict => Err(Error::Conflict(format!("approval {id} exists"))),
-            GrantInsert::UnknownParent => Err(Error::UnknownGrant(grant_id.to_string())),
-        }
+        })
+        .await?
     }
 
     async fn get_grant_approval(&self, env: &str, id: Uuid) -> Result<Option<GrantApprovalRow>> {
@@ -2168,11 +2183,14 @@ impl Store for DoStore {
     }
 
     async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {
+        // SQLite has one writer at a time, so the rows commit in the order
+        // of `seq`. No code deletes a row, so `MAX(seq)` never goes back.
         self.write(move |c| {
             c.execute(
                 "INSERT INTO sm_grant_calls (id, environment, grant_id, integration, \
-                 connection_id, method, path, status, verdict, at, goal, intent) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 connection_id, method, path, status, verdict, at, goal, intent, seq) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, \
+                 (SELECT COALESCE(MAX(seq), 0) + 1 FROM sm_grant_calls WHERE environment = ?2))",
                 params![
                     row.id.to_string(),
                     row.environment,
@@ -2214,21 +2232,32 @@ impl Store for DoStore {
     async fn list_environment_grant_calls(
         &self,
         env: &str,
-        after: Option<(DateTime<Utc>, Uuid)>,
+        after: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>> {
+        // No cursor: the first row of all. `seq` starts at 1.
+        let seq: i64 = if let Some(id) = after {
+            let env = env.to_owned();
+            self.read(move |c| {
+                c.query_row(
+                    "SELECT seq FROM sm_grant_calls WHERE id = ?1 AND environment = ?2",
+                    params![id.to_string(), env],
+                    |r| r.get(0),
+                )
+                .optional()
+            })
+            .await?
+            .ok_or_else(unknown_grant_call)?
+        } else {
+            0
+        };
         let env = env.to_owned();
-        // No cursor: the first row of all. A text id sorts as its bytes.
-        let (after_at, after_id) = after.map_or((-JS_SAFE, String::new()), |(at, id)| {
-            (us(at), id.to_string())
-        });
         self.read(move |c| {
             c.prepare(&format!(
                 "SELECT {GRANT_CALL_COLUMNS} FROM sm_grant_calls \
-                 WHERE environment = ?1 AND (at > ?2 OR (at = ?2 AND id > ?3)) \
-                 ORDER BY at, id LIMIT ?4"
+                 WHERE environment = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3"
             ))?
-            .query_map(params![env, after_at, after_id, limit], read_grant_call)?
+            .query_map(params![env, seq, limit], read_grant_call)?
             .collect()
         })
         .await

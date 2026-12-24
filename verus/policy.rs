@@ -3297,15 +3297,58 @@ proof fn lemma_txn_token_is_short(now: u64, ttl: u64, chain: u64)
 {
 }
 
-/// A transaction token of a live chain with a life that is not zero is
-/// live after `now`. Thus the proxy never sends a token that is already
-/// expired.
+/// A transaction token of a live chain with a life that is not zero
+/// expires after `now`, in milliseconds. `txn_token_live` checks the whole
+/// seconds of the `exp` claim.
 proof fn lemma_txn_token_live_while_the_chain_is_live(now: u64, ttl: u64, chain: u64)
     requires
         now < chain,
         0 < ttl,
     ensures
         spec_txn_token_expiry(now as int, ttl as int, chain as int) > now as int,
+{
+}
+
+/// Spec: a token is live before its `exp` claim, the whole second at or
+/// before its expiry (RFC 7519, 4.1.4).
+pub open spec fn spec_txn_token_live(now: int, expires_at: int) -> bool {
+    now < expires_at / 1000 * 1000
+}
+
+/// Tells whether a transaction token is live at `now_ms`, as the upstream
+/// reads it. The proxy asks this before each send (ADR 0045).
+pub fn txn_token_live(now_ms: u64, expires_at_ms: u64) -> (r: bool)
+    ensures
+        r == spec_txn_token_live(now_ms as int, expires_at_ms as int),
+{
+    now_ms / 1000 < expires_at_ms / 1000
+}
+
+/// A new token with a life of 1 second or more is live exactly while `now`
+/// is before the last whole second of the chain. Thus a new token fails the
+/// check only when no token of the chain can pass it.
+proof fn lemma_new_txn_token_is_live_to_the_last_second(now: u64, ttl: u64, chain: u64)
+    requires
+        1000 <= ttl,
+        now as int + MAX_TXN_TOKEN_TTL_MS as int <= u64::MAX as int,
+    ensures
+        spec_txn_token_live(
+            now as int,
+            spec_txn_token_expiry(now as int, ttl as int, chain as int),
+        ) <==> (now as int) < (chain as int) / 1000 * 1000,
+{
+}
+
+/// A token that is live by its `exp` claim has a live chain. Thus the
+/// proxy never sends a token of a grant that has expired.
+proof fn lemma_live_txn_token_has_a_live_chain(at: u64, now: u64, ttl: u64, chain: u64)
+    requires
+        spec_txn_token_live(
+            at as int,
+            spec_txn_token_expiry(now as int, ttl as int, chain as int),
+        ),
+    ensures
+        at < chain,
 {
 }
 
