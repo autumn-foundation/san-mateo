@@ -4,11 +4,17 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::*;
-use san_mateo::transport::HttpResponse;
+use san_mateo::MemoryTransport;
+use san_mateo::functions::Registry;
+use san_mateo::store::Store;
+use san_mateo::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tower::ServiceExt as _;
 
 const AUTH: &str = "Bearer sk_test_dev_0123456789";
@@ -128,6 +134,16 @@ async fn the_export_pages_each_call_once_in_order() {
     assert_eq!(rest[0]["status"], "Success");
     assert_ne!(rest[0]["metadata"]["uid"], ok["metadata"]["uid"]);
     assert!(next["next_cursor"].is_null());
+    // Another environment has no such call: an error, not an empty page.
+    let (status, body) = call(
+        &h,
+        "GET",
+        &format!("/audit/ocsf?cursor={cursor}"),
+        "Bearer sk_test_prod_0123456789",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
     // A later call shows up after the last cursor.
     let (_, all) = call(&h, "GET", "/audit/ocsf", AUTH, None).await;
@@ -170,4 +186,92 @@ async fn the_export_needs_its_scope_and_good_parameters() {
     )
     .await;
     assert_eq!(prod["data"], json!([]));
+}
+
+/// A provider that holds each call to a `/v3/slow` path until `release`.
+struct SlowProvider {
+    http: MemoryTransport,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl HttpTransport for SlowProvider {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        if request.url.contains("/v3/slow") {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+        self.http.send(request).await
+    }
+}
+
+/// Reads the export as the README says: follow `next_cursor` until it is
+/// null, and keep the last cursor. Adds the path of each event to `seen`.
+async fn collect(h: &Harness, cursor: &mut Option<String>, seen: &mut Vec<String>) {
+    loop {
+        let uri = cursor.as_ref().map_or_else(
+            || "/audit/ocsf?limit=1".to_owned(),
+            |c| format!("/audit/ocsf?limit=1&cursor={c}"),
+        );
+        let (status, page) = call(h, "GET", &uri, AUTH, None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        for e in page["data"].as_array().unwrap() {
+            seen.push(
+                e["http_request"]["url"]["path"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        match page["next_cursor"].as_str() {
+            Some(next) => *cursor = Some(next.to_owned()),
+            None => return,
+        }
+    }
+}
+
+/// A call that waits for the provider while the cursor of a collector
+/// passes its start time still reaches the collector (issue 164).
+#[tokio::test]
+async fn a_call_in_flight_reaches_a_collector_that_passed_its_start() {
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let h = harness_on(
+        Registry::new(),
+        |http| {
+            Arc::new(SlowProvider {
+                http,
+                started: started.clone(),
+                release: release.clone(),
+            }) as Arc<dyn HttpTransport>
+        },
+        |memory| memory as Arc<dyn Store>,
+    );
+    add_integrations(&h).await;
+    let token = format!("Bearer {}", with_grant(&h).await);
+    let get = async |path: &str| {
+        let uri = format!("/grant/proxy/crm/v3/{path}");
+        call(&h, "GET", &uri, &token, None).await.0
+    };
+
+    let (mut cursor, mut seen) = (None, Vec::new());
+    let others = async {
+        started.notified().await;
+        for path in ["a", "b"] {
+            h.clock.advance(chrono::Duration::seconds(1));
+            get(path).await;
+        }
+        collect(&h, &mut cursor, &mut seen).await;
+        assert!(cursor.is_some(), "a page ended after the start of the call");
+        assert!(!seen.contains(&"/v3/slow".to_owned()), "{seen:?}");
+        release.notify_one();
+    };
+    tokio::join!(get("slow"), others);
+
+    collect(&h, &mut cursor, &mut seen).await;
+    assert_eq!(
+        seen.iter().filter(|p| *p == "/v3/slow").count(),
+        1,
+        "{seen:?}"
+    );
 }

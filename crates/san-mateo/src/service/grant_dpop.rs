@@ -10,7 +10,8 @@
 //! requests.
 //!
 //! [`SanMateo::grant_sender`] and [`SanMateo::authorize_sender`] make the
-//! check. The HTTP routes call them before they act. The in-process API
+//! check. The HTTP routes call them before they act. A token exchange
+//! makes the same check of its subject grant. The in-process API
 //! (`GrantCaller`) has no network sender to prove, so it does not call
 //! them.
 
@@ -97,47 +98,63 @@ impl SanMateo {
     /// [`Error::DpopRefused`] with the `SENDER_*` verdict when the check
     /// fails.
     pub async fn grant_sender(&self, p: &TokenPresentation<'_>) -> Result<GrantRow> {
-        let mut grant = self.grant_by_token(p.token).await?;
+        let grant = self.grant_by_token(p.token).await?;
         let checked = self.presented_proof(p).await?;
-        let key_match = |g: &GrantRow| {
-            checked
-                .as_ref()
-                .is_some_and(|c| g.dpop_jkt.as_deref() == Some(c.jkt.as_str()))
-        };
-        let mut v = sender_check(
-            grant.require_dpop,
-            grant.dpop_jkt.is_some(),
-            p.dpop_scheme,
-            checked.is_some(),
-            key_match(&grant),
-        );
-        if v == SENDER_BIND
-            && let Some(c) = &checked
-        {
-            let won = self
-                .inner
-                .store
-                .bind_grant_key(&grant.environment, grant.id, &c.jkt)
-                .await?;
-            if won {
-                tracing::info!(grant = %grant.id, "grant bound to a DPoP key");
-                grant.dpop_jkt = Some(c.jkt.clone());
-                v = SENDER_ALLOW;
-            } else {
-                // Another request bound the grant first: compare again.
-                grant = self.grant_by_token(p.token).await?;
-                v = if key_match(&grant) {
-                    SENDER_ALLOW
-                } else {
-                    SENDER_WRONG_KEY
-                };
-            }
-        }
+        let jkt = checked.as_ref().map(|c| c.jkt.as_str());
+        let (grant, v) = self.check_or_bind(grant, p.dpop_scheme, jkt).await?;
         if v == SENDER_ALLOW {
             Ok(grant)
         } else {
             Err(Error::DpopRefused(v))
         }
+    }
+
+    /// Runs [`sender_check`] for a grant, and binds a grant that requires
+    /// DPoP and has no key to `jkt`. `jkt` is the key of a fresh proof.
+    /// Returns the grant with its key and the `SENDER_*` verdict. The
+    /// verdict is never `SENDER_BIND`.
+    ///
+    /// # Errors
+    ///
+    /// Store errors, and [`Error::Unauthorized`] when the grant is gone
+    /// after a lost bind.
+    pub(super) async fn check_or_bind(
+        &self,
+        mut grant: GrantRow,
+        dpop_scheme: bool,
+        jkt: Option<&str>,
+    ) -> Result<(GrantRow, u8)> {
+        let key_match = |g: &GrantRow| jkt.is_some() && g.dpop_jkt.as_deref() == jkt;
+        let v = sender_check(
+            grant.require_dpop,
+            grant.dpop_jkt.is_some(),
+            dpop_scheme,
+            jkt.is_some(),
+            key_match(&grant),
+        );
+        let (SENDER_BIND, Some(key)) = (v, jkt) else {
+            return Ok((grant, v));
+        };
+        let store = &self.inner.store;
+        if store
+            .bind_grant_key(&grant.environment, grant.id, key)
+            .await?
+        {
+            tracing::info!(grant = %grant.id, "grant bound to a DPoP key");
+            grant.dpop_jkt = Some(key.to_owned());
+            return Ok((grant, SENDER_ALLOW));
+        }
+        // Another request bound the grant first: compare again.
+        let grant = store
+            .get_grant(&grant.environment, grant.id)
+            .await?
+            .ok_or_else(|| Error::Unauthorized("the grant token is not valid".to_owned()))?;
+        let v = if key_match(&grant) {
+            SENDER_ALLOW
+        } else {
+            SENDER_WRONG_KEY
+        };
+        Ok((grant, v))
     }
 
     /// Finds the caller of a request that sends a secret key, and checks
@@ -168,5 +185,96 @@ impl SanMateo {
         } else {
             Err(Error::DpopRefused(v))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::policy::{SENDER_BAD_PROOF, SENDER_NEEDS_DPOP};
+    use crate::service::{EnvironmentConfig, GrantSpec, NewIntegration};
+    use crate::store::{ApprovalMode, GrantIntegration};
+
+    /// A service and a grant that requires DPoP and has no key.
+    async fn unbound_grant() -> (SanMateo, GrantRow) {
+        let san = SanMateo::builder()
+            .server_url("https://sm.example.com")
+            .environment(EnvironmentConfig::new("dev", "sk_test"))
+            .key_ring(crate::KeyRing::new("k1", [7; 32]).unwrap())
+            .transport(Arc::new(crate::MemoryTransport::new()))
+            .build()
+            .unwrap();
+        san.create_integration(
+            "dev",
+            NewIntegration {
+                unique_key: "github".to_owned(),
+                provider: "github".to_owned(),
+                client_id: Some("id".to_owned()),
+                client_secret: Some(crate::Secret::new("secret")),
+                ..NewIntegration::default()
+            },
+        )
+        .await
+        .unwrap();
+        let created = san
+            .create_grant(
+                "dev",
+                GrantSpec {
+                    display_name: "agent".to_owned(),
+                    end_user_id: "user-1".to_owned(),
+                    integrations: vec![GrantIntegration::new("github", false)],
+                    expires_in_ms: 60_000,
+                    max_uses: None,
+                    require_purpose: false,
+                    approval: ApprovalMode::None,
+                    require_dpop: true,
+                    dpop_jkt: None,
+                },
+            )
+            .await
+            .unwrap();
+        let row = san
+            .inner
+            .store
+            .get_grant("dev", created.grant.id)
+            .await
+            .unwrap()
+            .unwrap();
+        (san, row)
+    }
+
+    #[tokio::test]
+    async fn a_request_that_loses_the_bind_is_compared_with_the_winner() {
+        let (san, stale) = unbound_grant().await;
+        let (won, v) = san
+            .check_or_bind(stale.clone(), true, Some("key-a"))
+            .await
+            .unwrap();
+        assert_eq!(v, SENDER_ALLOW);
+        assert_eq!(won.dpop_jkt.as_deref(), Some("key-a"));
+
+        // Both requests read the grant before the bind.
+        for (key, want) in [("key-a", SENDER_ALLOW), ("key-b", SENDER_WRONG_KEY)] {
+            let (now, v) = san
+                .check_or_bind(stale.clone(), true, Some(key))
+                .await
+                .unwrap();
+            assert_eq!(v, want, "{key}");
+            assert_eq!(now.dpop_jkt.as_deref(), Some("key-a"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_with_no_good_proof_binds_nothing() {
+        let (san, row) = unbound_grant().await;
+        for (scheme, want) in [(false, SENDER_NEEDS_DPOP), (true, SENDER_BAD_PROOF)] {
+            let (now, v) = san.check_or_bind(row.clone(), scheme, None).await.unwrap();
+            assert_eq!(v, want);
+            assert_eq!(now.dpop_jkt, None);
+        }
+        let stored = san.inner.store.get_grant("dev", row.id).await.unwrap();
+        assert_eq!(stored.unwrap().dpop_jkt, None);
     }
 }

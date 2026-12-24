@@ -65,8 +65,9 @@ pub struct PolicyCall {
     pub connection_id: String,
     /// The upper-case HTTP method.
     pub method: String,
-    /// The path of the call, with no query string. `None` for a preflight
-    /// check, which has no path.
+    /// The path that goes upstream, below the base URL of the provider, with
+    /// no query string. It is not percent-decoded. `None` for a preflight
+    /// check that names no path.
     pub path: Option<String>,
     /// `true` when the method can change something (each method other than
     /// `GET`, `HEAD` and `OPTIONS`).
