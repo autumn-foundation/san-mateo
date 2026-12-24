@@ -59,6 +59,8 @@
     missing_docs
 )]
 
+use std::sync::LazyLock;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -230,7 +232,7 @@ fn service(store: Arc<dyn Store>, clock: Arc<ManualClock>, idp: &grant_reads::Id
         .environment(EnvironmentConfig::new(DEV, DEV_SECRET))
         .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
         .store(store)
-        .key_ring(KeyRing::new("k1", [7; 32]).unwrap())
+        .key_ring(KeyRing::new("k1", *TEST_KEY).unwrap())
         .transport(Arc::new(Upstream))
         .clock(clock)
         .entropy(Arc::new(SeqEntropy::default()))
@@ -1974,3 +1976,8 @@ async fn main() {
         }
     }
 }
+
+/// The key ring key of the tests in this file, random for each process.
+/// `CodeQL` (`rust/hard-coded-cryptographic-value`) reports a key in the
+/// source, also in a test.
+static TEST_KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);

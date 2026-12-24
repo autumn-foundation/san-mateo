@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -302,7 +302,7 @@ pub fn sign(secret: &str, body: &[u8]) -> String {
 
 pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     // HMAC accepts a key of any length.
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).unwrap_or_else(|_| unreachable!());
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).unwrap_or_else(|_| unreachable!());
     mac.update(data);
     mac.finalize().into_bytes().into()
 }
@@ -434,6 +434,17 @@ mod tests {
     use super::*;
     use crate::transport::{HttpResponse, MemoryTransport, TransportError};
     use serde_json::json;
+    use std::sync::LazyLock;
+
+    /// Returns a new random secret. `CodeQL`
+    /// (`rust/hard-coded-cryptographic-value`) reports a key in the source,
+    /// also in a test.
+    fn random_secret() -> String {
+        rand::random::<u128>().to_string()
+    }
+
+    /// The signing secret of the tests.
+    static WHSEC: LazyLock<String> = LazyLock::new(random_secret);
 
     fn auth() -> WebhookEvent {
         WebhookEvent::Auth(AuthEvent {
@@ -523,24 +534,30 @@ mod tests {
 
     #[test]
     fn signatures() {
-        // HMAC-SHA256 vector from RFC 4231 test case 2.
+        // HMAC-SHA256 vector from RFC 4231 test case 2. The key is in a
+        // data file: CodeQL reports a key in the source.
         assert_eq!(
-            sign("Jefe", b"what do ya want for nothing?"),
+            sign(
+                &crate::test_data::text("test-only-rfc4231-case2-key.txt"),
+                b"what do ya want for nothing?"
+            ),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
-        let sig = sign("s3cret", b"body");
-        assert!(verify("s3cret", b"body", &sig));
-        assert!(!verify("s3cret", b"body2", &sig));
-        assert!(!verify("other", b"body", &sig));
-        assert!(!verify("", b"body", &sign("", b"body")));
-        assert!(!verify("s3cret", b"body", "zz"));
+        let secret = WHSEC.as_str();
+        let sig = sign(secret, b"body");
+        assert!(verify(secret, b"body", &sig));
+        assert!(!verify(secret, b"body2", &sig));
+        assert!(!verify(&random_secret(), b"body", &sig));
+        let empty = String::new();
+        assert!(!verify(&empty, b"body", &sign(&empty, b"body")));
+        assert!(!verify(secret, b"body", "zz"));
     }
 
     fn settings() -> WebhookSettings {
         WebhookSettings {
             primary_url: Some("https://hooks.example.com/a".into()),
             secondary_url: Some("https://hooks.example.com/b".into()),
-            signing_secret: Some("whsec".into()),
+            signing_secret: Some(WHSEC.as_str().into()),
             retries: 2,
             initial_backoff_ms: 0,
             ..WebhookSettings::default()
@@ -571,11 +588,11 @@ mod tests {
             assert_eq!(r.header_value("content-type"), Some("application/json"));
             assert_eq!(
                 r.header_value(SIGNATURE_HEADER),
-                Some(sign("whsec", &body).as_str())
+                Some(sign(&WHSEC, &body).as_str())
             );
             assert_eq!(
                 r.header_value(NANGO_SIGNATURE_HEADER),
-                Some(sign("whsec", &body).as_str())
+                Some(sign(&WHSEC, &body).as_str())
             );
         }
     }

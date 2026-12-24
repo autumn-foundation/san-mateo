@@ -160,8 +160,8 @@ fn san_mateo(
     secrets: &Secrets,
     fake: &MemoryTransport,
 ) -> Result<SanMateo, BoxError> {
-    let mut key = [0_u8; 32];
-    OsEntropy.fill(&mut key);
+    // A new random key for each run.
+    let key: [u8; 32] = rand::random();
     let mut env = EnvironmentConfig::new(ENV, secrets.secret_key.as_str());
     env.webhooks = WebhookSettings {
         primary_url: Some(HOOK_URL.to_owned()),

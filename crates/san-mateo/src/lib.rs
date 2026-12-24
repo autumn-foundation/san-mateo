@@ -63,6 +63,8 @@ pub mod settings;
 pub mod sig;
 pub mod store;
 pub mod template;
+#[cfg(test)]
+mod test_data;
 pub mod tokens;
 pub mod transport;
 #[cfg(feature = "wasm-functions")]

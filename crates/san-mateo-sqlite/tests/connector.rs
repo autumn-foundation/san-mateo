@@ -4,6 +4,8 @@
 
 #![expect(clippy::unwrap_used, reason = "a test fails loudly on a bad result")]
 
+use std::sync::LazyLock;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -561,7 +563,7 @@ async fn sync_state_operations(n: usize) -> (usize, usize) {
         .environment(san_mateo::EnvironmentConfig::new(env.clone(), "sk_test"))
         .catalog(catalog)
         .store(Arc::new(s.clone()))
-        .key_ring(san_mateo::KeyRing::new("k1", [3; 32]).unwrap())
+        .key_ring(san_mateo::KeyRing::new("k1", *TEST_KEY).unwrap())
         .transport(Arc::new(san_mateo::MemoryTransport::new()))
         .clock(Arc::new(ManualClock::new(now)))
         .registry(
@@ -619,3 +621,8 @@ async fn sync_state_reads_do_not_grow_with_the_connections() {
         "store operations (status, tick) for 2 and for 12 connections"
     );
 }
+
+/// The key ring key of the tests in this file, random for each process.
+/// `CodeQL` (`rust/hard-coded-cryptographic-value`) reports a key in the
+/// source, also in a test.
+static TEST_KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);

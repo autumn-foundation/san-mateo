@@ -615,7 +615,7 @@ async fn oauth_templates_see_the_integration_client() {
 async fn break_client_secret(h: &Harness, key: &str) {
     use san_mateo::Store as _;
     let mut row = h.store.get_integration("dev", key).await.unwrap().unwrap();
-    let other = san_mateo::KeyRing::new("k1", [7; 32]).unwrap();
+    let other = san_mateo::KeyRing::new("k1", random_key()).unwrap();
     row.client_secret = Some(other.seal(b"other", b"other").unwrap());
     assert!(h.store.update_integration(row).await.unwrap());
 }

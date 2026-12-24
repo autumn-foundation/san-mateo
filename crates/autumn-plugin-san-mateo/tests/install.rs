@@ -1,6 +1,8 @@
 //! Install with one call, the mounted API, and the declared routes (AC20).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::sync::LazyLock;
+
 mod common;
 
 use std::sync::Arc;
@@ -304,7 +306,7 @@ async fn a_prebuilt_service_is_used_as_is() {
     let san = SanMateo::builder()
         .server_url("https://own.example.com/sm")
         .environment(EnvironmentConfig::new("own", "sk_test_own_0123456789"))
-        .key_ring(KeyRing::new("k9", [9; 32]).unwrap())
+        .key_ring(KeyRing::new("k9", *TEST_KEY).unwrap())
         .transport(Arc::new(http))
         .build()
         .unwrap();
@@ -319,3 +321,8 @@ async fn a_prebuilt_service_is_used_as_is() {
     let s = SanMateoService::require(client.state()).unwrap();
     assert_eq!(s.config().server_url, "https://own.example.com/sm");
 }
+
+/// The key ring key of the tests in this file, random for each process.
+/// `CodeQL` (`rust/hard-coded-cryptographic-value`) reports a key in the
+/// source, also in a test.
+static TEST_KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);
