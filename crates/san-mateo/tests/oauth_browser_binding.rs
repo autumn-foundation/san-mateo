@@ -315,3 +315,45 @@ async fn an_oauth1_callback_from_another_browser_gives_no_connection() {
     assert_eq!(done.status, StatusCode::OK, "{}", done.body);
     assert_eq!(connections_to(&h, "o1", "mallory").await, 1);
 }
+
+/// X/Twitter sends the browser back from a denial with only `denied`. The
+/// flow cookie guards that callback too: another browser cannot end the
+/// flow, and the browser that started it gets the denial.
+#[tokio::test]
+async fn an_oauth1_denial_needs_the_browser_that_started_the_flow() {
+    let h = harness().await;
+    h.http.reply(
+        "POST",
+        "https://o1.example.com/oauth/request_token",
+        san_mateo::transport::HttpResponse::new(
+            200,
+            "oauth_token=temp-1&oauth_token_secret=temp-secret&oauth_callback_confirmed=true",
+        ),
+    );
+    let token = session_for(&h, "alice").await;
+    let start = get(
+        &h,
+        &format!("/oauth/connect/o1?connect_session_token={token}"),
+        None,
+    )
+    .await;
+    assert_eq!(start.status, StatusCode::FOUND, "{}", start.body);
+    let callback = "/oauth/callback?denied=temp-1";
+
+    let other = get(&h, callback, None).await;
+    assert_eq!(other.status, StatusCode::BAD_REQUEST, "{}", other.body);
+
+    let done = get(&h, callback, Some(&cookie_header(&start.cookies))).await;
+    assert_eq!(done.status, StatusCode::BAD_GATEWAY, "{}", done.body);
+    assert!(
+        done.body.contains("authorization_denied"),
+        "the page does not show the denial: {}",
+        done.body
+    );
+    assert!(
+        done.cookies.iter().any(|c| c.contains("Max-Age=0")),
+        "{:?}",
+        done.cookies
+    );
+    assert_eq!(connections_to(&h, "o1", "alice").await, 0);
+}

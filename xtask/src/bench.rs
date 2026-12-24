@@ -27,6 +27,7 @@ const WORKLOADS: &[(&str, &str)] = &[
     ("records_page", "san-mateo"),
     ("records_save", "san-mateo"),
     ("webhook_receive", "san-mateo"),
+    ("grant_mcp", "san-mateo"),
     ("sync_run", "san-mateo"),
 ];
 

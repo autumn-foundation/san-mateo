@@ -267,6 +267,23 @@ impl PgStore {
         self.pool.get().await.map_err(db)
     }
 
+    /// Returns `true` when [`PgStore::migrate`] ran on the database, also
+    /// when it ran in an older version. `false` means that the search path
+    /// of the connection has no San Mateo tables. It writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`san_mateo::Error::Store`] when the database gives an error.
+    pub async fn is_migrated(&self) -> Result<bool> {
+        let mut conn = self.conn().await?;
+        diesel::select(diesel::dsl::sql::<diesel::sql_types::Bool>(
+            "to_regclass('sm_schema_migrations') IS NOT NULL",
+        ))
+        .get_result(&mut conn)
+        .await
+        .map_err(db)
+    }
+
     /// Applies the migrations that are not applied yet. Returns the versions
     /// that it applied. An advisory lock makes concurrent calls safe.
     ///
@@ -1868,6 +1885,20 @@ impl Store for PgStore {
         let mut c = self.conn().await?;
         let rows: Vec<rows::GrantDb> = g::sm_grants
             .filter(g::environment.eq(env))
+            .order((g::created_at.asc(), g::id.asc()))
+            .select(rows::GrantDb::as_select())
+            .load(&mut c)
+            .await
+            .map_err(db)?;
+        rows.into_iter().map(rows::GrantDb::into_row).collect()
+    }
+
+    async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
+        use schema::sm_grants::dsl as g;
+        let mut c = self.conn().await?;
+        let rows: Vec<rows::GrantDb> = g::sm_grants
+            .filter(g::environment.eq(env))
+            .filter(g::end_user_id.eq(end_user_id))
             .order((g::created_at.asc(), g::id.asc()))
             .select(rows::GrantDb::as_select())
             .load(&mut c)
