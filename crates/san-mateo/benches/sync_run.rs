@@ -153,7 +153,7 @@ async fn service(size: usize) -> (SanMateo, ConnectionKey) {
         .environment(EnvironmentConfig::new("dev", "sk_bench_dev_0123456789"))
         .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
         .store(Arc::new(MemoryStore::new()))
-        .key_ring(KeyRing::new("k1", [42; 32]).unwrap())
+        .key_ring(KeyRing::new("k1", rand::random()).unwrap())
         .transport(Arc::new(Crm::new(size)))
         .registry(Registry::new().sync(Contacts))
         .build()
