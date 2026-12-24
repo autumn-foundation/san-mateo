@@ -356,6 +356,41 @@ async fn a_complex_subject_names_the_person_in_its_user_member() {
     assert!(f.revoked(&g).await);
 }
 
+/// A San Mateo transmitter names no person when a holder ends its own
+/// grant (#151). Such a SET is not an error of the transmitter.
+#[tokio::test]
+async fn a_session_revoked_event_for_one_session_changes_nothing() {
+    let f = fixture();
+    let g = f.grant("dev", "acme:u1").await;
+    let session = json!({"format": "opaque", "id": "s-1"});
+    let only_session = json!({"format": "complex", "session": session});
+    let set = f.sign(&f.claims(CAEP_SESSION_REVOKED, &json!({}), &only_session));
+    assert_eq!(push_dev(&f, &set).await.status, StatusCode::ACCEPTED);
+    assert_eq!(
+        f.h.san.receive_signal("dev", None, &set).await.unwrap(),
+        Ok(SignalOutcome::Ignored {
+            event: CAEP_SESSION_REVOKED.to_owned()
+        })
+    );
+    // An account event is about a person. A `user` that this receiver does
+    // not read is a wrong configuration. Both stay visible.
+    let other_user = json!({
+        "format": "complex",
+        "user": {"format": "email", "email": "a@example.com"},
+        "session": session,
+    });
+    for (event, subject) in [
+        (RISC_ACCOUNT_DISABLED, &only_session),
+        (CAEP_SESSION_REVOKED, &other_user),
+        (CAEP_SESSION_REVOKED, &json!({"format": "complex"})),
+    ] {
+        let set = f.sign(&f.claims(event, &json!({}), subject));
+        let r = push_dev(&f, &set).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{event} {subject}");
+    }
+    assert!(!f.revoked(&g).await);
+}
+
 #[tokio::test]
 async fn each_bad_set_is_refused_with_an_rfc_8935_error() {
     let f = fixture();

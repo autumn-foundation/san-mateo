@@ -64,6 +64,12 @@ async fn with_grant(h: &Harness, approval: &str) -> (String, String) {
         .reply("GET", NOTES, HttpResponse::json(200, &json!([])));
     h.http
         .reply("POST", NOTES, HttpResponse::json(201, &json!({"id": 1})));
+    new_grant(h, approval).await
+}
+
+/// A write grant of `user-1` on crm with `approval`. Returns the grant id
+/// and the bearer header of its token.
+async fn new_grant(h: &Harness, approval: &str) -> (String, String) {
     let (status, body) = call(
         h,
         "POST",
@@ -787,4 +793,103 @@ async fn a_tool_call_waits_for_the_approval_of_its_input() {
 
 async fn san_mateo_approve(h: &Harness, id: Uuid) {
     h.san.decide_grant_approval("dev", id, true).await.unwrap();
+}
+
+/// One `method` call to `/v3/notes` with `Retries: 3` and `Retry-On: 500`.
+async fn call_with_retries(h: &Harness, method: &str, bearer: &str) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri("/grant/proxy/crm/v3/notes")
+        .header("authorization", bearer)
+        .header("retries", "3")
+        .header("retry-on", "500")
+        .body(Body::empty())
+        .unwrap();
+    let res = san_mateo::api::router(h.san.clone())
+        .oneshot(req)
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// A person approves one call. After a 5xx or a network error the provider
+/// possibly did it, so a retry can do it twice (issue #158).
+#[tokio::test]
+async fn an_approved_call_is_sent_once_also_when_the_agent_asks_for_retries() {
+    // A 5xx that the agent lists, a rate limit, and a network error of an
+    // idempotent call: without an approval, the proxy retries each one.
+    let cases = [
+        (
+            "writes",
+            "POST",
+            Some(500),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        ("writes", "POST", Some(429), StatusCode::TOO_MANY_REQUESTS),
+        ("writes", "PUT", None, StatusCode::BAD_GATEWAY),
+        ("all", "GET", Some(500), StatusCode::INTERNAL_SERVER_ERROR),
+    ];
+    for (mode, method, reply, expected) in cases {
+        let case = format!("{mode} {method} {reply:?}");
+        let h = ready().await;
+        connect_crm(&h, "at-1", None, None).await;
+        let (id, bearer) = new_grant(&h, mode).await;
+        match reply {
+            Some(status) => h.http.reply(method, NOTES, HttpResponse::new(status, "")),
+            None => h.http.fail(method, NOTES, TransportError::Timeout),
+        }
+
+        // The person sees a call with no retries, as in the issue.
+        let held = call(&h, method, "/grant/proxy/crm/v3/notes", &bearer, None).await;
+        assert_eq!(held.0, StatusCode::FORBIDDEN, "{case}: {}", held.1);
+        let approval: Uuid = held.1["error"]["approval"]["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        san_mateo_approve(&h, approval).await;
+
+        let (status, body) = call_with_retries(&h, method, &bearer).await;
+        assert_eq!(status, expected, "{case}: {body}");
+        assert_eq!(h.http.requests_to(NOTES).len(), 1, "{case}");
+        let (_, grant) = call(&h, "GET", &format!("/grants/{id}"), AUTH, None).await;
+        assert_eq!(grant["data"]["uses"], 1, "{case}: {grant}");
+
+        // The next send needs a new approval.
+        let (status, body) = call_with_retries(&h, method, &bearer).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{case}: {body}");
+        assert_eq!(body["error"]["code"], "approval_pending", "{case}");
+        assert_eq!(h.http.requests_to(NOTES).len(), 1, "{case}");
+    }
+}
+
+/// A 401 is a refusal: the provider did not do the call. So the send after
+/// the token refresh stays on the same approval.
+#[tokio::test]
+async fn an_approved_call_still_gets_the_send_after_a_token_refresh() {
+    let h = ready().await;
+    connect_crm(&h, "at-1", Some("rt-1"), Some(86_400)).await;
+    let (_, bearer) = new_grant(&h, "writes").await;
+    h.http.reply("POST", NOTES, HttpResponse::new(401, ""));
+    h.http
+        .reply("POST", NOTES, HttpResponse::json(201, &json!({"id": 1})));
+    h.http.reply(
+        "POST",
+        "https://auth.crm.example.com/token",
+        token_reply("at-2", Some("rt-2"), Some(86_400)),
+    );
+    let (_, held) = post_note(&h, &bearer, "hello").await;
+    let approval = held["error"]["approval"]["id"].as_str().unwrap();
+    san_mateo_approve(&h, approval.parse().unwrap()).await;
+
+    let (status, body) = post_note(&h, &bearer, "hello").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(posts(&h), 2);
 }
