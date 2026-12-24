@@ -6,6 +6,8 @@
 
 #![expect(clippy::unwrap_used, reason = "a test fails loudly on a bad result")]
 
+use std::sync::LazyLock;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -391,7 +393,7 @@ fn crm_service(s: &SqliteStore, http: &MemoryTransport, env: &str) -> SanMateo {
         .environment(EnvironmentConfig::new(env, format!("sk_{env}")))
         .catalog(catalog)
         .store(Arc::new(s.clone()))
-        .key_ring(KeyRing::new("k1", [3; 32]).unwrap())
+        .key_ring(KeyRing::new("k1", *TEST_KEY).unwrap())
         .transport(Arc::new(http.clone()))
         .clock(Arc::new(ManualClock::new(t(0))))
         .build()
@@ -736,3 +738,8 @@ async fn the_grant_call_seq_migration_keeps_the_place_of_old_cursors() {
     assert_eq!(list(None).await, [ids[0], ids[1], ids[2], new.id]);
     assert_eq!(list(Some(ids[0])).await, [ids[1], ids[2], new.id]);
 }
+
+/// The key ring key of the tests in this file, random for each process.
+/// `CodeQL` (`rust/hard-coded-cryptographic-value`) reports a key in the
+/// source, also in a test.
+static TEST_KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);

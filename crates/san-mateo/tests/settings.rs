@@ -4,7 +4,10 @@
 
 mod common;
 
+use std::collections::BTreeMap;
+
 use common::*;
+use san_mateo::service::APP_LINK;
 use san_mateo::{Applied, Error, IntegrationPatch, Settings};
 
 const FILE: &str = r#"
@@ -171,4 +174,59 @@ async fn a_missing_variable_late_in_the_file_changes_nothing() {
         .unwrap_err();
     assert!(matches!(&e, Error::Invalid(m) if m.contains("ZEN_SECRET")));
     assert!(h.san.list_integrations("dev").await.unwrap().is_empty());
+}
+
+/// A GitHub App: its public link is `app_link` (issue #130).
+const APP: &str = r#"
+[[integration]]
+key = "patches"
+provider = "crm"
+client_id = "42"
+app_link = "https://github.com/apps/patches"
+"#;
+
+#[tokio::test]
+async fn apply_puts_the_app_link_in_the_custom_config() {
+    let h = harness();
+    let apply = async |text: &str| {
+        let s = Settings::from_toml_str(text).unwrap();
+        h.san
+            .apply_integrations("dev", &s.integrations, vars)
+            .await
+            .unwrap();
+        h.san
+            .get_integration("dev", "patches")
+            .await
+            .unwrap()
+            .custom
+    };
+    let custom = apply(APP).await;
+    assert_eq!(custom[APP_LINK], "https://github.com/apps/patches");
+
+    // A new link replaces the stored one. The other custom keys stay.
+    let both = BTreeMap::from([
+        (
+            APP_LINK.to_owned(),
+            "https://github.com/apps/old".to_owned(),
+        ),
+        ("team".to_owned(), "core".to_owned()),
+    ]);
+    h.san
+        .update_integration(
+            "dev",
+            "patches",
+            IntegrationPatch {
+                custom: Some(both),
+                ..IntegrationPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+    let custom = apply(APP).await;
+    assert_eq!(custom[APP_LINK], "https://github.com/apps/patches");
+    assert_eq!(custom["team"], "core");
+
+    // A file with no link keeps the stored one: the API can set it too.
+    let silent = APP.replace("app_link = \"https://github.com/apps/patches\"\n", "");
+    assert_eq!(apply(&silent).await, custom);
 }

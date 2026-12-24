@@ -59,6 +59,8 @@
     missing_docs
 )]
 
+use std::sync::LazyLock;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -230,7 +232,7 @@ fn service(store: Arc<dyn Store>, clock: Arc<ManualClock>, idp: &grant_reads::Id
         .environment(EnvironmentConfig::new(DEV, DEV_SECRET))
         .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
         .store(store)
-        .key_ring(KeyRing::new("k1", [7; 32]).unwrap())
+        .key_ring(KeyRing::new("k1", *TEST_KEY).unwrap())
         .transport(Arc::new(Upstream))
         .clock(clock)
         .entropy(Arc::new(SeqEntropy::default()))
@@ -1369,13 +1371,19 @@ async fn record_state(san: &SanMateo, targets: &[(String, String)]) -> String {
     digest(&out)
 }
 
-async fn measure<F, Fut>(probe: &Probe, f: F) -> Measured
+/// Profiles one workload. The background tasks of the service (webhook
+/// events, refreshes, syncs) end before the counters reset and before the
+/// profile is taken: the profile holds all the work of the workload and no
+/// work of an earlier step.
+async fn measure<F, Fut>(probe: &Probe, san: &SanMateo, f: F) -> Measured
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = (String, String)>,
 {
+    san.flush().await;
     probe.reset().await;
     let (digest, note) = f().await;
+    san.flush().await;
     let profile = probe.take().await;
     Measured {
         profile,
@@ -1510,6 +1518,20 @@ fn record_restores(profile: &Profile) -> u64 {
         .sum()
 }
 
+/// Counts the reads of the rotated webhook signing key
+/// (`sm_environment_states`) in a profile, in the SQL text of both stores.
+/// The fixture sets no webhook URL: no event goes out.
+fn key_reads(profile: &Profile) -> u64 {
+    profile
+        .iter()
+        .filter(|(sql, _)| {
+            let sql = sql.replace('"', "").to_lowercase();
+            sql.starts_with("select") && sql.contains("from sm_environment_states")
+        })
+        .map(|(_, s)| s.calls)
+        .sum()
+}
+
 /// Counts the `UPDATE` statements on `sm_connections` in a profile.
 fn connection_writes(profile: &Profile) -> u64 {
     profile
@@ -1608,6 +1630,8 @@ struct Counts {
     record_reads: u64,
     restores: u64,
     hook_cost: u64,
+    /// The webhook signing key reads of all workloads.
+    key_reads: u64,
     /// The reads of all grants of the environment.
     grant_lists: u64,
 }
@@ -1634,42 +1658,63 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         Probe::Sqlite { .. } => "vm_steps",
         Probe::Postgres { .. } => "buffers",
     };
-    let tick_m = measure(probe, || tick(&san)).await;
+    let tick_m = measure(probe, &san, || tick(&san)).await;
     let reads = tick_reads(&tick_m.profile);
     let work = tick_work(&tick_m.profile);
     // The tick changed the state of the due syncs: measure the status after
     // it, in the same way on each run.
-    let status_m = measure(probe, || sync_status(&san)).await;
+    let status_m = measure(probe, &san, || sync_status(&san)).await;
     let targets = callers(&san).await;
-    let proxy_m = measure(probe, || proxy(&san, &clock, &targets)).await;
+    let proxy_m = measure(probe, &san, || proxy(&san, &clock, &targets)).await;
     let proxy_writes = connection_writes(&proxy_m.profile);
     // The reads come later than the proxy calls, in the same way on each run.
     clock.advance(chrono::Duration::minutes(5));
-    let conns_m = measure(probe, || connections(&san, &targets)).await;
+    let conns_m = measure(probe, &san, || connections(&san, &targets)).await;
     seed_records(&san, &clock, &targets).await;
     probe.analyze().await;
     clock.advance(chrono::Duration::minutes(5));
-    let records_m = measure(probe, || write_records(&san, &clock, &targets)).await;
+    let records_m = measure(probe, &san, || write_records(&san, &clock, &targets)).await;
     let records_after = record_state(&san, &targets).await;
     let record_stmts: u64 = records_m.profile.values().map(|s| s.calls).sum();
     let restores = record_restores(&records_m.profile);
     let record_reads = record_reads(&records_m.profile);
     let hooks = hook_targets(&san).await;
-    let hooks_m = measure(probe, || webhooks(&san, &hooks)).await;
-    let imports_m = measure(probe, || imports(&san, &clock)).await;
+    let hooks_m = measure(probe, &san, || webhooks(&san, &hooks)).await;
+    let imports_m = measure(probe, &san, || imports(&san, &clock)).await;
     let hook_cost: u64 = hooks_m.profile.values().map(|s| s.cost).sum();
     let grant_targets = grant_targets(&san).await;
-    let grants_m = measure(probe, || grants(&san, &clock, &grant_targets)).await;
+    let grants_m = measure(probe, &san, || grants(&san, &clock, &grant_targets)).await;
     let (end_user_calls, end_user_cost) = end_user_lists(&grants_m.profile);
     // The grants come last, so that they change no other workload.
     let grants = grant_reads::seed(&san, &clock, total).await;
     probe.analyze().await;
-    let grant_reads_m = measure(probe, || grant_reads::reads(&san, &grants)).await;
-    let events_m = measure(probe, || grant_reads::events(&san, &clock, &idp, &grants)).await;
+    let grant_reads_m = measure(probe, &san, || grant_reads::reads(&san, &grants)).await;
+    let events_m = measure(probe, &san, || {
+        grant_reads::events(&san, &clock, &idp, &grants)
+    })
+    .await;
     let grants_after = grant_reads::state(&san).await;
     let grant_lists = grant_reads::environment_lists(&grant_reads_m.profile)
         + grant_reads::environment_lists(&events_m.profile);
     let grant_plans = probe.grant_plans().await;
+    let all = [
+        ("tick", &tick_m),
+        ("sync status", &status_m),
+        ("proxy", &proxy_m),
+        ("connections", &conns_m),
+        ("records", &records_m),
+        ("webhooks", &hooks_m),
+        ("imports", &imports_m),
+        ("grants", &grants_m),
+        ("grant reads", &grant_reads_m),
+        ("security events", &events_m),
+    ];
+    let key_reads: u64 = all.iter().map(|(_, m)| self::key_reads(&m.profile)).sum();
+    let key_line = all
+        .iter()
+        .map(|(name, m)| format!("{name} {}", self::key_reads(&m.profile)))
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut out = String::new();
     writeln!(
         out,
@@ -1793,6 +1838,11 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         grant_reads::EVENTS
     )
     .unwrap();
+    writeln!(
+        out,
+        "\n## webhook signing key reads (no webhook URL set)\n{key_line}; all workloads {key_reads}"
+    )
+    .unwrap();
     let counts = Counts {
         reads,
         work,
@@ -1801,6 +1851,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         record_reads,
         restores,
         hook_cost,
+        key_reads,
         grant_lists,
     };
     (out, counts)
@@ -1880,6 +1931,7 @@ async fn main() {
                 record_reads,
                 restores,
                 hook_cost,
+                key_reads,
                 grant_lists,
             } = counts;
             // Write the profile before the checks: a failed check also shows
@@ -1908,6 +1960,14 @@ async fn main() {
                 "the tick started {} transactions for {} sync runs",
                 work.transactions,
                 work.runs
+            );
+            // The fixture sets no webhook URL: no event goes out, and no
+            // event reads the rotated webhook signing key.
+            assert_eq!(
+                key_reads,
+                0,
+                "{} read the webhook signing key for events that go nowhere",
+                probe.name()
             );
             // Each store reads the states of the records of a batch with one
             // statement, not one statement for each record.
@@ -1974,3 +2034,8 @@ async fn main() {
         }
     }
 }
+
+/// The key ring key of the tests in this file, random for each process.
+/// `CodeQL` (`rust/hard-coded-cryptographic-value`) reports a key in the
+/// source, also in a test.
+static TEST_KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);

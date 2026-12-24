@@ -18,6 +18,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
+use std::sync::LazyLock;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -34,7 +36,7 @@ use serde_json::{Map, Value, json};
 use tower::ServiceExt;
 
 const SECRET: &str = "sk_bench_dev_0123456789";
-const HUB_SECRET: &str = "github-webhook-secret-0123456789";
+static HUB_SECRET: LazyLock<String> = LazyLock::new(random_secret);
 const BACKEND: &str = "https://backend.example.com/hooks/san-mateo";
 const INSTALLATION: u64 = 4_242_001;
 
@@ -162,7 +164,7 @@ async fn service(backend: Arc<Backend>) -> SanMateo {
         .environment(dev)
         .catalog(Catalog::builtin().unwrap())
         .store(Arc::new(MemoryStore::new()))
-        .key_ring(KeyRing::new("k1", [42; 32]).unwrap())
+        .key_ring(KeyRing::new("k1", *TEST_KEY).unwrap())
         .transport(backend)
         .build()
         .unwrap();
@@ -173,7 +175,7 @@ async fn service(backend: Arc<Backend>) -> SanMateo {
             provider: "github".to_owned(),
             client_id: Some("gh-client".to_owned()),
             client_secret: Some(Secret::new("gh-secret")),
-            webhook_secret: Some(Secret::new(HUB_SECRET)),
+            webhook_secret: Some(Secret::new(HUB_SECRET.as_str())),
             ..NewIntegration::default()
         },
     )
@@ -242,7 +244,10 @@ fn main() {
         backend.0.store(0, Ordering::Relaxed);
         let app = san_mateo::api::router(san.clone());
         let body = push_event();
-        let signature = format!("sha256={}", san_mateo::webhook::sign(HUB_SECRET, &body));
+        let signature = format!(
+            "sha256={}",
+            san_mateo::webhook::sign(HUB_SECRET.as_str(), &body)
+        );
         for _ in 0..calls {
             call(app.clone(), &body, &signature).await;
             san.flush().await;
@@ -258,3 +263,14 @@ fn main() {
         );
     });
 }
+
+/// Returns a new random secret text. `CodeQL`
+/// (`rust/hard-coded-cryptographic-value`) reports a secret in the source.
+fn random_secret() -> String {
+    rand::random::<u128>().to_string()
+}
+
+/// The key ring key of the tests in this file, random for each process.
+/// `CodeQL` (`rust/hard-coded-cryptographic-value`) reports a key in the
+/// source, also in a test.
+static TEST_KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);

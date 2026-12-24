@@ -307,3 +307,36 @@ async fn a_plan_for_an_unknown_environment_fails() {
         "{e}"
     );
 }
+
+#[tokio::test]
+async fn a_plan_shows_a_new_app_link() {
+    let h = harness();
+    let link = |slug: &str| {
+        settings(&format!(
+            "{FILE}app_link = \"https://github.com/apps/{slug}\"\n"
+        ))
+    };
+    let plan = async |s: &Settings| {
+        h.san
+            .plan_integrations("dev", &s.integrations, vars)
+            .await
+            .unwrap()
+    };
+    h.san
+        .apply_integrations("dev", &link("one").integrations, vars)
+        .await
+        .unwrap();
+    let same = plan(&link("one")).await;
+    assert_eq!(same.integrations[1].action, PlanAction::Unchanged);
+    assert!(!same.integrations[1].app_link_changes);
+
+    let moved = plan(&link("two")).await;
+    assert_eq!(moved.integrations[1].action, PlanAction::Update);
+    assert!(moved.integrations[1].app_link_changes);
+    let text = moved.to_string();
+    assert!(text.contains("~ zen (zen): update; app link"), "{text}");
+
+    // Apply keeps the stored link of a file with none, so no change shows.
+    let silent = plan(&settings(FILE)).await;
+    assert_eq!(silent.integrations[1].action, PlanAction::Unchanged);
+}

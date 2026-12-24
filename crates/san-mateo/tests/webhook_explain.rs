@@ -3,6 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
+use std::sync::LazyLock;
+
 mod common;
 
 use std::collections::BTreeMap;
@@ -68,8 +70,8 @@ authy:
             header: authorization
 ";
 
-const HUB_SECRET: &str = "hub-webhook-secret";
-const CHAT_SECRET: &str = "chat-signing-secret";
+static HUB_SECRET: LazyLock<String> = LazyLock::new(common::random_secret);
+static CHAT_SECRET: LazyLock<String> = LazyLock::new(common::random_secret);
 const SHARED: &str = "conn-shared-secret";
 
 /// A sync that records each webhook that it gets.
@@ -108,8 +110,8 @@ async fn setup() -> (Harness, Arc<Mutex<Vec<Value>>>) {
     let registry = Registry::new().sync(Listener { seen: seen.clone() });
     let h = harness_with_catalog(registry, CATALOG);
     for (key, secret) in [
-        ("hub", Some(HUB_SECRET)),
-        ("chat", Some(CHAT_SECRET)),
+        ("hub", Some(HUB_SECRET.as_str())),
+        ("chat", Some(CHAT_SECRET.as_str())),
         ("plain", None),
         ("authy", None),
     ] {
@@ -186,7 +188,7 @@ fn request(headers: &[(&str, &str)], query: &[(&str, &str)], body: &str) -> Inbo
 fn hub_sig(body: &str) -> String {
     format!(
         "sha256={}",
-        san_mateo::webhook::sign(HUB_SECRET, body.as_bytes())
+        san_mateo::webhook::sign(HUB_SECRET.as_str(), body.as_bytes())
     )
 }
 
@@ -194,7 +196,7 @@ fn chat_sig(time: &str, body: &str) -> String {
     let base = format!("v0:{time}:{body}");
     format!(
         "v0={}",
-        san_mateo::webhook::sign(CHAT_SECRET, base.as_bytes())
+        san_mateo::webhook::sign(CHAT_SECRET.as_str(), base.as_bytes())
     )
 }
 
@@ -254,7 +256,7 @@ fn cases() -> Vec<(&'static str, InboundRequest)> {
     let routed = r#"{"action":"opened","installation":{"id":77}}"#;
     let wrong = format!(
         "sha256={}",
-        san_mateo::webhook::sign("guess", routed.as_bytes())
+        san_mateo::webhook::sign(&common::random_secret(), routed.as_bytes())
     );
     let now = common::start().timestamp().to_string();
     let old = (common::start().timestamp() - 3_600).to_string();
@@ -507,7 +509,7 @@ async fn the_route_takes_the_provider_request_and_needs_the_list_scope() {
     assert_eq!(data["connections"][0]["connection_id"], "c2");
     assert_eq!(data["connections"][0]["handlers"], json!(["listen-issues"]));
     assert_eq!(data["event_type"], "issues");
-    assert!(!reply.to_string().contains(HUB_SECRET));
+    assert!(!reply.to_string().contains(HUB_SECRET.as_str()));
 
     // The query goes through too.
     let (status, reply) = post(
