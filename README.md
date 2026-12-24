@@ -959,6 +959,8 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   grant of it. A revoked grant stops each grant under it.
 - **Call log.** `GET /grants/{id}/calls` lists each call, allowed or
   refused, with its verdict. It holds no body, header or query string.
+  A call that San Mateo cannot read (a bad goal, intent, header or body)
+  has the verdict `invalid_request`, and the log keeps no bad text.
 - **Fit.** `GET /grants/{id}/fit` reads the call log of the grant and of
   its children, and gives the narrowest grant that allows each past call:
   each integration is `drop` (no call), `read` (no write) or `write`.

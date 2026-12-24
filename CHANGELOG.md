@@ -316,6 +316,15 @@ version change can break the API.
   `created_at`, `revoked_at`, `approval`, `require_dpop`, `dpop_jkt` and
   `authorization_details`. Now each node has the fields of
   `GET /grants/{id}`, as ADR 0039 says (#113).
+- **The grant call log has each refused call.** A grant call that San
+  Mateo refuses because it cannot read it was not in the log: a bad goal
+  or intent, a bad `Retries` or `Retry-On` header, a tool body that is not
+  valid, or a body that is too large. Now `GET /grants/{id}/calls` and
+  `GET /audit/ocsf` have it, with the new verdict `invalid_request`. The
+  reply does not change. The entry keeps no bad text. New in Rust:
+  `policy::GRANT_INVALID_REQUEST`, `SanMateo::log_invalid_grant_call`,
+  `CallPurpose::valid_texts` and `CallPurpose::valid_from_headers`.
+  ADR 0023.
 - **The proxy explain asks the refresh gate.** After a failed token
   refresh, `/explain/proxy/{path}` said `allowed: true` and
   `refresh_first: true` for an expired token, but the proxy refused the
