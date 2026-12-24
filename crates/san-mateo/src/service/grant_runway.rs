@@ -20,7 +20,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::grant_fit::subtree;
-use super::{MAX_GRANT_CALLS, MAX_GRANT_DEPTH, SanMateo};
+use super::{MAX_GRANT_DEPTH, SanMateo};
 use crate::clock::{from_ms, to_ms};
 use crate::error::{Error, Result};
 use crate::policy::{GRANT_ALLOW, grant_chain_standing, grant_runway_ms, grant_standing};
@@ -148,8 +148,8 @@ impl SanMateo {
     /// Gives the runway of the grant `id`: the time when the grant proxy
     /// starts to refuse its calls, from the expiry of each grant of its
     /// chain and the rate of the allowed calls in the last `window_ms`
-    /// milliseconds. It reads at most [`MAX_GRANT_CALLS`] newest entries of
-    /// each call log. It writes nothing and holds no token.
+    /// milliseconds. It counts at most [`super::MAX_GRANT_CALLS`] newest
+    /// entries of each call log. It writes nothing and holds no token.
     ///
     /// The runway is a forecast. A burst of calls can end the grant
     /// earlier.
@@ -173,16 +173,9 @@ impl SanMateo {
         let mut counts: HashMap<Uuid, u64> = HashMap::new();
         let mut complete = true;
         for g in subtree(&rows, chain[0].id) {
-            let log = self
-                .inner
-                .store
-                .list_grant_calls(env, g, MAX_GRANT_CALLS)
-                .await?;
+            let (log, next) = self.newest_grant_calls(env, g).await?;
             let in_window = |at: DateTime<Utc>| to_ms(at) >= start;
-            if log.len() >= MAX_GRANT_CALLS as usize && log.last().is_some_and(|c| in_window(c.at))
-            {
-                complete = false;
-            }
+            complete &= !next.is_some_and(in_window);
             let n = log
                 .iter()
                 .filter(|c| c.verdict == GRANT_ALLOW && in_window(c.at))

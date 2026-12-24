@@ -280,6 +280,62 @@ async fn only_charged_calls_in_the_window_count() {
     assert_eq!(at(&c["runs_out_at"]), now + Duration::minutes(88 * 10));
 }
 
+/// Adds `n` allowed calls of the grant `id` to the call log at `at`.
+async fn log_calls(h: &Harness, id: &str, n: u32, at: DateTime<Utc>) {
+    use san_mateo::store::{GrantCallRow, Store as _};
+    for _ in 0..n {
+        h.store
+            .insert_grant_call(GrantCallRow {
+                id: uuid::Uuid::new_v4(),
+                environment: "dev".to_owned(),
+                grant_id: uuid::Uuid::parse_str(id).unwrap(),
+                integration: "crm".to_owned(),
+                connection_id: None,
+                method: "GET".to_owned(),
+                path: "/v3/notes".to_owned(),
+                status: Some(200),
+                verdict: 0,
+                at,
+                goal: None,
+                intent: None,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_runway_is_not_complete_only_past_the_read_limit_in_the_window() {
+    let h = crm_ready().await;
+    let max = san_mateo::service::MAX_GRANT_CALLS;
+    let (id, _) = root(&h, None).await;
+    let old = now(&h);
+    h.clock.advance(Duration::hours(2));
+    let recent = now(&h);
+
+    log_calls(&h, &id, max, recent).await;
+    let (_, r) = owner_runway(&h, &id, "").await;
+    assert_eq!(r["data"]["complete"], true, "the runway read each entry");
+    assert_eq!(r["data"]["chain"][0]["calls"], max);
+
+    // One more entry, before the window of one hour. A window of three
+    // hours holds it.
+    log_calls(&h, &id, 1, old).await;
+    let (_, r) = owner_runway(&h, &id, "").await;
+    assert_eq!(
+        r["data"]["complete"], true,
+        "the entry is not in the window"
+    );
+    let (_, r) = owner_runway(&h, &id, "?window_ms=10800000").await;
+    assert_eq!(r["data"]["complete"], false, "the entry is in the window");
+    assert_eq!(r["data"]["chain"][0]["calls"], max);
+
+    log_calls(&h, &id, 1, recent).await;
+    let (_, r) = owner_runway(&h, &id, "").await;
+    assert_eq!(r["data"]["complete"], false, "one entry past the limit");
+    assert_eq!(r["data"]["chain"][0]["calls"], max);
+}
+
 #[tokio::test]
 async fn a_grant_that_does_not_stand_has_ended() {
     let h = crm_ready().await;
