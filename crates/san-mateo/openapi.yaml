@@ -428,6 +428,9 @@ paths:
         does not use the state (RFC 9700, section 4.7.1). An `OAUTH1`
         callback has no `state`: `oauth_token` finds the flow, or `denied`
         when the provider sends only that parameter on a denial.
+        The cookie is on the host of the server URL. When an environment has
+        a callback URL on another host or path, a callback with no cookie
+        gets one redirect to `/oauth/callback` of the server URL.
       security: []
       parameters:
         - { name: code, in: query, schema: { type: string } }
@@ -436,12 +439,20 @@ paths:
         - { name: oauth_token, in: query, schema: { type: string } }
         - { name: oauth_verifier, in: query, schema: { type: string } }
         - { name: denied, in: query, schema: { type: string } }
+        - name: sm_returned
+          in: query
+          description: Set by the redirect to the server URL. It stops a second redirect.
+          schema: { type: string }
       responses:
         "200":
           description: The result page.
           content:
             text/html:
               schema: { type: string }
+        "302":
+          description: >-
+            Redirect to the callback of the server URL, with the same query
+            and `sm_returned=1`.
         "400":
           description: The result page with an error.
           content:
@@ -3074,7 +3085,7 @@ components:
                   refusal:
                     type: [object, "null"]
                     properties:
-                      code: { type: string, examples: [forbidden_host, invalid_template] }
+                      code: { type: string, examples: [forbidden_host, invalid_template, connection_refresh_backoff, connection_refresh_exhausted] }
                       message: { type: string }
                   headers:
                     type: array
@@ -3086,8 +3097,8 @@ components:
                         value: { type: string }
                         source: { type: string, enum: [provider, auth, caller] }
                   signature: { type: [string, "null"], enum: [oauth1, null] }
-                  refresh_first: { type: boolean }
-                  refresh_on_401: { type: boolean }
+                  refresh_first: { type: boolean, description: "False when a refresh is due but cannot start after a failed refresh." }
+                  refresh_on_401: { type: boolean, description: "False when a refresh cannot start after a failed refresh." }
                   idempotent: { type: boolean }
                   max_attempts: { type: integer, minimum: 1 }
                   retry_on: { type: array, items: { type: integer } }
@@ -3204,6 +3215,12 @@ components:
           properties:
             code: { type: string, examples: [unknown_connection, ambiguous_connection] }
             message: { type: string }
+            upstream_status:
+              type: integer
+              description: >-
+                The HTTP status that the provider gave, for a provider error
+                such as `refresh_failed`. Absent when the provider gave no
+                HTTP status.
     Tags:
       type: object
       additionalProperties: { type: string }

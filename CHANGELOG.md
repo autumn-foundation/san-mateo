@@ -26,6 +26,17 @@ version change can break the API.
   `GET /ssf/{env}/jwks.json`, the metadata at
   `GET /.well-known/ssf-configuration/ssf/{env}`. New `sig::rs256_public`.
 
+### Fixed
+
+- **A callback URL on another host or path connects again.** In an
+  environment whose OAuth callback URL (`SAN_MATEO_<ENV>_CALLBACK_URL`,
+  `callback_url`) is not below the server URL, each `OAUTH2`, `OAUTH1` and
+  `APP` connect gave `invalid_oauth_state`: the browser holds the flow
+  cookie for the server URL only. Now such a callback goes to
+  `<server URL>/oauth/callback` with one redirect, and the flow ends there.
+  A browser that did not start the flow still gets `invalid_oauth_state`,
+  and the server logs a warning. (#99)
+
 ### Security
 
 - **A `null` does not release a grant.** `POST /grant/release` and the
@@ -291,11 +302,27 @@ version change can break the API.
   not exist, on SQLite and on Postgres, it gives a warning and shows each
   integration as new. New `SqliteStore::is_migrated` and
   `PgStore::is_migrated`.
+- **`RemoteClient` keeps a failed token refresh.** A hosted San Mateo
+  answered `refresh_failed`, and `RemoteClient` gave `Error::Upstream`
+  (`UpstreamError` in Python) with the code `upstream_error`. Now it gives
+  the same `Error::Provider` (`ProviderError`) as `GrantCaller`, with the
+  same code and the same `is_retryable`. The other provider codes and
+  `invalid_template` keep their kind too. For this, the body of a provider
+  error has a new optional field, `error.upstream_status`: the HTTP status
+  that the provider gave. A reply of an older server has no such field,
+  and the error is then retryable, as before (issue #73).
 - **The grant tree holds each field of a grant.** `GET /grants/{id}/tree`
   and `GET /grant/tree` left out `end_user_id`, `require_purpose`,
   `created_at`, `revoked_at`, `approval`, `require_dpop`, `dpop_jkt` and
   `authorization_details`. Now each node has the fields of
   `GET /grants/{id}`, as ADR 0039 says (#113).
+- **The proxy explain asks the refresh gate.** After a failed token
+  refresh, `/explain/proxy/{path}` said `allowed: true` and
+  `refresh_first: true` for an expired token, but the proxy refused the
+  call. Now it gives `allowed: false` with `connection_refresh_backoff` or
+  `connection_refresh_exhausted`. `refresh_first` and `refresh_on_401` are
+  `false` while a refresh cannot start. Issue #84.
+
 ### Changed
 
 - **The connect pages tell the person what to do next.** Each error page
