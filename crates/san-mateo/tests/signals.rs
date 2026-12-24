@@ -323,6 +323,134 @@ async fn verification_and_other_events_are_accepted_and_change_nothing() {
     assert!(f.revoked(&g).await);
 }
 
+/// The other event type URI of a vendor. It sorts before each CAEP URI.
+const ALT_BEFORE: &str = "https://acme.example/event-type/session-revoked";
+/// The same, but it sorts after each CAEP and RISC URI.
+const ALT_AFTER: &str = "https://zeta.example/event-type/session-revoked";
+
+#[tokio::test]
+async fn a_set_revokes_when_any_of_its_events_revokes() {
+    let created = json!({"credential_type": "password", "change_type": "create"});
+    let updated = json!({"credential_type": "password", "change_type": "update"});
+    for (events, event) in [
+        (
+            json!({ALT_BEFORE: {}, CAEP_SESSION_REVOKED: {}}),
+            CAEP_SESSION_REVOKED,
+        ),
+        (
+            json!({ALT_AFTER: {}, CAEP_SESSION_REVOKED: {}}),
+            CAEP_SESSION_REVOKED,
+        ),
+        (
+            json!({CAEP_CREDENTIAL_CHANGE: created, RISC_ACCOUNT_DISABLED: {}}),
+            RISC_ACCOUNT_DISABLED,
+        ),
+        (
+            json!({CAEP_CREDENTIAL_CHANGE: updated, CAEP_SESSION_REVOKED: {}}),
+            CAEP_SESSION_REVOKED,
+        ),
+        (
+            json!({SSF_VERIFICATION: {}, RISC_ACCOUNT_DISABLED: {}, CAEP_SESSION_REVOKED: {}}),
+            CAEP_SESSION_REVOKED,
+        ),
+        (
+            json!({SSF_VERIFICATION: {}, "https://zeta.example/x": {}, RISC_ACCOUNT_DISABLED: {}}),
+            RISC_ACCOUNT_DISABLED,
+        ),
+    ] {
+        let f = fixture();
+        let g = f.grant("dev", "acme:u1").await;
+        let other = f.grant("dev", "acme:u2").await;
+        let mut claims = f.claims(CAEP_SESSION_REVOKED, &json!({}), &iss_sub("u1"));
+        claims["events"] = events.clone();
+        let set = f.sign(&claims);
+        assert_eq!(
+            f.h.san.receive_signal("dev", None, &set).await.unwrap(),
+            Ok(SignalOutcome::Revoked {
+                event: event.to_owned(),
+                end_user_id: "acme:u1".to_owned(),
+                grants: 1,
+            }),
+            "{events}"
+        );
+        assert!(f.revoked(&g).await, "{events}");
+        assert!(!f.revoked(&other).await, "{events}");
+        // The SET is one use, with any number of events.
+        assert_eq!(
+            f.h.san.receive_signal("dev", None, &set).await.unwrap(),
+            Ok(SignalOutcome::Replayed)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_set_with_no_revoking_event_changes_nothing() {
+    let f = fixture();
+    let g = f.grant("dev", "acme:u1").await;
+    let mut claims = f.claims(ALT_BEFORE, &json!({}), &iss_sub("u1"));
+    claims["events"][ALT_AFTER] = json!({});
+    assert_eq!(
+        f.h.san
+            .receive_signal("dev", None, &f.sign(&claims))
+            .await
+            .unwrap(),
+        Ok(SignalOutcome::Ignored {
+            event: ALT_BEFORE.to_owned()
+        })
+    );
+    // The place of the verification event does not matter.
+    claims["events"][SSF_VERIFICATION] = json!({});
+    assert_eq!(
+        f.h.san
+            .receive_signal("dev", None, &f.sign(&claims))
+            .await
+            .unwrap(),
+        Ok(SignalOutcome::Verified)
+    );
+    assert!(!f.revoked(&g).await);
+}
+
+/// With no `sub_id`, the subject comes from the revoking events. Another
+/// event does not give it.
+#[tokio::test]
+async fn the_revoking_events_of_a_set_name_one_end_user() {
+    let email = |id: &str| json!({"subject": {"format": "email", "email": id}});
+    let f = fixture();
+    let a = f.grant("dev", "a@example.com").await;
+    let b = f.grant("dev", "b@example.com").await;
+    let legacy = |events: Value| {
+        let mut claims = f.claims(RISC_ACCOUNT_DISABLED, &json!({}), &Value::Null);
+        claims["iss"] = json!(LEGACY);
+        claims["events"] = events;
+        claims.as_object_mut().unwrap().remove("sub_id");
+        f.sign(&claims)
+    };
+
+    // Two persons in one SET: the operator of the transmitter sees a 400.
+    let set = legacy(json!({
+        CAEP_SESSION_REVOKED: email("a@example.com"),
+        RISC_ACCOUNT_DISABLED: email("b@example.com"),
+    }));
+    let r = push_dev(&f, &set).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(r.body["err"], "invalid_request");
+    assert!(!f.revoked(&a).await && !f.revoked(&b).await);
+
+    // One revoking event has no subject: the other one names the person.
+    let set = legacy(json!({
+        ALT_BEFORE: email("b@example.com"),
+        CAEP_SESSION_REVOKED: {},
+        RISC_ACCOUNT_DISABLED: email("a@example.com"),
+    }));
+    let r = push_dev(&f, &set).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    assert!(f.revoked(&a).await);
+    assert!(
+        !f.revoked(&b).await,
+        "only a revoking event gives a subject"
+    );
+}
+
 #[tokio::test]
 async fn a_legacy_risc_event_names_its_subject_inside_the_event() {
     let f = fixture();

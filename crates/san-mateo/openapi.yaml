@@ -2766,6 +2766,7 @@ paths:
         event revoke each live grant of the end user that the subject
         names. Each MCP grant sign-in of that end user can then not
         refresh, also when its access token was expired before the event. A
+        SET with more than one event revokes when any of them revokes. A
         verification event, another event and a replayed `jti` also get
         202 and change nothing. A transmitter with an `authorization`
         setting must send that `Authorization` header.

@@ -89,11 +89,20 @@ These events revoke:
 - RISC `account-disabled`, `account-purged`, `credential-compromise` and
   `sessions-revoked`. The last is the older name of `session-revoked`.
 
+A SET can hold more than one event (RFC 8417). SSF 1.0 section 4.2.1
+permits it for alternative URIs of one event type. A SET revokes when any
+of its events revokes. The other events and the order do not matter. San
+Mateo does not refuse such a SET, because a refusal leaves the grants
+live.
+
 The subject is `sub_id`. A CAEP or RISC event of an older transmitter has
 it in the event as `subject`. A `complex` subject names the person in its
 `user` member. An `aliases` subject names the person in one of its
 identifiers. A revoking event whose subject names no end user gives 400,
-so that the operator of the transmitter sees it.
+so that the operator of the transmitter sees it. With no `sub_id`, the
+revoking events of a SET must name one end user. A revoking event that
+names no end user takes the name from the others. Two different end users
+give 400, because the events of a SET are about one subject.
 
 A revoking event revokes each grant of the end user that is live when the
 SET arrives: not revoked and not expired. A grant narrowed from one of
@@ -109,8 +118,8 @@ token. Without the mark, the next refresh gives a new grant, up to 366
 days after the event. An expired grant does not count as revoked by the
 SET, and the transmitter sends no event for it.
 
-The SSF verification event, every other event type and a replay get 202
-and change nothing (SSF 1.0 section 4.2.3).
+A SET with only the SSF verification event or other event types, and a
+replay, get 202 and change nothing (SSF 1.0 section 4.2.3).
 
 ### MCP sign-in
 

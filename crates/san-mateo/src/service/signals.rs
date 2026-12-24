@@ -3,9 +3,9 @@
 //!
 //! An identity provider pushes Security Event Tokens (RFC 8417) to
 //! `POST /ssf/{env}/push` (RFC 8935). The environment lists the
-//! transmitters that it trusts. When a CAEP or RISC event says that the
-//! session or the account of a person ended, San Mateo revokes each live
-//! grant of that end user. The grants narrowed from them end too, and an
+//! transmitters that it trusts. When any CAEP or RISC event of a SET says
+//! that the session or the account of a person ended, San Mateo revokes
+//! each live grant of that end user. The grants narrowed from them end too, and an
 //! MCP grant sign-in of that end user cannot refresh, also when its
 //! current grant was expired before the event.
 //!
@@ -14,8 +14,10 @@
 //! keeps each used `jti` for that time. A replay is accepted and does
 //! nothing.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::SanMateo;
 use crate::error::{Error, Result};
@@ -251,19 +253,21 @@ pub enum SignalOutcome {
     /// A revoking event: the grants of the end user that were live are
     /// revoked now.
     Revoked {
-        /// The event type.
+        /// The event type. With more than one revoking event in the SET,
+        /// the first in byte order.
         event: String,
         /// The end user of the subject, with the prefix.
         end_user_id: String,
         /// The grants that this SET revoked.
         grants: u64,
     },
-    /// A verification event. It changes nothing.
+    /// A verification event, and no revoking event. It changes nothing.
     Verified,
-    /// An event type that San Mateo does not act on, or a credential
+    /// Only event types that San Mateo does not act on, or a credential
     /// change that is not a `revoke` or a `delete`.
     Ignored {
-        /// The event type.
+        /// The event type. With more than one event in the SET, the first
+        /// in byte order.
         event: String,
     },
     /// The `jti` came before. The SET changes nothing.
@@ -311,6 +315,40 @@ fn revokes(event: &str, body: &Value) -> bool {
         );
     }
     REVOKING_EVENTS.contains(&event)
+}
+
+/// The one end user whose grants a SET revokes.
+///
+/// SSF puts the subject in `sub_id`. CAEP and RISC events of older
+/// transmitters put it in the event as `subject`. Then only the revoking
+/// events give it, and one that names no end user takes the name from the
+/// others: the events of a SET are about one subject (RFC 8417, section 2).
+fn end_user_of_set(
+    issuer: &SignalIssuer,
+    sub_id: Option<&Value>,
+    events: &Map<String, Value>,
+) -> std::result::Result<String, SignalError> {
+    let named: BTreeSet<String> = sub_id.map_or_else(
+        || {
+            events
+                .iter()
+                .filter(|(event, body)| revokes(event, body))
+                .filter_map(|(_, body)| issuer.end_user_of(body.get("subject")?))
+                .collect()
+        },
+        |subject| issuer.end_user_of(subject).into_iter().collect(),
+    );
+    let mut named = named.into_iter();
+    match (named.next(), named.next()) {
+        (Some(id), None) => Ok(id),
+        (Some(_), Some(_)) => Err(SignalError::request(
+            "the revoking events name more than one end user: send one SET for each",
+        )),
+        (None, _) => Err(SignalError::request(format!(
+            "the subject names no end user: this receiver reads the {} format",
+            issuer.subject.format()
+        ))),
+    }
 }
 
 impl SanMateo {
@@ -425,30 +463,22 @@ impl SanMateo {
             Err(e) => return Ok(Err(e)),
         };
         let iat = jwt.time_ms("iat").unwrap_or(0);
-        let Some((event, body)) = jwt
-            .claim("events")
-            .and_then(Value::as_object)
-            .and_then(|e| e.iter().next())
-        else {
+        let Some(events) = jwt.claim("events").and_then(Value::as_object) else {
             return Ok(Err(SignalError::request("the SET has no event")));
         };
-        if event == SSF_VERIFICATION {
-            tracing::info!(env, issuer = %issuer.issuer, "SSF verification event received");
-            return Ok(Ok(SignalOutcome::Verified));
-        }
-        if !revokes(event, body) {
-            return Ok(Ok(SignalOutcome::Ignored {
-                event: event.clone(),
-            }));
-        }
-        // SSF puts the subject in `sub_id`. CAEP and RISC events of older
-        // transmitters put it in the event as `subject`.
-        let subject = jwt.claim("sub_id").or_else(|| body.get("subject"));
-        let Some(end_user_id) = subject.and_then(|s| issuer.end_user_of(s)) else {
-            return Ok(Err(SignalError::request(format!(
-                "the subject names no end user: this receiver reads the {} format",
-                issuer.subject.format()
-            ))));
+        // A SET can hold more than one event. The map has them in byte
+        // order, so no decision depends on the place of an event.
+        let Some((event, _)) = events.iter().find(|(e, body)| revokes(e, body)) else {
+            if events.contains_key(SSF_VERIFICATION) {
+                tracing::info!(env, issuer = %issuer.issuer, "SSF verification event received");
+                return Ok(Ok(SignalOutcome::Verified));
+            }
+            let event = events.keys().next().cloned().unwrap_or_default();
+            return Ok(Ok(SignalOutcome::Ignored { event }));
+        };
+        let end_user_id = match end_user_of_set(issuer, jwt.claim("sub_id"), events) {
+            Ok(id) => id,
+            Err(e) => return Ok(Err(e)),
         };
         let jti = jwt.claim_str("jti").unwrap_or_default();
         let keep_until = iat.saturating_add(MAX_SET_AGE_MS);
