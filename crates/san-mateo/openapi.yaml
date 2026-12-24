@@ -2364,7 +2364,7 @@ paths:
         schema: { type: string }
       - name: Retries
         in: header
-        description: Retries after a failed send. Each retry uses one call of the budget of each grant of the chain. The proxy stops the retries when a grant has no call left.
+        description: Retries after a failed send. Each retry uses one call of the budget of each grant of the chain. The proxy stops the retries when a grant has no call left. A call that a person approved gets no retry (ADR 0050).
         schema: { type: integer, minimum: 0, maximum: 10 }
       - name: Retry-On
         in: header

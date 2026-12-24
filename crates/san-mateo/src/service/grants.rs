@@ -712,7 +712,8 @@ impl SanMateo {
     /// The path never picks the host: any base URL override is dropped.
     /// Each grant of the chain must allow the call, and each is charged one
     /// call for each send: a retry is charged too, and the budget stops
-    /// the retries. Each call, allowed or refused, gets an entry in the call log,
+    /// the retries. A call that needed an approval gets no retry (ADR 0050).
+    /// Each call, allowed or refused, gets an entry in the call log,
     /// with no body, header or query string. The entry has the goal and the
     /// intent of `request.purpose`, which never go upstream. A grant with
     /// `require_purpose` refuses a call without them (ADR 0023). The method
@@ -987,17 +988,23 @@ impl SanMateo {
         if verdict != GRANT_ALLOW {
             return refuse(log, verdict).await;
         }
-        if chain_needs_approval(&chain, call.needs_write())
-            && let Err(e) = self.pass_approval(grant, integration, hash, &log).await
-        {
-            let mut log = log;
-            if let Error::GrantRefused(v) = &e {
-                log.verdict = *v;
-            } else if matches!(e, Error::ApprovalPending(_)) {
-                log.verdict = GRANT_APPROVAL_PENDING;
+        if chain_needs_approval(&chain, call.needs_write()) {
+            if let Err(e) = self.pass_approval(grant, integration, hash, &log).await {
+                let mut log = log;
+                if let Error::GrantRefused(v) = &e {
+                    log.verdict = *v;
+                } else if matches!(e, Error::ApprovalPending(_)) {
+                    log.verdict = GRANT_APPROVAL_PENDING;
+                }
+                self.log_grant_call(log).await;
+                return Err(e);
             }
-            self.log_grant_call(log).await;
-            return Err(e);
+            // One approval lets one call through. After a 5xx or a network
+            // error the provider possibly did the call, so a retry can do
+            // it twice. The person did not see the retries of the agent.
+            if let Some(request) = request.as_deref_mut() {
+                request.retries = 0;
+            }
         }
         let charges = chain_charges(&chain, integration);
         if !self.inner.store.charge_grants(&charges, now).await? {

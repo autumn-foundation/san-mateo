@@ -66,6 +66,15 @@ it. One approval lets one call through.
   and the other gets a new request. When the charge then fails, the
   approval is spent: the call needs a new one. This order never sends a
   call twice on one approval.
+- An approved call gets no retry: the proxy ignores `Retries` and
+  `Retry-On`, for each method and each failure. After a 5xx or a network
+  error the provider possibly did the call, so a retry can do it twice on
+  one approval (issue #158). The agent gets the failure. The same call
+  sent again asks a person again. The alternative was to put the retries
+  in the hash and show them to the person. Then one decision covers more
+  than one possible payment, and the person must know the retry rules.
+  One more send stays: after a 401, the proxy refreshes the token and
+  sends the call again, because the provider refused the first send.
 - The order of the steps in the proxy: the grant chain, the call policy
   hook (ADR 0049), the approval step, the charge. A person never decides a
   call that the hook refuses, and a refusal of the hook wastes no

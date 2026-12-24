@@ -13,7 +13,8 @@
 //! with `GET /grant/approvals/{id}`, then sends the same call again. The
 //! proxy finds the request by the lookup hash of the whole call: the
 //! integration, the method, the endpoint with its query, the headers and
-//! the body. An approval lets one call through, before its time ends. A
+//! the body. An approval lets one call through, before its time ends. The
+//! proxy drops the retries that the agent asks for on such a call. A
 //! denial refuses the same call until its time ends.
 //!
 //! The Verus spec proves the kernel: a held call goes through only with a
