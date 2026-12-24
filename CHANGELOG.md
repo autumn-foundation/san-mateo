@@ -36,6 +36,12 @@ version change can break the API.
   `<server URL>/oauth/callback` with one redirect, and the flow ends there.
   A browser that did not start the flow still gets `invalid_oauth_state`,
   and the server logs a warning. (#99)
+- **Equal held calls at the same time share one approval request.** Two
+  equal calls through an approval-gated grant that overlapped each made a
+  request, and an approval of the older one let no call through. Now the
+  store finds the live request or adds one in one step
+  (`Store::park_grant_approval`). Approval-gated grants are not in a
+  release yet. (#157)
 
 ### Security
 

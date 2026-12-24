@@ -57,13 +57,19 @@ it. One approval lets one call through.
   of the same call for the same grant. No new request while one is
   pending. So the CIBA "poll" is the call itself, and the agent needs no
   extra header.
+- One store step, `Store::park_grant_approval`, finds the live request of
+  the call or adds the new one. So equal calls at the same time share one
+  request (issue #157). In `PgStore`, a lock on the grant row puts equal
+  calls in order. In the SQLite stores, the write lock does. A request can
+  be decided before the store gives it to a late call. The late call then
+  obeys that decision.
 - A pending request lives 15 minutes (`APPROVAL_WAIT_MS`). A decision
   sets a new end, 5 minutes later (`APPROVAL_USE_MS`). In that time an
   approval lets the next same call through, and a denial refuses it with
   403 `approval_denied`. After it, the same call asks again.
 - The proxy marks an approval used with a compare-and-swap before it
   charges the chain. Of two calls that race for one approval, one wins,
-  and the other gets a new request. When the charge then fails, the
+  and the other gets a new request. Equal calls that lose share it. When the charge then fails, the
   approval is spent: the call needs a new one. This order never sends a
   call twice on one approval.
 - An approved call gets no retry: the proxy ignores `Retries` and

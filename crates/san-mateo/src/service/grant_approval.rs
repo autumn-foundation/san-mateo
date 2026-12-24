@@ -341,12 +341,13 @@ impl SanMateo {
         })
     }
 
-    /// Makes a new pending request for a held call.
+    /// Gives the live request of a held call, or makes a new pending one.
+    /// One store step does both, so equal calls at once share one request.
     #[allow(
         clippy::too_many_arguments,
         reason = "the fields of one held call, from grant_proxy"
     )]
-    pub(super) async fn new_approval(
+    pub(super) async fn park_approval(
         &self,
         grant: &GrantRow,
         integration: &str,
@@ -373,8 +374,7 @@ impl SanMateo {
             decided_at: None,
             used_at: None,
         };
-        self.inner.store.insert_grant_approval(row.clone()).await?;
-        Ok(row)
+        self.inner.store.park_grant_approval(row).await
     }
 
     /// Lists the approval requests of an environment, newest first.

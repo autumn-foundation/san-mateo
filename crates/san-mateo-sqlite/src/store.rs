@@ -2211,57 +2211,72 @@ impl Store for SqliteStore {
         .await
     }
 
-    async fn insert_grant_approval(&self, row: GrantApprovalRow) -> Result<()> {
-        let (id, grant_id) = (row.id, row.grant_id);
-        let outcome = self
-            .write(move |c| {
-                let tx = write_tx(c)?;
-                let found: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM sm_grants WHERE id = ?1 AND environment = ?2",
-                        params![row.grant_id.to_string(), row.environment],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if found.is_none() {
-                    return Ok(GrantInsert::UnknownParent);
-                }
-                let n = tx.execute(
-                    "INSERT INTO sm_grant_approvals (id, environment, grant_id, integration, \
-                     method, path, call_hash, goal, intent, state, created_at, expires_at, \
-                     decided_at, used_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
-                     ON CONFLICT DO NOTHING",
+    async fn park_grant_approval(&self, row: GrantApprovalRow) -> Result<GrantApprovalRow> {
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            let found: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM sm_grants WHERE id = ?1 AND environment = ?2",
+                    params![row.grant_id.to_string(), row.environment],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if found.is_none() {
+                return Ok(Err(Error::UnknownGrant(row.grant_id.to_string())));
+            }
+            // The transaction has the write lock, so no equal call adds
+            // a request between this read and the insert.
+            let live = tx
+                .query_row(
+                    &format!(
+                        "SELECT {GRANT_APPROVAL_COLUMNS} FROM sm_grant_approvals \
+                         WHERE environment = ?1 AND grant_id = ?2 AND call_hash = ?3 \
+                         AND used_at IS NULL AND expires_at > ?4 \
+                         ORDER BY created_at DESC, id DESC LIMIT 1"
+                    ),
                     params![
-                        row.id.to_string(),
                         row.environment,
                         row.grant_id.to_string(),
-                        row.integration,
-                        row.method,
-                        row.path,
                         row.call_hash,
-                        row.goal,
-                        row.intent,
-                        row.state.as_str(),
-                        us(row.created_at),
-                        us(row.expires_at),
-                        row.decided_at.map(us),
-                        row.used_at.map(us),
+                        us(row.created_at)
                     ],
-                )?;
-                tx.commit()?;
-                Ok(if n == 0 {
-                    GrantInsert::Conflict
-                } else {
-                    GrantInsert::Done
-                })
+                    read_grant_approval,
+                )
+                .optional()?;
+            if let Some(live) = live {
+                return Ok(Ok(live));
+            }
+            let n = tx.execute(
+                "INSERT INTO sm_grant_approvals (id, environment, grant_id, integration, \
+                 method, path, call_hash, goal, intent, state, created_at, expires_at, \
+                 decided_at, used_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                 ON CONFLICT DO NOTHING",
+                params![
+                    row.id.to_string(),
+                    row.environment,
+                    row.grant_id.to_string(),
+                    row.integration,
+                    row.method,
+                    row.path,
+                    row.call_hash,
+                    row.goal,
+                    row.intent,
+                    row.state.as_str(),
+                    us(row.created_at),
+                    us(row.expires_at),
+                    row.decided_at.map(us),
+                    row.used_at.map(us),
+                ],
+            )?;
+            tx.commit()?;
+            Ok(if n == 0 {
+                Err(Error::Conflict(format!("approval {} exists", row.id)))
+            } else {
+                Ok(row)
             })
-            .await?;
-        match outcome {
-            GrantInsert::Done => Ok(()),
-            GrantInsert::Conflict => Err(Error::Conflict(format!("approval {id} exists"))),
-            GrantInsert::UnknownParent => Err(Error::UnknownGrant(grant_id.to_string())),
-        }
+        })
+        .await?
     }
 
     async fn get_grant_approval(&self, env: &str, id: Uuid) -> Result<Option<GrantApprovalRow>> {
