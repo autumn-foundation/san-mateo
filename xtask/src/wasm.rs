@@ -28,6 +28,23 @@ pub const CLIPPY: &[&str] = &[
     "warnings",
 ];
 
+/// [`CLIPPY`] with the settings schema too (ADR 0017).
+pub const CLIPPY_SCHEMA: &[&str] = &[
+    "clippy",
+    "--locked",
+    "-p",
+    "san-mateo",
+    "--lib",
+    "--target",
+    TARGET,
+    "--no-default-features",
+    "--features",
+    "rustcrypto,schemars",
+    "--",
+    "-D",
+    "warnings",
+];
+
 /// Clippy on the Workers crate for [`TARGET`]. Its Worker modules build
 /// only there (ADR 0029).
 pub const CLIPPY_WORKERS: &[&str] = &[
@@ -75,6 +92,7 @@ pub const SIG_TESTS: &[&str] = &[
 /// Runs the gate.
 pub fn run() -> Result<()> {
     super::cargo(CLIPPY)?;
+    super::cargo(CLIPPY_SCHEMA)?;
     super::cargo(CLIPPY_WORKERS)?;
     super::cargo(CLIPPY_EXAMPLE)?;
     super::cargo(SIG_TESTS)
@@ -86,9 +104,11 @@ mod tests {
 
     #[test]
     fn the_wasm_lint_has_no_native_feature() {
-        assert!(CLIPPY.contains(&"--no-default-features"));
-        assert!(CLIPPY.contains(&TARGET));
-        assert!(CLIPPY.ends_with(&["-D", "warnings"]));
+        for lint in [CLIPPY, CLIPPY_SCHEMA] {
+            assert!(lint.contains(&"--no-default-features"));
+            assert!(lint.contains(&TARGET));
+            assert!(lint.ends_with(&["-D", "warnings"]));
+        }
         for lint in [CLIPPY_WORKERS, CLIPPY_EXAMPLE] {
             assert!(lint.contains(&TARGET));
             assert!(lint.ends_with(&["-D", "warnings"]));
