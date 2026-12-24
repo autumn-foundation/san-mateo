@@ -1346,7 +1346,7 @@ async fn oauth_connect(
             if e.status() >= 500 {
                 tracing::error!(code = e.code(), "request failed");
             }
-            html::error_page(&san, &e)
+            html::error_page(&san, &e, html::ErrorPlace::Start)
         }
         Err(e) => ApiError(e).into_response(),
     }

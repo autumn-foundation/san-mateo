@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::SanMateo;
 use super::connections::RefreshMode;
 use crate::credentials::Credentials;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
 use crate::policy;
 use crate::provider::Provider;
@@ -54,6 +54,15 @@ pub struct ExplainRefusal {
     pub message: String,
 }
 
+impl ExplainRefusal {
+    fn of(e: &Error) -> Self {
+        Self {
+            code: e.code().to_owned(),
+            message: e.to_string(),
+        }
+    }
+}
+
 /// What a proxy call would send. See [`SanMateo::explain_proxy`].
 #[allow(clippy::struct_excessive_bools)] // One field for each proxy decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -74,10 +83,11 @@ pub struct ProxyExplain {
     pub headers: Vec<ExplainedHeader>,
     /// The request signature that the proxy adds at the send: `oauth1`.
     pub signature: Option<&'static str>,
-    /// `true` when the proxy refreshes the token before the send.
+    /// `true` when the proxy refreshes the token before the send. `false`
+    /// when a refresh is due but cannot start after a failed refresh.
     pub refresh_first: bool,
     /// `true` when the proxy refreshes the token and sends again after a
-    /// 401 reply.
+    /// 401 reply. `false` when a refresh cannot start after a failed refresh.
     pub refresh_on_401: bool,
     /// `true` for a method that the proxy can send again after a 5xx or a
     /// network error.
@@ -103,8 +113,8 @@ impl SanMateo {
     ///
     /// [`crate::Error::UnknownConnection`], store and decryption errors. A
     /// call that the proxy refuses (for example
-    /// [`crate::Error::ForbiddenHost`]) is not an error: the explain has
-    /// `allowed: false` and the refusal.
+    /// [`crate::Error::ForbiddenHost`] or [`crate::Error::RefreshCooldown`])
+    /// is not an error: the explain has `allowed: false` and the refusal.
     pub async fn explain_proxy(
         &self,
         env: &str,
@@ -113,7 +123,16 @@ impl SanMateo {
     ) -> Result<ProxyExplain> {
         let row = self.connection_row(env, key).await?;
         let creds = self.open_credentials(&row)?;
-        let refresh_first = self.needs_refresh(&row, &creds, RefreshMode::IfExpired)?;
+        let refresh_due = self.needs_refresh(&row, &creds, RefreshMode::IfExpired)?;
+        // The refresh after a 401 has the same gate: only a forced refresh
+        // skips it.
+        let gate = self.check_refresh_gate(&row, RefreshMode::IfExpired);
+        let gate_open = gate.is_ok();
+        // As in `get_connection`: a closed gate refuses the call only when
+        // the current token is not good for it.
+        let token_refusal = gate
+            .err()
+            .filter(|_| refresh_due && !self.still_valid(&creds));
         let conn = Self::to_connection(row, creds);
         let provider = self.catalog().require(&conn.provider)?;
         let (client_id, client_secret) = self.proxy_client(env, key, &conn, &provider).await?;
@@ -121,16 +140,14 @@ impl SanMateo {
             client_id.as_deref(),
             client_secret.as_ref().map(crate::secret::Secret::expose),
         );
-        let (host, refusal) = match self.prepare(&conn, &provider, request, client) {
+        let (host, call_refusal) = match self.prepare(&conn, &provider, request, client) {
             Ok(real) => (px::host_of(&real.url), None),
-            Err(e) => (
-                upstream_host(&provider, request),
-                Some(ExplainRefusal {
-                    code: e.code().to_owned(),
-                    message: e.to_string(),
-                }),
-            ),
+            Err(e) => (upstream_host(&provider, request), Some(e)),
         };
+        // The proxy reads the token before it makes the request.
+        let refusal = token_refusal
+            .or(call_refusal)
+            .map(|e| ExplainRefusal::of(&e));
         let masked = masked_vars(&conn, &provider, client);
         Ok(ProxyExplain {
             method: request.method.to_ascii_uppercase(),
@@ -140,8 +157,8 @@ impl SanMateo {
             refusal,
             headers: shown_headers(&conn.credentials, &provider, request, &masked),
             signature: matches!(conn.credentials, Credentials::OAuth1(_)).then_some("oauth1"),
-            refresh_first,
-            refresh_on_401: Self::can_refresh(&conn),
+            refresh_first: refresh_due && gate_open,
+            refresh_on_401: gate_open && Self::can_refresh(&conn),
             idempotent: px::is_idempotent(&request.method),
             max_attempts: request.retries.saturating_add(1).min(policy::MAX_ATTEMPTS),
             retry_on: request.retry_on.clone(),

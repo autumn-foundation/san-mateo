@@ -30,6 +30,14 @@ API key with `environment:proxy` does not have
   rules) and `proxy_client` (the integration client). So the verdict is
   the verdict of the proxy. `refresh_first` comes from the same
   `needs_refresh` rule as the read before a proxy call.
+- It asks the refresh gate too (`check_refresh_gate`, the same check as
+  the refresh). After a failed refresh, the gate is closed for the
+  cooldown, or until a reconnect when the refresh is exhausted. Then
+  `refresh_first` and `refresh_on_401` are `false`. When the token has
+  also expired, the call has `allowed: false` with
+  `connection_refresh_backoff` or `connection_refresh_exhausted`. The
+  proxy reads the token first, so this refusal comes before
+  `forbidden_host`. A token that is still valid goes out, as in the proxy.
 - It does not refresh the token, does not write the read time and does
   not call the provider. A refused call is not an error: the reply has
   `allowed: false`.

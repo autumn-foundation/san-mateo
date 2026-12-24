@@ -616,3 +616,115 @@ async fn the_connection_config_is_redacted_but_the_host_is_not() {
     );
     assert_eq!(e.host.as_deref(), Some("acme.zen.example.com"));
 }
+
+const TOKEN_URL: &str = "https://auth.crm.example.com/token";
+
+/// Explains and sends the same call. Checks that the refusal of the explain
+/// is the error of the proxy, and that the two have no token call.
+async fn refused_by_both(h: &Harness, key: &ConnectionKey, req: &ProxyRequest) -> Error {
+    let calls = h.http.requests().len();
+    let e = h.san.explain_proxy("dev", key, req).await.unwrap();
+    let err = h.san.proxy("dev", key, req.clone()).await.unwrap_err();
+    assert_eq!(h.http.requests().len(), calls, "no provider call");
+    assert!(!e.allowed, "the proxy gives {err:?}, the explain {e:?}");
+    let refusal = e.refusal.as_ref().unwrap();
+    assert_eq!(refusal.code, err.code());
+    assert_eq!(refusal.message, err.to_string());
+    assert!(!e.refresh_first, "the proxy does not refresh");
+    assert!(!e.refresh_on_401, "the proxy does not refresh");
+    err
+}
+
+#[tokio::test]
+async fn a_closed_refresh_gate_refuses_an_expired_token() {
+    let h = ready().await;
+    let key = crm(&h, 60).await;
+    let req = ProxyRequest::get("/v3/me");
+    h.http.reply(
+        "POST",
+        TOKEN_URL,
+        HttpResponse::json(400, &json!({"error": "invalid_grant"})),
+    );
+    h.clock.advance(chrono::Duration::minutes(5));
+    // No failure yet: the proxy tries a refresh.
+    let e = h.san.explain_proxy("dev", &key, &req).await.unwrap();
+    assert!(e.allowed && e.refresh_first, "{e:?}");
+    assert!(h.san.proxy("dev", &key, req.clone()).await.is_err());
+
+    assert_eq!(
+        refused_by_both(&h, &key, &req).await,
+        Error::RefreshCooldown
+    );
+    // The URL, the host and the headers still show.
+    let e = h.san.explain_proxy("dev", &key, &req).await.unwrap();
+    assert_eq!(e.url, Some(format!("{API}/v3/me")));
+    assert_eq!(e.host.as_deref(), Some("api.crm.example.com"));
+    assert_eq!(header(&e, "authorization").0, "Bearer REDACTED");
+    // The proxy reads the token before it checks the host.
+    let mut evil = req.clone();
+    evil.base_url_override = Some("https://evil.example.net".to_owned());
+    assert_eq!(
+        refused_by_both(&h, &key, &evil).await,
+        Error::RefreshCooldown
+    );
+    let (status, body) = explain_route(
+        &h,
+        "GET",
+        "/explain/proxy/v3/me",
+        SECRET,
+        &[
+            ("connection-id", key.connection_id.as_str()),
+            ("provider-config-key", "crm"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["allowed"], false);
+    assert_eq!(
+        body["data"]["refusal"]["code"],
+        "connection_refresh_backoff"
+    );
+
+    // After the cooldown, the proxy tries a refresh again.
+    h.clock.advance(chrono::Duration::seconds(30));
+    let e = h.san.explain_proxy("dev", &key, &req).await.unwrap();
+    assert!(e.allowed && e.refresh_first && e.refresh_on_401, "{e:?}");
+
+    // Failures on four days exhaust the connection.
+    for _ in 0..3 {
+        h.clock.advance(chrono::Duration::days(1));
+        assert!(h.san.proxy("dev", &key, req.clone()).await.is_err());
+    }
+    h.clock.advance(chrono::Duration::days(1));
+    assert_eq!(
+        refused_by_both(&h, &key, &req).await,
+        Error::RefreshExhausted
+    );
+}
+
+#[tokio::test]
+async fn a_closed_refresh_gate_keeps_a_token_that_is_still_valid() {
+    let h = ready().await;
+    // The token expires in 60 s: inside the refresh buffer.
+    let key = crm(&h, 60).await;
+    let req = ProxyRequest::get("/v3/me");
+    h.http.reply(
+        "POST",
+        TOKEN_URL,
+        HttpResponse::json(400, &json!({"error": "invalid_grant"})),
+    );
+    h.http
+        .reply("GET", &format!("{API}/v3/me"), HttpResponse::new(401, "{}"));
+    // The refresh fails, and the proxy sends with the old token.
+    h.san.proxy("dev", &key, req.clone()).await.unwrap();
+
+    let e = h.san.explain_proxy("dev", &key, &req).await.unwrap();
+    assert!(e.allowed, "{e:?}");
+    assert!(!e.refresh_first, "the cooldown stops the refresh");
+    assert!(!e.refresh_on_401, "the cooldown stops this refresh too");
+    // The real call agrees: one send, no token call after the 401.
+    let calls = h.http.requests().len();
+    let reply = h.san.proxy("dev", &key, req).await.unwrap();
+    assert_eq!(reply.status, 401);
+    assert_eq!(h.http.requests().len(), calls + 1);
+}

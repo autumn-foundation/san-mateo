@@ -154,7 +154,7 @@ fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "grant_id": {"type": "string", "description": "The id of the grant to end: this grant or one below it. Default: this grant."},
+                    "grant_id": {"type": "string", "description": "The id of the grant to end: this grant or one below it. Leave it out to end this grant. A null is an error."},
                 },
             },
         },
