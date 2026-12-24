@@ -451,6 +451,47 @@ async fn the_revoking_events_of_a_set_name_one_end_user() {
     );
 }
 
+/// The end of one session of the transmitter does not revoke, and it does
+/// not hide another event that revokes.
+#[tokio::test]
+async fn the_end_of_one_session_does_not_hide_a_revoking_event() {
+    let f = fixture();
+    let g = f.grant("dev", "a@example.com").await;
+    let one_session = json!({"subject": {
+        "format": "complex",
+        "session": {"format": "opaque", "id": "s-1"},
+    }});
+    let mut claims = f.claims(CAEP_SESSION_REVOKED, &one_session, &Value::Null);
+    claims["iss"] = json!(LEGACY);
+    claims.as_object_mut().unwrap().remove("sub_id");
+    claims["events"][ALT_AFTER] = json!({});
+    assert_eq!(
+        f.h.san
+            .receive_signal("dev", None, &f.sign(&claims))
+            .await
+            .unwrap(),
+        Ok(SignalOutcome::Ignored {
+            event: CAEP_SESSION_REVOKED.to_owned()
+        })
+    );
+    assert!(!f.revoked(&g).await);
+
+    claims["events"][RISC_ACCOUNT_DISABLED] =
+        json!({"subject": {"format": "email", "email": "a@example.com"}});
+    assert_eq!(
+        f.h.san
+            .receive_signal("dev", None, &f.sign(&claims))
+            .await
+            .unwrap(),
+        Ok(SignalOutcome::Revoked {
+            event: RISC_ACCOUNT_DISABLED.to_owned(),
+            end_user_id: "a@example.com".to_owned(),
+            grants: 1,
+        })
+    );
+    assert!(f.revoked(&g).await);
+}
+
 #[tokio::test]
 async fn a_legacy_risc_event_names_its_subject_inside_the_event() {
     let f = fixture();
