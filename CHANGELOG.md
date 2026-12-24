@@ -8,6 +8,13 @@ version change can break the API.
 
 ### Added
 
+- **End an encryption key rotation.** `san-mateo keys`
+  (`SanMateo::encryption_keys`) shows how many stored values each
+  encryption key still seals, and which key you can remove.
+  `san-mateo reseal` (`SanMateo::reseal`) seals the values of the old keys
+  again with the active key, while the servers run. `policy::key_state`
+  decides when a key is unused, and the Verus spec proves that its removal
+  loses nothing. ADR 0052.
 - **Error shape for a wrong path or method.** A wrong method on a known
   path gives 405 with the error code `method_not_allowed` in the API error
   shape; the `Allow` header stays. New `api::unknown_route`: the fallback
@@ -92,6 +99,12 @@ version change can break the API.
   and ended the grant of the caller and each grant below it. Now a `null`
   `grant_id` or a `null` body gives 400 `invalid_body` and ends nothing.
   To end your own grant, send no body or `{}`.
+- **A record filter with more than one action stays in its connection on
+  Postgres.** `GET /records?filter=added,updated` matched the later actions
+  in all connections, models and environments of the database. A sealed
+  record of another connection made the read fail. A pruned record has no
+  sealed data, so the reply gave its external id and times. `SqliteStore`,
+  `DoStore` and `MemoryStore` did not have the error.
 - **A revoked grant ends its MCP sign-in.** A grant sign-in refreshed to a
   new grant after the owner revoked the current one, or after the holder
   released it. Now that refresh revokes the sign-in and gives
@@ -183,6 +196,8 @@ version change can break the API.
   `rules`, `GrantCheck` has `window_calls_left`, `IntegrationFit` has
   the method and tool fields, and `McpToken` has
   `authorization_details`.
+- A `Store` of your own needs three new methods: `count_sealed`,
+  `list_sealed` and `replace_sealed`. No migration.
 - `GrantSpec`, `NarrowSpec`, `Grant`, `GrantRow`, `GrantCheck`,
   `TrustedIssuer`, `TrustedWorkload` and `McpApproval::Grant` have a new `approval` (or
   `needs_approval`) field. A struct literal must set it:
@@ -469,6 +484,13 @@ version change can break the API.
 
 ### Changed
 
+- **`paginate` makes no copy of the records of a page.** Each page was
+  copied two times: one time to count the records and one time to return
+  them. Now `SanMateo::paginate`, and `paginate` of a sync or an action,
+  move the records out of the parsed reply. The results do not change.
+  `cargo xtask bench sync_run` (a sync that reads and saves 1,000
+  contacts): instructions -25.2 %, heap blocks -58.3 %, heap bytes
+  -39.5 % for each run (`docs/perf/sync_run/README.md`).
 - **A grant proxy call reads its connection one time.** `grant_proxy`
   picks the connection of the end user, then the proxy read the same row
   from the store again. Now the proxy uses the row that the grant picked:

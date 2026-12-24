@@ -330,9 +330,11 @@ impl SanMateo {
                     reply.status
                 )));
             }
-            let body: Value = reply.json()?;
-            records.extend(paginator.records(&body));
-            let Some(next) = paginator.advance(&reply.headers, &body) else {
+            let mut body: Value = reply.json()?;
+            // `advance` counts the records in the body, so take them after it.
+            let next = paginator.advance(&reply.headers, &body);
+            records.extend(paginator.take_records(&mut body));
+            let Some(next) = next else {
                 break;
             };
             match next.link {

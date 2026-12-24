@@ -3779,6 +3779,158 @@ pub open spec fn grant_narrow_dpop_spec(parent: bool, asked: bool) -> bool {
     parent || asked
 }
 
+// --------------------------------------------------------- encryption keys
+
+/// The state of an encryption key: it seals each new value.
+pub const KEY_ACTIVE: u8 = 0;
+/// The key is in the ring, is not active, and stored values need it.
+pub const KEY_IN_USE: u8 = 1;
+/// No stored value needs the key, but the lookup hashes do.
+pub const KEY_LOOKUP: u8 = 2;
+/// Nothing needs the key: the ring can drop it.
+pub const KEY_UNUSED: u8 = 3;
+/// Stored values name the key, and the ring does not hold it: they do not
+/// open.
+pub const KEY_MISSING: u8 = 4;
+
+/// Returns the `KEY_*` state of one encryption key (ADR 0052).
+pub fn key_state(in_ring: bool, active: bool, lookup: bool, sealed: u64) -> (r: u8)
+    ensures
+        r == spec_key_state(in_ring, active, lookup, sealed as int),
+{
+    if !in_ring {
+        KEY_MISSING
+    } else if active {
+        KEY_ACTIVE
+    } else if sealed > 0 {
+        KEY_IN_USE
+    } else if lookup {
+        KEY_LOOKUP
+    } else {
+        KEY_UNUSED
+    }
+}
+
+/// Spec of [`key_state`].
+pub open spec fn spec_key_state(in_ring: bool, active: bool, lookup: bool, sealed: int) -> u8 {
+    if !in_ring {
+        KEY_MISSING
+    } else if active {
+        KEY_ACTIVE
+    } else if sealed > 0 {
+        KEY_IN_USE
+    } else if lookup {
+        KEY_LOOKUP
+    } else {
+        KEY_UNUSED
+    }
+}
+
+/// Model: the key id of each stored value, and how many name `k`.
+pub open spec fn spec_sealed_with(values: Seq<int>, k: int) -> int
+    decreases values.len(),
+{
+    if values.len() == 0 {
+        0
+    } else {
+        spec_sealed_with(values.drop_last(), k) + if values.last() == k {
+            1int
+        } else {
+            0int
+        }
+    }
+}
+
+/// Model: the ring holds the key of each stored value.
+pub open spec fn spec_ring_opens(ring: Set<int>, values: Seq<int>) -> bool {
+    forall|i: int| 0 <= i < values.len() ==> ring.contains(#[trigger] values[i])
+}
+
+/// A count of zero means that no value names the key.
+proof fn lemma_zero_count_names_no_value(values: Seq<int>, k: int)
+    ensures
+        spec_sealed_with(values, k) >= 0,
+        spec_sealed_with(values, k) == 0 ==> forall|i: int|
+            0 <= i < values.len() ==> #[trigger] values[i] != k,
+    decreases values.len(),
+{
+    if values.len() > 0 {
+        let d = values.drop_last();
+        lemma_zero_count_names_no_value(d, k);
+        if spec_sealed_with(values, k) == 0 {
+            assert forall|i: int| 0 <= i < values.len() implies #[trigger] values[i] != k by {
+                if i < values.len() - 1 {
+                    assert(values[i] == d[i]);
+                }
+            }
+        }
+    }
+}
+
+/// To drop an unused key loses nothing: the ring without it still opens
+/// each value, still seals and still makes the lookup hashes.
+proof fn lemma_drop_of_an_unused_key_loses_nothing(
+    ring: Set<int>,
+    active: int,
+    lookup: int,
+    values: Seq<int>,
+    k: int,
+)
+    requires
+        ring.contains(active),
+        ring.contains(lookup),
+        spec_ring_opens(ring, values),
+        spec_key_state(ring.contains(k), k == active, k == lookup, spec_sealed_with(values, k))
+            == KEY_UNUSED,
+    ensures
+        spec_ring_opens(ring.remove(k), values),
+        ring.remove(k).contains(active),
+        ring.remove(k).contains(lookup),
+{
+    lemma_zero_count_names_no_value(values, k);
+}
+
+/// A re-seal of one value with the active key keeps each value readable.
+proof fn lemma_reseal_keeps_each_value_open(
+    ring: Set<int>,
+    active: int,
+    values: Seq<int>,
+    i: int,
+)
+    requires
+        ring.contains(active),
+        spec_ring_opens(ring, values),
+        0 <= i < values.len(),
+    ensures
+        spec_ring_opens(ring, values.update(i, active)),
+{
+    let after = values.update(i, active);
+    assert forall|j: int| 0 <= j < after.len() implies ring.contains(#[trigger] after[j]) by {
+        if j != i {
+            assert(after[j] == values[j]);
+        }
+    }
+}
+
+/// When each value names the active key, no other key is in use.
+proof fn lemma_a_full_reseal_frees_each_old_key(values: Seq<int>, active: int, k: int)
+    requires
+        k != active,
+        forall|i: int| 0 <= i < values.len() ==> #[trigger] values[i] == active,
+    ensures
+        spec_sealed_with(values, k) == 0,
+    decreases values.len(),
+{
+    if values.len() > 0 {
+        let d = values.drop_last();
+        assert forall|i: int| 0 <= i < d.len() implies #[trigger] d[i] == active by {
+            assert(d[i] == values[i]);
+        }
+        lemma_a_full_reseal_frees_each_old_key(d, active, k);
+        assert(values.last() == values[values.len() - 1]);
+    }
+}
+
 // ------------------------------------------------------------ catalog diff
 
 /// Catalog diff: the new catalog changes nothing for the provider.

@@ -41,8 +41,8 @@ use san_mateo::store::{
     ApiKeyRow, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
     EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow, GrantWindowRow,
     IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation,
-    OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted, charge_window,
-    unknown_grant_call,
+    OAuthSessionRow, RecordRow, RecordWrite, SealedChange, SealedColumn, SealedValue, Store,
+    SyncStateRow, Upserted, charge_window, unknown_grant_call,
 };
 use san_mateo::{Error, Result};
 use serde_json::Value;
@@ -1647,7 +1647,12 @@ impl Store for PgStore {
                     LastAction::Updated => "(deleted_at IS NULL AND created_at <> updated_at)",
                 })
                 .collect();
-            q = q.filter(diesel::dsl::sql::<Bool>(&parts.join(" OR ")));
+            // The parentheses keep the `OR` inside the filter. Without them,
+            // `AND` binds first and the query leaves the connection.
+            q = q.filter(diesel::dsl::sql::<Bool>(&format!(
+                "({})",
+                parts.join(" OR ")
+            )));
         }
         let mut c = self.conn().await?;
         let rows: Vec<rows::RecordDb> = q
@@ -2304,6 +2309,192 @@ impl Store for PgStore {
             .map_err(db)?;
         Ok(())
     }
+
+    async fn count_sealed(&self, column: SealedColumn) -> Result<Vec<(String, u64)>> {
+        let SealedSql { table, value, .. } = sealed_sql(column);
+        let mut c = self.conn().await?;
+        let rows: Vec<SealedCount> = diesel::sql_query(format!(
+            "SELECT CASE WHEN left({value}, 4) = 'sm1.' THEN split_part({value}, '.', 2) \
+             ELSE '' END AS key_id, COUNT(*) AS n FROM {table} WHERE {value} <> '' GROUP BY 1"
+        ))
+        .load(&mut c)
+        .await
+        .map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.key_id, u64::try_from(r.n).unwrap_or(0)))
+            .collect())
+    }
+
+    async fn list_sealed(
+        &self,
+        column: SealedColumn,
+        skip: &str,
+        after: Option<&[String]>,
+        limit: u32,
+    ) -> Result<Vec<SealedValue>> {
+        let source = sealed_sql(column);
+        let (table, value, columns) = (source.table, source.value, source.columns());
+        let texts: Vec<String> = source
+            .key
+            .iter()
+            .map(|k| format!("{}::text", k.0))
+            .collect();
+        let texts = texts.join(", ");
+        // `$3` is an empty array on the first page, and no part reads it.
+        let page = after.map_or_else(
+            || "cardinality($3) = 0".to_owned(),
+            |_| format!("({columns}) > ({})", source.parts(3)),
+        );
+        let mut c = self.conn().await?;
+        let rows: Vec<SealedDb> = diesel::sql_query(format!(
+            "SELECT ARRAY[{texts}] AS parts, {value} AS sealed FROM {table} \
+             WHERE {value} <> '' AND left({value}, length($1)) <> $1 AND {page} \
+             ORDER BY {columns} LIMIT $2"
+        ))
+        .bind::<Text, _>(skip)
+        .bind::<diesel::sql_types::BigInt, _>(i64::from(limit))
+        .bind::<TextArray, _>(after.unwrap_or_default())
+        .load(&mut c)
+        .await
+        .map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| SealedValue {
+                row: r.parts,
+                sealed: r.sealed,
+            })
+            .collect())
+    }
+
+    async fn replace_sealed(
+        &self,
+        column: SealedColumn,
+        changes: Vec<SealedChange>,
+    ) -> Result<u64> {
+        let source = sealed_sql(column);
+        let sql = format!(
+            "UPDATE {} SET {} WHERE {} = $2 AND ({}) = ({})",
+            source.table,
+            source.set,
+            source.value,
+            source.columns(),
+            source.parts(3)
+        );
+        let mut c = self.conn().await?;
+        let mut n = 0;
+        // One transaction for each change: it holds one row lock at a time,
+        // so it cannot deadlock with a record batch.
+        for change in &changes {
+            n += diesel::sql_query(&sql)
+                .bind::<Text, _>(&change.to)
+                .bind::<Text, _>(&change.from)
+                .bind::<TextArray, _>(&change.row)
+                .execute(&mut c)
+                .await
+                .map_err(db)?;
+        }
+        Ok(u64::try_from(n).unwrap_or(u64::MAX))
+    }
+}
+
+/// Where the values of a sealed column are.
+struct SealedSql {
+    table: &'static str,
+    /// The columns of the row key, in the order of the parts, with their
+    /// types.
+    key: &'static [(&'static str, &'static str)],
+    /// Reads the value.
+    value: &'static str,
+    /// Writes the value `$1`.
+    set: &'static str,
+}
+
+const fn sealed_sql(column: SealedColumn) -> SealedSql {
+    match column {
+        SealedColumn::ClientSecret => SealedSql {
+            table: "sm_integrations",
+            key: &[("environment", "text"), ("unique_key", "text")],
+            value: "client_secret",
+            set: "client_secret = $1",
+        },
+        SealedColumn::InboundWebhookSecret => SealedSql {
+            table: "sm_integrations",
+            key: &[("environment", "text"), ("unique_key", "text")],
+            value: "webhook_secret",
+            set: "webhook_secret = $1",
+        },
+        SealedColumn::WebhookSigningKey => SealedSql {
+            table: "sm_environment_states",
+            key: &[("environment", "text")],
+            value: "webhook_signing_key",
+            set: "webhook_signing_key = $1",
+        },
+        SealedColumn::Credentials => SealedSql {
+            table: "sm_connections",
+            key: &[
+                ("environment", "text"),
+                ("provider_config_key", "text"),
+                ("connection_id", "text"),
+            ],
+            value: "credentials",
+            set: "credentials = $1",
+        },
+        SealedColumn::Checkpoint => SealedSql {
+            table: "sm_sync_states",
+            key: &[("connection", "uuid"), ("sync_name", "text")],
+            value: "(data ->> 'checkpoint')",
+            set: "data = jsonb_set(data, '{checkpoint}', to_jsonb($1))",
+        },
+        SealedColumn::Record => SealedSql {
+            table: "sm_records",
+            key: &[("connection", "uuid"), ("model", "text"), ("id", "uuid")],
+            value: "data",
+            set: "data = $1",
+        },
+        SealedColumn::PkceVerifier => SealedSql {
+            table: "sm_oauth_sessions",
+            key: &[("state_hash", "text")],
+            value: "code_verifier",
+            set: "code_verifier = $1",
+        },
+    }
+}
+
+impl SealedSql {
+    /// The columns of the row key as an SQL list.
+    fn columns(&self) -> String {
+        self.key.iter().map(|k| k.0).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The parts of a row key in the text array parameter `$n`, as an SQL
+    /// list with the types of the columns. So the index of the key works.
+    fn parts(&self, n: u8) -> String {
+        self.key
+            .iter()
+            .enumerate()
+            .map(|(i, (_, ty))| format!("(${n}[{}])::{ty}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// The number of sealed values with one key id.
+#[derive(QueryableByName)]
+struct SealedCount {
+    #[diesel(sql_type = Text)]
+    key_id: String,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    n: i64,
+}
+
+/// One sealed value and its row key.
+#[derive(QueryableByName)]
+struct SealedDb {
+    #[diesel(sql_type = TextArray)]
+    parts: Vec<String>,
+    #[diesel(sql_type = Text)]
+    sealed: String,
 }
 
 /// The connections of `env` that `filter` selects, in the order
