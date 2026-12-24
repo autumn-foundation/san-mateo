@@ -374,6 +374,11 @@ version change can break the API.
   call. Now it gives `allowed: false` with `connection_refresh_backoff` or
   `connection_refresh_exhausted`. `refresh_first` and `refresh_on_401` are
   `false` while a refresh cannot start. Issue #84.
+- **A grant fit or runway of exactly 1000 calls is complete.** With 1000
+  entries in a call log, `GET /grants/{id}/fit` and the runway routes read
+  each entry but gave `complete: false`. Now `complete` is `false` only
+  when the log has an entry that the read did not count. For the runway,
+  that entry must also be in the window. Issue #140.
 - **One approval sends one call.** An agent could add `Retries` and
   `Retry-On` to a call that a person approved. After a 5xx the proxy then
   sent the approved write up to 10 times. Now an approved call gets

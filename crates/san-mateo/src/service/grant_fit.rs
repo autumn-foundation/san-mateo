@@ -18,7 +18,7 @@ use super::grant_rules::{mask_names, method_bit, methods_mask};
 use super::{MAX_GRANT_CALLS, SanMateo, TOOL_CALL_METHOD, method_needs_write, verdict_name};
 use crate::error::{Error, Result};
 use crate::policy::{FIT_DROP, FIT_WRITE, GRANT_ALLOW, METHOD_OTHER, grant_fit, grant_fit_methods};
-use crate::store::{GrantIntegration, GrantRow};
+use crate::store::{GrantCallRow, GrantIntegration, GrantRow};
 
 /// The most integration keys in [`GrantFit::not_granted`].
 pub const MAX_NOT_GRANTED: usize = 20;
@@ -179,8 +179,28 @@ pub(super) fn subtree(rows: &[GrantRow], root: Uuid) -> Vec<Uuid> {
 }
 
 impl SanMateo {
+    /// Reads the [`MAX_GRANT_CALLS`] newest entries of the call log of a
+    /// grant, newest first. The second value is the time of the next older
+    /// entry. `None`: the read took the whole log.
+    pub(super) async fn newest_grant_calls(
+        &self,
+        env: &str,
+        id: Uuid,
+    ) -> Result<(Vec<GrantCallRow>, Option<DateTime<Utc>>)> {
+        // One row past the limit tells a log of exactly the limit from a
+        // longer log.
+        let mut calls = self
+            .inner
+            .store
+            .list_grant_calls(env, id, MAX_GRANT_CALLS + 1)
+            .await?;
+        let next = calls.get(MAX_GRANT_CALLS as usize).map(|c| c.at);
+        calls.truncate(MAX_GRANT_CALLS as usize);
+        Ok((calls, next))
+    }
+
     /// Finds the narrowest grant that allows each call of the grant `id`
-    /// and of each grant that was narrowed from it. It reads at most
+    /// and of each grant that was narrowed from it. It counts at most
     /// [`MAX_GRANT_CALLS`] newest entries of each call log. It writes
     /// nothing and holds no token.
     ///
@@ -202,12 +222,8 @@ impl SanMateo {
         let mut calls_read = 0;
         let mut complete = true;
         for g in &ids {
-            let calls = self
-                .inner
-                .store
-                .list_grant_calls(env, *g, MAX_GRANT_CALLS)
-                .await?;
-            complete &= calls.len() < MAX_GRANT_CALLS as usize;
+            let (calls, next) = self.newest_grant_calls(env, *g).await?;
+            complete &= next.is_none();
             calls_read += calls.len();
             for c in &calls {
                 since = Some(since.map_or(c.at, |s| s.min(c.at)));
