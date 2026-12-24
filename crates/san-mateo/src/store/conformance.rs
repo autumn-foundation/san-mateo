@@ -54,6 +54,7 @@ where
     integration_delete_cascades(make().await).await;
     expiring_connections(make().await).await;
     expiring_connections_page_with_a_cursor(make().await).await;
+    expiring_connections_match_a_check_of_each_row(make().await).await;
     leases(make().await).await;
     connect_sessions(make().await).await;
     oauth_sessions_are_single_use(make().await).await;
@@ -910,6 +911,72 @@ pub async fn expiring_connections_page_with_a_cursor(s: Arc<dyn Store>) {
         }
     }
     assert_eq!(ids, all.iter().map(|r| r.id).collect::<Vec<_>>());
+}
+
+/// Each start of a page gives the same rows as a check of each row: with
+/// the cursor on a row, at both id edges of a time and between two times,
+/// and with `before` below, at and above a time.
+pub async fn expiring_connections_match_a_check_of_each_row(s: Arc<dyn Store>) {
+    let e = env();
+    // A far-future window of this run only, so rows of other tests and of
+    // earlier runs do not interfere. The rows of the two tests above are in
+    // the first 10,000 s of a window.
+    let base = far_window() + Duration::seconds(50_000);
+    let at = |secs| base + Duration::seconds(secs);
+    let mut all = Vec::new();
+    for (i, (secs, exhausted)) in [
+        (Some(5), false),
+        (Some(5), false),
+        (Some(5), true),
+        (Some(5), false),
+        (Some(7), true),
+        (Some(8), false),
+        (None, false),
+        (None, true),
+        (Some(9), false),
+        (Some(9), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r = connection(&e, "gh", &format!("c{i}"));
+        r.credentials_expires_at = secs.map(at);
+        r.refresh_exhausted = exhausted;
+        all.push(s.upsert_connection(r).await.unwrap().row);
+    }
+    all.sort_by_key(|r| (r.credentials_expires_at, r.id));
+    let mut cursors = Vec::new();
+    for secs in 4..=10 {
+        cursors.extend([Uuid::nil(), Uuid::max()].map(|id| (at(secs), id)));
+    }
+    cursors.extend(
+        all.iter()
+            .filter_map(|r| r.credentials_expires_at.map(|t| (t, r.id))),
+    );
+    for before in (4..=10).map(at) {
+        for after in &cursors {
+            for limit in [1, 2, 100] {
+                let want: Vec<Uuid> = all
+                    .iter()
+                    .filter(|r| {
+                        !r.refresh_exhausted
+                            && r.credentials_expires_at
+                                .is_some_and(|t| t < before && (t, r.id) > *after)
+                    })
+                    .map(|r| r.id)
+                    .take(limit)
+                    .collect();
+                let got: Vec<Uuid> = s
+                    .connections_expiring_before(before, Some(*after), limit)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.id)
+                    .collect();
+                assert_eq!(got, want, "before {before}, after {after:?}, limit {limit}");
+            }
+        }
+    }
 }
 
 pub async fn leases(s: Arc<dyn Store>) {

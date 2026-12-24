@@ -2482,6 +2482,68 @@ proof fn lemma_glob_cover_is_sound(q: Seq<u128>, p: Seq<u128>, s: Seq<u128>, i: 
     }
 }
 
+/// Spec: the join of two pattern segments.
+pub open spec fn spec_seg_join(a: u128, b: u128) -> u128 {
+    if a == b {
+        a
+    } else if a == SEG_REST || b == SEG_REST {
+        SEG_REST
+    } else {
+        SEG_ONE
+    }
+}
+
+/// The join of two pattern segments (ADR 0055).
+pub fn path_seg_join(a: u128, b: u128) -> (r: u128)
+    ensures
+        r == spec_seg_join(a, b),
+{
+    if a == b {
+        a
+    } else if a == SEG_REST || b == SEG_REST {
+        SEG_REST
+    } else {
+        SEG_ONE
+    }
+}
+
+/// Spec: the join of two patterns of the same length, segment by segment.
+pub open spec fn spec_glob_join(a: Seq<u128>, b: Seq<u128>) -> Seq<u128> {
+    Seq::new(a.len(), |i: int| spec_seg_join(a[i], b[i]))
+}
+
+/// The join of two patterns covers both.
+proof fn lemma_glob_join_covers_both(a: Seq<u128>, b: Seq<u128>, i: int)
+    requires
+        a.len() == b.len(),
+        0 <= i <= a.len(),
+    ensures
+        spec_glob_covers_from(spec_glob_join(a, b), a, i),
+        spec_glob_covers_from(spec_glob_join(a, b), b, i),
+    decreases a.len() - i,
+{
+    if i < a.len() {
+        lemma_glob_join_covers_both(a, b, i + 1);
+    }
+}
+
+/// The path fit loses no call: the join of two patterns matches each path
+/// that one of the two matches.
+proof fn lemma_glob_join_keeps_each_path(a: Seq<u128>, b: Seq<u128>, s: Seq<u128>)
+    requires
+        a.len() == b.len(),
+        spec_glob_matches_from(a, s, 0) || spec_glob_matches_from(b, s, 0),
+    ensures
+        spec_glob_matches_from(spec_glob_join(a, b), s, 0),
+{
+    lemma_glob_join_covers_both(a, b, 0);
+    if spec_glob_matches_from(a, s, 0) {
+        lemma_glob_cover_is_sound(spec_glob_join(a, b), a, s, 0);
+    } else {
+        lemma_glob_cover_is_sound(spec_glob_join(a, b), b, s, 0);
+    }
+}
+
 /// Spec: a list of path patterns allows the path `s`.
 pub open spec fn spec_paths_allow(pats: Seq<Seq<u128>>, s: Seq<u128>) -> bool {
     exists|k: int| 0 <= k < pats.len() && #[trigger] spec_glob_matches_from(pats[k], s, 0)
