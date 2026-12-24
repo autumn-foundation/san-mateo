@@ -163,6 +163,16 @@ pub fn lookup<'a>(vars: &'a Value, path: &str) -> Option<&'a Value> {
     lookup(obj.get(head)?, rest)
 }
 
+/// Does [`lookup`], for a change of the value.
+pub(crate) fn lookup_mut<'a>(vars: &'a mut Value, path: &str) -> Option<&'a mut Value> {
+    let obj = vars.as_object_mut()?;
+    if obj.contains_key(path) {
+        return obj.get_mut(path);
+    }
+    let (head, rest) = path.split_once('.')?;
+    lookup_mut(obj.get_mut(head)?, rest)
+}
+
 /// Splits a template at top-level `||` and parses each part.
 fn alternatives(template: &str) -> Result<Vec<Vec<Node>>> {
     let mut parts = Vec::new();

@@ -475,6 +475,13 @@ version change can break the API.
 
 ### Changed
 
+- **`paginate` makes no copy of the records of a page.** Each page was
+  copied two times: one time to count the records and one time to return
+  them. Now `SanMateo::paginate`, and `paginate` of a sync or an action,
+  move the records out of the parsed reply. The results do not change.
+  `cargo xtask bench sync_run` (a sync that reads and saves 1,000
+  contacts): instructions -25.2 %, heap blocks -58.3 %, heap bytes
+  -39.5 % for each run (`docs/perf/sync_run/README.md`).
 - **A grant proxy call reads its connection one time.** `grant_proxy`
   picks the connection of the end user, then the proxy read the same row
   from the store again. Now the proxy uses the row that the grant picked:

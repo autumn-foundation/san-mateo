@@ -132,3 +132,8 @@ harness = false
 [[bench]]
 name = "grant_mcp"
 harness = false
+
+# A workload for a profiler, not a clock benchmark. `cargo xtask bench sync_run`.
+[[bench]]
+name = "sync_run"
+harness = false
