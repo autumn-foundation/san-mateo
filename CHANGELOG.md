@@ -92,6 +92,12 @@ version change can break the API.
   and ended the grant of the caller and each grant below it. Now a `null`
   `grant_id` or a `null` body gives 400 `invalid_body` and ends nothing.
   To end your own grant, send no body or `{}`.
+- **A record filter with more than one action stays in its connection on
+  Postgres.** `GET /records?filter=added,updated` matched the later actions
+  in all connections, models and environments of the database. A sealed
+  record of another connection made the read fail. A pruned record has no
+  sealed data, so the reply gave its external id and times. `SqliteStore`,
+  `DoStore` and `MemoryStore` did not have the error.
 - **A revoked grant ends its MCP sign-in.** A grant sign-in refreshed to a
   new grant after the owner revoked the current one, or after the holder
   released it. Now that refresh revokes the sign-in and gives
