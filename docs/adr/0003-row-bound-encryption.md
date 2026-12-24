@@ -32,6 +32,7 @@ key.
 ## Results
 
 - Good: a stolen database dump without the key ring has no secrets.
-- Good: rotation is a config change. A later job can re-seal old rows.
+- Good: rotation is a config change. `san-mateo reseal`
+  seals the old rows again (ADR 0052).
 - Bad: a change of row identity (for example a new connection id) needs a
   re-seal.

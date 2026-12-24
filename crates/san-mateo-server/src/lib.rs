@@ -52,6 +52,15 @@
 //! warning says so and the plan is for an empty store. The exit code is 0 when apply can run, 3 when apply
 //! would fail. See [`plan`] and ADR 0030.
 //!
+//! ## Key rotation
+//!
+//! `san-mateo keys` reads the same variables and writes each encryption key
+//! with the number of stored values that need it. It writes nothing to the
+//! database. `san-mateo reseal` seals each value of an old key again with
+//! the active key. The exit code of both is 0 when the active key seals
+//! each stored value, 3 when it does not. See [`keys`], [`reseal`] and
+//! ADR 0052.
+//!
 //! `san-mateo catalog-diff <file>...` reads the same variables and writes
 //! what a new catalog changes for the integrations in use: the built-in
 //! catalog of this build with each file added in order, against the
@@ -88,8 +97,8 @@ use std::time::Duration;
 use san_mateo::call_policy::{AuthzenConfig, DEFAULT_POLICY_TIMEOUT};
 use san_mateo::{
     BackgroundSettings, Catalog, CatalogDiff, EnvironmentConfig, Error, IntegrationsPlan,
-    KeyExchange, KeyRing, MemoryStore, ProxySettings, Result, SanMateo, Secret, Settings, Store,
-    WebhookSettings,
+    KeyExchange, KeyReport, KeyRing, MemoryStore, ProxySettings, ResealReport, Result, SanMateo,
+    Secret, Settings, Store, WebhookSettings,
 };
 use san_mateo_postgres::PgStore;
 
@@ -655,6 +664,26 @@ async fn open_plan_store(url: Option<StoreUrl>) -> Result<Arc<dyn Store>> {
 /// `migrate`, it applies the database migrations. Without it, it writes
 /// nothing.
 async fn open(config: &ServerConfig, migrate: bool) -> Result<SanMateo> {
+    let url = store_url(config)?;
+    let store = if migrate {
+        open_store(url).await?
+    } else {
+        open_plan_store(url).await?
+    };
+    service(config, store)
+}
+
+/// Reads the database URL of `config`.
+fn store_url(config: &ServerConfig) -> Result<Option<StoreUrl>> {
+    config
+        .database_url
+        .as_ref()
+        .map(|u| parse_store_url(u.expose()))
+        .transpose()
+}
+
+/// Builds the service of `config` on `store`: the catalog and the key ring.
+fn service(config: &ServerConfig, store: Arc<dyn Store>) -> Result<SanMateo> {
     let mut catalog = Catalog::builtin()?;
     if let Some(path) = &config.providers_file {
         catalog = catalog.merge(Catalog::from_file(path)?);
@@ -662,16 +691,6 @@ async fn open(config: &ServerConfig, migrate: bool) -> Result<SanMateo> {
     if let Some(path) = config.settings.as_ref().and_then(|s| s.catalog.as_ref()) {
         catalog = catalog.merge(Catalog::from_file(path)?);
     }
-    let url = config
-        .database_url
-        .as_ref()
-        .map(|u| parse_store_url(u.expose()))
-        .transpose()?;
-    let store = if migrate {
-        open_store(url).await?
-    } else {
-        open_plan_store(url).await?
-    };
     tracing::info!(key_exchange = %config.tls_key_exchange, "outbound TLS key exchange");
     let mut builder = SanMateo::builder()
         .config(config.service.clone())
@@ -799,6 +818,123 @@ pub async fn plan_exit_code(
         }
         Err(e) => {
             eprintln!("san-mateo: the plan failed: {e}");
+            1
+        }
+    }
+}
+
+/// Opens the database of `config` for a key command. It runs no migration
+/// and makes no database file. [`KeyCommand::Keys`] opens a SQLite file
+/// read-only.
+///
+/// A database that is not there or has no San Mateo tables is an error. An
+/// empty store in its place would give the false answer that no value needs
+/// an old key.
+#[cfg_attr(not(feature = "sqlite"), allow(unused_variables))]
+async fn open_for_keys(config: &ServerConfig, command: KeyCommand) -> Result<SanMateo> {
+    const VAR: &str = "SAN_MATEO_DATABASE_URL";
+    let (store, migrated): (Arc<dyn Store>, bool) = match store_url(config)? {
+        None | Some(StoreUrl::Sqlite(None)) => {
+            return Err(bad(VAR, "a key command needs a stored database"));
+        }
+        Some(StoreUrl::Postgres(url)) => {
+            let pg = PgStore::connect(&url, 16)?;
+            let migrated = pg.is_migrated().await?;
+            (Arc::new(pg), migrated)
+        }
+        Some(StoreUrl::Sqlite(Some(path))) if !path.exists() => {
+            return Err(bad(VAR, "the SQLite file does not exist"));
+        }
+        #[cfg(feature = "sqlite")]
+        Some(StoreUrl::Sqlite(Some(path))) => {
+            let sqlite = match command {
+                KeyCommand::Keys => san_mateo_sqlite::SqliteStore::open_read_only(&path)?,
+                KeyCommand::Reseal => san_mateo_sqlite::SqliteStore::open(&path)?,
+            };
+            let migrated = sqlite.is_migrated().await?;
+            (Arc::new(sqlite), migrated)
+        }
+        #[cfg(not(feature = "sqlite"))]
+        Some(StoreUrl::Sqlite(_)) => return Err(no_sqlite()),
+    };
+    if !migrated {
+        return Err(bad(VAR, "the database has no San Mateo tables"));
+    }
+    service(config, store)
+}
+
+/// Returns the encryption keys and the number of stored values of each
+/// key. See [`SanMateo::encryption_keys`].
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when the settings name no database that exists. The
+/// errors of [`build`] other than those of apply, and store errors.
+pub async fn keys(config: &ServerConfig) -> Result<KeyReport> {
+    open_for_keys(config, KeyCommand::Keys)
+        .await?
+        .encryption_keys()
+        .await
+}
+
+/// Seals each stored value of an old key again, with the active key. See
+/// [`SanMateo::reseal`].
+///
+/// # Errors
+///
+/// The errors of [`keys`].
+pub async fn reseal(config: &ServerConfig) -> Result<ResealReport> {
+    open_for_keys(config, KeyCommand::Reseal)
+        .await?
+        .reseal()
+        .await
+}
+
+/// A command on the encryption keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCommand {
+    /// `san-mateo keys`: [`keys`].
+    Keys,
+    /// `san-mateo reseal`: [`reseal`].
+    Reseal,
+}
+
+/// Runs `san-mateo keys` or `san-mateo reseal`.
+///
+/// Reads the settings with `get`, then writes the report to `out`. Returns
+/// the exit code: 0 when the active key seals each stored value, 3 when it
+/// does not, 1 when the command fails, 2 when the settings are wrong.
+pub async fn key_command_exit_code(
+    command: KeyCommand,
+    get: impl Fn(&str) -> Option<String>,
+    out: &mut impl std::io::Write,
+) -> u8 {
+    let config = match ServerConfig::from_env(get) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("san-mateo: {e}");
+            return 2;
+        }
+    };
+    let report = match command {
+        KeyCommand::Keys => keys(&config).await.map(|r| (r.to_string(), r.all_active())),
+        KeyCommand::Reseal => reseal(&config)
+            .await
+            .map(|r| (r.to_string(), r.keys.all_active())),
+    };
+    match report {
+        Ok((text, all_active)) => {
+            if writeln!(out, "{text}").is_err() {
+                return 1;
+            }
+            if all_active { 0 } else { 3 }
+        }
+        Err(e @ Error::Invalid(_)) => {
+            eprintln!("san-mateo: {e}");
+            2
+        }
+        Err(e) => {
+            eprintln!("san-mateo: the key command failed: {e}");
             1
         }
     }

@@ -8,6 +8,13 @@ version change can break the API.
 
 ### Added
 
+- **End an encryption key rotation.** `san-mateo keys`
+  (`SanMateo::encryption_keys`) shows how many stored values each
+  encryption key still seals, and which key you can remove.
+  `san-mateo reseal` (`SanMateo::reseal`) seals the values of the old keys
+  again with the active key, while the servers run. `policy::key_state`
+  decides when a key is unused, and the Verus spec proves that its removal
+  loses nothing. ADR 0052.
 - **Error shape for a wrong path or method.** A wrong method on a known
   path gives 405 with the error code `method_not_allowed` in the API error
   shape; the `Allow` header stays. New `api::unknown_route`: the fallback
@@ -189,6 +196,8 @@ version change can break the API.
   `rules`, `GrantCheck` has `window_calls_left`, `IntegrationFit` has
   the method and tool fields, and `McpToken` has
   `authorization_details`.
+- A `Store` of your own needs three new methods: `count_sealed`,
+  `list_sealed` and `replace_sealed`. No migration.
 - `GrantSpec`, `NarrowSpec`, `Grant`, `GrantRow`, `GrantCheck`,
   `TrustedIssuer`, `TrustedWorkload` and `McpApproval::Grant` have a new `approval` (or
   `needs_approval`) field. A struct literal must set it:
@@ -379,7 +388,11 @@ version change can break the API.
   grant fit, a grant release and a security event read all grants of the
   environment to find those of one end user. Now they read only the grants
   of that end user. The method has a default that filters `list_grants`,
-  so a store of your own still compiles. No migration.
+  so a store of your own still compiles. The migration
+  `20261224080000_grant_end_user_index` (all stores) adds the index
+  `sm_grants_end_user` on (environment, end_user_id, created_at, id), so
+  the cost does not grow with the grants of the environment. On Postgres,
+  writes to the grants wait while the migration makes the index.
 - **`Store::list_connection_keys` and `Store::get_connections`.** The sync
   scheduler and `GET /sync/status` read only the id and the connection id
   of each connection of an integration, not the full rows. The scheduler
@@ -475,6 +488,13 @@ version change can break the API.
 
 ### Changed
 
+- **`paginate` makes no copy of the records of a page.** Each page was
+  copied two times: one time to count the records and one time to return
+  them. Now `SanMateo::paginate`, and `paginate` of a sync or an action,
+  move the records out of the parsed reply. The results do not change.
+  `cargo xtask bench sync_run` (a sync that reads and saves 1,000
+  contacts): instructions -25.2 %, heap blocks -58.3 %, heap bytes
+  -39.5 % for each run (`docs/perf/sync_run/README.md`).
 - **A grant proxy call reads its connection one time.** `grant_proxy`
   picks the connection of the end user, then the proxy read the same row
   from the store again. Now the proxy uses the row that the grant picked:

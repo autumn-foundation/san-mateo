@@ -1592,7 +1592,8 @@ See [ADR 0022](docs/adr/0022-ocsf-audit-export.md).
   set a new key and move the old one to `SAN_MATEO_OLD_ENCRYPTION_KEYS`.
   Set `SAN_MATEO_LOOKUP_KEY_ID` to the first key id: the lookup hashes of
   secret keys, tokens and records use it. The server and the autumn plugin
-  do not start with old keys and no lookup key id.
+  do not start with old keys and no lookup key id. Then end the rotation:
+  see [Rotate the encryption key](#rotate-the-encryption-key).
 - **Scopes.** [`policy::scope_grants`](crates/san-mateo/src/policy.rs)
   decides each scope check. The Verus spec proves that a scope stays in its
   resource, that only a `*_credentials` scope shows credentials, and that
@@ -1663,6 +1664,32 @@ See [ADR 0022](docs/adr/0022-ocsf-audit-export.md).
   rustls. `ring` stays in the build as the default provider of reqwest, for
   other reqwest clients of the app. The autumn plugin and the camel crate
   also use `aws-lc-rs` through `jsonwebtoken`.
+
+### Rotate the encryption key
+
+1. Add the new key to each server. When old and new servers run at the
+   same time, first put the new key in `SAN_MATEO_OLD_ENCRYPTION_KEYS`: a
+   server without it cannot open a value that it seals.
+2. Make the new key the active key on each server, move the old key to
+   `SAN_MATEO_OLD_ENCRYPTION_KEYS` and set `SAN_MATEO_LOOKUP_KEY_ID`.
+3. Seal the stored values again. The servers can run:
+
+```text
+$ san-mateo reseal
+1204 re-sealed, 0 changed at the same time, 0 busy, 0 unreadable
+k1: lookup; 0 values; keep the key for the lookup hashes
+k2: unused; 0 values; you can remove the key
+k3: active; 1204 values (12 client secrets, 192 credentials, 1000 records)
+```
+
+`san-mateo keys` shows the keys and writes nothing. Run both commands with
+the environment of the server. The exit code is 0 when the active key
+seals each stored value, and 3 when it does not: run `reseal` again. A
+`missing` key is one that stored values need and the server does not have.
+In an app, use `SanMateo::encryption_keys` and `SanMateo::reseal`. An old
+backup still needs its old key.
+
+See [ADR 0052](docs/adr/0052-key-rotation-reseal.md).
 
 ## Development
 

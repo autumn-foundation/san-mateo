@@ -29,6 +29,7 @@ const WORKLOADS: &[(&str, &str)] = &[
     ("webhook_receive", "san-mateo"),
     ("grant_proxy", "san-mateo"),
     ("grant_mcp", "san-mateo"),
+    ("sync_run", "san-mateo"),
 ];
 
 /// Arguments of `cargo xtask bench`.
