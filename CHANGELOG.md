@@ -299,7 +299,11 @@ version change can break the API.
   grant fit, a grant release and a security event read all grants of the
   environment to find those of one end user. Now they read only the grants
   of that end user. The method has a default that filters `list_grants`,
-  so a store of your own still compiles. No migration.
+  so a store of your own still compiles. The migration
+  `20261224080000_grant_end_user_index` (all stores) adds the index
+  `sm_grants_end_user` on (environment, end_user_id, created_at, id), so
+  the cost does not grow with the grants of the environment. On Postgres,
+  writes to the grants wait while the migration makes the index.
 - **`Store::list_connection_keys` and `Store::get_connections`.** The sync
   scheduler and `GET /sync/status` read only the id and the connection id
   of each connection of an integration, not the full rows. The scheduler
