@@ -1239,6 +1239,9 @@ integrations = [{ key = "billing", audience = "billing.acme.example" }]
   of the upstream joins the audit export.
 - A token lives `ttl_ms` (default 1 minute, at most 5 minutes) and never
   past the first expiry of a grant of the chain. Verus proves both.
+- Each retry of a call carries a new token with the same `txn`. `exp` has
+  whole seconds, so a call in the last part-second of a grant gives
+  `grant_expired`.
 - `intent = true` adds `agentic_ctx.intent`. It is off by default: the
   intent is untrusted text of the agent. The goal never goes upstream.
 - A `Txn-Token` header of the agent never goes upstream.

@@ -331,6 +331,14 @@ version change can break the API.
   call. Now it gives `allowed: false` with `connection_refresh_backoff` or
   `connection_refresh_exhausted`. `refresh_first` and `refresh_on_401` are
   `false` while a refresh cannot start. Issue #84.
+- **A grant retry carries a live transaction token.** The grant proxy made
+  the `Txn-Token` one time, so a retry after a wait longer than its life
+  went out with an expired token. Now each retry, and the send after a
+  token refresh, has a new token with the same `txn`. `exp` has whole
+  seconds: a call in the last part-second of a grant now gives
+  `grant_expired`, and a retry that would go out after the grant ends is
+  not sent or charged. New in Rust: `policy::txn_token_live`, with Verus
+  proofs. ADR 0045. Issue #165.
 
 ### Changed
 
