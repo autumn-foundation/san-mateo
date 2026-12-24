@@ -60,6 +60,6 @@ calculate the smallest grant by hand.
   `other_end_user`, not `no_integration`. Thus `not_granted` looks at the
   key of the call, not at the verdict.
 - The cost grows with the number of grants in the subtree: one log read
-  for each. `complete` is `false` when a log has 1000 entries or more.
+  for each. `complete` is `false` when a log has more than 1000 entries.
 - Out of scope: an MCP tool, a Python binding, a fit for `max_uses` or
   for the expiry, and a fit that applies itself.

@@ -316,6 +316,29 @@ impl RemoteClient {
         }
     }
 
+    /// Checks that `url` is below the proxy route of `integration`.
+    ///
+    /// The endpoint is untrusted text of an agent, and the request has the
+    /// grant token. An HTTP client resolves `..` segments, also `%2e%2e`
+    /// and `\`, before it sends. So this compares the path after the same
+    /// parse, not the text.
+    fn check_route(&self, integration: &str, url: &str) -> Result<()> {
+        let path_of = |u: &str| url::Url::parse(u).map(|u| u.path().to_owned());
+        let inside = path_of(&self.base)
+            .and_then(|base| Ok((base, path_of(url)?)))
+            .is_ok_and(|(base, path)| {
+                let base = base.trim_end_matches('/');
+                path.starts_with(&format!("{base}/grant/proxy/{integration}/"))
+            });
+        if inside {
+            Ok(())
+        } else {
+            Err(Error::Invalid(
+                "the endpoint must stay below its integration".to_owned(),
+            ))
+        }
+    }
+
     /// The headers that present the grant token for one request:
     /// `Authorization: Bearer`, or `Authorization: DPoP` and a proof.
     fn auth(&self, method: &str, url: &str) -> Result<Vec<(String, String)>> {
@@ -356,6 +379,7 @@ impl ProviderCaller for RemoteClient {
             ),
             &request.params,
         )?;
+        self.check_route(integration, &url)?;
         let method = request.method.to_ascii_uppercase();
         let mut headers = self.auth(&method, &url)?;
         for (k, v) in request.headers {

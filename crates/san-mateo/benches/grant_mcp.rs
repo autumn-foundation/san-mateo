@@ -90,7 +90,7 @@ async fn service() -> (SanMateo, String) {
         .environment(EnvironmentConfig::new("dev", SECRET))
         .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
         .store(Arc::new(MemoryStore::new()))
-        .key_ring(KeyRing::new("k1", [42; 32]).unwrap())
+        .key_ring(KeyRing::new("k1", rand::random()).unwrap())
         .transport(Arc::new(Upstream(contacts_page())))
         .build()
         .unwrap();

@@ -16,6 +16,18 @@
 //! scopes = ["repo"]
 //! ```
 //!
+//! A GitHub App has the `github-app` provider and its public link. The
+//! `client_id` is the app id, and the variable holds the PEM private key:
+//!
+//! ```toml
+//! [[san_mateo.integration]]
+//! key = "my-app"
+//! provider = "github-app"
+//! client_id = "123456"
+//! client_secret_env = "GITHUB_APP_PRIVATE_KEY"
+//! app_link = "https://github.com/apps/my-app"
+//! ```
+//!
 //! A client of a hosted San Mateo names the remote instead. The remote
 //! keeps the client secrets, so an integration has only `key` and
 //! `provider`:
@@ -113,6 +125,10 @@
 //! A secret never sits in the file. A `*_env` key names the environment
 //! variable that holds it. [`SanMateo::apply_integrations`] reads it at
 //! that time.
+//!
+//! With the feature `schemars`, [`Settings`] and each table below it derive
+//! `JsonSchema`, for an app that has the section in the schema of its own
+//! config.
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -123,9 +139,9 @@ use serde::Deserialize;
 use crate::error::{Error, Result};
 use crate::secret::Secret;
 use crate::service::{
-    DEFAULT_ID_JAG_TOKEN_TTL_MS, EndUserClaim, IntegrationPatch, NewIntegration, SanMateo,
-    SignalIssuer, SignalStream, SignalSubject, SignalTransmitter, TrustedIssuer, TrustedWorkload,
-    TxnTokenAudience, TxnTokenConfig,
+    APP_LINK, DEFAULT_ID_JAG_TOKEN_TTL_MS, EndUserClaim, IntegrationPatch, NewIntegration,
+    SanMateo, SignalIssuer, SignalStream, SignalSubject, SignalTransmitter, TrustedIssuer,
+    TrustedWorkload, TxnTokenAudience, TxnTokenConfig,
 };
 use crate::store::{ApprovalMode, GrantIntegration};
 
@@ -134,6 +150,7 @@ pub const DEFAULT_ENVIRONMENT: &str = "dev";
 
 /// The `[san_mateo]` section.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     /// The environment of the integrations. Default [`DEFAULT_ENVIRONMENT`].
@@ -175,6 +192,7 @@ pub struct Settings {
 /// The `[san_mateo.txn_token]` table. [`TxnTokenConfig`] tells what each
 /// key does.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TxnTokenSettings {
     /// The variable that holds the RSA private key, as PEM.
@@ -193,6 +211,7 @@ pub struct TxnTokenSettings {
 
 /// One integration of [`TxnTokenSettings`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TxnTokenIntegration {
     /// The integration key.
@@ -242,6 +261,7 @@ impl TxnTokenSettings {
 /// The SSF transmitter. [`crate::service::SignalTransmitter`] tells what
 /// each key does.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SignalTransmitterSettings {
     /// The variable that holds the RS256 private key, as PEM.
@@ -255,6 +275,7 @@ pub struct SignalTransmitterSettings {
 
 /// One receiver of the SETs.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SignalStreamSettings {
     /// The `https` push URL.
@@ -345,6 +366,7 @@ impl SignalTransmitterSettings {
 /// One transmitter of security events. [`crate::service::SignalIssuer`]
 /// tells what each key does.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SignalIssuerSettings {
     /// The exact `iss`.
@@ -420,6 +442,7 @@ impl SignalIssuerSettings {
 /// One trusted workload issuer. [`crate::service::TrustedWorkload`] tells
 /// what each key does.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TrustedWorkloadSettings {
     /// The exact `iss`.
@@ -519,6 +542,7 @@ impl TrustedWorkloadSettings {
 /// One trusted ID-JAG issuer. [`crate::service::TrustedIssuer`] tells what
 /// each key does.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TrustedIssuerSettings {
     /// The exact `iss`.
@@ -604,6 +628,8 @@ impl TrustedIssuerSettings {
 
 /// A hosted San Mateo.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schemars", schemars(transform = token_env_alias))]
 #[serde(deny_unknown_fields)]
 pub struct RemoteSettings {
     /// The base URL of the remote API, `https` only.
@@ -613,8 +639,34 @@ pub struct RemoteSettings {
     pub token_env: String,
 }
 
+/// Adds the alias `bearer_env` to the schema of [`RemoteSettings`]. The
+/// derive does not read a serde alias, and the schema refuses an unknown
+/// key. The parser takes exactly one of the two names.
+#[cfg(feature = "schemars")]
+fn token_env_alias(schema: &mut schemars::Schema) {
+    if let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        properties.insert(
+            "bearer_env".to_owned(),
+            serde_json::json!({
+                "description": "The older name of `token_env`.",
+                "deprecated": true,
+                "type": "string",
+            }),
+        );
+    }
+    schema.insert("required".to_owned(), serde_json::json!(["url"]));
+    schema.insert(
+        "oneOf".to_owned(),
+        serde_json::json!([{ "required": ["token_env"] }, { "required": ["bearer_env"] }]),
+    );
+}
+
 /// One integration.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct IntegrationSettings {
     /// The integration key (`provider_config_key`).
@@ -630,6 +682,65 @@ pub struct IntegrationSettings {
     /// The scopes.
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// The public link of a GitHub App (`APP` auth mode), for example
+    /// `https://github.com/apps/my-app`. A connect goes to its install
+    /// page. For an app, `client_id` is the app id, and the variable of
+    /// `client_secret_env` holds the PEM private key.
+    #[serde(default)]
+    pub app_link: Option<String>,
+}
+
+impl IntegrationSettings {
+    fn validate(&self) -> Result<()> {
+        if !is_key(&self.key) {
+            return Err(invalid(
+                "integration.key",
+                "must be 1 to 100 of A-Z a-z 0-9 . _ -",
+            ));
+        }
+        if self.provider.trim().is_empty() {
+            return Err(invalid("integration.provider", "must not be empty"));
+        }
+        if let Some(var) = &self.client_secret_env
+            && !is_variable(var)
+        {
+            return Err(invalid(
+                "integration.client_secret_env",
+                "must be an upper-case variable name",
+            ));
+        }
+        if let Some(link) = &self.app_link {
+            // The URL parser drops or changes these characters, and the
+            // stored link keeps them.
+            if link.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\') {
+                return Err(invalid(
+                    "integration.app_link",
+                    "must have no space and no backslash",
+                ));
+            }
+            check_https_url(
+                "integration.app_link",
+                link,
+                "https://github.com/apps/my-app",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The first key that the remote keeps, when the file has one.
+    fn remote_only_key(&self) -> Option<&'static str> {
+        [
+            (self.client_id.is_some(), "integration.client_id"),
+            (
+                self.client_secret_env.is_some(),
+                "integration.client_secret_env",
+            ),
+            (!self.scopes.is_empty(), "integration.scopes"),
+            (self.app_link.is_some(), "integration.app_link"),
+        ]
+        .into_iter()
+        .find_map(|(set, key)| set.then_some(key))
+    }
 }
 
 /// What [`SanMateo::apply_integrations`] did to one integration.
@@ -637,8 +748,8 @@ pub struct IntegrationSettings {
 pub enum Applied {
     /// The integration was new.
     Created(String),
-    /// The integration existed. Its client id and scopes now match, and its
-    /// client secret too when the settings name a variable.
+    /// The integration existed. Its client id and scopes now match. Its
+    /// client secret and its app link match too when the settings have them.
     Updated(String),
 }
 
@@ -734,10 +845,11 @@ impl Settings {
     /// - an integration key that is empty, has a character other than
     ///   `A-Z a-z 0-9 . _ -`, or comes twice;
     /// - a `*_env` value that is not an upper-case variable name;
-    /// - a remote URL that is not `https`;
+    /// - a remote URL or an `app_link` that is not `https`, or that has a
+    ///   user, a query or a fragment;
     /// - in the remote mode, `bind`, `catalog`, `client_id`,
-    ///   `client_secret_env`, `scopes`, a trusted issuer, a trusted workload
-    ///   or `txn_token`, which the remote keeps;
+    ///   `client_secret_env`, `scopes`, `app_link`, a trusted issuer, a
+    ///   trusted workload or `txn_token`, which the remote keeps;
     /// - a trusted workload that [`TrustedWorkloadSettings::to_workload`]
     ///   refuses;
     /// - a `txn_token.key_env` that is not an upper-case variable name;
@@ -753,25 +865,9 @@ impl Settings {
         }
         let mut seen = BTreeSet::new();
         for i in &self.integrations {
-            if !is_key(&i.key) {
-                return Err(invalid(
-                    "integration.key",
-                    "must be 1 to 100 of A-Z a-z 0-9 . _ -",
-                ));
-            }
+            i.validate()?;
             if !seen.insert(i.key.as_str()) {
                 return Err(invalid("integration.key", "must be unique"));
-            }
-            if i.provider.trim().is_empty() {
-                return Err(invalid("integration.provider", "must not be empty"));
-            }
-            if let Some(var) = &i.client_secret_env
-                && !is_variable(var)
-            {
-                return Err(invalid(
-                    "integration.client_secret_env",
-                    "must be an upper-case variable name",
-                ));
             }
         }
         self.validate_token_trust()?;
@@ -826,14 +922,8 @@ impl Settings {
                 return Err(remote_only("catalog"));
             }
             for i in &self.integrations {
-                if i.client_id.is_some() {
-                    return Err(remote_only("integration.client_id"));
-                }
-                if i.client_secret_env.is_some() {
-                    return Err(remote_only("integration.client_secret_env"));
-                }
-                if !i.scopes.is_empty() {
-                    return Err(remote_only("integration.scopes"));
+                if let Some(key) = i.remote_only_key() {
+                    return Err(remote_only(key));
                 }
             }
         }
@@ -868,17 +958,7 @@ impl RemoteSettings {
     ///
     /// [`Error::Invalid`] that names the key that is wrong.
     pub fn validate(&self) -> Result<()> {
-        let url = url::Url::parse(&self.url)
-            .map_err(|_| invalid("remote.url", "must be a URL such as https://sm.example.com"))?;
-        if url.scheme() != "https" || url.host_str().is_none() {
-            return Err(invalid("remote.url", "must be an https URL with a host"));
-        }
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(invalid("remote.url", "must not hold a user or a password"));
-        }
-        if url.query().is_some() || url.fragment().is_some() {
-            return Err(invalid("remote.url", "must have no query and no fragment"));
-        }
+        check_https_url("remote.url", &self.url, "https://sm.example.com")?;
         if !is_variable(&self.token_env) {
             return Err(invalid(
                 "remote.token_env",
@@ -887,6 +967,23 @@ impl RemoteSettings {
         }
         Ok(())
     }
+}
+
+/// Checks that `value` is an `https` URL with a host, and with no user, no
+/// password, no query and no fragment.
+fn check_https_url(key: &str, value: &str, example: &str) -> Result<()> {
+    let url = url::Url::parse(value)
+        .map_err(|_| invalid(key, &format!("must be a URL such as {example}")))?;
+    if url.scheme() != "https" || url.host_str().is_none() {
+        return Err(invalid(key, "must be an https URL with a host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid(key, "must not hold a user or a password"));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid(key, "must have no query and no fragment"));
+    }
+    Ok(())
 }
 
 fn invalid(key: &str, why: &str) -> Error {
@@ -916,11 +1013,13 @@ fn is_variable(name: &str) -> bool {
 
 impl SanMateo {
     /// Makes the integrations of `env` match `settings`: adds the new ones
-    /// and updates the client id, the scopes and the client secret of the
-    /// others. It never deletes an integration. `secret` reads a variable,
+    /// and updates the client id, the scopes, the client secret and the app
+    /// link of the others. It never deletes an integration. `secret` reads a variable,
     /// for example `|k| std::env::var(k).ok()`.
     ///
     /// An integration with no `client_secret_env` keeps its sealed secret.
+    /// One with no `app_link` keeps its stored link. The link goes into the
+    /// custom config under [`APP_LINK`], and the other custom keys stay.
     ///
     /// # Errors
     ///
@@ -962,12 +1061,18 @@ impl SanMateo {
                         i.key, current.provider, i.provider
                     )));
                 }
-                Ok(_) => {
+                Ok(current) => {
+                    let custom = i.app_link.as_ref().map(|link| {
+                        let mut custom = current.custom;
+                        custom.insert(APP_LINK.to_owned(), link.clone());
+                        custom
+                    });
                     let patch = IntegrationPatch {
                         // An empty id clears the stored one.
                         client_id: Some(i.client_id.clone().unwrap_or_default()),
                         client_secret,
                         scopes: Some(i.scopes.clone()),
+                        custom,
                         ..IntegrationPatch::default()
                     };
                     self.update_integration(env, &i.key, patch).await?;
@@ -980,6 +1085,11 @@ impl SanMateo {
                         client_id: i.client_id.clone(),
                         client_secret,
                         scopes: i.scopes.clone(),
+                        custom: i
+                            .app_link
+                            .iter()
+                            .map(|link| (APP_LINK.to_owned(), link.clone()))
+                            .collect(),
                         ..NewIntegration::default()
                     };
                     self.create_integration(env, input).await?;
@@ -1156,9 +1266,45 @@ provider = "github-pat"
                 ),
                 "integration.scopes",
             ),
+            (
+                &format!("{remote}{one}app_link = \"https://github.com/apps/a\"\n"),
+                "integration.app_link",
+            ),
         ] {
             let e = Settings::from_toml_str(text).unwrap_err().to_string();
             assert!(e.contains(&format!("san_mateo.{key}")), "{key}: {e}");
+        }
+    }
+
+    #[test]
+    fn an_app_link_is_an_https_url_with_no_query() {
+        let file = |link: &str| {
+            format!(
+                "[[integration]]\nkey = \"app\"\nprovider = \"github-app\"\napp_link = '{link}'\n"
+            )
+        };
+        for link in [
+            "https://github.com/apps/a",
+            "https://github.example.com/github-apps/a/",
+        ] {
+            let s = Settings::from_toml_str(&file(link)).unwrap();
+            assert_eq!(s.integrations[0].app_link.as_deref(), Some(link));
+        }
+        for link in [
+            "",
+            "github.com/apps/a",
+            "http://github.com/apps/a",
+            "https://u:p@github.com/apps/a",
+            "https://github.com/apps/a?",
+            "https://github.com/apps/a?state=x",
+            "https://github.com/apps/a#x",
+            "https://github.com/apps/a ",
+            "https://github.com\\apps\\a",
+        ] {
+            let e = Settings::from_toml_str(&file(link))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("san_mateo.integration.app_link"), "{link}: {e}");
         }
     }
 

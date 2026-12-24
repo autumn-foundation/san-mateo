@@ -8,6 +8,8 @@
     clippy::result_large_err
 )]
 
+use std::sync::LazyLock;
+
 mod common;
 
 use std::sync::Arc;
@@ -24,7 +26,7 @@ use san_mateo_camel::{HEADER_RESPONSE_CODE, HEADER_WEBHOOK_PREFIX, SanMateoCompo
 use serde_json::{Value, json};
 
 const HOOK: &str = "https://hooks.example.com/sm";
-const SECRET: &str = "hub-webhook-secret";
+static SECRET: LazyLock<String> = LazyLock::new(random_secret);
 const CATALOG: &str = r"
 hub:
     display_name: Hub
@@ -77,13 +79,17 @@ async fn hooked() -> Hooked {
         .environment(dev)
         .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
         .store(Arc::new(MemoryStore::new()))
-        .key_ring(KeyRing::new("k1", [42; 32]).unwrap())
+        .key_ring(KeyRing::new("k1", *TEST_KEY).unwrap())
         .transport(Arc::new(http.clone()))
         .clock(Arc::new(ManualClock::new(from_ms(1_700_000_000_000))))
         .entropy(Arc::new(SeqEntropy::default()))
         .build()
         .unwrap();
-    for (key, secret) in [("hub", Some(SECRET)), ("check", None), ("plain", None)] {
+    for (key, secret) in [
+        ("hub", Some(SECRET.as_str())),
+        ("check", None),
+        ("plain", None),
+    ] {
         san.create_integration(
             "dev",
             NewIntegration {
@@ -144,7 +150,7 @@ fn signed_event(body: &str) -> Message {
     let mut m = Message::new(Body::Bytes(body.as_bytes().to_vec().into()));
     let sig = format!(
         "sha256={}",
-        san_mateo::webhook::sign(SECRET, body.as_bytes())
+        san_mateo::webhook::sign(SECRET.as_str(), body.as_bytes())
     );
     m.set_header(
         format!("{HEADER_WEBHOOK_PREFIX}X-Hub-Signature-256"),
@@ -315,3 +321,14 @@ async fn a_url_check_gets_the_challenge_text() {
     assert_eq!(reply.body, Body::Text("abc123".to_owned()));
     assert!(forwards(&h).await.is_empty());
 }
+
+/// Returns a new random secret text. `CodeQL`
+/// (`rust/hard-coded-cryptographic-value`) reports a secret in the source.
+fn random_secret() -> String {
+    rand::random::<u128>().to_string()
+}
+
+/// The key ring key of the tests in this file, random for each process.
+/// `CodeQL` (`rust/hard-coded-cryptographic-value`) reports a key in the
+/// source, also in a test.
+static TEST_KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);
