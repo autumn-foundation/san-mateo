@@ -279,6 +279,14 @@ const fn verdict_error(verdict: u8) -> (&'static str, &'static str) {
     }
 }
 
+/// `true` for a `complex` subject with a `session` member and no `user`
+/// member: it names one session, and no person.
+fn names_only_a_session(subject: &Value) -> bool {
+    subject.get("format").and_then(Value::as_str) == Some("complex")
+        && subject.get("session").is_some()
+        && subject.get("user").is_none()
+}
+
 /// The SSF rules that a SET keeps, apart from the signature and the times:
 /// a `jti`, an `iat`, one event or more, no `sub` and no `exp`.
 fn well_formed(jwt: &Jwt) -> bool {
@@ -437,6 +445,14 @@ impl SanMateo {
         // SSF puts the subject in `sub_id`. CAEP and RISC events of older
         // transmitters put it in the event as `subject`.
         let subject = jwt.claim("sub_id").or_else(|| body.get("subject"));
+        // A subject that names only a session, and no person, ends one
+        // session of the transmitter. San Mateo cannot map it to a grant of
+        // its own, so it changes nothing here (ADR 0044).
+        if subject.is_some_and(names_only_a_session) {
+            return Ok(Ok(SignalOutcome::Ignored {
+                event: event.clone(),
+            }));
+        }
         let Some(end_user_id) = subject.and_then(|s| issuer.end_user_of(s)) else {
             return Ok(Err(SignalError::request(format!(
                 "the subject names no end user: this receiver reads the {} format",
@@ -543,6 +559,22 @@ mod tests {
         let t = issuer(SignalSubject::Opaque);
         let opaque = json!({"format": "opaque", "id": "x-1"});
         assert_eq!(t.end_user_of(&opaque).as_deref(), Some("acme:x-1"));
+    }
+
+    #[test]
+    fn a_subject_with_only_a_session_names_no_person() {
+        let session = json!({"format": "opaque", "id": "g-1"});
+        let user = json!({"format": "opaque", "id": "u1"});
+        assert!(names_only_a_session(
+            &json!({"format": "complex", "session": session})
+        ));
+        assert!(!names_only_a_session(
+            &json!({"format": "complex", "session": session, "user": user})
+        ));
+        assert!(!names_only_a_session(
+            &json!({"format": "complex", "user": user})
+        ));
+        assert!(!names_only_a_session(&session));
     }
 
     #[test]

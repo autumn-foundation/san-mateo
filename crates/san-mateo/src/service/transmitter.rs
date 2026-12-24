@@ -201,6 +201,17 @@ impl GrantEnd {
             Self::Exhausted => ("policy", "The grant used its last call."),
         }
     }
+
+    /// `true` when the SET names the end user as well as the grant. Only
+    /// the owner can end a grant for the person. The holder of a grant can
+    /// release it or use its last call, and a receiver that reads `user`
+    /// revokes each grant of that person. So these ends name only the
+    /// grant. A grant that a received SET ended names only the grant too,
+    /// so that two environments that send SETs to each other do not loop
+    /// (ADR 0044).
+    const fn names_end_user(self) -> bool {
+        matches!(self, Self::Owner)
+    }
 }
 
 /// One event to send: its type, its body and its subject.
@@ -224,6 +235,12 @@ impl OutEvent {
         at: DateTime<Utc>,
     ) -> Self {
         let (entity, reason) = why.caep();
+        let mut sub = Map::new();
+        sub.insert("format".to_owned(), json!("complex"));
+        if why.names_end_user() {
+            sub.insert("user".to_owned(), opaque(end_user_id));
+        }
+        sub.insert("session".to_owned(), opaque(&grant_id.to_string()));
         Self {
             event: CAEP_SESSION_REVOKED,
             body: json!({
@@ -231,11 +248,7 @@ impl OutEvent {
                 "initiating_entity": entity,
                 "reason_admin": {"en": reason},
             }),
-            sub_id: json!({
-                "format": "complex",
-                "user": opaque(end_user_id),
-                "session": opaque(&grant_id.to_string()),
-            }),
+            sub_id: Value::Object(sub),
         }
     }
 
@@ -470,6 +483,25 @@ mod tests {
     use super::*;
 
     const PEM: &str = include_str!("../../tests/data/test-only-rsa-pkcs8.pem");
+
+    #[test]
+    fn only_an_owner_end_names_the_end_user() {
+        let id = Uuid::nil();
+        for why in [
+            GrantEnd::Owner,
+            GrantEnd::Holder,
+            GrantEnd::Signal,
+            GrantEnd::Exhausted,
+        ] {
+            let e = OutEvent::grant_ended(id, "u1", why, Utc::now());
+            assert_eq!(e.sub_id["session"]["id"], id.to_string(), "{why:?}");
+            assert_eq!(
+                e.sub_id.get("user").is_some(),
+                why == GrantEnd::Owner,
+                "{why:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_transmitter_needs_a_good_key_and_good_streams() {

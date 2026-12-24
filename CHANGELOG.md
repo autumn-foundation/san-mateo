@@ -39,6 +39,17 @@ version change can break the API.
 
 ### Security
 
+- **A grant holder cannot end other grants through SSF.** The SET of a
+  released grant, of a grant that used its last call, and of a grant that
+  a security event ended named the end user. A receiver that reads the
+  end user (such as another San Mateo environment) then revoked each grant
+  of that person. Thus a sub-agent that released its own child grant ended
+  the grants of the other agents of the person in the receiver. With SETs
+  in both directions, they came back and ended the grant above it. Now
+  these SETs name only the grant (`session`), and only an owner revocation
+  names the end user. A San Mateo receiver answers 202 and changes nothing
+  for a subject with only a `session`. Neither side is in a release yet.
+  (#151)
 - **A `null` does not release a grant.** `POST /grant/release` and the
   `grant_release` MCP tool read `{"grant_id": null}` as no `grant_id`,
   and ended the grant of the caller and each grant below it. Now a `null`

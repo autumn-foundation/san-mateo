@@ -1452,9 +1452,9 @@ authorization_env = "RP_SSF_AUTHORIZATION"      # optional
 - The issuer is `<server_url>/ssf/<env>`. The key set is at
   `/ssf/<env>/jwks.json`, the SSF metadata at
   `/.well-known/ssf-configuration/ssf/<env>`.
-- A grant gives a CAEP `session-revoked` with a `complex` subject: `user`
-  is the end user, `session` the grant. Each live grant below it gives one
-  too. A deleted connection gives a CAEP `credential-change` with
+- A grant gives a CAEP `session-revoked` with a `complex` subject:
+  `session` is the grant. Only an owner revocation also names the end user
+  in `user`. Each live grant below it gives one too. A deleted connection gives a CAEP `credential-change` with
   `change_type` `delete`.
 
 See [ADR 0044](docs/adr/0044-revocation-signals.md).

@@ -93,7 +93,12 @@ The subject is `sub_id`. A CAEP or RISC event of an older transmitter has
 it in the event as `subject`. A `complex` subject names the person in its
 `user` member. An `aliases` subject names the person in one of its
 identifiers. A revoking event whose subject names no end user gives 400,
-so that the operator of the transmitter sees it.
+so that the operator of the transmitter sees it. The one exception is a
+`complex` subject with a `session` member and no `user` member. It names
+one session of the transmitter and no person. San Mateo cannot map it to
+a grant of its own, so it gets 202 and changes nothing. A San Mateo
+transmitter sends this subject when a grant holder ends a grant (see
+below).
 
 A revoking event revokes each grant of the end user that is live when the
 SET arrives: not revoked and not expired. A grant narrowed from one of
@@ -151,8 +156,15 @@ These changes give a SET:
 | A charge uses the last call of a grant | CAEP `session-revoked` | `policy` |
 | The owner deletes a connection | CAEP `credential-change`, `change_type` `delete` | `admin` |
 
-The subject of a grant event is `complex`: `user` is the end user and
-`session` the grant id, each `opaque`. A revoked or exhausted grant also
+The subject of a grant event is `complex`: `session` is the grant id,
+`opaque`. Only an owner revocation also names the end user in `user`,
+`opaque`. A release and a last call come from the holder of the grant,
+and a receiver that reads `user` revokes each grant of that person. With
+`user`, a sub-agent could end the grants of the other agents of the person
+in the receiver, and grants above it and beside it, which a release never
+reaches (ADR 0040). A grant that a received SET ended names only the
+grant too, so that two environments that send SETs to each other do not
+loop. A downstream service that cached a grant id drops it by `session`. A revoked or exhausted grant also
 gives one event for each grant below it that was live in itself, because
 the grant proxy now refuses those too. The events of one change share one
 `txn`. The subject of a connection event has `user` (when the connection
