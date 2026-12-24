@@ -73,10 +73,7 @@ async fn hosted() -> Hosted {
                 display_name: "agent".into(),
                 end_user_id: end_user().id,
                 integrations: ["crm", "open"]
-                    .map(|key| GrantIntegration {
-                        key: key.into(),
-                        write: true,
-                    })
+                    .map(|key| GrantIntegration::new(key, true))
                     .to_vec(),
                 expires_in_ms: 60 * 60 * 1000,
                 max_uses: None,

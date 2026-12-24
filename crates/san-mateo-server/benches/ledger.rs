@@ -28,6 +28,8 @@
 //!   connections and 40 known ones (new credentials), as a migration from
 //!   another system does it. It shows the write cost of the
 //!   `sm_connections` indexes.
+//! - `grant reads` and `security events`: the reads of the grants of an end
+//!   user (`ledger/grant_reads.rs`).
 //!
 //! The counters do not use the clock:
 //!
@@ -73,8 +75,8 @@ use san_mateo::credentials::OAuth2Credentials;
 use san_mateo::store::{SyncCounts, SyncStateRow, SyncStatus};
 use san_mateo::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError};
 use san_mateo::{
-    Catalog, Credentials, EndUser, EnvironmentConfig, ImportConnection, KeyRing, NewIntegration,
-    Registry, SanMateo, Secret, Store, SyncContext, SyncFunction, SyncSpec,
+    Catalog, Credentials, EndUser, EnvironmentConfig, GrantSpec, ImportConnection, KeyRing,
+    NewIntegration, Registry, SanMateo, Secret, Store, SyncContext, SyncFunction, SyncSpec,
 };
 use san_mateo_postgres::PgStore;
 use san_mateo_sqlite::SqliteStore;
@@ -82,6 +84,9 @@ use san_mateo_sqlite::rusqlite::trace::{TraceEvent, TraceEventCodes};
 use san_mateo_sqlite::rusqlite::{self, Connection, StatementStatus};
 use serde_json::{Map, json};
 use tower::ServiceExt as _;
+
+#[path = "ledger/grant_reads.rs"]
+mod grant_reads;
 
 const PROD: &str = "prod";
 const DEV: &str = "dev";
@@ -216,10 +221,12 @@ impl HttpTransport for Upstream {
     }
 }
 
-fn service(store: Arc<dyn Store>, clock: Arc<ManualClock>) -> SanMateo {
+fn service(store: Arc<dyn Store>, clock: Arc<ManualClock>, idp: &grant_reads::Idp) -> SanMateo {
+    let mut prod = EnvironmentConfig::new(PROD, PROD_SECRET);
+    prod.signal_issuers = vec![idp.issuer()];
     SanMateo::builder()
         .server_url("https://sm.example.com")
-        .environment(EnvironmentConfig::new(PROD, PROD_SECRET))
+        .environment(prod)
         .environment(EnvironmentConfig::new(DEV, DEV_SECRET))
         .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
         .store(store)
@@ -483,6 +490,12 @@ struct PlanLine {
     line: String,
 }
 
+#[derive(QueryableByName)]
+struct EndUserId {
+    #[diesel(sql_type = Text)]
+    end_user_id: String,
+}
+
 /// The store under test, with its counters.
 enum Probe {
     Sqlite { path: PathBuf },
@@ -590,6 +603,23 @@ impl Probe {
                         ),
                     ),
                     (
+                        "list_connections by integration and end user (grant calls)",
+                        format!(
+                            "SELECT id FROM sm_connections \
+                             INDEXED BY sm_connections_end_user WHERE environment = '{PROD}' \
+                             AND provider_config_key = 'app-00' AND end_user_id = 'user-1' \
+                             ORDER BY created_at, id"
+                        ),
+                    ),
+                    (
+                        "list_connections by end user (GET /connections?endUserId)",
+                        format!(
+                            "SELECT id FROM sm_connections \
+                             INDEXED BY sm_connections_end_user WHERE environment = '{PROD}' \
+                             AND end_user_id = 'user-1' ORDER BY created_at, id"
+                        ),
+                    ),
+                    (
                         "get_connections (due rows of the tick)",
                         format!(
                             "SELECT id FROM (SELECT value AS want FROM json_each('[\"{id}\"]')) AS j \
@@ -666,6 +696,21 @@ impl Probe {
                         ),
                     ),
                     (
+                        "list_connections by integration and end user (grant calls)",
+                        format!(
+                            "SELECT * FROM sm_connections WHERE environment = '{PROD}' \
+                             AND provider_config_key = 'app-00' AND end_user_id = 'user-1' \
+                             ORDER BY created_at, id"
+                        ),
+                    ),
+                    (
+                        "list_connections by end user (GET /connections?endUserId)",
+                        format!(
+                            "SELECT * FROM sm_connections WHERE environment = '{PROD}' \
+                             AND end_user_id = 'user-1' ORDER BY created_at, id"
+                        ),
+                    ),
+                    (
                         "list_integration_sync_states",
                         format!(
                             "SELECT s.connection, s.data FROM sm_sync_states AS s \
@@ -692,6 +737,59 @@ impl Probe {
                     ),
                 ] {
                     writeln!(out, "-- {label}").unwrap();
+                    let lines: Vec<PlanLine> = diesel::sql_query(format!(
+                        "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) {sql}"
+                    ))
+                    .load(&mut c)
+                    .await
+                    .unwrap();
+                    for l in lines {
+                        writeln!(out, "{}", l.line).unwrap();
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Probe {
+    /// The plan of the grant list of the end user with the most grants.
+    async fn grant_plans(&self) -> String {
+        let user = format!(
+            "(SELECT end_user_id FROM sm_grants WHERE environment = '{PROD}' \
+             GROUP BY end_user_id ORDER BY count(*) DESC, end_user_id LIMIT 1)"
+        );
+        let mut out = String::new();
+        for (label, filter) in [
+            ("list_grants", String::new()),
+            ("list_end_user_grants", format!("AND end_user_id = {user}")),
+        ] {
+            writeln!(out, "-- {label}").unwrap();
+            let sql = format!(
+                "SELECT id, end_user_id, integrations FROM sm_grants \
+                 WHERE environment = '{PROD}' {filter} ORDER BY created_at, id"
+            );
+            match self {
+                Self::Sqlite { path } => {
+                    let c = Connection::open(path).unwrap();
+                    let who: String = c
+                        .query_row(&format!("SELECT {user}"), [], |r| r.get(0))
+                        .unwrap();
+                    let sql = sql.replace(&user, &format!("'{who}'"));
+                    let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                    for l in q.query_map([], |r| r.get::<_, String>(3)).unwrap() {
+                        writeln!(out, "{}", l.unwrap()).unwrap();
+                    }
+                }
+                Self::Postgres { url } => {
+                    let mut c = AsyncPgConnection::establish(url).await.unwrap();
+                    let who: Vec<EndUserId> =
+                        diesel::sql_query(user.trim_start_matches('(').trim_end_matches(')'))
+                            .load(&mut c)
+                            .await
+                            .unwrap();
+                    let sql = sql.replace(&user, &format!("'{}'", who[0].end_user_id));
                     let lines: Vec<PlanLine> = diesel::sql_query(format!(
                         "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) {sql}"
                     ))
@@ -883,6 +981,140 @@ async fn connections(san: &SanMateo, targets: &[(String, String)]) -> (String, S
         digest(&all),
         format!("listed: {listed}; reads: {}", targets.len()),
     )
+}
+
+/// Grants in the `grants` workload: five end users with a connection in
+/// each of the first four integrations.
+const GRANTS_PER_INTEGRATION: usize = 5;
+/// Proxy calls of each grant holder in the `grants` workload.
+const GRANT_CALLS: usize = 3;
+
+/// The grants that the `grants` workload calls, with their tokens. Each is
+/// a root grant for an end user who has a connection in the integration,
+/// picked at even steps through the list of the integration. The workload
+/// does not measure this setup.
+async fn grant_targets(san: &SanMateo) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for i in 0..4 {
+        let conns = san
+            .store()
+            .list_connections(
+                PROD,
+                &san_mateo::store::ConnectionFilter {
+                    provider_config_key: Some(key(i)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let users: Vec<String> = conns
+            .iter()
+            .filter(|c| !c.refresh_exhausted)
+            .filter_map(|c| c.end_user.as_ref().map(|u| u.id.clone()))
+            .collect();
+        let step = (users.len() / GRANTS_PER_INTEGRATION).max(1);
+        for user in users.into_iter().step_by(step).take(GRANTS_PER_INTEGRATION) {
+            let created = san
+                .create_grant(
+                    PROD,
+                    GrantSpec {
+                        display_name: format!("agent for {user}"),
+                        end_user_id: user.clone(),
+                        integrations: vec![san_mateo::store::GrantIntegration::new(key(i), false)],
+                        expires_in_ms: 86_400_000,
+                        max_uses: None,
+                        require_purpose: false,
+                        approval: san_mateo::store::ApprovalMode::None,
+                        require_dpop: false,
+                        dpop_jkt: None,
+                    },
+                )
+                .await
+                .unwrap();
+            out.push((key(i), user, created.token.expose().to_owned()));
+        }
+    }
+    out
+}
+
+/// The agent workload of a grant holder, then the app view of its end
+/// user. For each grant: `GET /grant`, `POST /grant/check`, then
+/// `GRANT_CALLS` calls of `GET /grant/proxy/{key}/contacts`. Then
+/// `GET /connections?endUserId=...` with the API key for each end user.
+async fn grants(
+    san: &SanMateo,
+    clock: &ManualClock,
+    targets: &[(String, String, String)],
+) -> (String, String) {
+    let mut all = Vec::new();
+    for (key, _, token) in targets {
+        let bearer = format!("Bearer {token}");
+        let req = http::Request::get("/grant")
+            .header("authorization", &bearer)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = call(san, req).await;
+        assert_eq!(status, 200, "GET /grant failed");
+        all.extend_from_slice(&body);
+        let req = http::Request::post("/grant/check")
+            .header("authorization", &bearer)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({"integration": key, "method": "GET"}).to_string(),
+            ))
+            .unwrap();
+        let (status, body) = call(san, req).await;
+        assert_eq!(status, 200, "POST /grant/check failed");
+        all.extend_from_slice(&body);
+        for page in 0..GRANT_CALLS {
+            clock.advance(chrono::Duration::seconds(1));
+            let req = http::Request::get(format!("/grant/proxy/{key}/contacts?page={page}"))
+                .header("authorization", &bearer)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, body) = call(san, req).await;
+            assert_eq!(status, 200, "GET /grant/proxy failed");
+            all.extend_from_slice(&body);
+        }
+    }
+    for (_, user, _) in targets {
+        let req = http::Request::get(format!("/connections?endUserId={user}"))
+            .header("authorization", format!("Bearer {PROD_SECRET}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = call(san, req).await;
+        assert_eq!(status, 200, "GET /connections?endUserId failed");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            v["connections"].as_array().is_some_and(|a| !a.is_empty()),
+            "the end user has no connection"
+        );
+        all.extend_from_slice(&body);
+    }
+    (
+        digest(&all),
+        format!(
+            "grants: {}; grant calls: {}; end-user lists: {}",
+            targets.len(),
+            targets.len() * GRANT_CALLS,
+            targets.len()
+        ),
+    )
+}
+
+/// The cost and the calls of the connection lists of an end user: the
+/// statements on `sm_connections` with an `end_user_id = ?` filter.
+fn end_user_lists(profile: &Profile) -> (u64, u64) {
+    profile
+        .iter()
+        .filter(|(sql, _)| {
+            // Postgres statements have quoted names.
+            let sql = sql.replace('"', "");
+            sql.contains("FROM sm_connections") && sql.contains("end_user_id = ")
+        })
+        .fold((0, 0), |(calls, cost), (_, s)| {
+            (calls + s.calls, cost + s.cost)
+        })
 }
 
 /// The installation id of the connection with seed number `n`.
@@ -1376,12 +1608,15 @@ struct Counts {
     record_reads: u64,
     restores: u64,
     hook_cost: u64,
+    /// The reads of all grants of the environment.
+    grant_lists: u64,
 }
 
 async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     let store = open(probe).await;
     let clock = Arc::new(ManualClock::new(t0()));
-    let san = service(store, clock.clone());
+    let idp = grant_reads::Idp::new();
+    let san = service(store, clock.clone(), &idp);
     let fx = seed(&san, &clock, total).await;
     let sample = san
         .store()
@@ -1423,6 +1658,18 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     let hooks_m = measure(probe, || webhooks(&san, &hooks)).await;
     let imports_m = measure(probe, || imports(&san, &clock)).await;
     let hook_cost: u64 = hooks_m.profile.values().map(|s| s.cost).sum();
+    let grant_targets = grant_targets(&san).await;
+    let grants_m = measure(probe, || grants(&san, &clock, &grant_targets)).await;
+    let (end_user_calls, end_user_cost) = end_user_lists(&grants_m.profile);
+    // The grants come last, so that they change no other workload.
+    let grants = grant_reads::seed(&san, &clock, total).await;
+    probe.analyze().await;
+    let grant_reads_m = measure(probe, || grant_reads::reads(&san, &grants)).await;
+    let events_m = measure(probe, || grant_reads::events(&san, &clock, &idp, &grants)).await;
+    let grants_after = grant_reads::state(&san).await;
+    let grant_lists = grant_reads::environment_lists(&grant_reads_m.profile)
+        + grant_reads::environment_lists(&events_m.profile);
+    let grant_plans = probe.grant_plans().await;
     let mut out = String::new();
     writeln!(
         out,
@@ -1508,6 +1755,44 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         &imports_m,
         unit,
     ));
+    out.push('\n');
+    out.push_str(&render(
+        "workload grants: 20 grants x (GET /grant + POST /grant/check + 3 grant proxy calls) \
+         + GET /connections?endUserId x20",
+        &grants_m,
+        unit,
+    ));
+    writeln!(
+        out,
+        "\nend-user connection lists: {end_user_calls} statements, {end_user_cost} {unit}"
+    )
+    .unwrap();
+    out.push('\n');
+    writeln!(
+        out,
+        "grant fixture: {}\n\n## grant plans\n{grant_plans}",
+        grants.note
+    )
+    .unwrap();
+    out.push_str(&render(
+        "workload grant reads: 20 holders x (tree + runway), 5 grants x (tree + runway + fit)",
+        &grant_reads_m,
+        unit,
+    ));
+    out.push('\n');
+    out.push_str(&render(
+        "workload security events: session revoked for 5 end users",
+        &events_m,
+        unit,
+    ));
+    writeln!(
+        out,
+        "\ngrant state digest after the workload: {grants_after}\n\
+         reads of all grants of the environment: {grant_lists} for {} requests and {} events",
+        grant_reads::REQUESTS,
+        grant_reads::EVENTS
+    )
+    .unwrap();
     let counts = Counts {
         reads,
         work,
@@ -1516,6 +1801,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         record_reads,
         restores,
         hook_cost,
+        grant_lists,
     };
     (out, counts)
 }
@@ -1594,6 +1880,7 @@ async fn main() {
                 record_reads,
                 restores,
                 hook_cost,
+                grant_lists,
             } = counts;
             // Write the profile before the checks: a failed check also shows
             // the profile.
@@ -1601,6 +1888,14 @@ async fn main() {
             std::fs::write(&file, &report).unwrap();
             println!("{report}");
             println!("wrote {}", file.display());
+            // A read of one grant tree, or of the grants of one end user,
+            // does not read all grants of the environment.
+            assert_eq!(
+                grant_lists,
+                0,
+                "{} read all grants of the environment {grant_lists} times",
+                probe.name()
+            );
             // In both stores, a sync state write is one upsert: no
             // transaction, no check of the connection and no read before
             // it. The foreign key refuses an unknown connection.

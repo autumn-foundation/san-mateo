@@ -44,6 +44,7 @@ mod mcp_oauth;
 mod mcp_protocol;
 pub mod reach;
 mod ssf;
+mod tool_router;
 mod txn_token;
 
 /// One route of the API, for route listings.
@@ -195,6 +196,7 @@ pub const ROUTES: &[RouteSpec] = &[
     ),
     open("POST", "/grants/narrow"),
     open("ANY", "/grant/proxy/{key}/{*path}"),
+    open("POST", "/grant/tools/{key}/{name}"),
     open("GET", "/grant"),
     open("POST", "/grant/check"),
     open("POST", "/grant/release"),
@@ -271,6 +273,19 @@ fn proxy_routes() -> Router<SanMateo> {
     Router::new()
         .route("/proxy/{*path}", any(proxy))
         .route("/explain/proxy/{*path}", any(explain_proxy))
+}
+
+/// The routes of a grant holder: calls with the grant token (ADR 0047 for
+/// the tool route).
+fn grant_holder_routes() -> Router<SanMateo> {
+    Router::new()
+        .route("/grant/proxy/{key}/{*path}", any(grants::grant_proxy))
+        .route("/grant/tools/{key}/{name}", post(grants::grant_tool))
+        .route("/grant", get(grants::view_grant))
+        .route("/grant/check", post(grants::check_grant))
+        .route("/grant/release", post(grants::release_grant))
+        .route("/grant/tree", get(grants::holder_tree))
+        .route("/grant/runway", get(grants::holder_runway))
 }
 
 /// Returns the API router.
@@ -364,12 +379,7 @@ pub fn router(san: SanMateo) -> Router {
         .route("/grants/{id}/tree", get(grants::grant_tree))
         .route("/grants/{id}/runway", get(grants::grant_runway))
         .route("/audit/ocsf", get(grants::audit_ocsf))
-        .route("/grant/proxy/{key}/{*path}", any(grants::grant_proxy))
-        .route("/grant", get(grants::view_grant))
-        .route("/grant/check", post(grants::check_grant))
-        .route("/grant/release", post(grants::release_grant))
-        .route("/grant/tree", get(grants::holder_tree))
-        .route("/grant/runway", get(grants::holder_runway))
+        .merge(grant_holder_routes())
         .merge(grant_approvals::routes())
         .route("/txn-token/{env}/jwks", get(txn_token::jwks))
         .merge(ssf::routes())
@@ -1336,7 +1346,7 @@ async fn oauth_connect(
             if e.status() >= 500 {
                 tracing::error!(code = e.code(), "request failed");
             }
-            html::error_page(&san, &e)
+            html::error_page(&san, &e, html::ErrorPlace::Start)
         }
         Err(e) => ApiError(e).into_response(),
     }

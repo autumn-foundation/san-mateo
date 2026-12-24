@@ -6,10 +6,11 @@
 //! secret key.
 
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{FromRequestParts, Path, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, Uri};
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -22,8 +23,9 @@ use super::{
 use crate::error::Error;
 use crate::purpose::{CallPurpose, GOAL_HEADER, INTENT_HEADER};
 use crate::service::{
-    DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCreated, GrantRunway, GrantSpec, GrantTree, NarrowSpec,
-    SanMateo, TokenPresentation, verdict_name,
+    AuthorizationDetail, DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCall, GrantCreated, GrantRunway,
+    GrantSpec, GrantTree, NarrowSpec, SanMateo, TokenPresentation, from_authorization_details,
+    to_authorization_details, verdict_name,
 };
 use crate::store::{ApprovalMode, GrantCallRow, GrantIntegration};
 
@@ -37,6 +39,7 @@ fn grant_json(g: &Grant) -> Value {
         "display_name": g.display_name,
         "end_user_id": g.end_user_id,
         "integrations": g.integrations,
+        "authorization_details": to_authorization_details(&g.integrations),
         "expires_at": rfc3339(g.expires_at),
         "require_purpose": g.require_purpose,
         "approval": g.approval,
@@ -122,7 +125,10 @@ impl FromRequestParts<SanMateo> for GrantHolder {
 struct CreateGrantBody {
     display_name: String,
     end_user_id: String,
-    integrations: Vec<GrantIntegration>,
+    #[serde(default)]
+    integrations: Option<Vec<GrantIntegration>>,
+    #[serde(default)]
+    authorization_details: Option<Vec<AuthorizationDetail>>,
     expires_in_ms: u64,
     #[serde(default)]
     max_uses: Option<u64>,
@@ -144,6 +150,8 @@ struct NarrowGrantBody {
     #[serde(default)]
     integrations: Option<Vec<GrantIntegration>>,
     #[serde(default)]
+    authorization_details: Option<Vec<AuthorizationDetail>>,
+    #[serde(default)]
     expires_in_ms: Option<u64>,
     #[serde(default)]
     max_uses: Option<u64>,
@@ -157,6 +165,22 @@ struct NarrowGrantBody {
     dpop_jkt: Option<String>,
 }
 
+/// The integrations of a request: `integrations`, or RFC 9396
+/// `authorization_details` (ADR 0047). Never both.
+fn asked_integrations(
+    integrations: Option<Vec<GrantIntegration>>,
+    details: Option<Vec<AuthorizationDetail>>,
+) -> ApiResult<Option<Vec<GrantIntegration>>> {
+    match (integrations, details) {
+        (Some(_), Some(_)) => Err(invalid(
+            "give integrations or authorization_details, not both",
+        )),
+        (Some(list), None) => Ok(Some(list)),
+        (None, Some(details)) => Ok(Some(from_authorization_details(&details)?)),
+        (None, None) => Ok(None),
+    }
+}
+
 pub(super) async fn create_grant(
     Env(_): Env,
     Caller(caller): Caller,
@@ -164,13 +188,15 @@ pub(super) async fn create_grant(
     body: Bytes,
 ) -> ApiResult<axum::Json<Value>> {
     let b: CreateGrantBody = body_json(&body)?;
+    let integrations = asked_integrations(b.integrations, b.authorization_details)?
+        .ok_or_else(|| invalid("give integrations or authorization_details"))?;
     let created = san
         .create_grant_as(
             &caller,
             GrantSpec {
                 display_name: b.display_name,
                 end_user_id: b.end_user_id,
-                integrations: b.integrations,
+                integrations,
                 expires_in_ms: b.expires_in_ms,
                 max_uses: b.max_uses,
                 require_purpose: b.require_purpose,
@@ -246,6 +272,10 @@ pub(super) async fn grant_fit(
                 "calls": i.calls,
                 "writes": i.writes,
                 "fit": fit_name(i.fit),
+                "methods": i.methods,
+                "fit_methods": i.fit_methods,
+                "tools": i.tools,
+                "fit_tools": i.fit_tools,
             })
         })
         .collect();
@@ -368,32 +398,23 @@ fn runway_json(r: &GrantRunway) -> Value {
     }})
 }
 
-/// The reply of a tree route. It holds no token.
+/// The reply of a tree route. Each node is the grant as [`grant_json`]
+/// gives it, with its place in the tree. It holds no token.
 fn tree_json(t: &GrantTree) -> Value {
     let nodes: Vec<Value> = t
         .nodes
         .iter()
         .map(|n| {
-            let g = &n.grant;
-            json!({
-                "id": g.id,
-                "parent_id": g.parent_id,
-                "depth": n.depth,
-                "display_name": g.display_name,
-                "integrations": g.integrations,
-                "expires_at": rfc3339(g.expires_at),
-                "last_used_at": g.last_used_at.map(rfc3339),
-                "actor": g.actor,
-                "uses": g.uses,
-                "max_uses": g.max_uses,
-                "calls_left": n.calls_left,
-                "standing": standing_name(n.standing),
-                "effective_standing": standing_name(n.effective_standing),
-                "effective_calls_left": n.effective_calls_left,
-                "children": n.children,
-                "promised": n.promised,
-                "oversubscribed": n.oversubscribed(),
-            })
+            let mut v = grant_json(&n.grant);
+            v["depth"] = json!(n.depth);
+            v["calls_left"] = json!(n.calls_left);
+            v["standing"] = json!(standing_name(n.standing));
+            v["effective_standing"] = json!(standing_name(n.effective_standing));
+            v["effective_calls_left"] = json!(n.effective_calls_left);
+            v["children"] = json!(n.children);
+            v["promised"] = json!(n.promised);
+            v["oversubscribed"] = json!(n.oversubscribed());
+            v
         })
         .collect();
     json!({ "data": {
@@ -464,12 +485,10 @@ pub(super) async fn view_grant(
         .integrations
         .iter()
         .map(|i| {
-            json!({
-                "key": i.key,
-                "write": i.write,
-                "connected": i.connected,
-                "connect_url": i.connect_url,
-            })
+            let mut v = json!(i.rules);
+            v["connected"] = json!(i.connected);
+            v["connect_url"] = json!(i.connect_url);
+            v
         })
         .collect();
     Ok(axum::Json(json!({ "data": data })))
@@ -481,6 +500,10 @@ struct CheckBody {
     integration: String,
     #[serde(default)]
     method: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    tool: Option<String>,
     #[serde(default)]
     goal: Option<String>,
     #[serde(default)]
@@ -502,12 +525,20 @@ pub(super) async fn check_grant(
     if Method::from_bytes(method.as_bytes()).is_err() {
         return Err(invalid("method is not a valid HTTP method"));
     }
+    let call = match (&b.tool, &b.path) {
+        (Some(_), Some(_)) => return Err(invalid("give path or tool, not both")),
+        (Some(name), None) => GrantCall::Tool { name },
+        (None, path) => GrantCall::Proxy {
+            method: &method,
+            path: path.as_deref(),
+        },
+    };
     let purpose = CallPurpose {
         goal: b.goal,
         intent: b.intent,
     };
     let check = san
-        .grant_preflight(token, &b.integration, &method, purpose)
+        .grant_preflight_call(token, &b.integration, call, purpose)
         .await?;
     let refusal = (!check.allowed()).then(|| Error::GrantRefused(check.verdict).code());
     Ok(axum::Json(json!({ "data": {
@@ -515,6 +546,7 @@ pub(super) async fn check_grant(
         "refusal": refusal,
         "connected": check.connected,
         "calls_left": check.calls_left,
+        "window_calls_left": check.window_calls_left,
         "needs_approval": check.needs_approval,
     }})))
 }
@@ -536,12 +568,20 @@ pub(super) async fn release_grant(
 ) -> ApiResult<axum::Json<Value>> {
     let token = holder.0.as_str();
     // A release cannot be undone. Take only an object or no body, so that
-    // a JSON array (which serde reads as a struct) does not release.
-    let b = match body_json::<Option<Value>>(&body)? {
-        None => ReleaseBody::default(),
-        Some(v @ Value::Object(_)) => serde_json::from_value::<ReleaseBody>(v)
-            .map_err(|e| invalid(format!("the body is not valid: {e}")))?,
-        Some(_) => return Err(invalid("the body must be a JSON object")),
+    // a JSON array (which serde reads as a struct) does not release. A
+    // `null` is an id that the caller did not set, not the default: an
+    // agent that means to end a child must not end itself.
+    let b = if body.is_empty() {
+        ReleaseBody::default()
+    } else {
+        match body_json::<Value>(&body)? {
+            Value::Object(m) if m.get("grant_id").is_some_and(Value::is_null) => {
+                return Err(invalid("grant_id must be a grant id, not null"));
+            }
+            v @ Value::Object(_) => serde_json::from_value::<ReleaseBody>(v)
+                .map_err(|e| invalid(format!("the body is not valid: {e}")))?,
+            _ => return Err(invalid("the body must be a JSON object")),
+        }
     };
     let target = b.grant_id.as_deref().map(grant_id).transpose()?;
     let released = san.release_grant(token, target).await?;
@@ -565,7 +605,7 @@ pub(super) async fn narrow_grant(
             token,
             NarrowSpec {
                 display_name: b.display_name,
-                integrations: b.integrations,
+                integrations: asked_integrations(b.integrations, b.authorization_details)?,
                 expires_in_ms: b.expires_in_ms,
                 max_uses: b.max_uses,
                 require_purpose: b.require_purpose,
@@ -578,8 +618,36 @@ pub(super) async fn narrow_grant(
     Ok(axum::Json(created_json(&created)))
 }
 
+/// Writes the call log entry of a grant call that a route refuses because
+/// it cannot read the request (ADR 0023). The route then gives its own
+/// refusal.
+async fn log_unread(
+    san: &SanMateo,
+    token: &str,
+    integration: &str,
+    call: &GrantCall<'_>,
+    headers: &HeaderMap,
+) -> ApiResult<()> {
+    let purpose = CallPurpose::valid_from_headers(
+        header_str(headers, GOAL_HEADER),
+        header_str(headers, INTENT_HEADER),
+    );
+    san.log_invalid_grant_call(token, integration, call, purpose)
+        .await?;
+    Ok(())
+}
+
+/// The goal and the intent of the request headers.
+fn header_purpose(headers: &HeaderMap) -> ApiResult<CallPurpose> {
+    Ok(CallPurpose::from_headers(
+        header_str(headers, GOAL_HEADER),
+        header_str(headers, INTENT_HEADER),
+    )?)
+}
+
 /// `ANY /grant/proxy/{key}/{*path}`: the agent calls the provider for the
 /// end user of its grant. The headers and retries are those of `/proxy`.
+/// A request that this route cannot read is in the call log too.
 pub(super) async fn grant_proxy(
     State(san): State<SanMateo>,
     Path((key, _path)): Path<(String, String)>,
@@ -587,7 +655,7 @@ pub(super) async fn grant_proxy(
     uri: Uri,
     holder: GrantHolder,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Response> {
     let token = holder.0.as_str();
     let path_and_query = uri
@@ -600,11 +668,69 @@ pub(super) async fn grant_proxy(
         .and_then(|r| r.split_once('/'))
         .map(|(_, r)| format!("/{r}"))
         .ok_or_else(|| invalid("the proxy path is not valid"))?;
-    let mut request = proxy_request(&method, rest, &headers, &body)?;
-    request.purpose = CallPurpose::from_headers(
-        header_str(&headers, GOAL_HEADER),
-        header_str(&headers, INTENT_HEADER),
-    )?;
+    let path = rest.split_once('?').map_or(rest.as_str(), |(p, _)| p);
+    let call = GrantCall::Proxy {
+        method: method.as_str(),
+        path: Some(path),
+    };
+    let body = match body {
+        Ok(body) => body,
+        Err(refusal) => {
+            log_unread(&san, token, &key, &call, &headers).await?;
+            return Ok(refusal.into_response());
+        }
+    };
+    let read = proxy_request(&method, rest.clone(), &headers, &body).and_then(|mut request| {
+        request.purpose = header_purpose(&headers)?;
+        Ok(request)
+    });
+    let request = match read {
+        Ok(request) => request,
+        Err(refusal) => {
+            log_unread(&san, token, &key, &call, &headers).await?;
+            return Err(refusal);
+        }
+    };
     let reply = san.grant_proxy(token, &key, request).await?;
     Ok(proxy_response(reply))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct GrantToolBody {
+    #[serde(default)]
+    input: Value,
+}
+
+/// `POST /grant/tools/{key}/{name}`: the agent calls a tool (action) of an
+/// integration for the end user of its grant (ADR 0047). The integration
+/// must name the tool in each grant of the chain. A request that this route
+/// cannot read is in the call log too.
+pub(super) async fn grant_tool(
+    State(san): State<SanMateo>,
+    Path((key, name)): Path<(String, String)>,
+    holder: GrantHolder,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<Response> {
+    let token = holder.0.as_str();
+    let call = GrantCall::Tool { name: &name };
+    let body = match body {
+        Ok(body) => body,
+        Err(refusal) => {
+            log_unread(&san, token, &key, &call, &headers).await?;
+            return Ok(refusal.into_response());
+        }
+    };
+    let read = body_json::<Option<GrantToolBody>>(&body)
+        .and_then(|b| Ok((b.unwrap_or_default().input, header_purpose(&headers)?)));
+    let (input, purpose) = match read {
+        Ok(read) => read,
+        Err(refusal) => {
+            log_unread(&san, token, &key, &call, &headers).await?;
+            return Err(refusal);
+        }
+    };
+    let output = san.grant_tool(token, &key, &name, input, purpose).await?;
+    Ok(axum::Json(output).into_response())
 }

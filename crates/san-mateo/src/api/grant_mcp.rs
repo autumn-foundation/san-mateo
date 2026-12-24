@@ -22,19 +22,20 @@
 //! approval by the call itself.
 
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, Request, header};
 use axum::response::Response;
 use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 
+use super::ApiResult;
 use super::grants::{GrantHolder, SenderChecked};
 use super::mcp::{
     MAX_TOOL_REPLY, PROTOCOL_VERSIONS, RpcError, bad_params, opt_str, origin_allowed, rpc_error,
     seg, str_arg, tool_result,
 };
 use super::mcp_protocol::{self, Envelope};
-use super::{ApiResult, router};
+use super::tool_router::ToolRouter;
 use crate::caller::ERROR_HEADER;
 use crate::error::Error;
 use crate::purpose::{
@@ -85,6 +86,21 @@ fn tools() -> Value {
             },
         },
         {
+            "name": "tool_call",
+            "description": "Calls a tool (action) of one integration of the grant, as the end user of the grant. The grant must name the tool. A read grant calls no tool.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "integration": {"type": "string", "description": "The integration key."},
+                    "tool": {"type": "string", "description": "The tool name."},
+                    "input": {"description": "The input of the tool."},
+                    "goal": {"type": "string", "maxLength": MAX_GOAL_CHARS, "description": GOAL_DESCRIPTION},
+                    "intent": {"type": "string", "maxLength": MAX_INTENT_CHARS, "description": INTENT_DESCRIPTION},
+                },
+                "required": ["integration", "tool", "goal", "intent"],
+            },
+        },
+        {
             "name": "grant_check",
             "description": "Tells if a proxy call would go through now, before you make it. It sends nothing to the provider and uses no call of the grant. A refusal has the error code that the proxy would give.",
             "inputSchema": {
@@ -92,6 +108,8 @@ fn tools() -> Value {
                 "properties": {
                     "integration": {"type": "string", "description": "The integration key."},
                     "method": {"type": "string", "description": "The HTTP method. Default GET."},
+                    "path": {"type": "string", "description": "The provider path, to check the path rules of the grant too."},
+                    "tool": {"type": "string", "description": "A tool name, to check a tool call instead of a proxy call."},
                     "goal": {"type": "string", "maxLength": MAX_GOAL_CHARS, "description": GOAL_DESCRIPTION},
                     "intent": {"type": "string", "maxLength": MAX_INTENT_CHARS, "description": INTENT_DESCRIPTION},
                 },
@@ -109,7 +127,18 @@ fn tools() -> Value {
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "properties": {"key": {"type": "string"}, "write": {"type": "boolean"}},
+                            "properties": {
+                                "key": {"type": "string"},
+                                "write": {"type": "boolean"},
+                                "methods": {"type": "array", "items": {"type": "string"}, "description": "The HTTP methods. Omitted: those of this grant."},
+                                "paths": {"type": "array", "items": {"type": "string"}, "description": "Path patterns, for example /repos/acme/*/issues/**. Omitted: those of this grant."},
+                                "tools": {"type": "array", "items": {"type": "string"}, "description": "The tools. Omitted: those of this grant."},
+                                "rate": {
+                                    "type": "object",
+                                    "properties": {"calls": {"type": "integer", "minimum": 1}, "window_ms": {"type": "integer", "minimum": 1000}},
+                                    "required": ["calls", "window_ms"],
+                                },
+                            },
                             "required": ["key", "write"],
                         },
                     },
@@ -125,7 +154,7 @@ fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "grant_id": {"type": "string", "description": "The id of the grant to end: this grant or one below it. Default: this grant."},
+                    "grant_id": {"type": "string", "description": "The id of the grant to end: this grant or one below it. Leave it out to end this grant. A null is an error."},
                 },
             },
         },
@@ -171,7 +200,7 @@ struct Reply {
 
 /// Sends the inner request of a tool. Call it only after the
 /// [`GrantHolder`] check of the outer request with the same token.
-async fn run(san: &SanMateo, token: &str, call: Call) -> Result<Reply, RpcError> {
+async fn run(tools: &ToolRouter, token: &str, call: Call) -> Result<Reply, RpcError> {
     let mut builder = Request::builder()
         .method(call.method.as_str())
         .uri(call.uri)
@@ -199,7 +228,8 @@ async fn run(san: &SanMateo, token: &str, call: Call) -> Result<Reply, RpcError>
     // The outer request passed the DPoP check (ADR 0046). The inner
     // request has no proof of its own, so it carries the mark.
     req.extensions_mut().insert(SenderChecked(token.to_owned()));
-    let reply = router(san.clone())
+    let reply = tools
+        .get()
         .oneshot(req)
         .await
         .map_err(|_| rpc_error(-32603, "the tool call failed"))?;
@@ -295,9 +325,13 @@ fn proxy_call(args: &Map<String, Value>) -> Result<(String, Call), RpcError> {
 
 /// The connect link for `key` when the grant lists it, the end user has no
 /// connection, and the environment has a connect page.
-async fn connect_link(san: &SanMateo, token: &str, key: &str) -> Result<Option<String>, RpcError> {
+async fn connect_link(
+    tools: &ToolRouter,
+    token: &str,
+    key: &str,
+) -> Result<Option<String>, RpcError> {
     let view = run(
-        san,
+        tools,
         token,
         Call {
             method: "GET".to_owned(),
@@ -316,15 +350,15 @@ async fn connect_link(san: &SanMateo, token: &str, key: &str) -> Result<Option<S
 }
 
 async fn proxy_tool(
-    san: &SanMateo,
+    tools: &ToolRouter,
     token: &str,
     args: &Map<String, Value>,
     env: &Envelope,
 ) -> Result<Value, RpcError> {
     let (key, call) = proxy_call(args)?;
-    let reply = run(san, token, call).await?;
+    let reply = run(tools, token, call).await?;
     if reply.refusal.as_deref() == Some("unknown_provider_config")
-        && let Some(url) = connect_link(san, token, &key).await?
+        && let Some(url) = connect_link(tools, token, &key).await?
     {
         let message = format!("Connect your account for {key}, then retry.");
         if env.url_elicitation() {
@@ -397,7 +431,7 @@ fn approval_reply(key: &str, reply: &Reply, env: &Envelope) -> Value {
     )
 }
 
-async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value, RpcError> {
+async fn call_tool(tools: &ToolRouter, token: &str, env: &Envelope) -> Result<Value, RpcError> {
     let params = &env.params;
     let name = params
         .get("name")
@@ -409,7 +443,7 @@ async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value,
         Some(_) => return Err(bad_params("params.arguments must be an object")),
     };
     let call = match name {
-        "proxy" => return proxy_tool(san, token, &args, env).await,
+        "proxy" => return proxy_tool(tools, token, &args, env).await,
         "grant_get" => Call {
             method: "GET".to_owned(),
             uri: "/grant".to_owned(),
@@ -428,6 +462,7 @@ async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value,
             headers: Vec::new(),
             body: Some(Value::Object(args)),
         },
+        "tool_call" => tool_call(&args)?,
         "grant_release" => Call {
             method: "POST".to_owned(),
             uri: "/grant/release".to_owned(),
@@ -454,8 +489,26 @@ async fn call_tool(san: &SanMateo, token: &str, env: &Envelope) -> Result<Value,
         },
         other => return Err(bad_params(format!("unknown tool {other}"))),
     };
-    let reply = run(san, token, call).await?;
+    let reply = run(tools, token, call).await?;
     Ok(tool_result(reply.status, &reply.body))
+}
+
+/// The REST call of the `tool_call` tool.
+fn tool_call(args: &Map<String, Value>) -> Result<Call, RpcError> {
+    only_args(args, &["integration", "tool", "input", "goal", "intent"])?;
+    let key = str_arg(args, "integration")?;
+    let tool = str_arg(args, "tool")?;
+    // The REST route checks the texts. Here they only become headers.
+    let purpose = CallPurpose {
+        goal: opt_str(args, "goal").map(str::to_owned),
+        intent: opt_str(args, "intent").map(str::to_owned),
+    };
+    Ok(Call {
+        method: "POST".to_owned(),
+        uri: format!("/grant/tools/{}/{}", seg(key), seg(tool)),
+        headers: purpose.headers().into_iter().collect(),
+        body: Some(json!({ "input": args.get("input").cloned().unwrap_or(Value::Null) })),
+    })
 }
 
 /// The URI of the `grant_tree` tool. Only an id goes into the query.
@@ -547,6 +600,7 @@ const INSTRUCTIONS: &str = "Call the provider APIs of one end user through a San
 /// `POST /grant/mcp`.
 pub(super) async fn post_grant_mcp(
     State(san): State<SanMateo>,
+    Extension(rest): Extension<ToolRouter>,
     holder: GrantHolder,
     headers: HeaderMap,
     body: Bytes,
@@ -568,7 +622,7 @@ pub(super) async fn post_grant_mcp(
         ("ping", false) => Ok(json!({})),
         ("server/discover", _) => Ok(mcp_protocol::discover(INSTRUCTIONS)),
         ("tools/list", _) => Ok(tools()),
-        ("tools/call", _) => call_tool(&san, token, &env).await,
+        ("tools/call", _) => call_tool(&rest, token, &env).await,
         (other, _) => Err(mcp_protocol::unknown_method(other)),
     };
     Ok(mcp_protocol::finish(&env, "san-mateo-grant", result))
@@ -597,6 +651,7 @@ mod tests {
             [
                 "grant_get",
                 "proxy",
+                "tool_call",
                 "grant_check",
                 "grant_narrow",
                 "grant_release",

@@ -39,12 +39,19 @@ pub use audit::{
 mod connect;
 mod connections;
 mod functions;
+mod grant_rules;
+pub use grant_rules::{
+    AuthorizationDetail, GRANT_DETAIL_TYPE, GrantCall, MAX_PATH_PATTERN, MAX_RULES, MAX_TOOL_NAME,
+    MIN_RATE_WINDOW_MS, call_segments, from_authorization_details, method_bit, path_allowed,
+    to_authorization_details,
+};
 mod grants;
 mod inbound;
 pub use api_keys::{API_KEY_PREFIX, ApiKey, ApiKeyCreated, Principal};
 pub use grants::{
     GRANT_TOKEN_PREFIX, Grant, GrantCheck, GrantCreated, GrantIntegrationView, GrantSpec,
-    GrantView, MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, NarrowSpec, method_needs_write,
+    GrantView, MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, NarrowSpec, TOOL_CALL_METHOD,
+    method_needs_write,
 };
 pub use inbound::{CONNECTION_QUERY, InboundReply, InboundReport, RoutedBy};
 mod id_jag;
@@ -135,7 +142,10 @@ pub struct EnvironmentConfig {
     pub id: String,
     /// The secret key for the API.
     pub secret_key: Secret,
-    /// The OAuth callback URL. Default: `<server_url>/oauth/callback`.
+    /// The OAuth callback URL. Default: `<server_url>/oauth/callback`. It
+    /// can have another host or path, if that URL gets to the callback route
+    /// of this server. The route then sends the browser to the default URL,
+    /// where the browser has the flow cookie.
     pub callback_url: Option<String>,
     /// Webhook settings.
     pub webhooks: WebhookSettings,

@@ -236,29 +236,222 @@ async fn a_child_keeps_the_purpose_rule_of_its_parent() {
     );
 }
 
+/// The log rows with no id and no time, newest first.
+async fn refused(h: &Harness, id: &str) -> Vec<Value> {
+    calls(h, id)
+        .await
+        .iter()
+        .map(|c| {
+            json!([
+                c["verdict"],
+                c["method"],
+                c["path"],
+                c["goal"],
+                c["intent"],
+                c["status"]
+            ])
+        })
+        .collect()
+}
+
 #[tokio::test]
-async fn bad_text_is_refused_before_the_grant_check() {
+async fn a_call_with_a_bad_text_or_header_is_in_the_log() {
     let h = ready().await;
     let (id, token) = with_grant(&h, false).await;
     let bearer = format!("Bearer {token}");
-    for (name, value) in [
-        (GOAL_HEADER, "a%0Afake line"),
-        (INTENT_HEADER, "%FF%FE"),
-        (INTENT_HEADER, &"i".repeat(256)),
+    let long_goal = "g".repeat(501);
+    let long_intent = "i".repeat(256);
+    // The good text of a refused call stays. The bad text does not.
+    for (headers, goal, intent) in [
+        (vec![(GOAL_HEADER, "a%0Afake line")], None, None),
+        (vec![(GOAL_HEADER, "a%00b")], None, None),
+        (
+            vec![(GOAL_HEADER, long_goal.as_str()), (INTENT_HEADER, INTENT)],
+            None,
+            Some(INTENT),
+        ),
+        (
+            vec![(GOAL_HEADER, "a goal"), (INTENT_HEADER, "%FF%FE")],
+            Some("a goal"),
+            None,
+        ),
+        (vec![(INTENT_HEADER, long_intent.as_str())], None, None),
+        (
+            vec![("retries", "abc"), (GOAL_HEADER, "a goal")],
+            Some("a goal"),
+            None,
+        ),
+        (vec![("retry-on", "5xx")], None, None),
     ] {
+        let before = calls(&h, &id).await.len();
+        let mut sent = vec![("authorization", bearer.as_str())];
+        sent.extend(headers.iter().copied());
+        let (status, body) =
+            call(&h, "GET", "/grant/proxy/crm/v3/notes?q=secret", &sent, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{headers:?}: {body}");
+        assert_eq!(body["error"]["code"], "invalid_body", "{body}");
+        let log = refused(&h, &id).await;
+        assert_eq!(log.len(), before + 1, "{headers:?}");
+        assert!(
+            log.contains(&json!([
+                "invalid_request",
+                "GET",
+                "/v3/notes",
+                goal,
+                intent,
+                null
+            ])),
+            "{headers:?}: {log:?}"
+        );
+    }
+    assert!(h.http.requests_to(NOTES).is_empty());
+    // A refused call is not charged.
+    let auth = [("authorization", AUTH)];
+    let (_, grant) = call(&h, "GET", &format!("/grants/{id}"), &auth, None).await;
+    assert_eq!(grant["data"]["uses"], 0);
+    // The export has one failure for each of them.
+    let (_, page) = call(&h, "GET", "/audit/ocsf", &auth, None).await;
+    let events = page["data"].as_array().unwrap();
+    assert_eq!(events.len(), 7);
+    for e in events {
+        assert_eq!(e["status"], "Failure", "{e}");
+        assert_eq!(e["severity"], "Medium", "{e}");
+        assert_eq!(e["status_detail"], "invalid_request", "{e}");
+    }
+    // The fit counts them as refusals, not as use.
+    let (_, fit) = call(&h, "GET", &format!("/grants/{id}/fit"), &auth, None).await;
+    assert_eq!(fit["data"]["refused"]["invalid_request"], 7, "{fit}");
+}
+
+#[tokio::test]
+async fn a_body_that_is_too_large_is_in_the_log() {
+    let h = ready().await;
+    let (id, token) = with_grant(&h, false).await;
+    let bearer = format!("Bearer {token}");
+    let (status, _) = call(
+        &h,
+        "POST",
+        "/grant/proxy/crm/v3/notes",
+        &[("authorization", bearer.as_str()), (GOAL_HEADER, "a goal")],
+        Some(Value::String("x".repeat(3 * 1024 * 1024))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        refused(&h, &id).await,
+        [json!([
+            "invalid_request",
+            "POST",
+            "/v3/notes",
+            "a goal",
+            null,
+            null
+        ])]
+    );
+}
+
+#[tokio::test]
+async fn a_bad_call_with_an_unknown_token_is_unauthorized() {
+    let h = ready().await;
+    let (id, _) = with_grant(&h, false).await;
+    let (status, _) = call(
+        &h,
+        "GET",
+        "/grant/proxy/crm/v3/notes",
+        &[
+            ("authorization", "Bearer smg_unknown"),
+            (GOAL_HEADER, "a%0Ab"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(calls(&h, &id).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_bad_tool_call_is_in_the_log() {
+    let h = ready().await;
+    let (id, token) = with_grant(&h, false).await;
+    let bearer = format!("Bearer {token}");
+    for (headers, body) in [
+        (vec![(GOAL_HEADER, "a%0Ab")], json!({"input": {}})),
+        (vec![], json!({"inputs": {}})),
+    ] {
+        let mut sent = vec![("authorization", bearer.as_str())];
+        sent.extend(headers);
         let (status, body) = call(
             &h,
-            "GET",
-            "/grant/proxy/crm/v3/notes",
-            &[("authorization", bearer.as_str()), (name, value)],
-            None,
+            "POST",
+            "/grant/tools/crm/create-note",
+            &sent,
+            Some(body),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {body}");
-        assert_eq!(body["error"]["code"], "invalid_body", "{body}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
-    assert!(calls(&h, &id).await.is_empty());
-    assert!(h.http.requests_to(NOTES).is_empty());
+    let row = json!(["invalid_request", "TOOL", "create-note", null, null, null]);
+    assert_eq!(refused(&h, &id).await, [row.clone(), row]);
+}
+
+#[tokio::test]
+async fn an_embedded_call_with_a_bad_text_is_in_the_log() {
+    let h = ready().await;
+    let (id, token) = with_grant(&h, false).await;
+    let e = GrantCaller::new(h.san.clone(), Secret::new(token.clone()))
+        .call(
+            "crm",
+            ProxyRequest::get("/v3/notes?q=1").purpose("a\nb", INTENT),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Invalid(_)), "{e:?}");
+    let e = h
+        .san
+        .grant_tool(
+            &token,
+            "crm",
+            "create-note",
+            Value::Null,
+            CallPurpose::new(GOAL, "a\tb"),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Invalid(_)), "{e:?}");
+    let log = refused(&h, &id).await;
+    assert_eq!(log.len(), 2);
+    for row in [
+        json!(["invalid_request", "GET", "/v3/notes", null, INTENT, null]),
+        json!(["invalid_request", "TOOL", "create-note", GOAL, null, null]),
+    ] {
+        assert!(log.contains(&row), "{log:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_grant_mcp_call_with_a_bad_text_is_in_the_log() {
+    let h = ready().await;
+    let (id, token) = with_grant(&h, false).await;
+    let bearer = format!("Bearer {token}");
+    for goal in ["a\nb".to_owned(), "g".repeat(501)] {
+        let (status, body) = call(
+            &h,
+            "POST",
+            "/grant/mcp",
+            &[("authorization", bearer.as_str())],
+            Some(
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "proxy",
+                    "arguments": {"integration": "crm", "endpoint": "/v3/notes", "goal": goal},
+                }}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["isError"], true, "{body}");
+    }
+    let row = json!(["invalid_request", "GET", "/v3/notes", null, null, null]);
+    assert_eq!(refused(&h, &id).await, [row.clone(), row]);
 }
 
 /// Sends each request to the San Mateo router in this process, and keeps

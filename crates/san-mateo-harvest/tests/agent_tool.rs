@@ -79,10 +79,7 @@ async fn grant(san: &SanMateo, user: &str) -> Secret {
         GrantSpec {
             display_name: "agent".to_owned(),
             end_user_id: user.to_owned(),
-            integrations: vec![GrantIntegration {
-                key: "keyed".to_owned(),
-                write: false,
-            }],
+            integrations: vec![GrantIntegration::new("keyed", false)],
             expires_in_ms: DAY_MS,
             max_uses: None,
             require_purpose: false,

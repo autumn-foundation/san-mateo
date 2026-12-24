@@ -175,7 +175,7 @@ The server reads these variables:
 | `SAN_MATEO_LOOKUP_KEY_ID` | Key id for lookup hashes. Default: the active key. Required with old keys. |
 | `SAN_MATEO_ENVIRONMENTS` | Environment ids, comma separated. Default `dev`. |
 | `SAN_MATEO_<ENV>_SECRET_KEY` | Secret key of each environment. Required. |
-| `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. |
+| `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. Default: `<server URL>/oauth/callback`. Another host or path must get to that route, through a proxy or a redirect. The browser then goes to the default URL to end the flow. |
 | `SAN_MATEO_<ENV>_WEBHOOK_URL`, `..._WEBHOOK_URL_SECONDARY` | Webhook URLs. |
 | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. See [Grants for agents](#grants-for-agents). |
 | `SAN_MATEO_<ENV>_GRANT_APPROVAL_URL` | The page of the app where a person approves a held grant call. See [Approval-gated grants](#approval-gated-grants). |
@@ -198,25 +198,68 @@ fails, `2` when the settings are wrong.
 
 ## Embed the core
 
-```rust,no_run
-use std::sync::Arc;
-use san_mateo::{EnvironmentConfig, KeyRing, SanMateo};
-use san_mateo_postgres::PgStore;
+In a new cargo project, add the crates and make two secrets:
 
-# async fn demo() -> san_mateo::Result<()> {
-let store = PgStore::connect("postgres://localhost/san_mateo", 16)?;
-store.migrate().await?;
-let san = SanMateo::builder()
-    .server_url("https://sm.example.com")
-    .environment(EnvironmentConfig::new("prod", "sk_live_..."))
-    .key_ring(KeyRing::from_base64("k1", "<32 random bytes, base64>")?)
-    .store(Arc::new(store))
-    .build()?;
-let app: axum::Router = san_mateo::api::router(san.clone());
-let background = san.start_background(Default::default());
-# let _ = (app, background);
-# Ok(())
-# }
+```sh
+cargo add san-mateo
+cargo add axum
+cargo add tokio --features full
+export SAN_MATEO_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+export SAN_MATEO_DEV_SECRET_KEY="sk_dev_$(openssl rand -hex 16)"
+```
+
+This is a full `src/main.rs`:
+
+```rust,no_run
+use san_mateo::{EnvironmentConfig, KeyRing, SanMateo};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let key = std::env::var("SAN_MATEO_ENCRYPTION_KEY").expect("set SAN_MATEO_ENCRYPTION_KEY");
+    let secret = std::env::var("SAN_MATEO_DEV_SECRET_KEY").expect("set SAN_MATEO_DEV_SECRET_KEY");
+    let san = SanMateo::builder()
+        .server_url("http://localhost:3003")
+        .environment(EnvironmentConfig::new("dev", secret))
+        .key_ring(KeyRing::from_base64("k1", &key)?)
+        .build()?;
+    // The refresh sweep, the sync scheduler and the session purge.
+    let background = san.start_background(Default::default());
+    // Merge your own routes into this router, or nest it in your app.
+    let app: axum::Router = san_mateo::api::router(san);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:3003").await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    background.stop().await;
+    Ok(())
+}
+```
+
+Start it with `cargo run`. Then ask it, from a second terminal with the
+same `SAN_MATEO_DEV_SECRET_KEY`:
+
+```sh
+curl -s localhost:3003/integrations \
+  -H "Authorization: Bearer $SAN_MATEO_DEV_SECRET_KEY"
+```
+
+The reply is `{"data":[]}`. Go on from step 4 of
+[Quick start: the server](#quick-start-the-server): the API is the same.
+
+With no store, data stays in memory. To keep it in Postgres, add the crate
+`san-mateo-postgres` and give the builder `.store(open_store(url).await?)`:
+
+```rust,no_run
+use san_mateo_postgres::PgStore;
+use std::sync::Arc;
+
+async fn open_store(url: &str) -> san_mateo::Result<Arc<PgStore>> {
+    let store = PgStore::connect(url, 16)?;
+    store.migrate().await?;
+    Ok(Arc::new(store))
+}
 ```
 
 Write syncs and actions as Rust types that implement `SyncFunction` and
@@ -250,21 +293,18 @@ connection of the run. It gets only the capabilities that it declares, and
 an action never writes records or a checkpoint. Each run has fuel, memory,
 wall-clock and host-call limits.
 
-```rust,no_run
-# #[cfg(feature = "wasm-functions")]
-# fn demo(spec: san_mateo::SyncSpec, bytes: &[u8]) -> san_mateo::Result<()> {
-use san_mateo::Registry;
+```rust,ignore
+// From `crates/san-mateo/tests/wasm_readme.rs`.
 use san_mateo::wasm::{WasmCapability, WasmHost, WasmSync};
+use san_mateo::{Registry, SyncSpec};
 
-let host = WasmHost::new();
-let module = host.load(bytes)?;
-let registry = Registry::new().sync(
-    WasmSync::new(spec, module)
-        .capabilities(&[WasmCapability::Proxy, WasmCapability::Records]),
-);
-# let _ = registry;
-# Ok(())
-# }
+fn wasm_registry(spec: SyncSpec, bytes: &[u8]) -> san_mateo::Result<Registry> {
+    let host = WasmHost::new();
+    let module = host.load(bytes)?;
+    Ok(Registry::new().sync(
+        WasmSync::new(spec, module).capabilities(&[WasmCapability::Proxy, WasmCapability::Records]),
+    ))
+}
 ```
 
 See [ADR 0032](docs/adr/0032-wasm-functions.md) for the guest ABI and the
@@ -347,14 +387,14 @@ changes nothing.
 ```rust,no_run
 use san_mateo::{SanMateo, Settings};
 
-# async fn demo(san: SanMateo, file: &str) -> san_mateo::Result<()> {
-let settings = Settings::from_document_str(file)?;
-san.apply_integrations(settings.environment(), &settings.integrations, |var| {
-    std::env::var(var).ok()
-})
-.await?;
-# Ok(())
-# }
+async fn apply(san: &SanMateo, file: &str) -> san_mateo::Result<()> {
+    let settings = Settings::from_document_str(file)?;
+    san.apply_integrations(settings.environment(), &settings.integrations, |var| {
+        std::env::var(var).ok()
+    })
+    .await?;
+    Ok(())
+}
 ```
 
 The server reads the file of `SAN_MATEO_CONFIG` at each start.
@@ -390,20 +430,18 @@ the name. In code:
 ```rust
 use san_mateo::Catalog;
 
-# fn demo() -> san_mateo::Result<()> {
-let extra = Catalog::from_toml_str(
-    r#"
+const ACME: &str = r#"
 [acme]
 display_name = "Acme"
 auth_mode = "API_KEY"
 proxy = { base_url = "https://api.acme.example" }
-"#,
-)?;
-let catalog = Catalog::builtin()?.merge(extra);
-assert!(catalog.get("acme").is_some());
-# Ok(())
-# }
-# demo().unwrap();
+"#;
+
+fn main() -> san_mateo::Result<()> {
+    let catalog = Catalog::builtin()?.merge(Catalog::from_toml_str(ACME)?);
+    assert!(catalog.get("acme").is_some());
+    Ok(())
+}
 ```
 
 `Catalog::from_file` chooses by the name. `from_toml_file` and
@@ -422,22 +460,24 @@ reconnect for a scope of the file.
 ```rust,no_run
 use san_mateo::{SanMateo, Settings};
 
-# async fn demo(san: SanMateo, file: &str) -> san_mateo::Result<()> {
-let settings = Settings::from_document_str(file)?;
-let plan = san
-    .plan_integrations(settings.environment(), &settings.integrations, |var| {
-        std::env::var(var).ok()
-    })
-    .await?;
-println!("{plan}");
-assert!(plan.can_apply());
-# Ok(())
-# }
+async fn show_plan(san: &SanMateo, file: &str) -> san_mateo::Result<()> {
+    let settings = Settings::from_document_str(file)?;
+    let plan = san
+        .plan_integrations(settings.environment(), &settings.integrations, |var| {
+            std::env::var(var).ok()
+        })
+        .await?;
+    println!("{plan}");
+    assert!(plan.can_apply());
+    Ok(())
+}
 ```
 
 The server does the same with `san-mateo plan`. Run it with the
-environment of the server. It runs no migration. The exit code is 0 when
-apply can run and 3 when apply would fail:
+environment of the server. It runs no migration and makes no database
+file. When the SQLite file or the tables do not exist yet, a warning on
+stderr says so, and the plan shows each integration as new. The exit code
+is 0 when apply can run and 3 when apply would fail:
 
 ```text
 plan for environment prod
@@ -519,7 +559,8 @@ config are `REDACTED`:
 ```
 
 A refused call gives `allowed: false` and the `refusal` of the proxy, for
-example `forbidden_host`. See [ADR 0034](docs/adr/0034-proxy-explain.md).
+example `forbidden_host`, or `connection_refresh_backoff` when the token
+has expired and its refresh failed a short time ago. See [ADR 0034](docs/adr/0034-proxy-explain.md).
 
 Why does a provider webhook get 401, or go to no connection? Send the same
 raw body, headers and query to `POST /explain/webhook/{key}` (scope
@@ -572,26 +613,24 @@ use std::sync::Arc;
 use san_mateo::caller::{ProviderCaller, RemoteClient};
 use san_mateo::{NarrowSpec, ProxyRequest, ReqwestTransport, Settings};
 
-# async fn demo(file: &str) -> san_mateo::Result<()> {
-let settings = Settings::from_document_str(file)?;
-let remote = settings.remote.as_ref().ok_or_else(|| {
-    san_mateo::Error::Invalid("no remote".into())
-})?;
-let transport = Arc::new(
-    ReqwestTransport::new(Default::default())
-        .map_err(|e| san_mateo::Error::Internal(e.to_string()))?,
-);
-let caller = RemoteClient::from_settings(remote, |v| std::env::var(v).ok(), transport)?;
-let issues = caller
-    .call("github", ProxyRequest::get("/repos/acme/app/issues"))
-    .await?;
-// A provider error is a reply. A refusal of San Mateo is an `Err`.
-println!("{}", issues.status);
-// A sub-agent gets a narrower grant.
-let sub = caller.narrow(NarrowSpec { max_uses: Some(10), ..Default::default() }).await?;
-# let _ = sub;
-# Ok(())
-# }
+async fn list_issues(
+    file: &str,
+) -> Result<Arc<dyn ProviderCaller>, Box<dyn std::error::Error>> {
+    let settings = Settings::from_document_str(file)?;
+    let remote = settings.remote.as_ref().ok_or("no [san_mateo.remote] table")?;
+    let transport = Arc::new(ReqwestTransport::new(Default::default())?);
+    let caller = RemoteClient::from_settings(remote, |v| std::env::var(v).ok(), transport)?;
+    let issues = caller
+        .call("github", ProxyRequest::get("/repos/acme/app/issues"))
+        .await?;
+    // A provider error is a reply. A refusal of San Mateo is an `Err`.
+    println!("{}", issues.status);
+    // A sub-agent gets a narrower grant.
+    let sub = caller
+        .narrow(NarrowSpec { max_uses: Some(10), ..Default::default() })
+        .await?;
+    Ok(sub)
+}
 ```
 
 A refusal of San Mateo has the `San-Mateo-Error` response header with the
@@ -718,6 +757,32 @@ san-mateo:hubspot?connectionId=acme&path=/crm/v3/objects/contacts&retries=2
   replace the URI options only with `allowHeaderOverrides=true`. The
   default is `false`. Do not set it on a route where an outside caller can
   set headers.
+
+#### Camel steps through a grant
+
+`SanMateoComponent::with_caller(caller)` takes a `ProviderCaller` in place
+of a `SanMateo`. Each step then calls through one grant: a `GrantCaller` in
+the same process, or a `RemoteClient` of a hosted San Mateo. The routes are
+the same for both, and a remote app needs no secret key:
+
+```text
+san-mateo:hubspot?path=/crm/v3/objects/contacts&intent=list%20the%20contacts
+```
+
+- The grant picks the environment and the connection of its end user.
+  `connectionId`, `environment`, `baseUrlOverride` and
+  `operation=webhook` fail the route at start.
+- `goal` and `intent` go to the call log, never to the provider. The
+  `SanMateoGoal` and `SanMateoIntent` headers give a text that the URI does
+  not set. They replace a text of the URI only with
+  `allowHeaderOverrides=true`.
+- A grant refusal, for example `grant_read_only`, fails the exchange with a
+  non-retryable `Unauthorized` error that has the code. It is the same for
+  both callers.
+- One component has one grant, so it acts for one end user. A retry of the
+  `retries` option uses one more call of the grant.
+
+See [ADR 0053](docs/adr/0053-camel-provider-caller.md).
 
 #### Event sources
 
@@ -894,17 +959,21 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   grant of it. A revoked grant stops each grant under it.
 - **Call log.** `GET /grants/{id}/calls` lists each call, allowed or
   refused, with its verdict. It holds no body, header or query string.
+  A call that San Mateo cannot read (a bad goal, intent, header or body)
+  has the verdict `invalid_request`, and the log keeps no bad text.
 - **Fit.** `GET /grants/{id}/fit` reads the call log of the grant and of
   its children, and gives the narrowest grant that allows each past call:
   each integration is `drop` (no call), `read` (no write) or `write`.
   `narrow` is a body for `POST /grants/narrow`. The fit never adds write
   access. See [ADR 0038](docs/adr/0038-grant-fit.md).
 - **Tree.** `GET /grants/{id}/tree` shows the grant and each grant that
-  was narrowed from it, depth first. Each node has its own `standing`
-  and its `effective_standing` in the full chain (`live`, `revoked`,
-  `expired` or `exhausted`), and the calls left of both. The children
-  share the calls of their parent: `oversubscribed` is true when the
-  live children were promised more calls than the parent has left. See
+  was narrowed from it, depth first. Each node has the fields of
+  `GET /grants/{id}`, for example `require_purpose` and `revoked_at`. It
+  also has its own `standing` and its `effective_standing` in the full
+  chain (`live`, `revoked`, `expired` or `exhausted`), and the calls left
+  of both. The children share the calls of their parent:
+  `oversubscribed` is true when the live children were promised more
+  calls than the parent has left. See
   [ADR 0039](docs/adr/0039-grant-tree.md).
 - **Release.** `POST /grant/release` with the grant token ends the grant
   when the work is done. With `{"grant_id": "..."}` it ends a grant that
@@ -929,6 +998,19 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   sees no id of a grant above it. The forecast never gives more time
   than the calls left buy at the window rate (Verus). See
   [ADR 0042](docs/adr/0042-grant-runway.md).
+- **Finer rules.** Each integration can carry `methods` (from `GET`,
+  `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, `DELETE`), `paths` (patterns
+  such as `/repos/acme/*/issues/**`: `*` is one segment, a last `**` the
+  rest), `tools` (the actions that `POST /grant/tools/{key}/{name}` can
+  call; no list, no tool) and `rate` (`{"calls": 10, "window_ms": 60000}`).
+  Each rule only takes calls away: refusals are `grant_method`,
+  `grant_path`, `grant_tool` (403) and `grant_rate_limited` (429). A path
+  with a dot segment or an encoded dot, slash or backslash matches no
+  pattern. A narrowing keeps the rule of the parent where the request
+  omits it. `POST /grants` also takes the integrations as RFC 9396
+  `authorization_details`, and each grant reply has both. Verus proves
+  that a narrowed rule never widens and that a rate window never holds
+  more than its calls. See [ADR 0047](docs/adr/0047-finer-grants.md).
 - **Preflight.** `POST /grant/check` with the grant token and
   `{"integration": "github", "method": "POST"}` tells if the call would go
   through now: `allowed`, `refusal` (the error code of the proxy),
@@ -1071,18 +1153,16 @@ use san_mateo::clock::{OsEntropy, SystemClock};
 use san_mateo::dpop::DpopKey;
 use san_mateo::{HttpTransport, Secret};
 
-# fn demo(pem: String, token: String, transport: Arc<dyn HttpTransport>) -> san_mateo::Result<()> {
-let key = DpopKey::from_rsa_pem(Secret::new(pem), Arc::new(SystemClock), Arc::new(OsEntropy))?;
-println!("dpop_jkt: {}", key.jkt());
-let client = RemoteClient::new(
-    "https://sm.example.com",
-    Secret::new(token),
-    transport,
-)?
-.with_dpop(key);
-# let _ = client;
-# Ok(())
-# }
+fn dpop_client(
+    pem: String,
+    token: String,
+    transport: Arc<dyn HttpTransport>,
+) -> san_mateo::Result<RemoteClient> {
+    let key = DpopKey::from_rsa_pem(Secret::new(pem), Arc::new(SystemClock), Arc::new(OsEntropy))?;
+    println!("dpop_jkt: {}", key.jkt());
+    let client = RemoteClient::new("https://sm.example.com", Secret::new(token), transport)?;
+    Ok(client.with_dpop(key))
+}
 ```
 
 The in-process `GrantCaller` has no network sender, so it does not check
@@ -1348,8 +1428,9 @@ authorization_env = "ACME_SSF_AUTHORIZATION"   # optional
 - A CAEP `session-revoked`, a CAEP `credential-change` with `change_type`
   `revoke` or `delete`, and a RISC `account-disabled`, `account-purged`,
   `credential-compromise` or `sessions-revoked` event revoke each live
-  grant of the end user, and the grants narrowed from them. A grant
-  sign-in of a revoked grant cannot refresh.
+  grant of the end user, and the grants narrowed from them. Each grant
+  sign-in of the end user ends too: it cannot refresh, also when its
+  access token was expired before the event.
 - Other events, the verification event and a replay get 202 and change
   nothing. A refused SET gets the RFC 8935 error object.
 

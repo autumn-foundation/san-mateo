@@ -70,10 +70,7 @@ async fn grant_in(h: &Harness, env: &str, integrations: &[(&str, bool)]) -> Stri
                 end_user_id: end_user().id,
                 integrations: integrations
                     .iter()
-                    .map(|(k, w)| GrantIntegration {
-                        key: (*k).into(),
-                        write: *w,
-                    })
+                    .map(|(k, w)| GrantIntegration::new(*k, *w))
                     .collect(),
                 expires_in_ms: DAY_MS,
                 max_uses: None,
@@ -223,6 +220,7 @@ async fn the_grant_mcp_server_lists_its_tools_and_needs_a_grant_token() {
         [
             "grant_get",
             "proxy",
+            "tool_call",
             "grant_check",
             "grant_narrow",
             "grant_release",
@@ -466,7 +464,19 @@ async fn the_release_tool_ends_a_sub_agent_grant_and_then_its_own() {
     .await;
     assert_eq!(r["result"]["isError"], true, "{r}");
 
-    // With no arguments, the tool ends the grant of the caller.
+    // A model can fill an id that is not set with `null`. That is not a
+    // release of the caller (issue #118).
+    let r = rpc(
+        &h,
+        &token,
+        "tools/call",
+        json!({"name": "grant_release", "arguments": {"grant_id": null}}),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], true, "{r}");
+
+    // With no arguments, the tool ends the grant of the caller. `ended` is
+    // 1, so the `null` above ended nothing.
     let r = rpc(&h, &token, "tools/call", json!({"name": "grant_release"})).await;
     assert_eq!(r["result"]["isError"], false, "{r}");
     let reply: Value =

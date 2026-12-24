@@ -145,10 +145,7 @@ impl Fixture {
                 GrantSpec {
                     display_name: "agent".to_owned(),
                     end_user_id: end_user.to_owned(),
-                    integrations: vec![GrantIntegration {
-                        key: "crm".to_owned(),
-                        write: false,
-                    }],
+                    integrations: vec![GrantIntegration::new("crm", false)],
                     expires_in_ms: HOUR_MS,
                     max_uses: None,
                     require_purpose: false,

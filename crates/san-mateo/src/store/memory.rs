@@ -13,9 +13,9 @@ use uuid::Uuid;
 
 use super::{
     ApiKeyRow, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
-    EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision,
-    McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow,
-    RecordWrite, Store, SyncStateRow, Upserted,
+    EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow, GrantWindowRow,
+    IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation,
+    OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted, charge_window,
 };
 use crate::error::{Error, Result};
 use crate::records::{
@@ -36,6 +36,7 @@ struct Inner {
     api_keys: BTreeMap<Uuid, ApiKeyRow>,
     grants: BTreeMap<Uuid, GrantRow>,
     grant_calls: Vec<GrantCallRow>,
+    grant_windows: BTreeMap<(Uuid, String), GrantWindowRow>,
     grant_approvals: BTreeMap<Uuid, GrantApprovalRow>,
     mcp_auth_requests: BTreeMap<Uuid, McpAuthRequestRow>,
     mcp_refresh_families: BTreeMap<Uuid, McpRefreshFamilyRow>,
@@ -192,6 +193,7 @@ impl Store for MemoryStore {
         if let Some(old) = existing {
             row.id = old.id;
             row.created_at = old.created_at;
+            row.last_fetched_at = old.last_fetched_at;
             row.version = old.version + 1;
         }
         g.by_key.insert(key, row.id);
@@ -262,6 +264,7 @@ impl Store for MemoryStore {
         }
         let old_key = key_of(stored);
         let mut next = row.clone();
+        next.last_fetched_at = stored.last_fetched_at;
         next.version = row.version + 1;
         g.by_key.remove(&old_key);
         g.by_key.insert(key_of(&next), next.id);
@@ -915,23 +918,51 @@ impl Store for MemoryStore {
         }
     }
 
-    async fn charge_grants(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<bool> {
+    async fn charge_grants(&self, charges: &[GrantCharge], at: DateTime<Utc>) -> Result<bool> {
         let mut g = self.lock();
-        let chargeable = ids.iter().all(|id| {
-            g.grants.get(id).is_some_and(|k| {
+        let mut windows = Vec::new();
+        for c in charges {
+            let chargeable = g.grants.get(&c.id).is_some_and(|k| {
                 k.revoked_at.is_none() && k.max_uses.is_none_or(|max| k.uses < max)
-            })
-        });
-        if !chargeable {
-            return Ok(false);
+            });
+            if !chargeable {
+                return Ok(false);
+            }
+            if let Some(rate) = &c.rate {
+                let key = (c.id, rate.integration.clone());
+                let Some((start, uses)) = charge_window(g.grant_windows.get(&key), rate.window, at)
+                else {
+                    return Ok(false);
+                };
+                windows.push(GrantWindowRow {
+                    grant_id: c.id,
+                    integration: rate.integration.clone(),
+                    window_start: start,
+                    uses,
+                });
+            }
         }
-        for id in ids {
-            if let Some(k) = g.grants.get_mut(id) {
+        for c in charges {
+            if let Some(k) = g.grants.get_mut(&c.id) {
                 k.uses = k.uses.saturating_add(1);
                 k.last_used_at = Some(at);
             }
         }
+        for w in windows {
+            g.grant_windows
+                .insert((w.grant_id, w.integration.clone()), w);
+        }
         Ok(true)
+    }
+
+    async fn list_grant_windows(&self, ids: &[Uuid]) -> Result<Vec<GrantWindowRow>> {
+        Ok(self
+            .lock()
+            .grant_windows
+            .values()
+            .filter(|w| ids.contains(&w.grant_id))
+            .cloned()
+            .collect())
     }
 
     async fn insert_grant_approval(&self, row: GrantApprovalRow) -> Result<()> {

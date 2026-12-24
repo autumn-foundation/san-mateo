@@ -16,9 +16,10 @@ use san_mateo::records::{
 };
 use san_mateo::store::{
     ApiKeyRow, ApprovalMode, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
-    EnvironmentStateRow, GrantActor, GrantApprovalRow, GrantCallRow, GrantRow, IntegrationRow,
-    McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow,
-    RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
+    EnvironmentStateRow, GrantActor, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow,
+    GrantWindowRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow,
+    McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
+    charge_window,
 };
 use san_mateo::{Error, Result};
 use uuid::Uuid;
@@ -32,6 +33,8 @@ use crate::rows::{self, ConnectionDb, SessionData, SyncData};
 use crate::schema::MIGRATIONS;
 #[cfg(test)]
 use crate::schema::full_migrations_sql;
+
+mod read_only;
 
 /// The longest wait for the write lock of the file.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -465,6 +468,25 @@ impl SqliteStore {
         .map_err(db)?
     }
 
+    /// Returns `true` when [`SqliteStore::migrate`] ran on the database, also
+    /// when it ran in an older version. `false` means that the database has
+    /// no San Mateo tables. It writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`san_mateo::Error::Store`] when SQLite cannot read the file.
+    pub async fn is_migrated(&self) -> Result<bool> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema \
+                 WHERE type = 'table' AND name = 'sm_schema_migrations')",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .await
+    }
+
     /// Applies the migrations that are not applied yet. Returns the versions
     /// that it applied. The write lock makes concurrent calls safe, also
     /// from two processes.
@@ -515,6 +537,15 @@ fn connection_list_sql(env: &str, filter: &ConnectionFilter) -> (String, Vec<Str
             "SELECT {CONNECTION_COLUMNS} FROM sm_connection_routes AS r \
              CROSS JOIN sm_connections ON sm_connections.id = r.connection \
              WHERE r.key = ? AND r.value = ? AND environment = ?"
+        )
+    } else if filter.end_user_id.is_some() && filter.connection_id.is_none() {
+        // An end user has few connections. Without `INDEXED BY`, SQLite
+        // takes a list index for the `ORDER BY` and reads each connection
+        // of the integration or of the environment. The sort of the few
+        // rows of the end user costs less.
+        format!(
+            "SELECT {CONNECTION_COLUMNS} FROM sm_connections \
+             INDEXED BY sm_connections_end_user WHERE environment = ?"
         )
     } else {
         format!("SELECT {CONNECTION_COLUMNS} FROM sm_connections WHERE environment = ?")
@@ -926,8 +957,8 @@ impl Store for SqliteStore {
                 &new.connection_id,
             )?
             .is_none();
-            // A replace keeps `id` and `created_at`, and adds one to
-            // `version`.
+            // A replace keeps `id`, `created_at` and `last_fetched_at`, and
+            // adds one to `version`.
             let stored = tx.query_row(
                 &format!(
                     "INSERT INTO sm_connections ({CONNECTION_COLUMNS}) VALUES \
@@ -1028,8 +1059,9 @@ impl Store for SqliteStore {
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>> {
         let new = ConnectionDb::from_row(row)?;
         self.write(move |c| {
-            // `?21` is the version that the caller read. Parameter `?14`
-            // (`created_at`) is not used: a write keeps it.
+            // `?21` is the version that the caller read. Parameters `?14`
+            // (`created_at`) and `?16` (`last_fetched_at`) are not used: a
+            // write keeps them.
             c.query_row(
                 &format!(
                     "UPDATE sm_connections SET {}, version = ?21 + 1 \
@@ -2055,6 +2087,19 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
+        let (env, end_user) = (env.to_owned(), end_user_id.to_owned());
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {GRANT_COLUMNS} FROM sm_grants WHERE environment = ?1 \
+                 AND end_user_id = ?2 ORDER BY created_at, id"
+            ))?
+            .query_map(params![env, end_user], read_grant)?
+            .collect()
+        })
+        .await
+    }
+
     async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
         let env = env.to_owned();
         let n = self
@@ -2085,11 +2130,12 @@ impl Store for SqliteStore {
         Ok(n > 0)
     }
 
-    async fn charge_grants(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<bool> {
-        let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+    async fn charge_grants(&self, charges: &[GrantCharge], at: DateTime<Utc>) -> Result<bool> {
+        let charges = charges.to_vec();
         self.write(move |c| {
             let tx = write_tx(c)?;
-            for id in &ids {
+            for charge in &charges {
+                let id = charge.id.to_string();
                 let n = tx.execute(
                     "UPDATE sm_grants SET uses = uses + 1, last_used_at = ?2 \
                      WHERE id = ?1 AND revoked_at IS NULL \
@@ -2100,9 +2146,67 @@ impl Store for SqliteStore {
                     // Dropping the transaction rolls back the charges so far.
                     return Ok(false);
                 }
+                let Some(rate) = &charge.rate else {
+                    continue;
+                };
+                let row = tx
+                    .query_row(
+                        "SELECT window_start, uses FROM sm_grant_windows \
+                         WHERE grant_id = ?1 AND integration = ?2",
+                        params![id, rate.integration],
+                        |r| {
+                            let uses: i64 = r.get(1)?;
+                            Ok(GrantWindowRow {
+                                grant_id: charge.id,
+                                integration: rate.integration.clone(),
+                                window_start: get_time(r, 0)?,
+                                uses: u64::try_from(uses).unwrap_or(0),
+                            })
+                        },
+                    )
+                    .optional()?;
+                // The kernel decides. The write transaction holds the grant
+                // row, so no other charge moves the window in between.
+                let Some((start, uses)) = charge_window(row.as_ref(), rate.window, at) else {
+                    return Ok(false);
+                };
+                tx.execute(
+                    "INSERT INTO sm_grant_windows (grant_id, integration, window_start, uses) \
+                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT (grant_id, integration) \
+                     DO UPDATE SET window_start = excluded.window_start, uses = excluded.uses",
+                    params![id, rate.integration, us(start), count(uses)],
+                )?;
             }
             tx.commit()?;
             Ok(true)
+        })
+        .await
+    }
+
+    async fn list_grant_windows(&self, ids: &[Uuid]) -> Result<Vec<GrantWindowRow>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let args: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        let marks = (1..=args.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT grant_id, integration, window_start, uses FROM sm_grant_windows \
+                 WHERE grant_id IN ({marks}) ORDER BY grant_id, integration"
+            ))?
+            .query_map(rusqlite::params_from_iter(args), |r| {
+                let uses: i64 = r.get(3)?;
+                Ok(GrantWindowRow {
+                    grant_id: get_uuid(r, 0)?,
+                    integration: r.get(1)?,
+                    window_start: get_time(r, 2)?,
+                    uses: u64::try_from(uses).unwrap_or(0),
+                })
+            })?
+            .collect()
         })
         .await
     }
@@ -2601,6 +2705,44 @@ mod tests {
         assert!(!text.contains("SCAN sm_connections"), "{text}");
     }
 
+    /// The connections of an end user (the grant calls, `GET /grant` and
+    /// `GET /connections?endUserId=`) come from `sm_connections_end_user`:
+    /// a few rows. The list indexes give the order of the list, but they
+    /// read each connection of the integration or of the environment.
+    #[test]
+    fn the_end_user_lookup_reads_the_end_user_index() {
+        for key in [None, Some("crm".to_owned())] {
+            let filter = ConnectionFilter {
+                provider_config_key: key,
+                end_user_id: Some("user-1".to_owned()),
+                ..ConnectionFilter::default()
+            };
+            let text = list_plan(&filter).join("\n");
+            assert!(
+                text.contains(
+                    "SEARCH sm_connections USING INDEX sm_connections_end_user \
+                     (environment=? AND end_user_id=?)"
+                ),
+                "{text}"
+            );
+        }
+        // A connection id with its integration is one row of the unique key.
+        let filter = ConnectionFilter {
+            provider_config_key: Some("crm".to_owned()),
+            connection_id: Some("acct-1".to_owned()),
+            end_user_id: Some("user-1".to_owned()),
+            ..ConnectionFilter::default()
+        };
+        let text = list_plan(&filter).join("\n");
+        assert!(
+            text.contains(
+                "SEARCH sm_connections USING INDEX sqlite_autoindex_sm_connections_2 \
+                 (environment=? AND provider_config_key=? AND connection_id=?)"
+            ),
+            "{text}"
+        );
+    }
+
     #[test]
     fn records_and_sync_states_cascade_from_connections() {
         let sql = full_migrations_sql();
@@ -2623,7 +2765,12 @@ mod tests {
         for (column, n) in rows::CHANGE_COLUMNS {
             assert_eq!(columns[usize::from(n) - 1], column);
         }
-        for (n, column) in [(1, "id"), (14, "created_at"), (21, "version")] {
+        for (n, column) in [
+            (1, "id"),
+            (14, "created_at"),
+            (16, "last_fetched_at"),
+            (21, "version"),
+        ] {
             assert_eq!(columns[n - 1], column);
         }
     }
@@ -2642,25 +2789,16 @@ mod tests {
 
     #[test]
     fn the_connection_list_of_an_integration_reads_the_index_order() {
-        for filter in [
-            ConnectionFilter {
-                provider_config_key: Some("crm".into()),
-                ..ConnectionFilter::default()
-            },
-            ConnectionFilter {
-                provider_config_key: Some("crm".into()),
-                end_user_id: Some("u1".into()),
-                ..ConnectionFilter::default()
-            },
-        ] {
-            let plan = list_plan(&filter);
-            assert!(
-                plan.iter()
-                    .any(|l| l.contains("USING INDEX sm_connections_list")),
-                "{plan:?}"
-            );
-            assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
-        }
+        let plan = list_plan(&ConnectionFilter {
+            provider_config_key: Some("crm".into()),
+            ..ConnectionFilter::default()
+        });
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("USING INDEX sm_connections_list")),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
     }
 
     #[test]
