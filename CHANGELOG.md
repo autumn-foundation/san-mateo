@@ -36,6 +36,12 @@ version change can break the API.
   `<server URL>/oauth/callback` with one redirect, and the flow ends there.
   A browser that did not start the flow still gets `invalid_oauth_state`,
   and the server logs a warning. (#99)
+- **Equal held calls at the same time share one approval request.** Two
+  equal calls through an approval-gated grant that overlapped each made a
+  request, and an approval of the older one let no call through. Now the
+  store finds the live request or adds one in one step
+  (`Store::park_grant_approval`). Approval-gated grants are not in a
+  release yet. (#157)
 
 ### Security
 
@@ -92,9 +98,33 @@ version change can break the API.
   some `API_KEY` and `BASIC` entries), the verification call and the proxy
   went to that host. Now the check also tries the value with its domain
   replaced by a probe host.
+- **The call policy hook and the provider get the same path.** The hook
+  (ADR 0049) and the call log got the path as the agent sent it, and the
+  URL parser then removed its dot segments. Thus `/repos/acme/../../admin`
+  passed a rule for `/repos/acme/`, and the provider served `/admin`. Now a
+  grant call whose path the URL parser changes (`..`, `%2e%2e`, `\`, `#`)
+  gets 403 `grant_path`, with or without a hook. The hook is not in a
+  release yet. (#145)
+- **A grant holder cannot end other grants through SSF signals.** The
+  `session-revoked` event of a release or a last call named the end user,
+  and a San Mateo receiver ends each grant of a named person. Thus a
+  sub-agent could end the grants of other agents there, and the grant
+  above its own when the two environments send to each other. Now only an
+  owner revocation names the person, and a signal does not come back. The
+  receiver takes a `session-revoked` with a `session` and no `user` with
+  202, and it changes nothing. The transmitter is not in a release yet.
+  (#151)
+- **A token exchange binds its subject grant.** The first good DPoP proof
+  binds a grant with `require_dpop` and no `dpop_jkt`. A token exchange
+  bound only the child, so another key could still take the subject grant.
+  Now it binds the subject grant too. DPoP grants are not in a release
+  yet. (#159)
 
 ### Upgrade
 
+- A grant call with a dot segment, a `\` or a `#` in its path now gets 403
+  `grant_path`. Send the resolved path. In Rust, the endpoint of
+  `SanMateo::grant_proxy` must be a path, not a full URL.
 - Run the new migration `20261220053945_grant_windows` (Postgres and
   SQLite). It adds `sm_grant_windows`.
 - `Store::charge_grants` takes `&[GrantCharge]` instead of `&[Uuid]`
@@ -317,6 +347,14 @@ version change can break the API.
   `effective_calls_left` near 2^64, not `null`. Its children counted in
   the `promised` calls of their parent, so a tree with no limit at all
   said `oversubscribed`. `POST /grant/check` gave `null`.
+- **A denied consent is a 400, not a 502.** When the end user says no at
+  the provider, `GET /oauth/callback` showed the correct page with status
+  502, so a normal choice counted as a server error. The code stays
+  `authorization_denied`. A provider that reports its own failure in the
+  redirect (`server_error`, `temporarily_unavailable`) still gives 502,
+  now with the new code `authorization_failed`, also in the `auth`
+  webhook. `openapi.yaml` lists each error status of the callback and of
+  `GET /oauth/connect/{key}`.
 - **`san-mateo plan` makes no SQLite file.** With a `sqlite://` path that
   did not exist, the plan made an empty database file and failed with
   `no such table`. Now the plan opens the file read-only
@@ -353,6 +391,19 @@ version change can break the API.
   call. Now it gives `allowed: false` with `connection_refresh_backoff` or
   `connection_refresh_exhausted`. `refresh_first` and `refresh_on_401` are
   `false` while a refresh cannot start. Issue #84.
+- **One approval sends one call.** An agent could add `Retries` and
+  `Retry-On` to a call that a person approved. After a 5xx the proxy then
+  sent the approved write up to 10 times. Now an approved call gets
+  no retry, and the next send asks a person again. The send after a token
+  refresh does not change. ADR 0050 (#158).
+- **A grant retry carries a live transaction token.** The grant proxy made
+  the `Txn-Token` one time, so a retry after a wait longer than its life
+  went out with an expired token. Now each retry, and the send after a
+  token refresh, has a new token with the same `txn`. `exp` has whole
+  seconds: a call in the last part-second of a grant now gives
+  `grant_expired`, and a retry that would go out after the grant ends is
+  not sent or charged. New in Rust: `policy::txn_token_live`, with Verus
+  proofs. ADR 0045. Issue #165.
 
 ### Changed
 
@@ -429,6 +480,22 @@ version change can break the API.
   feature of `serde_json`, the parse can give a different `f64` for some
   numbers: a save of `4.02378584955572e-28` came back as
   `4.0237858495557197e-28`. `SanMateo::list_records` still parses.
+- **The audit export gives each call to a collector that keeps its
+  cursor.** `GET /audit/ocsf` paged on the start time of the calls, but a
+  call enters the log when it ends. A collector whose cursor passed the
+  start of a slow call never got that call. Now the export pages in the
+  order in which the calls entered the log, so `time` can go back between
+  two events. A cursor from before the upgrade still works. A cursor that
+  names no call of the environment gives 400. Calls that a collector missed
+  before the upgrade do not come again: read the export once with no
+  cursor, and drop the known `metadata.uid` values. **Breaking for a
+  `Store` of your own:** `after` of `list_environment_grant_calls` is the
+  id of a row, and the rows come in the order of their inserts. The
+  database stores add the migration `20261224013728_grant_call_seq`. It
+  writes each row of `sm_grant_calls` once and holds the lock of the table
+  on Postgres, so plan for it with a large log. On SQLite, stop each
+  process of the older version first: its new rows get no place in the
+  export. ADR 0022, issue #164.
 
 ## 2026-12-17 release
 
