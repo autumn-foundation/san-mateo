@@ -1004,7 +1004,7 @@ impl SanMateo {
             // One approval lets one call through. After a 5xx or a network
             // error the provider possibly did the call, so a retry can do
             // it twice. The person did not see the retries of the agent.
-            if let Some(request) = request.as_deref_mut() {
+            if let Some(request) = request {
                 request.retries = 0;
             }
         }
