@@ -69,6 +69,16 @@ version change can break the API.
 
 ### Security
 
+- **A remote grant call stays on the route of its integration.**
+  `RemoteClient` put the endpoint of a call after
+  `/grant/proxy/<integration>`, and the HTTP client then resolved the `..`
+  segments. An agent gives the endpoint, and the app holds the grant
+  token. Thus an endpoint such as `/../../../grants/narrow` gave the model
+  of a harvest `GrantTool::write` a child grant token, and `/../slack/...`
+  went past the integration list of the tool. Now `RemoteClient` refuses
+  an endpoint that leaves its integration (`invalid_body`), before it
+  sends. `GrantCaller` (San Mateo in the same process) did not have this
+  problem.
 - **A `null` does not release a grant.** `POST /grant/release` and the
   `grant_release` MCP tool read `{"grant_id": null}` as no `grant_id`,
   and ended the grant of the caller and each grant below it. Now a `null`
@@ -146,6 +156,9 @@ version change can break the API.
 
 ### Upgrade
 
+- An app that gives an agent `GrantTool` with a `RemoteClient` must update.
+  `RemoteClient` still takes an endpoint with `..` that stays below its
+  integration: it sends the resolved path.
 - A grant call with a dot segment, a `\` or a `#` in its path now gets 403
   `grant_path`. Send the resolved path. In Rust, the endpoint of
   `SanMateo::grant_proxy` must be a path, not a full URL.
