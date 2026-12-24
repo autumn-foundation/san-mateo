@@ -9,8 +9,10 @@
 //! - A grant that the owner revokes, that its holder releases, that a
 //!   security event revokes, or that uses its last call gives a CAEP
 //!   `session-revoked`. Each live grant narrowed from it gives one too.
-//!   The subject is `complex`: `user` is the end user, `session` the
-//!   grant.
+//!   The subject is `complex`: `session` is the grant. `user` is the end
+//!   user, and only a revocation of the owner has it. A receiver can end
+//!   each session of the `user`. A holder must not cause that (ADR 0040),
+//!   and an event that a signal caused must not come back.
 //! - A deleted connection gives a CAEP `credential-change` with
 //!   `change_type` `delete`. `user` is the end user, if the connection has
 //!   one, and `application` the integration.
@@ -189,6 +191,15 @@ pub(crate) enum GrantEnd {
 }
 
 impl GrantEnd {
+    /// `true` when the event names the end user. A receiver ends each
+    /// grant of a named person, so only the owner can cause such an event.
+    const fn names_person(self) -> bool {
+        match self {
+            Self::Owner => true,
+            Self::Holder | Self::Signal | Self::Exhausted => false,
+        }
+    }
+
     /// The CAEP `initiating_entity` and the `reason_admin` text.
     const fn caep(self) -> (&'static str, &'static str) {
         match self {
@@ -224,6 +235,12 @@ impl OutEvent {
         at: DateTime<Utc>,
     ) -> Self {
         let (entity, reason) = why.caep();
+        let mut sub = Map::new();
+        sub.insert("format".to_owned(), json!("complex"));
+        if why.names_person() {
+            sub.insert("user".to_owned(), opaque(end_user_id));
+        }
+        sub.insert("session".to_owned(), opaque(&grant_id.to_string()));
         Self {
             event: CAEP_SESSION_REVOKED,
             body: json!({
@@ -231,11 +248,7 @@ impl OutEvent {
                 "initiating_entity": entity,
                 "reason_admin": {"en": reason},
             }),
-            sub_id: json!({
-                "format": "complex",
-                "user": opaque(end_user_id),
-                "session": opaque(&grant_id.to_string()),
-            }),
+            sub_id: Value::Object(sub),
         }
     }
 
@@ -542,6 +555,10 @@ mod tests {
             let (entity, reason) = why.caep();
             assert!(["admin", "user", "policy", "system"].contains(&entity));
             assert!(!reason.is_empty());
+            let id = Uuid::from_u128(7);
+            let e = OutEvent::grant_ended(id, "u1", why, DateTime::<Utc>::MIN_UTC);
+            assert_eq!(e.sub_id["session"]["id"], id.to_string());
+            assert_eq!(e.sub_id.get("user").is_some(), why == GrantEnd::Owner);
         }
         let e = OutEvent::connection_deleted("crm", "c1", None, DateTime::<Utc>::MIN_UTC);
         assert!(e.sub_id.get("user").is_none());

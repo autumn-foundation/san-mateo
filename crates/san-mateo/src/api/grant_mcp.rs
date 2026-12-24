@@ -78,7 +78,7 @@ fn tools() -> Value {
                     "query": {"type": "object", "additionalProperties": {"type": "string"}},
                     "headers": {"type": "object", "additionalProperties": {"type": "string"}},
                     "body": {"description": "The request body. A string goes as it is. Other JSON goes as JSON."},
-                    "retries": {"type": "integer", "minimum": 0, "maximum": 10, "description": "Retries after a failed send. Each retry uses one call of the grant budget."},
+                    "retries": {"type": "integer", "minimum": 0, "maximum": 10, "description": "Retries after a failed send. Each retry uses one call of the grant budget. A call that a person approved gets no retry."},
                     "goal": {"type": "string", "maxLength": MAX_GOAL_CHARS, "description": GOAL_DESCRIPTION},
                     "intent": {"type": "string", "maxLength": MAX_INTENT_CHARS, "description": INTENT_DESCRIPTION},
                 },
