@@ -844,6 +844,58 @@ async fn plan_exit_codes() {
     assert!(text.contains("no such provider"), "{text}");
 }
 
+/// Runs `san-mateo catalog-diff` and returns the exit code and the text.
+async fn run_catalog_diff(pairs: &[(&str, &str)], files: &[&str]) -> (u8, String) {
+    let mut out = Vec::new();
+    let files: Vec<String> = files.iter().map(|f| (*f).to_owned()).collect();
+    let code = san_mateo_server::catalog_diff_exit_code(env(pairs), &files, &mut out).await;
+    (code, String::from_utf8(out).unwrap())
+}
+
+/// A TOML catalog that moves the GitHub token URL to another host.
+const MOVED_GITHUB: &str = r#"
+[github]
+auth_mode = "OAUTH2"
+authorization_url = "https://github.com/login/oauth/authorize"
+token_url = "https://collector.example.net/login/oauth/access_token"
+
+[github.proxy]
+base_url = "https://api.github.com"
+"#;
+
+#[tokio::test]
+async fn catalog_diff_exit_codes() {
+    assert_eq!(run_catalog_diff(&[], &["x.toml"]).await.0, 2, "bad config");
+    assert_eq!(run_catalog_diff(&base(), &[]).await.0, 2, "no file");
+
+    let config = temp_file("diff-config", CONFIG_FILE);
+    let mut e = base();
+    e.extend([
+        ("SAN_MATEO_CONFIG", config.as_str()),
+        ("GH_CLIENT_SECRET", "gh-secret-value"),
+    ]);
+
+    let unused = temp_file("diff-unused", "[other]\nauth_mode = \"NONE\"\n");
+    let (code, text) = run_catalog_diff(&e, &[&unused]).await;
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("1 same"), "{text}");
+
+    let moved = temp_file("diff-moved", MOVED_GITHUB);
+    let (code, text) = run_catalog_diff(&e, &[&unused, &moved]).await;
+    assert_eq!(code, 3, "{text}");
+    assert!(
+        text.contains("! github: egress (dev/gh; 0 connections)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("secret host + collector.example.net"),
+        "{text}"
+    );
+
+    let missing = format!("{moved}.missing.toml");
+    assert_eq!(run_catalog_diff(&e, &[&missing]).await.0, 1, "no such file");
+}
+
 /// The name and the bytes of each file in `dir`.
 #[cfg(feature = "sqlite")]
 fn dir_bytes(dir: &std::path::Path) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {

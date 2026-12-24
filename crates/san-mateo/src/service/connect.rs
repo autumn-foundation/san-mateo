@@ -80,7 +80,7 @@ fn url_templates(provider: &Provider) -> Vec<&str> {
 /// For `OAUTH1`, each URL of the provider gets a request signed with the
 /// consumer secret, and a `PLAINTEXT` signature is the consumer secret.
 /// Thus all URL templates get a secret of the integration.
-fn secret_url_templates(provider: &Provider) -> Vec<&str> {
+pub(super) fn secret_url_templates(provider: &Provider) -> Vec<&str> {
     if provider.auth_mode == AuthMode::OAuth1 {
         return url_templates(provider);
     }

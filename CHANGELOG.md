@@ -176,6 +176,18 @@ version change can break the API.
 
 ### Added
 
+- **Catalog diff.** `san-mateo catalog-diff <file>...` shows what a new
+  provider catalog changes for the integrations in use, before a restart
+  takes it: each host that gets a secret (token and refresh URLs; each
+  URL for `OAUTH1`), the tokens (the proxy base URL) or the end user (the
+  authorization URL) under the new catalog and not under the current
+  one, a new auth mode, a missing provider and the fields that change,
+  with the integrations and the count of their connections. The exit
+  code is 3 when a provider in use is gone, changes its auth mode or
+  gets a new host, so a deploy step can stop. It writes nothing.
+  `SanMateo::catalog_diff`, `CatalogDiff` and `CatalogVerdict` in Rust.
+  `policy::catalog_change` and `policy::catalog_blocks`, proved in Verus
+  never to hide a new host. ADR 0054.
 - **Camel steps through a grant.** `SanMateoComponent::with_caller` takes a
   `ProviderCaller` in place of a `SanMateo`, so a `san-mateo:` step calls
   through a grant, in the same process or against a hosted San Mateo. The
