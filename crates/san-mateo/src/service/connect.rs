@@ -824,20 +824,8 @@ impl SanMateo {
         query: &BTreeMap<String, String>,
         session: Option<&ConnectSession>,
     ) -> Result<Connection> {
-        if let Some(error) = query.get("error") {
-            let desc = query
-                .get("error_description")
-                .map(String::as_str)
-                .unwrap_or_default();
-            return Err(Error::Provider {
-                code: "authorization_denied",
-                status: None,
-                message: if desc.is_empty() {
-                    error.clone()
-                } else {
-                    format!("{error}: {desc}")
-                },
-            });
+        if let Some(e) = super::modes::redirect_error(query) {
+            return Err(e);
         }
         let code_param = provider
             .authorization_code_param_in_callback
