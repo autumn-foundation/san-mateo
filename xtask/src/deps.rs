@@ -54,13 +54,13 @@ pub const PROFILES: &[Profile] = &[
             "--target",
             crate::wasm::TARGET,
         ],
-        max_duplicates: 7,
+        max_duplicates: 2,
     },
     // The `san-mateo` binary with both stores.
     Profile {
         name: "server",
         args: &["-p", "san-mateo-server", "--features", "sqlite"],
-        max_duplicates: 13,
+        max_duplicates: 7,
     },
     // Every crate with every feature: the build of `cargo xtask clippy`.
     // autumn-web 0.12 uses croner 4 and autumn-harvest 0.12 uses croner 5.
@@ -68,7 +68,7 @@ pub const PROFILES: &[Profile] = &[
     Profile {
         name: "workspace",
         args: &["--workspace", "--all-features"],
-        max_duplicates: 43,
+        max_duplicates: 32,
     },
 ];
 

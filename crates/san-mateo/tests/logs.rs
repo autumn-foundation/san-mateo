@@ -126,7 +126,7 @@ async fn no_secret_reaches_the_logs() {
         "key-secret-1",
         "body-secret",
         SECRET,
-        WHSEC,
+        whsec(),
         "hook-secret-1",
         &token,
     ] {

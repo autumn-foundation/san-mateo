@@ -1457,6 +1457,55 @@ pub const fn grant_narrow_dpop(parent: bool, asked: bool) -> bool {
     parent || asked
 }
 
+// ------------------------------------------------------------ catalog diff
+
+/// Catalog diff: the new catalog changes nothing for the provider.
+pub const CATALOG_SAME: u8 = 0;
+/// Catalog diff: a field changes, but no host and no auth mode.
+pub const CATALOG_CHANGED: u8 = 1;
+/// Catalog diff: the auth mode changes. The connections stop.
+pub const CATALOG_BREAKS: u8 = 2;
+/// Catalog diff: a new host gets a secret, the tokens or the end user.
+pub const CATALOG_EGRESS: u8 = 3;
+/// Catalog diff: the new catalog has no such provider.
+pub const CATALOG_GONE: u8 = 4;
+
+/// Returns the verdict of a new catalog for one provider in use, the worst
+/// fact first (ADR 0054).
+///
+/// `gone`: the new catalog has no such provider. `egress`: a host that the
+/// old entry did not have gets a secret, the tokens or the end user.
+/// `mode`: the auth mode changes. `changed`: a field changes.
+///
+/// The Verus spec proves that a new host is never rated below
+/// `CATALOG_EGRESS`, that `CATALOG_SAME` comes only when no fact is true,
+/// and that [`catalog_blocks`] blocks exactly `gone`, `egress` and `mode`.
+#[must_use]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "each bool is one fact of the diff; the body must match the Verus spec"
+)]
+pub const fn catalog_change(gone: bool, egress: bool, mode: bool, changed: bool) -> u8 {
+    if gone {
+        CATALOG_GONE
+    } else if egress {
+        CATALOG_EGRESS
+    } else if mode {
+        CATALOG_BREAKS
+    } else if changed {
+        CATALOG_CHANGED
+    } else {
+        CATALOG_SAME
+    }
+}
+
+/// Returns `true` when a verdict of [`catalog_change`] must stop the new
+/// catalog until a person reads it (ADR 0054).
+#[must_use]
+pub const fn catalog_blocks(verdict: u8) -> bool {
+    verdict >= CATALOG_BREAKS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1839,6 +1888,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn catalog_change_rates_the_worst_fact_first() {
+        assert_eq!(catalog_change(false, false, false, false), CATALOG_SAME);
+        assert_eq!(catalog_change(false, false, false, true), CATALOG_CHANGED);
+        assert_eq!(catalog_change(false, false, true, true), CATALOG_BREAKS);
+        assert_eq!(catalog_change(false, true, true, true), CATALOG_EGRESS);
+        assert_eq!(catalog_change(false, true, false, false), CATALOG_EGRESS);
+        assert_eq!(catalog_change(true, true, true, true), CATALOG_GONE);
+        assert!(!catalog_blocks(CATALOG_SAME));
+        assert!(!catalog_blocks(CATALOG_CHANGED));
+        assert!(catalog_blocks(CATALOG_BREAKS));
+        assert!(catalog_blocks(CATALOG_EGRESS));
+        assert!(catalog_blocks(CATALOG_GONE));
+    }
+
+    proptest! {
+        #[test]
+        fn catalog_change_blocks_exactly_the_dangerous_facts(
+            gone: bool, egress: bool, mode: bool, changed: bool,
+        ) {
+            let v = catalog_change(gone, egress, mode, changed);
+            prop_assert_eq!(catalog_blocks(v), gone || egress || mode);
+            prop_assert_eq!(v == CATALOG_SAME, !(gone || egress || mode || changed));
+            if egress && !gone {
+                prop_assert_eq!(v, CATALOG_EGRESS);
+            }
+        }
+    }
+
     proptest! {
         #[test]
         fn grant_runway_never_gives_more_time_than_the_calls_left_buy(
@@ -2181,6 +2259,8 @@ mod tests {
             "grant_narrow_dpop",
             "integration_loss",
             "delete_impact",
+            "catalog_change",
+            "catalog_blocks",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }

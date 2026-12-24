@@ -183,7 +183,7 @@ mod tests {
         let san = crate::SanMateo::builder()
             .server_url("https://sm.example.com")
             .environment(crate::EnvironmentConfig::new("prod", "sk_test"))
-            .key_ring(crate::KeyRing::new("k1", [7; 32]).unwrap())
+            .key_ring(crate::KeyRing::new("k1", rand::random()).unwrap())
             .transport(Arc::new(crate::MemoryTransport::new()))
             .runtime(rt.clone())
             .build()
