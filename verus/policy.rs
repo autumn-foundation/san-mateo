@@ -3007,6 +3007,9 @@ pub const APPROVAL_DENIED: u8 = 2;
 pub const GRANT_APPROVAL_PENDING: u8 = 14;
 /// The verdict of a grant check: a person denied the call.
 pub const GRANT_APPROVAL_DENIED: u8 = 15;
+/// The verdict of a call that San Mateo refuses before the grant check: a
+/// goal, an intent, a header or a body that it cannot take (ADR 0023).
+pub const GRANT_INVALID_REQUEST: u8 = 16;
 
 /// Spec: a grant with approval mode `mode` holds the call.
 pub open spec fn spec_approval_needed(mode: u8, needs_write: bool) -> bool {
@@ -3157,6 +3160,14 @@ proof fn lemma_a_held_call_is_never_a_success(has_status: bool, status: int)
     ensures
         !spec_ocsf_success(GRANT_APPROVAL_PENDING == GRANT_ALLOW, has_status, status),
         !spec_ocsf_success(GRANT_APPROVAL_DENIED == GRANT_ALLOW, has_status, status),
+{
+}
+
+/// A call that San Mateo refused before the grant check is never an OCSF
+/// Success.
+proof fn lemma_an_invalid_request_is_never_a_success(has_status: bool, status: int)
+    ensures
+        !spec_ocsf_success(GRANT_INVALID_REQUEST == GRANT_ALLOW, has_status, status),
 {
 }
 

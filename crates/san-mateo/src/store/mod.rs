@@ -892,7 +892,9 @@ pub trait Store: Send + Sync + 'static {
     async fn delete_integration(&self, env: &str, key: &str) -> Result<bool>;
 
     /// Adds or replaces a connection, by (environment, integration, connection
-    /// id). A replace keeps `id` and `created_at` and adds one to `version`.
+    /// id). A replace keeps `id`, `created_at` and `last_fetched_at`, and adds
+    /// one to `version`. A reconnect is not a read, so it does not change the
+    /// read time.
     async fn upsert_connection(&self, row: ConnectionRow) -> Result<Upserted>;
     /// Reads a connection.
     async fn get_connection(
@@ -953,7 +955,8 @@ pub trait Store: Send + Sync + 'static {
     }
     /// Writes a connection when its `version` is the stored version. Returns
     /// the stored row (with `version + 1`), or `None` when the version is
-    /// stale or the row is gone.
+    /// stale or the row is gone. It keeps the stored `last_fetched_at`, so a
+    /// writer with an older row does not undo a [`Store::touch_connection`].
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>>;
     /// Sets `last_fetched_at` of a connection. It does not change `version`,
     /// so a read does not make a compare-and-set write fail. A missing row
@@ -1191,6 +1194,23 @@ pub trait Store: Send + Sync + 'static {
     async fn get_grant_by_hash(&self, token_hash: &str) -> Result<Option<GrantRow>>;
     /// Lists the grants of an environment, sorted by creation time and id.
     async fn list_grants(&self, env: &str) -> Result<Vec<GrantRow>>;
+    /// Lists the grants of the end user `end_user_id` in `env`, sorted by
+    /// creation time and id (the order of [`Store::list_grants`]). Revoked
+    /// and expired grants are in the list. The id must be equal, byte for
+    /// byte.
+    ///
+    /// A narrowed grant has the end user of its parent, so this list has
+    /// the full delegation tree of each grant in it. The default reads all
+    /// grants of the environment. A store overrides it with a statement
+    /// that reads only the grants of the end user.
+    async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
+        Ok(self
+            .list_grants(env)
+            .await?
+            .into_iter()
+            .filter(|g| g.end_user_id == end_user_id)
+            .collect())
+    }
     /// Revokes a grant. A second revocation keeps the first time. Returns
     /// `false` when the grant does not exist.
     async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool>;

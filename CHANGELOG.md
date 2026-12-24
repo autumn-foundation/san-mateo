@@ -33,8 +33,24 @@ version change can break the API.
   `GET /ssf/{env}/jwks.json`, the metadata at
   `GET /.well-known/ssf-configuration/ssf/{env}`. New `sig::rs256_public`.
 
+### Fixed
+
+- **A callback URL on another host or path connects again.** In an
+  environment whose OAuth callback URL (`SAN_MATEO_<ENV>_CALLBACK_URL`,
+  `callback_url`) is not below the server URL, each `OAUTH2`, `OAUTH1` and
+  `APP` connect gave `invalid_oauth_state`: the browser holds the flow
+  cookie for the server URL only. Now such a callback goes to
+  `<server URL>/oauth/callback` with one redirect, and the flow ends there.
+  A browser that did not start the flow still gets `invalid_oauth_state`,
+  and the server logs a warning. (#99)
+
 ### Security
 
+- **A `null` does not release a grant.** `POST /grant/release` and the
+  `grant_release` MCP tool read `{"grant_id": null}` as no `grant_id`,
+  and ended the grant of the caller and each grant below it. Now a `null`
+  `grant_id` or a `null` body gives 400 `invalid_body` and ends nothing.
+  To end your own grant, send no body or `{}`.
 - **A revoked grant ends its MCP sign-in.** A grant sign-in refreshed to a
   new grant after the owner revoked the current one, or after the holder
   released it. Now that refresh revokes the sign-in and gives
@@ -258,6 +274,11 @@ version change can break the API.
   stopped. The grant MCP server has a `grant_release` tool.
   `SanMateo::release_grant` and `GrantRelease` in Rust.
   `policy::grant_release_reaches`, proved in Verus. ADR 0040.
+- **`Store::list_end_user_grants`.** The grant tree, the grant runway, the
+  grant fit, a grant release and a security event read all grants of the
+  environment to find those of one end user. Now they read only the grants
+  of that end user. The method has a default that filters `list_grants`,
+  so a store of your own still compiles. No migration.
 - **`Store::list_connection_keys` and `Store::get_connections`.** The sync
   scheduler and `GET /sync/status` read only the id and the connection id
   of each connection of an integration, not the full rows. The scheduler
@@ -268,13 +289,80 @@ version change can break the API.
   `Store` still compiles (`docs/perf/ledger/README.md`).
 ### Fixed
 
+- **A reconnect keeps the last read of a connection.** A reconnect, or an
+  import over a stored connection, set `last_fetched_at` to null. The
+  health report then counted the idle time from the creation, so a
+  connection that a caller read one day ago was `idle` with the next step
+  `review`. Now only a read changes `last_fetched_at`, in each store, and
+  `GET /connection/{id}` shows the last read after a reconnect. A token
+  refresh or a metadata change at the same time as a read also keeps the
+  read time. For an app with its own `Store`: `upsert_connection` on a
+  stored connection and `update_connection` must keep the stored
+  `last_fetched_at` (the conformance suite checks it). No migration.
+- **A denied `OAUTH1` connect tells the integrator.** X/Twitter sends a
+  denial back with only `denied=<request token>`. The callback found no
+  flow, so the end user saw `invalid_oauth_state` and no `auth` webhook
+  went out. Now it gives `authorization_denied` and sends the failure
+  webhook. The message no longer holds the request token. Issue #123.
 - **The grant tree shows no limit for a used grant with no limit.**
   `GET /grants/{id}/tree` gave such a grant a `calls_left` and an
   `effective_calls_left` near 2^64, not `null`. Its children counted in
   the `promised` calls of their parent, so a tree with no limit at all
   said `oversubscribed`. `POST /grant/check` gave `null`.
+- **`san-mateo plan` makes no SQLite file.** With a `sqlite://` path that
+  did not exist, the plan made an empty database file and failed with
+  `no such table`. Now the plan opens the file read-only
+  (`SqliteStore::open_read_only`). When the SQLite file or the tables do
+  not exist, on SQLite and on Postgres, it gives a warning and shows each
+  integration as new. New `SqliteStore::is_migrated` and
+  `PgStore::is_migrated`.
+- **`RemoteClient` keeps a failed token refresh.** A hosted San Mateo
+  answered `refresh_failed`, and `RemoteClient` gave `Error::Upstream`
+  (`UpstreamError` in Python) with the code `upstream_error`. Now it gives
+  the same `Error::Provider` (`ProviderError`) as `GrantCaller`, with the
+  same code and the same `is_retryable`. The other provider codes and
+  `invalid_template` keep their kind too. For this, the body of a provider
+  error has a new optional field, `error.upstream_status`: the HTTP status
+  that the provider gave. A reply of an older server has no such field,
+  and the error is then retryable, as before (issue #73).
+- **The grant tree holds each field of a grant.** `GET /grants/{id}/tree`
+  and `GET /grant/tree` left out `end_user_id`, `require_purpose`,
+  `created_at`, `revoked_at`, `approval`, `require_dpop`, `dpop_jkt` and
+  `authorization_details`. Now each node has the fields of
+  `GET /grants/{id}`, as ADR 0039 says (#113).
+- **The grant call log has each refused call.** A grant call that San
+  Mateo refuses because it cannot read it was not in the log: a bad goal
+  or intent, a bad `Retries` or `Retry-On` header, a tool body that is not
+  valid, or a body that is too large. Now `GET /grants/{id}/calls` and
+  `GET /audit/ocsf` have it, with the new verdict `invalid_request`. The
+  reply does not change. The entry keeps no bad text. New in Rust:
+  `policy::GRANT_INVALID_REQUEST`, `SanMateo::log_invalid_grant_call`,
+  `CallPurpose::valid_texts` and `CallPurpose::valid_from_headers`.
+  ADR 0023.
+- **The proxy explain asks the refresh gate.** After a failed token
+  refresh, `/explain/proxy/{path}` said `allowed: true` and
+  `refresh_first: true` for an expired token, but the proxy refused the
+  call. Now it gives `allowed: false` with `connection_refresh_backoff` or
+  `connection_refresh_exhausted`. `refresh_first` and `refresh_on_401` are
+  `false` while a refresh cannot start. Issue #84.
+
 ### Changed
 
+- **An MCP tool call does not build the REST router again.** Each tool call
+  of `POST /mcp` and `POST /grant/mcp` made all the routes of the API, used
+  one of them and dropped them. Now an API router keeps one REST router for
+  its tool calls. The first tool call makes it. A `proxy` tool call with a
+  4 KiB reply uses 48.2 % fewer instructions and 50.9 % fewer heap blocks.
+  The replies do not change. See `docs/perf/grant_mcp/`.
+- **The connect pages tell the person what to do next.** Each error page
+  and each form error has a next step, such as "Go back to the app to get
+  a new link". A provider error shows no developer text, and the code has
+  its own line. The OAuth result page names the integration by its display
+  name. A form error marks the field with `aria-invalid`. A form success
+  closes the popup, as the OAuth flow does, and a form with an expired
+  connect session sends `AUTHORIZATION_FAILED` to the opener. The message
+  for a config value that fails its pattern has the pattern and the
+  catalog example, also in the JSON error. (#86)
 - **A SQLite record save writes only a pruned record with the same
   data.** `SqliteStore` and `DoStore` sent `UPDATE ... AND data = ''`
   for each record of a save batch with the same data, to put back the

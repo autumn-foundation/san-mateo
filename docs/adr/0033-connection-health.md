@@ -42,6 +42,9 @@ for that end user fails.
   caller read it for the idle time (default 30 days). For a connection
   with no read, the idle time starts at its creation. `idle_days=0`
   turns the idle check off.
+- A reconnect is not a read. It keeps `last_fetched_at`, so the report
+  after a reconnect still counts from the last read. In each `Store`, only
+  `touch_connection` changes the read time of a stored connection.
 - `GET /health/connections` gives it as JSON, with `idle_days` and
   `integrationId` (or `provider_config_key`). The scope is
   `environment:connections:list`: the reply names connection ids and

@@ -18,8 +18,12 @@ const DO_STORE: &str = include_str!("../src/store.rs");
 const DO_ROWS: &str = include_str!("../src/rows.rs");
 
 /// The literals that only `SqliteStore` has. They open and check its
-/// `rusqlite` connections. They are not SQL of an operation.
+/// `rusqlite` connections. They are not SQL of an operation. The `SELECT`
+/// is `SqliteStore::is_migrated`, for `san-mateo plan`. A Durable Object
+/// has no plan command.
 const SQLITE_ONLY: &[&str] = &[
+    "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' \
+     AND name = 'sm_schema_migrations')",
     "SqliteStore",
     "WAL",
     "connector",
