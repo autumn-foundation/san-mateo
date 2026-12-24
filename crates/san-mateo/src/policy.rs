@@ -734,6 +734,23 @@ pub const fn path_glob_covers(parent: &[u128], child: &[u128]) -> bool {
     i == child.len()
 }
 
+/// The join of two segments of path patterns (ADR 0055).
+///
+/// Two equal segments stay. A `**` wins over each other segment. Two
+/// different segments become [`SEG_ONE`]. The Verus spec proves that the
+/// join of two patterns of the same length, segment by segment, matches
+/// each path that one of the two matches.
+#[must_use]
+pub const fn path_seg_join(a: u128, b: u128) -> u128 {
+    if a == b {
+        a
+    } else if a == SEG_REST || b == SEG_REST {
+        SEG_REST
+    } else {
+        SEG_ONE
+    }
+}
+
 /// Checks a tool call against one integration of a grant (ADR 0047).
 ///
 /// `listed` is true when the integration names the tool. A grant with no
@@ -2051,6 +2068,20 @@ mod tests {
         }
 
         #[test]
+        fn a_joined_pattern_matches_each_path_of_both(
+            pairs in prop::collection::vec((0u128..5, 0u128..5), 0..5),
+            path in prop::collection::vec(2u128..5, 0..6),
+        ) {
+            let a: Vec<u128> = pairs.iter().map(|(a, _)| *a).collect();
+            let b: Vec<u128> = pairs.iter().map(|(_, b)| *b).collect();
+            let join: Vec<u128> = pairs.iter().map(|(a, b)| path_seg_join(*a, *b)).collect();
+            prop_assert!(path_glob_covers(&join, &a) && path_glob_covers(&join, &b));
+            if path_glob_matches(&a, &path) || path_glob_matches(&b, &path) {
+                prop_assert!(path_glob_matches(&join, &path));
+            }
+        }
+
+        #[test]
         fn a_narrowed_grant_allows_only_what_its_parent_allows(
             now: u64, p_exp: u64, p_w: bool, p_left: u64,
             a_exp: u64, a_w: bool, a_uses: u64, nw: bool, used: u64,
@@ -2111,6 +2142,7 @@ mod tests {
             "grant_narrow_methods",
             "path_glob_matches",
             "path_glob_covers",
+            "path_seg_join",
             "tool_check",
             "rate_window_charge",
             "grant_fit_methods",

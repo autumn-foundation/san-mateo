@@ -293,6 +293,53 @@ pub(super) async fn grant_fit(
     }})))
 }
 
+/// `GET /grants/{id}/fit/paths`: the fit with the path patterns of the past
+/// calls (ADR 0055).
+pub(super) async fn grant_path_fit(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(id): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    let p = san.grant_path_fit(&env, grant_id(&id)?).await?;
+    let integrations: Vec<Value> = p
+        .fit
+        .integrations
+        .iter()
+        .zip(&p.paths)
+        .map(|(i, paths)| {
+            let fit_paths: Option<Vec<Value>> = paths.as_ref().ok().map(|list| {
+                list.iter()
+                    .map(|f| {
+                        json!({
+                            "path": f.path,
+                            "calls": f.calls,
+                            "distinct_paths": f.distinct_paths,
+                        })
+                    })
+                    .collect()
+            });
+            json!({
+                "key": i.key,
+                "calls": i.used_paths.values().sum::<u64>(),
+                "distinct_paths": i.used_paths.len(),
+                "paths": i.paths,
+                "fit_paths": fit_paths,
+                "kept_because": paths.as_ref().err().map(|k| k.name()),
+            })
+        })
+        .collect();
+    Ok(axum::Json(json!({ "data": {
+        "grant_id": p.fit.grant_id,
+        "change": p.change().name(),
+        "grants": p.fit.grants,
+        "calls_read": p.fit.calls_read,
+        "complete": p.fit.complete,
+        "since": p.fit.since.map(rfc3339),
+        "integrations": integrations,
+        "narrow": { "integrations": p.narrow() },
+    }})))
+}
+
 /// `GET /grants/{id}/tree`: the delegation tree of a grant, with the
 /// standing and the calls left of each grant in its full chain (ADR 0039).
 pub(super) async fn grant_tree(

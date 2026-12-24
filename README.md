@@ -966,6 +966,12 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   each integration is `drop` (no call), `read` (no write) or `write`.
   `narrow` is a body for `POST /grants/narrow`. The fit never adds write
   access. See [ADR 0038](docs/adr/0038-grant-fit.md).
+- **Path fit.** `GET /grants/{id}/fit/paths` adds the path patterns that
+  the past calls show, for example `/repos/acme/web/issues/*`. A segment
+  that looks like an id becomes `*`, and a name keeps its text. `narrow`
+  is a body for `POST /grants/narrow` that allows each past call and no
+  path that the grant refuses. Read the list before you use it. See
+  [ADR 0055](docs/adr/0055-grant-path-fit.md).
 - **Tree.** `GET /grants/{id}/tree` shows the grant and each grant that
   was narrowed from it, depth first. Each node has the fields of
   `GET /grants/{id}`, for example `require_purpose` and `revoked_at`. It
