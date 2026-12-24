@@ -45,6 +45,7 @@ mod mcp_oauth;
 mod mcp_protocol;
 pub mod reach;
 mod ssf;
+mod tool_router;
 mod txn_token;
 
 /// One route of the API, for route listings.

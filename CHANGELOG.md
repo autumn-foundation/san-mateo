@@ -265,6 +265,11 @@ version change can break the API.
   stopped. The grant MCP server has a `grant_release` tool.
   `SanMateo::release_grant` and `GrantRelease` in Rust.
   `policy::grant_release_reaches`, proved in Verus. ADR 0040.
+- **`Store::list_end_user_grants`.** The grant tree, the grant runway, the
+  grant fit, a grant release and a security event read all grants of the
+  environment to find those of one end user. Now they read only the grants
+  of that end user. The method has a default that filters `list_grants`,
+  so a store of your own still compiles. No migration.
 - **`Store::list_connection_keys` and `Store::get_connections`.** The sync
   scheduler and `GET /sync/status` read only the id and the connection id
   of each connection of an integration, not the full rows. The scheduler
@@ -334,6 +339,12 @@ version change can break the API.
 
 ### Changed
 
+- **An MCP tool call does not build the REST router again.** Each tool call
+  of `POST /mcp` and `POST /grant/mcp` made all the routes of the API, used
+  one of them and dropped them. Now an API router keeps one REST router for
+  its tool calls. The first tool call makes it. A `proxy` tool call with a
+  4 KiB reply uses 48.2 % fewer instructions and 50.9 % fewer heap blocks.
+  The replies do not change. See `docs/perf/grant_mcp/`.
 - **The connect pages tell the person what to do next.** Each error page
   and each form error has a next step, such as "Go back to the app to get
   a new link". A provider error shows no developer text, and the code has
