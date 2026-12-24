@@ -99,7 +99,9 @@ Identity working group (SEP-1932), and MCP SDKs ship it.
   token of a workload assertion or of a token exchange too. A subject
   grant that requires DPoP needs a proof of its key, else the exchange is
   `invalid_dpop_proof`, so a stolen bound token does not become an
-  unbound child. The child is bound to the key of the proof.
+  unbound child. A subject grant that requires DPoP and has no key is
+  bound to the key of the proof, as on a holder route. The child is bound
+  to the key of the proof too.
 - **ID-JAG `cnf`.** An ID-JAG with `cnf.jkt` (ADR 0021) needs a proof of
   that key at the token endpoint. A `cnf` with no `jkt` is refused. The
   new token is bound to the key.
