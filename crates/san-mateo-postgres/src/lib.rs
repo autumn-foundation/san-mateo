@@ -27,7 +27,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use deadpool::managed::{Hook, HookError};
 use diesel::prelude::*;
-use diesel::sql_types::{Bool, Text, Timestamptz};
+use diesel::sql_types::{Bool, Nullable, Record, Text, Timestamptz, Uuid as SqlUuid};
 use diesel_async::pooled_connection::{
     AsyncDieselConnectionManager, ManagerConfig, PoolError, PoolableConnection as _,
     RecyclingMethod,
@@ -175,6 +175,10 @@ fn from_micros(us: i64) -> Result<DateTime<Utc>> {
     DateTime::<Utc>::from_timestamp_micros(us)
         .ok_or_else(|| Error::Invalid("a time is out of range".to_owned()))
 }
+
+// `ROW(a, b) > ROW($1, $2)`. A typed operator, not an SQL literal: diesel
+// prepares a query with an SQL literal again on each call.
+diesel::infix_operator!(RowAfter, " > ", backend: diesel::pg::Pg);
 
 /// The advisory lock key of the migration runner.
 const MIGRATION_LOCK: i64 = 0x5341_4e4d_4154_454f;
@@ -994,11 +998,15 @@ impl Store for PgStore {
             .filter(cn::credentials_expires_at.lt(before))
             .into_boxed();
         if let Some((t, id)) = after {
-            q = q.filter(
-                cn::credentials_expires_at
-                    .gt(t)
-                    .or(cn::credentials_expires_at.eq(t).and(cn::id.gt(id))),
-            );
+            // A row comparison is a bound of `sm_connections_expiry`: the
+            // page starts at the cursor. With `expiry > $1 OR (expiry = $1
+            // AND id > $2)`, Postgres reads each row before the cursor and
+            // filters it.
+            type Key = Record<(Nullable<Timestamptz>, SqlUuid)>;
+            q = q.filter(RowAfter::new(
+                (cn::credentials_expires_at, cn::id).into_sql::<Key>(),
+                (t, id).into_sql::<Key>(),
+            ));
         }
         let rows: Vec<rows::ConnectionDb> = q
             .order((cn::credentials_expires_at.asc(), cn::id.asc()))
@@ -1643,7 +1651,12 @@ impl Store for PgStore {
                     LastAction::Updated => "(deleted_at IS NULL AND created_at <> updated_at)",
                 })
                 .collect();
-            q = q.filter(diesel::dsl::sql::<Bool>(&parts.join(" OR ")));
+            // The parentheses keep the `OR` inside the filter. Without them,
+            // `AND` binds first and the query leaves the connection.
+            q = q.filter(diesel::dsl::sql::<Bool>(&format!(
+                "({})",
+                parts.join(" OR ")
+            )));
         }
         let mut c = self.conn().await?;
         let rows: Vec<rows::RecordDb> = q
