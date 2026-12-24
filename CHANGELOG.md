@@ -468,6 +468,14 @@ version change can break the API.
   `cargo xtask bench sync_run` (a sync that reads and saves 1,000
   contacts): instructions -25.2 %, heap blocks -58.3 %, heap bytes
   -39.5 % for each run (`docs/perf/sync_run/README.md`).
+- **A grant proxy call reads its connection one time.** `grant_proxy`
+  picks the connection of the end user, then the proxy read the same row
+  from the store again. Now the proxy uses the row that the grant picked:
+  one `SELECT` less for each grant call on Postgres and SQLite. With no
+  call policy hook, the call makes no `PolicyCall`. The `grant_proxy`
+  workload (`cargo xtask bench grant_proxy`) goes from 163,271 to 154,735
+  instructions (-5.2 %) and from 213 to 187 heap blocks (-12.2 %) for each
+  call (`docs/perf/grant_proxy/README.md`).
 - **The core uses the 0.11 generation of the RustCrypto hashes and AEAD.**
   `hmac` 0.13, `sha1` 0.11, `sha2` 0.11 and `aes-gcm` 0.11, with no
   default features that the core does not use. These crates are not in
