@@ -800,6 +800,92 @@ pub struct SyncStateRow {
     pub checkpoint: Option<String>,
 }
 
+/// A column with sealed values (ADR 0052).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SealedColumn {
+    /// The OAuth client secret of an integration. The row is the
+    /// environment and the integration key.
+    ClientSecret,
+    /// The secret of the inbound provider webhooks of an integration. The
+    /// row is the environment and the integration key.
+    InboundWebhookSecret,
+    /// The webhook signing key of an environment. The row is the
+    /// environment.
+    WebhookSigningKey,
+    /// The credentials of a connection. The row is the environment, the
+    /// integration key and the connection id.
+    Credentials,
+    /// The checkpoint of a sync. The row is the internal connection id and
+    /// the sync name.
+    Checkpoint,
+    /// The data of a record. The row is the internal connection id, the
+    /// model and the record id.
+    Record,
+    /// The PKCE verifier of an OAuth session. The row is the state hash.
+    PkceVerifier,
+}
+
+impl SealedColumn {
+    /// Each column.
+    pub const ALL: [Self; 7] = [
+        Self::ClientSecret,
+        Self::InboundWebhookSecret,
+        Self::WebhookSigningKey,
+        Self::Credentials,
+        Self::Checkpoint,
+        Self::Record,
+        Self::PkceVerifier,
+    ];
+
+    /// The first part of the AAD of a value. The parts of the row follow.
+    #[must_use]
+    pub const fn aad_label(self) -> &'static str {
+        match self {
+            Self::ClientSecret => "integration",
+            Self::InboundWebhookSecret => "integration_webhook_secret",
+            Self::WebhookSigningKey => "environment_webhook_signing_key",
+            Self::Credentials => "connection",
+            Self::Checkpoint => "sync_checkpoint",
+            Self::Record => "record",
+            Self::PkceVerifier => "oauth",
+        }
+    }
+
+    /// The name to show for a count of values.
+    #[must_use]
+    pub const fn plural(self) -> &'static str {
+        match self {
+            Self::ClientSecret => "client secrets",
+            Self::InboundWebhookSecret => "inbound webhook secrets",
+            Self::WebhookSigningKey => "webhook signing keys",
+            Self::Credentials => "credentials",
+            Self::Checkpoint => "checkpoints",
+            Self::Record => "records",
+            Self::PkceVerifier => "PKCE verifiers",
+        }
+    }
+}
+
+/// A stored sealed value and its row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedValue {
+    /// The parts of the row key. See [`SealedColumn`].
+    pub row: Vec<String>,
+    /// The sealed value.
+    pub sealed: String,
+}
+
+/// A new seal of a stored value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedChange {
+    /// The parts of the row key. See [`SealedColumn`].
+    pub row: Vec<String>,
+    /// The sealed value that the store must still have.
+    pub from: String,
+    /// The new sealed value.
+    pub to: String,
+}
+
 /// Storage for San Mateo.
 #[async_trait]
 pub trait Store: Send + Sync + 'static {
@@ -1234,4 +1320,25 @@ pub trait Store: Send + Sync + 'static {
     async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>>;
     /// Adds or replaces the stored settings of an environment.
     async fn put_environment_state(&self, row: EnvironmentStateRow) -> Result<()>;
+    /// Counts the sealed values of `column`, in all environments, by the key
+    /// id in the value (`sm1.<key id>.`). A value with no such prefix counts
+    /// under a text that is not a valid key id. An empty value (a pruned
+    /// record) does not count. The order is not fixed.
+    async fn count_sealed(&self, column: SealedColumn) -> Result<Vec<(String, u64)>>;
+    /// Lists the sealed values of `column`, in all environments, that do not
+    /// start with `skip` and are not empty. At most `limit` values, in a
+    /// fixed order of the row key, only rows after the row `after`.
+    async fn list_sealed(
+        &self,
+        column: SealedColumn,
+        skip: &str,
+        after: Option<&[String]>,
+        limit: u32,
+    ) -> Result<Vec<SealedValue>>;
+    /// Writes each change whose row still has the value `from`. It changes
+    /// no other field: no version and no time. Returns the number of
+    /// written changes. Each change is its own compare-and-set. The changes
+    /// are not always one transaction.
+    async fn replace_sealed(&self, column: SealedColumn, changes: Vec<SealedChange>)
+    -> Result<u64>;
 }

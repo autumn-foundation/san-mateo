@@ -8,6 +8,13 @@ version change can break the API.
 
 ### Added
 
+- **End an encryption key rotation.** `san-mateo keys`
+  (`SanMateo::encryption_keys`) shows how many stored values each
+  encryption key still seals, and which key you can remove.
+  `san-mateo reseal` (`SanMateo::reseal`) seals the values of the old keys
+  again with the active key, while the servers run. `policy::key_state`
+  decides when a key is unused, and the Verus spec proves that its removal
+  loses nothing. ADR 0052.
 - **Error shape for a wrong path or method.** A wrong method on a known
   path gives 405 with the error code `method_not_allowed` in the API error
   shape; the `Allow` header stays. New `api::unknown_route`: the fallback
@@ -189,6 +196,8 @@ version change can break the API.
   `rules`, `GrantCheck` has `window_calls_left`, `IntegrationFit` has
   the method and tool fields, and `McpToken` has
   `authorization_details`.
+- A `Store` of your own needs three new methods: `count_sealed`,
+  `list_sealed` and `replace_sealed`. No migration.
 - `GrantSpec`, `NarrowSpec`, `Grant`, `GrantRow`, `GrantCheck`,
   `TrustedIssuer`, `TrustedWorkload` and `McpApproval::Grant` have a new `approval` (or
   `needs_approval`) field. A struct literal must set it:

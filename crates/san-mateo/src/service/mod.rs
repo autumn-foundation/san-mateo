@@ -106,6 +106,8 @@ pub use webhook_explain::{
 };
 mod scope_gaps;
 pub use scope_gaps::IntegrationScopeGaps;
+mod key_rotation;
+pub use key_rotation::{KeyReport, KeyState, KeyUse, ResealReport};
 mod grant_dpop;
 pub use grant_dpop::TokenPresentation;
 mod grant_fit;

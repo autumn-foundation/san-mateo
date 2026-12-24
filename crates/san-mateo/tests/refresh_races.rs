@@ -22,7 +22,8 @@ use san_mateo::store::{
     ApiKeyRow, ApprovalMode, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
     EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantCharge, GrantIntegration, GrantRow,
     GrantWindowRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow,
-    McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, SyncStateRow, Upserted,
+    McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, SealedChange, SealedColumn,
+    SealedValue, SyncStateRow, Upserted,
 };
 use san_mateo::transport::{HttpRequest, HttpResponse, TransportError};
 use san_mateo::{
@@ -505,6 +506,25 @@ impl Store for Flaky {
     }
     async fn put_environment_state(&self, row: EnvironmentStateRow) -> Result<()> {
         self.inner.put_environment_state(row).await
+    }
+    async fn count_sealed(&self, column: SealedColumn) -> Result<Vec<(String, u64)>> {
+        self.inner.count_sealed(column).await
+    }
+    async fn list_sealed(
+        &self,
+        column: SealedColumn,
+        skip: &str,
+        after: Option<&[String]>,
+        limit: u32,
+    ) -> Result<Vec<SealedValue>> {
+        self.inner.list_sealed(column, skip, after, limit).await
+    }
+    async fn replace_sealed(
+        &self,
+        column: SealedColumn,
+        changes: Vec<SealedChange>,
+    ) -> Result<u64> {
+        self.inner.replace_sealed(column, changes).await
     }
 }
 
