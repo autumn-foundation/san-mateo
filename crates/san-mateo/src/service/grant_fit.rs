@@ -47,6 +47,12 @@ pub struct IntegrationFit {
     pub tools: Option<Vec<String>>,
     /// The tools that the fit keeps: those of the allowed tool calls.
     pub fit_tools: Option<Vec<String>>,
+    /// The path patterns of the grant. `None`: each path.
+    pub paths: Option<Vec<String>>,
+    /// The paths of the allowed proxy calls, each with its number of
+    /// calls. [`SanMateo::grant_path_fit`] makes path patterns from them
+    /// (ADR 0055).
+    pub used_paths: BTreeMap<String, u64>,
 }
 
 impl IntegrationFit {
@@ -154,6 +160,7 @@ struct Used {
     writes: u64,
     methods: u16,
     tools: BTreeSet<String>,
+    paths: BTreeMap<String, u64>,
 }
 
 /// The grant `root` and each grant that was narrowed from it, root first.
@@ -236,6 +243,7 @@ impl SanMateo {
                             e.tools.insert(c.path.clone());
                         } else {
                             e.methods |= method_bit(&c.method);
+                            *e.paths.entry(c.path.clone()).or_default() += 1;
                         }
                     }
                 } else {
@@ -270,6 +278,8 @@ impl SanMateo {
                             .cloned()
                             .collect()
                     }),
+                    paths: i.paths.clone(),
+                    used_paths: used.paths,
                 }
             })
             .collect();
@@ -349,6 +359,8 @@ mod tests {
                     fit_methods: None,
                     tools: None,
                     fit_tools: None,
+                    paths: None,
+                    used_paths: BTreeMap::new(),
                 })
                 .collect(),
             refused: BTreeMap::new(),

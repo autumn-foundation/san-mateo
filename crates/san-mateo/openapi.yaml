@@ -2212,6 +2212,79 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /grants/{id}/fit/paths:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Grants]
+      operationId: getGrantPathFit
+      x-scope: "environment:grants:read"
+      summary: Finds the path patterns that the past calls of the grant show.
+      description: |
+        Reads the call log entries that `GET /grants/{id}/fit` reads, and
+        adds path patterns (ADR 0047) for the allowed proxy calls. A
+        segment that looks like an id becomes `*`. While there are more
+        than 16 patterns, the patterns that differ in one segment become
+        one. `narrow` is a body for `POST /grants/narrow`: the child grant
+        allows each counted call, and no path that the grant refuses.
+        `fit_paths` is `null` when the fit keeps the paths of the grant,
+        and `kept_because` says why: `not_plain` (a past path that no
+        pattern matches), `too_long`, or `too_varied` (more than 16
+        patterns). The paths are caller text. The reply holds no token and
+        no body. The result is advice: a `*` allows more than the past
+        calls, so read the list first. See ADR 0055.
+      responses:
+        "200":
+          description: The path fit.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [grant_id, change, grants, calls_read, complete, since, integrations, narrow]
+                    properties:
+                      grant_id: { type: string, format: uuid }
+                      change: { type: string, enum: [none, narrow, unused] }
+                      grants: { type: integer, description: The grant and each grant that was narrowed from it. }
+                      calls_read: { type: integer }
+                      complete: { type: boolean, description: "false when a call log has more entries than the fit reads." }
+                      since: { type: [string, "null"], format: date-time }
+                      integrations:
+                        type: array
+                        items:
+                          type: object
+                          required: [key, calls, distinct_paths, paths, fit_paths, kept_because]
+                          properties:
+                            key: { type: string }
+                            calls: { type: integer, description: The allowed proxy calls. }
+                            distinct_paths: { type: integer }
+                            paths: { type: [array, "null"], items: { type: string }, description: The path patterns of the grant. }
+                            fit_paths:
+                              type: [array, "null"]
+                              maxItems: 16
+                              items:
+                                type: object
+                                required: [path, calls, distinct_paths]
+                                properties:
+                                  path: { type: string }
+                                  calls: { type: integer }
+                                  distinct_paths: { type: integer }
+                            kept_because: { type: [string, "null"], enum: [not_plain, too_long, too_varied, null] }
+                      narrow:
+                        type: object
+                        properties:
+                          integrations:
+                            type: array
+                            items: { $ref: "#/components/schemas/GrantIntegration" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /grants/{id}/tree:
     parameters:
       - name: id

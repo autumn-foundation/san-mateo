@@ -33,6 +33,14 @@ version change can break the API.
   pushes each SET to its streams, with retries. The key set is at
   `GET /ssf/{env}/jwks.json`, the metadata at
   `GET /.well-known/ssf-configuration/ssf/{env}`. New `sig::rs256_public`.
+- **Learn the path rules of a grant from its calls.** `GET
+  /grants/{id}/fit/paths` (scope `environment:grants:read`) and
+  `SanMateo::grant_path_fit` read the call log of a grant and give at most
+  16 path patterns for each integration, for example
+  `/repos/acme/web/issues/*`. `narrow` is a body for `POST
+  /grants/narrow`: it allows each past call, and no path that the grant
+  refuses. `verus/policy.rs` proves that a joined pattern loses no path.
+  `IntegrationFit` has the new fields `paths` and `used_paths`. ADR 0055.
 - **A GitHub App in the `[san_mateo]` table.** `integration.app_link` is
   the public link of the app. `apply_integrations` puts it in
   `custom.app_link` and keeps the other custom keys. A file with no
