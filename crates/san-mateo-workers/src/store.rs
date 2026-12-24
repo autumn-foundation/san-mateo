@@ -1899,12 +1899,9 @@ impl Store for DoStore {
     async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
         let (env, end_user) = (env.to_owned(), end_user_id.to_owned());
         self.read(move |c| {
-            c.prepare(&format!(
-                "SELECT {GRANT_COLUMNS} FROM sm_grants WHERE environment = ?1 \
-                 AND end_user_id = ?2 ORDER BY created_at, id"
-            ))?
-            .query_map(params![env, end_user], read_grant)?
-            .collect()
+            c.prepare(&end_user_grants_sql())?
+                .query_map(params![env, end_user], read_grant)?
+                .collect()
         })
         .await
     }
@@ -2511,6 +2508,15 @@ enum GrantInsert {
 /// A count as SQLite stores it. A count past `i64::MAX` saturates.
 fn count(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// The SQL of the grants of an end user. `sm_grants_end_user` gives the rows
+/// in this order.
+fn end_user_grants_sql() -> String {
+    format!(
+        "SELECT {GRANT_COLUMNS} FROM sm_grants WHERE environment = ?1 \
+         AND end_user_id = ?2 ORDER BY created_at, id"
+    )
 }
 
 fn read_grant(r: &Row<'_>) -> sql::Result<GrantRow> {

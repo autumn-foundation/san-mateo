@@ -2090,12 +2090,9 @@ impl Store for SqliteStore {
     async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
         let (env, end_user) = (env.to_owned(), end_user_id.to_owned());
         self.read(move |c| {
-            c.prepare(&format!(
-                "SELECT {GRANT_COLUMNS} FROM sm_grants WHERE environment = ?1 \
-                 AND end_user_id = ?2 ORDER BY created_at, id"
-            ))?
-            .query_map(params![env, end_user], read_grant)?
-            .collect()
+            c.prepare(&end_user_grants_sql())?
+                .query_map(params![env, end_user], read_grant)?
+                .collect()
         })
         .await
     }
@@ -2704,6 +2701,15 @@ fn count(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
+/// The SQL of the grants of an end user. `sm_grants_end_user` gives the rows
+/// in this order.
+fn end_user_grants_sql() -> String {
+    format!(
+        "SELECT {GRANT_COLUMNS} FROM sm_grants WHERE environment = ?1 \
+         AND end_user_id = ?2 ORDER BY created_at, id"
+    )
+}
+
 fn read_grant(r: &Row<'_>) -> rusqlite::Result<GrantRow> {
     let parent: Option<String> = r.get(2)?;
     let parent_id = parent
@@ -2989,6 +2995,25 @@ mod tests {
             "{plan:?}"
         );
         assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
+    }
+
+    /// The grants of an end user come from their own index, in the order of
+    /// the list: no read of the other grants of the environment, no sort.
+    #[test]
+    fn the_grant_list_of_an_end_user_reads_its_index() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(&full_migrations_sql()).unwrap();
+        let plan: Vec<String> = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", end_user_grants_sql()))
+            .unwrap()
+            .query_map(["prod", "user-1"], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            plan,
+            ["SEARCH sm_grants USING INDEX sm_grants_end_user (environment=? AND end_user_id=?)"]
+        );
     }
 
     #[test]

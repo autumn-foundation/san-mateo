@@ -1641,6 +1641,8 @@ struct Counts {
     key_reads: u64,
     /// The reads of all grants of the environment.
     grant_lists: u64,
+    /// The VM steps or the buffers of the `grant reads` workload.
+    grant_cost: u64,
     /// The pages of the refresh sweep: statements and cost.
     sweep_pages: (u64, u64),
 }
@@ -1884,6 +1886,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         hook_cost,
         key_reads,
         grant_lists,
+        grant_cost: grant_reads_m.profile.values().map(|s| s.cost).sum(),
         sweep_pages,
     };
     (out, counts)
@@ -1965,6 +1968,7 @@ async fn main() {
                 hook_cost,
                 key_reads,
                 grant_lists,
+                grant_cost,
                 sweep_pages,
             } = counts;
             // Write the profile before the checks: a failed check also shows
@@ -1980,6 +1984,18 @@ async fn main() {
                 0,
                 "{} read all grants of the environment {grant_lists} times",
                 probe.name()
+            );
+            // The index gives the grants of the end user, so the cost of a
+            // request does not grow with the grants of the environment.
+            let limit = match probe {
+                Probe::Sqlite { .. } => 2_500,
+                Probe::Postgres { .. } => 100,
+            } * grant_reads::REQUESTS as u64;
+            assert!(
+                grant_cost <= limit,
+                "{} used {grant_cost} for {} grant reads, the limit is {limit}",
+                probe.name(),
+                grant_reads::REQUESTS
             );
             // In both stores, a sync state write is one upsert: no
             // transaction, no check of the connection and no read before
