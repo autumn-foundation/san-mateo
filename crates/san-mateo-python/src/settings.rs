@@ -98,7 +98,7 @@ impl Settings {
     }
 
     /// The integrations. Each one is a dict with `key`, `provider`,
-    /// `client_id`, `client_secret_env` and `scopes`.
+    /// `client_id`, `client_secret_env`, `scopes` and `app_link`.
     ///
     /// # Errors
     ///
@@ -113,6 +113,7 @@ impl Settings {
             d.set_item("client_id", &i.client_id)?;
             d.set_item("client_secret_env", &i.client_secret_env)?;
             d.set_item("scopes", &i.scopes)?;
+            d.set_item("app_link", &i.app_link)?;
             list.append(d)?;
         }
         Ok(list)

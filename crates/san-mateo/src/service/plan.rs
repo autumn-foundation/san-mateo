@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use super::SanMateo;
+use super::{APP_LINK, SanMateo};
 use crate::credentials::Credentials;
 use crate::error::Result;
 use crate::secret::Secret;
@@ -81,6 +81,8 @@ pub struct IntegrationPlan {
     pub action: PlanAction,
     /// `true` when apply writes another client id.
     pub client_id_changes: bool,
+    /// `true` when apply writes another app link.
+    pub app_link_changes: bool,
     /// The scopes of the table that the integration does not have.
     pub scopes_added: Vec<String>,
     /// The scopes of the integration that the table does not have.
@@ -162,6 +164,9 @@ impl fmt::Display for IntegrationsPlan {
             write!(f, "{mark} {} ({}): {what}", i.key, i.provider)?;
             if i.client_id_changes {
                 write!(f, "; client id")?;
+            }
+            if i.app_link_changes {
+                write!(f, "; app link")?;
             }
             if !i.scopes_added.is_empty() || !i.scopes_removed.is_empty() {
                 write!(f, "; scopes")?;
@@ -309,12 +314,22 @@ impl SanMateo {
             (r.client_id.clone(), r.scopes.as_slice())
         });
         let client_id_changes = row.is_some() && stored_id != wanted_id;
+        // Apply keeps the stored link when the table has none.
+        let app_link_changes = row.is_some_and(|r| {
+            i.app_link
+                .as_ref()
+                .is_some_and(|link| r.custom.get(APP_LINK) != Some(link))
+        });
         let action = match row {
             Some(r) if r.provider != i.provider => PlanAction::ProviderConflict {
                 stored: r.provider.clone(),
             },
             Some(r) => {
-                if client_id_changes || r.scopes != i.scopes || secret_plan == SecretPlan::Write {
+                if client_id_changes
+                    || app_link_changes
+                    || r.scopes != i.scopes
+                    || secret_plan == SecretPlan::Write
+                {
                     PlanAction::Update
                 } else {
                     PlanAction::Unchanged
@@ -333,6 +348,7 @@ impl SanMateo {
             provider: i.provider.clone(),
             action,
             client_id_changes,
+            app_link_changes,
             scopes_added: minus(&i.scopes, stored_scopes),
             scopes_removed: minus(stored_scopes, &i.scopes),
             secret: secret_plan,
@@ -418,6 +434,7 @@ mod tests {
             provider: "p".into(),
             action,
             client_id_changes: false,
+            app_link_changes: false,
             scopes_added: vec![],
             scopes_removed: vec![],
             secret,
