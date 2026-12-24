@@ -334,6 +334,12 @@ version change can break the API.
 
 ### Changed
 
+- **An MCP tool call does not build the REST router again.** Each tool call
+  of `POST /mcp` and `POST /grant/mcp` made all the routes of the API, used
+  one of them and dropped them. Now an API router keeps one REST router for
+  its tool calls. The first tool call makes it. A `proxy` tool call with a
+  4 KiB reply uses 48.2 % fewer instructions and 50.9 % fewer heap blocks.
+  The replies do not change. See `docs/perf/grant_mcp/`.
 - **The connect pages tell the person what to do next.** Each error page
   and each form error has a next step, such as "Go back to the app to get
   a new link". A provider error shows no developer text, and the code has
