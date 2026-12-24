@@ -393,6 +393,14 @@ version change can break the API.
   the uses before that one. `cargo xtask bench webhook_receive` (a GitHub
   `push` of 5 KiB): instructions -21.7 %, heap blocks -43.4 % for each
   call (`docs/perf/webhook_receive/README.md`).
+- **The connection list and the provider list make no copy of the rows for
+  the reply.** `GET /connections` and `GET /providers` write each item from
+  its row, not from a `serde_json::Value` tree. The bytes do not change.
+  `cargo xtask bench connections_list` (500 connections): instructions
+  -54.7 %, heap blocks -74.3 % for each call. `cargo xtask bench
+  providers_list` (1000 providers): instructions -63.3 %, heap blocks
+  -99.6 % (`docs/perf/connections_list/README.md`,
+  `docs/perf/providers_list/README.md`).
 
 ### Fixed
 

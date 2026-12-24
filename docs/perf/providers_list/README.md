@@ -27,3 +27,19 @@ The cost of one call (callgrind, inclusive):
 The trees take 13,333 of the 13,390 heap blocks. With the pinned Nango
 catalog (1048 providers, not in the repository) one call takes 13,095,901
 instructions and 14,125 heap blocks.
+
+## After: each item borrows its provider
+
+`api::list_items::ProviderItem` holds references to the fields of the
+provider, and `axum::Json` writes them directly. The bytes of the reply do
+not change. The test `the_provider_list_has_exact_bytes`
+(`crates/san-mateo/tests/list_replies.rs`) is from before the change and
+passes with no change.
+
+| Counter | Before | After | Change |
+|---|---|---|---|
+| Instructions | 12,357,752 | 4,535,577 | -63.3 % |
+| Heap blocks | 13,390 | 55 | -99.6 % |
+| Heap bytes | 1,384,062 | 607,834 | -56.1 % |
+
+Of the rest, 98.2 % is the write of the JSON text.

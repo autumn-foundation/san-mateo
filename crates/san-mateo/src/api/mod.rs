@@ -28,9 +28,9 @@ use crate::proxy::ProxyRequest;
 use crate::secret::Secret;
 use crate::service::{
     APP_LINK, ApiKey, CONNECT_TOKEN_PREFIX, ConnectOptions, ConnectSession, ConnectSessionCreated,
-    ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary, GetOptions, HealthQuery,
-    ImportConnection, InboundReply, Integration, IntegrationPatch, NewIntegration, Principal,
-    RecordsRequest, SanMateo, SyncStatusEntry, TriggerOptions,
+    ConnectSessionInput, Connection, ConnectionPatch, GetOptions, HealthQuery, ImportConnection,
+    InboundReply, Integration, IntegrationPatch, NewIntegration, Principal, RecordsRequest,
+    SanMateo, SyncStatusEntry, TriggerOptions,
 };
 use crate::store::ConnectionFilter;
 
@@ -39,6 +39,7 @@ mod grant_approvals;
 mod grant_mcp;
 mod grants;
 mod html;
+mod list_items;
 pub mod mcp;
 mod mcp_oauth;
 mod mcp_protocol;
@@ -622,20 +623,6 @@ fn integration_json(i: &Integration, provider_mode: Option<&str>, credentials: b
     v
 }
 
-fn summary_json(c: &ConnectionSummary) -> Value {
-    json!({
-        "id": c.id,
-        "connection_id": c.connection_id,
-        "provider_config_key": c.provider_config_key,
-        "provider": c.provider,
-        "created": rfc3339(c.created_at),
-        "metadata": c.metadata,
-        "end_user": end_user_json(c.end_user.as_ref(), None),
-        "tags": c.tags,
-        "errors": if c.refresh_exhausted { json!([{"type": "auth", "log_id": ""}]) } else { json!([]) },
-    })
-}
-
 fn connection_json(c: &Connection) -> Value {
     json!({
         "id": c.id,
@@ -889,22 +876,9 @@ async fn health() -> axum::Json<Value> {
     axum::Json(json!({"status": "ok"}))
 }
 
-async fn list_providers(_env: Env, State(san): State<SanMateo>) -> axum::Json<Value> {
-    let list: Vec<Value> = san
-        .catalog()
-        .iter()
-        .map(|p| {
-            json!({
-                "name": p.name,
-                "display_name": p.display_name,
-                "auth_mode": p.auth_mode,
-                "categories": p.categories,
-                "docs": p.docs,
-                "supported": p.auth_mode.is_supported(),
-            })
-        })
-        .collect();
-    axum::Json(list_reply("data", list))
+async fn list_providers(_env: Env, State(san): State<SanMateo>) -> Response {
+    let data = san.catalog().iter().map(|p| (&**p).into()).collect();
+    axum::Json(list_items::ProviderList { data }).into_response()
 }
 
 async fn get_provider(
@@ -1537,7 +1511,7 @@ async fn list_connections(
     Env(env): Env,
     State(san): State<SanMateo>,
     RawQuery(q): RawQuery,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<Response> {
     let pairs = query_pairs(q.as_deref());
     let get = |names: &[&str]| {
         names
@@ -1551,13 +1525,9 @@ async fn list_connections(
         end_user_id: get(&["endUserId", "end_user_id"]),
         connection_config: None,
     };
-    let list: Vec<Value> = san
-        .list_connections(&env, &filter)
-        .await?
-        .iter()
-        .map(summary_json)
-        .collect();
-    Ok(axum::Json(list_reply("connections", list)))
+    let list = san.list_connections(&env, &filter).await?;
+    let connections = list.iter().map(Into::into).collect();
+    Ok(axum::Json(list_items::ConnectionList { connections }).into_response())
 }
 
 fn key_from_query(
