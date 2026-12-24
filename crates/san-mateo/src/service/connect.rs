@@ -45,10 +45,63 @@ const USER_SCOPE_PROVIDERS: &[&str] = &["slack"];
 /// Hosts that no safe host pattern accepts.
 const PROBE_HOSTS: &[&str] = &["san-mateo-probe.invalid", "sanmateoprobe"];
 
-/// Returns `true` when `pattern` rejects all probe hosts, so it fixes the
-/// domain of a host value.
-fn pattern_fixes_domain(pattern: &str) -> bool {
-    regex::Regex::new(pattern).is_ok_and(|re| !PROBE_HOSTS.iter().any(|h| re.is_match(h)))
+/// Returns `true` when `pattern` fixes the domain of the host in `value`.
+///
+/// The pattern must reject all probe hosts. It must also reject `value`
+/// with its host, or the last two labels of its host, replaced by a probe
+/// host. A pattern for a full URL, such as `^https://.*$`, rejects a bare
+/// probe host, but it accepts `https://san-mateo-probe.invalid`. Thus it
+/// does not fix the domain.
+fn pattern_fixes_domain(pattern: &str, value: &str) -> bool {
+    let Ok(re) = regex::Regex::new(pattern) else {
+        return false;
+    };
+    if PROBE_HOSTS.iter().any(|h| re.is_match(h)) {
+        return false;
+    }
+    domain_probes(value).is_some_and(|probes| !probes.iter().any(|p| re.is_match(p)))
+}
+
+/// Returns `value` with another domain in it: once with its host replaced
+/// by a probe host, and once with the last two labels of its host replaced.
+/// Returns `None` when the host has no dot, or when the host of `value` as
+/// a URL is not in its text (for example a punycode, percent-encoded or
+/// numeric host). Then the check cannot swap the domain, so the pattern
+/// does not fix it.
+fn domain_probes(value: &str) -> Option<Vec<String>> {
+    let lower = value.to_ascii_lowercase();
+    let host = url::Url::parse(&lower)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .map_or_else(
+            || {
+                lower
+                    .split(['/', ':', '?', '#', '@'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            },
+            |h| h.trim_start_matches('[').trim_end_matches(']').to_owned(),
+        );
+    if !host.contains('.') {
+        return None;
+    }
+    let at = lower.find(&host)?;
+    let labels: Vec<&str> = host.split('.').collect();
+    let keep = labels.len().saturating_sub(2);
+    let probe = PROBE_HOSTS[0];
+    let site = if keep == 0 {
+        probe.to_owned()
+    } else {
+        format!("{}.{probe}", labels[..keep].join("."))
+    };
+    let (head, tail) = (&value[..at], &value[at + host.len()..]);
+    Some(
+        [probe.to_owned(), site]
+            .iter()
+            .map(|h| format!("{head}{h}{tail}"))
+            .collect(),
+    )
 }
 
 /// Returns the URL templates of a provider.
@@ -473,8 +526,16 @@ impl SanMateo {
     ) -> Result<()> {
         let vars = json!({ "connectionConfig": cfg });
         for key in keys {
+            let value = match cfg.get(key) {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+                None => String::new(),
+            };
             let safe = provider.connection_config.get(key).is_some_and(|s| {
-                !s.allowed.is_empty() || s.pattern.as_deref().is_some_and(pattern_fixes_domain)
+                !s.allowed.is_empty()
+                    || s.pattern
+                        .as_deref()
+                        .is_some_and(|p| pattern_fixes_domain(p, &value))
             });
             if safe {
                 continue;
@@ -1391,5 +1452,55 @@ mod tests {
         schema.pattern = None;
         schema.allowed = vec!["eu".to_owned(), "us".to_owned()];
         assert!(message(&schema).ends_with("use one of: eu, us"));
+    }
+
+    const SALESFORCE: &str = r"^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*\.(salesforce|force)\.com$";
+
+    #[test]
+    fn a_domain_pattern_fixes_the_domain_of_its_values() {
+        assert!(pattern_fixes_domain(SALESFORCE, "acme.my.salesforce.com"));
+        assert!(pattern_fixes_domain(SALESFORCE, "Acme.My.Salesforce.com"));
+        assert!(pattern_fixes_domain(
+            r"^https://[a-z0-9-]+\.example\.com$",
+            "https://acme.example.com"
+        ));
+    }
+
+    #[test]
+    fn a_url_pattern_does_not_fix_the_domain() {
+        for value in [
+            "https://attacker.example.com",
+            "https://acme.my.salesforce.com",
+            "https://1.2.3.4",
+        ] {
+            assert!(!pattern_fixes_domain("^https://.*$", value), "{value}");
+        }
+        assert!(!pattern_fixes_domain(
+            r"^https?://.+[^/]$",
+            "http://attacker.example.com:8443/x"
+        ));
+    }
+
+    #[test]
+    fn a_host_that_is_not_in_the_text_does_not_pass() {
+        // A numeric, percent-encoded or non-ASCII host gets another form in
+        // the URL: the check cannot swap its domain.
+        for value in [
+            "https://16909060",
+            "https://attacker%2Eexample.com",
+            "https://\u{430}ttacker.example.com",
+            "https://intranet",
+        ] {
+            assert!(!pattern_fixes_domain("^https://.*$", value), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_that_accepts_a_probe_host_does_not_fix_the_domain() {
+        assert!(!pattern_fixes_domain(
+            "^[a-z0-9.-]+$",
+            "acme.my.salesforce.com"
+        ));
+        assert!(!pattern_fixes_domain("(", "acme.example.com"));
     }
 }
