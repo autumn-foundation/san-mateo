@@ -584,6 +584,9 @@ fn remote_error(status: u16, code: &str, body: &[u8]) -> Error {
         "authorization_denied" => {
             remote_provider_error("authorization_denied", &body["error"], &message)
         }
+        "authorization_failed" => {
+            remote_provider_error("authorization_failed", &body["error"], &message)
+        }
         "connection_test_failed" => {
             remote_provider_error("connection_test_failed", &body["error"], &message)
         }
@@ -658,6 +661,7 @@ mod tests {
             Error::ForbiddenHost(m()),
             Error::Conflict(m()),
             provider("authorization_denied"),
+            provider("authorization_failed"),
             provider("connection_test_failed"),
             provider("refresh_failed"),
             provider("request_token_failed"),
@@ -747,6 +751,7 @@ mod tests {
         ("invalid_template", "invalid_template"),
         ("forbidden_host", "forbidden_host"),
         ("authorization_denied", "authorization_denied"),
+        ("authorization_failed", "authorization_failed"),
         ("connection_test_failed", "connection_test_failed"),
         ("refresh_failed", "refresh_failed"),
         ("request_token_failed", "request_token_failed"),
