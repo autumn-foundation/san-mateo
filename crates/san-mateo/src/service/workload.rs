@@ -23,18 +23,18 @@
 use chrono::{DateTime, Utc};
 
 use super::grant_rules::narrow_rules;
-use super::id_jag::{asked_integrations, grant_error, integration_scopes};
+use super::id_jag::{asked_integrations, grant_error, integration_scopes, key_source_fault};
 use super::mcp_auth::{MCP_SCOPE, token_error};
 use super::{
     GRANT_TOKEN_PREFIX, McpApproval, McpEndpoint, McpToken, McpTokenError, McpTokenRequest,
     NarrowSpec, SanMateo,
 };
 use crate::error::{Error, Result};
-use crate::jwt::{Jwks, Jwt};
+use crate::jwt::Jwt;
 use crate::policy::{
     ASSERTION_ACCEPT, ASSERTION_EXPIRED, ASSERTION_NOT_YET_VALID, ASSERTION_TOO_LONG,
     ASSERTION_UNTRUSTED, ASSERTION_WRONG_AUDIENCE, ASSERTION_WRONG_CLIENT, FIT_DROP, FIT_READ,
-    FIT_WRITE, assertion_check, exchange_access,
+    FIT_WRITE, SENDER_ALLOW, assertion_check, exchange_access,
 };
 use crate::scopes::ScopeSet;
 use crate::store::{ApprovalMode, GrantActor, GrantIntegration, GrantRow};
@@ -138,19 +138,8 @@ impl TrustedWorkload {
                 "a trusted workload needs an issuer".to_owned(),
             ));
         }
-        match (&self.jwks_uri, &self.jwks) {
-            (Some(uri), None) => {
-                let ok = url::Url::parse(uri).is_ok_and(|u| u.scheme() == "https");
-                if !ok {
-                    return Err(bad("jwks_uri must be an https URL"));
-                }
-            }
-            (None, Some(set)) => {
-                if !Jwks::from_value(set).is_ok_and(|k| !k.is_empty()) {
-                    return Err(bad("jwks has no RS256 or ES256 signing key"));
-                }
-            }
-            _ => return Err(bad("set jwks_uri or jwks, not both")),
+        if let Some(why) = key_source_fault(self.jwks_uri.as_deref(), self.jwks.as_ref()) {
+            return Err(bad(why));
         }
         if let Some(domain) = &self.trust_domain
             && !trust_domain_ok(domain)
@@ -488,11 +477,13 @@ impl SanMateo {
         } else {
             None
         };
-        let keys = match (&trust.jwks, &trust.jwks_uri) {
-            (Some(set), _) => Jwks::from_value(set),
-            (None, Some(uri)) => self.key_set(uri, jwt.header_str("kid")).await,
-            (None, None) => Ok(Jwks::default()),
-        };
+        let keys = self
+            .issuer_keys(
+                trust.jwks.as_ref(),
+                trust.jwks_uri.as_deref(),
+                jwt.header_str("kid"),
+            )
+            .await;
         let trusted = workload_typ_ok(jwt.header_str("typ")) && keys.is_ok_and(|k| k.verify(&jwt));
         let issuer = self.mcp_issuer(env);
         let endpoint = format!("{issuer}/token");
@@ -749,11 +740,29 @@ impl SanMateo {
             .map_err(|why| request_error(format!("actor_token: {why}")))
     }
 
+    /// Checks the DPoP key of a token exchange against its subject grant
+    /// (ADR 0046), and binds a subject grant that requires DPoP and has no
+    /// key, as each holder route does. `None`: the proof is absent or of
+    /// another key. A subject grant that does not require DPoP takes a
+    /// request with or without a proof: that proof is for the child only.
+    async fn subject_sender(
+        &self,
+        parent: GrantRow,
+        jkt: Option<&str>,
+    ) -> Result<Option<GrantRow>> {
+        if !parent.require_dpop {
+            return Ok(Some(parent));
+        }
+        let (parent, v) = self.check_or_bind(parent, jkt.is_some(), jkt).await?;
+        Ok((v == SENDER_ALLOW).then_some(parent))
+    }
+
     /// Token exchange with a grant token as the subject. `target` is the
     /// resource and the key of the DPoP proof of the request. A subject
     /// grant that requires DPoP needs a proof of its key, so a stolen bound
-    /// token does not become an unbound child (ADR 0046). The child is
-    /// bound to the key of the proof.
+    /// token does not become an unbound child (ADR 0046). The first good
+    /// proof binds a subject grant with no key. The child is bound to the
+    /// key of the proof.
     async fn exchange_grant(
         &self,
         env: &str,
@@ -779,9 +788,12 @@ impl SanMateo {
         let Some(parent) = parent else {
             return Ok(Err(request_error("subject_token is not valid")));
         };
-        if let Err(e) = subject_key_check(&parent, jkt) {
-            return Ok(Err(e));
-        }
+        let Some(parent) = self.subject_sender(parent, jkt).await? else {
+            return Ok(Err(token_error(
+                "invalid_dpop_proof",
+                "the subject grant needs a DPoP proof of its key",
+            )));
+        };
         let actor = match self.exchange_actor(env, request, now).await {
             Ok(a) => a,
             Err(e) => return Ok(Err(e)),
@@ -852,27 +864,6 @@ fn exchange_reply(created: super::GrantCreated, now: DateTime<Utc>) -> McpToken 
         issued_token_type: Some(ACCESS_TOKEN_TYPE),
         authorization_details: Some(super::to_authorization_details(&created.grant.integrations)),
         dpop_jkt: created.grant.dpop_jkt,
-    }
-}
-
-/// Checks the DPoP key of a token exchange against its subject grant
-/// (ADR 0046). A grant that requires DPoP needs a proof, and a bound grant
-/// needs a proof of its key.
-fn subject_key_check(
-    parent: &GrantRow,
-    jkt: Option<&str>,
-) -> std::result::Result<(), McpTokenError> {
-    let wrong_key = match (&parent.dpop_jkt, jkt) {
-        (Some(bound), Some(key)) => bound != key,
-        _ => parent.require_dpop && jkt.is_none(),
-    };
-    if wrong_key {
-        Err(token_error(
-            "invalid_dpop_proof",
-            "the subject grant needs a DPoP proof of its key",
-        ))
-    } else {
-        Ok(())
     }
 }
 
@@ -990,6 +981,59 @@ mod tests {
         );
         t.end_user_id = Some("acme-bot".to_owned());
         assert_eq!(t.end_user("spiffe://example.org/a"), "acme-bot");
+    }
+
+    /// Characterization of the key source rule (clone class "issuer key
+    /// source"): the exact message for each bad pair of `jwks_uri` and
+    /// `jwks`.
+    #[test]
+    fn key_source_messages_are_fixed() {
+        let set = || Some(crate::jwt::testing::SigningKey::p256("k").jwks());
+        let uri = |u: &str| Some(u.to_owned());
+        let cases = [
+            (uri("https://idp.example.com/keys"), None, None),
+            (None, set(), None),
+            (
+                uri("http://idp.example.com/keys"),
+                None,
+                Some("jwks_uri must be an https URL"),
+            ),
+            (
+                uri("not a url"),
+                None,
+                Some("jwks_uri must be an https URL"),
+            ),
+            (
+                None,
+                Some(serde_json::json!({"keys": []})),
+                Some("jwks has no RS256 or ES256 signing key"),
+            ),
+            (
+                None,
+                Some(serde_json::json!("text")),
+                Some("jwks has no RS256 or ES256 signing key"),
+            ),
+            (
+                uri("https://idp.example.com/keys"),
+                set(),
+                Some("set jwks_uri or jwks, not both"),
+            ),
+            (None, None, Some("set jwks_uri or jwks, not both")),
+        ];
+        for (jwks_uri, jwks, want) in cases {
+            let mut t = spire();
+            t.jwks_uri = jwks_uri;
+            t.jwks = jwks;
+            let got = match t.validate() {
+                Ok(()) => None,
+                Err(Error::Invalid(m)) => Some(m),
+                Err(e) => panic!("not Invalid: {e}"),
+            };
+            assert_eq!(
+                got,
+                want.map(|w| format!("trusted workload {}: {w}", t.issuer))
+            );
+        }
     }
 
     #[test]

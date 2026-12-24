@@ -15,7 +15,7 @@
 //! | `SAN_MATEO_LOOKUP_KEY_ID` | Key id for lookup hashes. Default: the active key. Required with old keys. |
 //! | `SAN_MATEO_ENVIRONMENTS` | Environment ids, comma separated. Default `dev`. |
 //! | `SAN_MATEO_<ENV>_SECRET_KEY` | Secret key of each environment. Required. |
-//! | `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. |
+//! | `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. Default: `<server URL>/oauth/callback`. Another host or path must get to that route. |
 //! | `SAN_MATEO_<ENV>_WEBHOOK_URL`, `..._WEBHOOK_URL_SECONDARY` | Webhook URLs. |
 //! | `SAN_MATEO_<ENV>_WEBHOOK_SECRET` | Webhook signing secret. |
 //! | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. |
@@ -48,7 +48,8 @@
 //! `san-mateo plan` reads the same variables and writes the plan of the
 //! file to stdout: what the next start would do to each integration, and
 //! the connections that lack a scope of the file. It runs no migration and
-//! writes nothing. The exit code is 0 when apply can run, 3 when apply
+//! writes nothing. When the SQLite file or the tables do not exist, a
+//! warning says so and the plan is for an empty store. The exit code is 0 when apply can run, 3 when apply
 //! would fail. See [`plan`] and ADR 0030.
 //!
 //! `san-mateo catalog-diff <file>...` reads the same variables and writes
@@ -511,6 +512,9 @@ pub async fn build(config: &ServerConfig) -> Result<SanMateo> {
 /// `SAN_MATEO_CONFIG`, and the connections that lack a scope of the file.
 /// It runs no migration and writes nothing. `None` when no file is set.
 ///
+/// When the SQLite file or the tables do not exist, the plan is for an
+/// empty store, because [`build`] makes them.
+///
 /// # Errors
 ///
 /// The errors of [`build`] other than those of apply, and the errors of
@@ -557,8 +561,99 @@ fn integration_secret(config: &ServerConfig, var: &str) -> Option<String> {
         .map(|s| s.expose().to_owned())
 }
 
+/// The error for a SQLite URL in a build with no SQLite store.
+#[cfg(not(feature = "sqlite"))]
+fn no_sqlite() -> Error {
+    bad(
+        "SAN_MATEO_DATABASE_URL",
+        "this build has no SQLite store: build san-mateo-server with the sqlite feature",
+    )
+}
+
+/// Opens the store of `url` and applies the database migrations.
+async fn open_store(url: Option<StoreUrl>) -> Result<Arc<dyn Store>> {
+    match url {
+        Some(StoreUrl::Postgres(url)) => {
+            let pg = PgStore::connect(&url, 16)?;
+            let applied = pg.migrate().await?;
+            tracing::info!(count = applied.len(), "database migrations applied");
+            Ok(Arc::new(pg))
+        }
+        #[cfg(feature = "sqlite")]
+        Some(StoreUrl::Sqlite(path)) => {
+            let sqlite = if let Some(path) = &path {
+                san_mateo_sqlite::SqliteStore::open(path)?
+            } else {
+                tracing::warn!("sqlite::memory: data stays in memory and is lost at exit");
+                san_mateo_sqlite::SqliteStore::open_in_memory()?
+            };
+            let applied = sqlite.migrate().await?;
+            tracing::info!(count = applied.len(), "database migrations applied");
+            Ok(Arc::new(sqlite))
+        }
+        #[cfg(not(feature = "sqlite"))]
+        Some(StoreUrl::Sqlite(_)) => Err(no_sqlite()),
+        None => {
+            tracing::warn!("no SAN_MATEO_DATABASE_URL: data stays in memory and is lost at exit");
+            Ok(Arc::new(MemoryStore::new()))
+        }
+    }
+}
+
+/// Opens the store of `url` for [`plan`]. It writes nothing.
+///
+/// The next start makes a missing SQLite file and the missing tables. So
+/// the plan of a database with no San Mateo tables is the plan of an empty
+/// store. A warning names the missing file, because the cause can also be
+/// a wrong path.
+async fn open_plan_store(url: Option<StoreUrl>) -> Result<Arc<dyn Store>> {
+    match url {
+        Some(StoreUrl::Postgres(url)) => {
+            let pg = PgStore::connect(&url, 16)?;
+            if pg.is_migrated().await? {
+                return Ok(Arc::new(pg));
+            }
+            tracing::warn!(
+                "the Postgres database has no San Mateo tables: the plan is for an empty store"
+            );
+        }
+        #[cfg(feature = "sqlite")]
+        Some(StoreUrl::Sqlite(Some(path))) => {
+            // A start cannot make the file when its directory is missing.
+            // Then the open below gives the error.
+            let start_makes_it = !path.exists()
+                && path
+                    .parent()
+                    .is_some_and(|dir| dir.as_os_str().is_empty() || dir.is_dir());
+            if start_makes_it {
+                tracing::warn!(
+                    path = %path.display(),
+                    "the SQLite file does not exist: the plan is for an empty store"
+                );
+            } else {
+                let sqlite = san_mateo_sqlite::SqliteStore::open_read_only(&path)?;
+                if sqlite.is_migrated().await? {
+                    return Ok(Arc::new(sqlite));
+                }
+                tracing::warn!(
+                    path = %path.display(),
+                    "the SQLite file has no San Mateo tables: the plan is for an empty store"
+                );
+            }
+        }
+        #[cfg(not(feature = "sqlite"))]
+        Some(StoreUrl::Sqlite(_)) => return Err(no_sqlite()),
+        // Each start with a store in memory is empty.
+        #[cfg(feature = "sqlite")]
+        Some(StoreUrl::Sqlite(None)) => {}
+        None => {}
+    }
+    Ok(Arc::new(MemoryStore::new()))
+}
+
 /// Opens the service: the catalog, the store and the key ring. With
-/// `migrate`, it applies the database migrations.
+/// `migrate`, it applies the database migrations. Without it, it writes
+/// nothing.
 async fn open(config: &ServerConfig, migrate: bool) -> Result<SanMateo> {
     let mut catalog = Catalog::builtin()?;
     if let Some(path) = &config.providers_file {
@@ -572,40 +667,10 @@ async fn open(config: &ServerConfig, migrate: bool) -> Result<SanMateo> {
         .as_ref()
         .map(|u| parse_store_url(u.expose()))
         .transpose()?;
-    let store: Arc<dyn Store> = match url {
-        Some(StoreUrl::Postgres(url)) => {
-            let pg = PgStore::connect(&url, 16)?;
-            if migrate {
-                let applied = pg.migrate().await?;
-                tracing::info!(count = applied.len(), "database migrations applied");
-            }
-            Arc::new(pg)
-        }
-        #[cfg(feature = "sqlite")]
-        Some(StoreUrl::Sqlite(path)) => {
-            let sqlite = if let Some(path) = &path {
-                san_mateo_sqlite::SqliteStore::open(path)?
-            } else {
-                tracing::warn!("sqlite::memory: data stays in memory and is lost at exit");
-                san_mateo_sqlite::SqliteStore::open_in_memory()?
-            };
-            if migrate {
-                let applied = sqlite.migrate().await?;
-                tracing::info!(count = applied.len(), "database migrations applied");
-            }
-            Arc::new(sqlite)
-        }
-        #[cfg(not(feature = "sqlite"))]
-        Some(StoreUrl::Sqlite(_)) => {
-            return Err(bad(
-                "SAN_MATEO_DATABASE_URL",
-                "this build has no SQLite store: build san-mateo-server with the sqlite feature",
-            ));
-        }
-        None => {
-            tracing::warn!("no SAN_MATEO_DATABASE_URL: data stays in memory and is lost at exit");
-            Arc::new(MemoryStore::new())
-        }
+    let store = if migrate {
+        open_store(url).await?
+    } else {
+        open_plan_store(url).await?
     };
     tracing::info!(key_exchange = %config.tls_key_exchange, "outbound TLS key exchange");
     let mut builder = SanMateo::builder()
