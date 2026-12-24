@@ -300,6 +300,13 @@ version change can break the API.
   `created_at`, `revoked_at`, `approval`, `require_dpop`, `dpop_jkt` and
   `authorization_details`. Now each node has the fields of
   `GET /grants/{id}`, as ADR 0039 says (#113).
+- **The proxy explain asks the refresh gate.** After a failed token
+  refresh, `/explain/proxy/{path}` said `allowed: true` and
+  `refresh_first: true` for an expired token, but the proxy refused the
+  call. Now it gives `allowed: false` with `connection_refresh_backoff` or
+  `connection_refresh_exhausted`. `refresh_first` and `refresh_on_401` are
+  `false` while a refresh cannot start. Issue #84.
+
 ### Changed
 
 - **The connect pages tell the person what to do next.** Each error page
