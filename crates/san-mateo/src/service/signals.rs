@@ -251,8 +251,9 @@ pub enum SignalOutcome {
     },
     /// A verification event. It changes nothing.
     Verified,
-    /// An event type that San Mateo does not act on, or a credential
-    /// change that is not a `revoke` or a `delete`.
+    /// An event type that San Mateo does not act on, a credential change
+    /// that is not a `revoke` or a `delete`, or a `session-revoked` for one
+    /// session that names no person.
     Ignored {
         /// The event type.
         event: String,
@@ -302,6 +303,17 @@ fn revokes(event: &str, body: &Value) -> bool {
         );
     }
     REVOKING_EVENTS.contains(&event)
+}
+
+/// `true` for a CAEP `session-revoked` whose `complex` subject has a
+/// `session` and no `user`. It ends one session of the transmitter, and no
+/// grant here is that session. A San Mateo transmitter sends it when a
+/// grant holder ends its own grant.
+fn ends_one_foreign_session(event: &str, subject: &Value) -> bool {
+    event == CAEP_SESSION_REVOKED
+        && subject.get("format").and_then(Value::as_str) == Some("complex")
+        && subject.get("session").is_some_and(Value::is_object)
+        && subject.get("user").is_none()
 }
 
 impl SanMateo {
@@ -437,6 +449,11 @@ impl SanMateo {
         // SSF puts the subject in `sub_id`. CAEP and RISC events of older
         // transmitters put it in the event as `subject`.
         let subject = jwt.claim("sub_id").or_else(|| body.get("subject"));
+        if subject.is_some_and(|s| ends_one_foreign_session(event, s)) {
+            return Ok(Ok(SignalOutcome::Ignored {
+                event: event.clone(),
+            }));
+        }
         let Some(end_user_id) = subject.and_then(|s| issuer.end_user_of(s)) else {
             return Ok(Err(SignalError::request(format!(
                 "the subject names no end user: this receiver reads the {} format",

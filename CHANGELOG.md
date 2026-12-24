@@ -86,6 +86,15 @@ version change can break the API.
   `proxy.allowed_hosts`. This needs a catalog entry whose host is a free
   config value with no pattern. The built-in catalog and the Nango catalog
   have no such `OAUTH1` entry.
+- **A grant holder cannot end other grants through SSF signals.** The
+  `session-revoked` event of a release or a last call named the end user,
+  and a San Mateo receiver ends each grant of a named person. Thus a
+  sub-agent could end the grants of other agents there, and the grant
+  above its own when the two environments send to each other. Now only an
+  owner revocation names the person, and a signal does not come back. The
+  receiver takes a `session-revoked` with a `session` and no `user` with
+  202, and it changes nothing. The transmitter is not in a release yet.
+  (#151)
 - **A token exchange binds its subject grant.** The first good DPoP proof
   binds a grant with `require_dpop` and no `dpop_jkt`. A token exchange
   bound only the child, so another key could still take the subject grant.
