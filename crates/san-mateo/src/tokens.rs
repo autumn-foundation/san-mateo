@@ -292,8 +292,19 @@ mod tests {
     use super::*;
     use crate::provider::Catalog;
 
-    const PKCS1: &str = include_str!("../tests/data/test-only-rsa-pkcs1.pem");
-    const PKCS8: &str = include_str!("../tests/data/test-only-rsa-pkcs8.pem");
+    use std::sync::LazyLock;
+
+    // The keys and secrets come at run time. CodeQL
+    // (`rust/hard-coded-cryptographic-value`) reports a key in the source,
+    // also in a test.
+    static PKCS1: LazyLock<String> =
+        LazyLock::new(|| crate::test_data::text("test-only-rsa-pkcs1.pem"));
+    static PKCS8: LazyLock<String> =
+        LazyLock::new(|| crate::test_data::text("test-only-rsa-pkcs8.pem"));
+
+    fn random_secret() -> String {
+        rand::random::<u128>().to_string()
+    }
 
     fn decode(part: &str) -> Value {
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).unwrap()).unwrap()
@@ -346,7 +357,7 @@ jwt-rsa:
     fn rs256_matches_openssl_for_both_pem_forms() {
         // `printf hello | openssl dgst -sha256 -sign <key>`, base64url.
         let want = "IeW2DMbou9KxFB4zj5JNVo2hDjYTLsPm3YcUzpElwigckNt77l2vtbIBWkJz94JnqF2xvSS4BWxyS7ZjFN35N1-mzqVpCHLsND1qK5sM21HB1T0K47lR2owDhjmFmZi6Xsrj-MadVQp1vt-XRcABSSbIQNle0lQhVPfqXLZez9pPmXcxwzm77aB-4bbrXok2_tSiE3s40wI56rB_69DxeT1wBne-QyypacH_zLd_J9a6xGtP0UAMljIjkc7YWR_EgwrM-PM-1LHxaBBnXyPUawUuAUmlgbECj1IKN1qBQ8OO3SzADjTQZutHCHpKsBc-WiQpmYJKIgJjlZUNjdYXGA";
-        for pem in [PKCS1, PKCS8] {
+        for pem in [PKCS1.as_str(), PKCS8.as_str()] {
             assert_eq!(URL_SAFE_NO_PAD.encode(rs256(pem, b"hello").unwrap()), want);
         }
         assert!(rs256("not a key", b"x").is_err());
@@ -354,26 +365,29 @@ jwt-rsa:
 
     #[test]
     fn hs256_matches_rfc_7515_shape() {
-        let t = sign_jwt(JwtAlg::Hs256, "k", &Map::new(), &json!({"a": 1})).unwrap();
+        let k = random_secret();
+        let t = sign_jwt(JwtAlg::Hs256, &k, &Map::new(), &json!({"a": 1})).unwrap();
         let parts: Vec<&str> = t.split('.').collect();
         assert_eq!(parts.len(), 3);
         assert_eq!(decode(parts[0]), json!({"alg": "HS256", "typ": "JWT"}));
         assert_eq!(decode(parts[1]), json!({"a": 1}));
-        let mac =
-            crate::webhook::hmac_sha256(b"k", format!("{}.{}", parts[0], parts[1]).as_bytes());
+        let mac = crate::webhook::hmac_sha256(
+            k.as_bytes(),
+            format!("{}.{}", parts[0], parts[1]).as_bytes(),
+        );
         assert_eq!(URL_SAFE_NO_PAD.decode(parts[2]).unwrap(), mac);
     }
 
     #[test]
     fn github_app_jwts() {
-        let t = github_app_jwt("123", PKCS1, now()).unwrap();
+        let t = github_app_jwt("123", PKCS1.as_str(), now()).unwrap();
         let parts: Vec<&str> = t.split('.').collect();
         assert_eq!(decode(parts[0])["alg"], "RS256");
         assert_eq!(
             decode(parts[1]),
             json!({"iss": "123", "iat": 1_699_999_940, "exp": 1_700_000_540})
         );
-        assert!(github_app_jwt("123", "nope", now()).is_err());
+        assert!(github_app_jwt("123", &random_secret(), now()).is_err());
         let (tok, exp) = app_token(
             &json!({"token": "ghs_1", "expires_at": "2023-11-15T00:13:20Z"}),
             now(),
@@ -438,7 +452,8 @@ jwt-rsa:
     fn jwt_mode_tokens() {
         let c = Catalog::from_yaml_str(CATALOG).unwrap();
         let p = c.get("jwt-hmac").unwrap();
-        let vars = json!({"credentials": {"privateKey": {"id": "kid-1", "secret": "s3"}}});
+        let s3 = random_secret();
+        let vars = json!({"credentials": {"privateKey": {"id": "kid-1", "secret": s3}}});
         let (tok, exp) = jwt_token(&p, &vars, now()).unwrap();
         assert_eq!(exp, now() + chrono::Duration::minutes(5));
         let parts: Vec<&str> = tok.expose().split('.').collect();
@@ -450,12 +465,14 @@ jwt-rsa:
             decode(parts[1]),
             json!({"aud": "/admin/", "iat": 1_700_000_000, "exp": 1_700_000_300})
         );
-        let mac =
-            crate::webhook::hmac_sha256(b"s3", format!("{}.{}", parts[0], parts[1]).as_bytes());
+        let mac = crate::webhook::hmac_sha256(
+            s3.as_bytes(),
+            format!("{}.{}", parts[0], parts[1]).as_bytes(),
+        );
         assert_eq!(URL_SAFE_NO_PAD.decode(parts[2]).unwrap(), mac);
 
         let r = c.get("jwt-rsa").unwrap();
-        let vars = json!({"credentials": {"privateKey": PKCS8, "issuer": "me"}});
+        let vars = json!({"credentials": {"privateKey": PKCS8.as_str(), "issuer": "me"}});
         let (tok, _) = jwt_token(&r, &vars, now()).unwrap();
         let parts: Vec<&str> = tok.expose().split('.').collect();
         assert_eq!(decode(parts[0])["alg"], "RS256");

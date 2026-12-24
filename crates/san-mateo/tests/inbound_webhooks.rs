@@ -3,6 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
+use std::sync::LazyLock;
+
 mod common;
 
 use std::collections::BTreeMap;
@@ -62,8 +64,8 @@ plain:
     token_url: https://plain.example.com/token
 ";
 
-const HUB_SECRET: &str = "hub-webhook-secret";
-const CHAT_SECRET: &str = "chat-signing-secret";
+static HUB_SECRET: LazyLock<String> = LazyLock::new(common::random_secret);
+static CHAT_SECRET: LazyLock<String> = LazyLock::new(common::random_secret);
 
 /// A sync that records the payloads of its webhooks.
 struct Listener {
@@ -108,8 +110,8 @@ impl SyncFunction for Listener {
 async fn hooked(registry: Registry) -> Harness {
     let h = harness_with_catalog(registry, HOOKED);
     for (key, secret) in [
-        ("hub", Some(HUB_SECRET)),
-        ("chat", Some(CHAT_SECRET)),
+        ("hub", Some(HUB_SECRET.as_str())),
+        ("chat", Some(CHAT_SECRET.as_str())),
         ("plain", None),
     ] {
         h.san
@@ -174,7 +176,7 @@ fn request(headers: &[(&str, &str)], query: &[(&str, &str)], body: &str) -> Inbo
 fn hub_sig(body: &str) -> String {
     format!(
         "sha256={}",
-        san_mateo::webhook::sign(HUB_SECRET, body.as_bytes())
+        san_mateo::webhook::sign(HUB_SECRET.as_str(), body.as_bytes())
     )
 }
 
@@ -182,7 +184,7 @@ fn chat_sig(time: &str, body: &str) -> String {
     let base = format!("v0:{time}:{body}");
     format!(
         "v0={}",
-        san_mateo::webhook::sign(CHAT_SECRET, base.as_bytes())
+        san_mateo::webhook::sign(CHAT_SECRET.as_str(), base.as_bytes())
     )
 }
 
@@ -262,7 +264,7 @@ async fn a_bad_signature_is_refused_even_when_unverified_is_allowed() {
     let body = r#"{"installation":{"id":77}}"#;
     let wrong = format!(
         "sha256={}",
-        san_mateo::webhook::sign("guess", body.as_bytes())
+        san_mateo::webhook::sign(&common::random_secret(), body.as_bytes())
     );
     let err = h
         .san
@@ -735,7 +737,7 @@ async fn the_webhook_secret_is_sealed_and_the_url_is_shown() {
         .unwrap()
         .unwrap();
     let sealed = row.webhook_secret.unwrap();
-    assert!(!sealed.contains(HUB_SECRET));
+    assert!(!sealed.contains(HUB_SECRET.as_str()));
     // The sealed secret of one row does not open in another row.
     let mut chat = h
         .store

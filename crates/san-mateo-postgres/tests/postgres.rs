@@ -5,6 +5,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
+use std::sync::LazyLock;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -199,7 +201,7 @@ async fn the_service_runs_on_postgres() {
         .environment(EnvironmentConfig::new(&env, format!("sk_{env}")))
         .catalog(catalog)
         .store(Arc::new(s.clone()))
-        .key_ring(KeyRing::new("k1", [3; 32]).unwrap())
+        .key_ring(KeyRing::new("k1", *TEST_KEY).unwrap())
         .transport(Arc::new(http.clone()))
         // A far-future clock: the conformance suite purges expired rows of
         // the shared database at times near 1_700_000_000, and that purge
@@ -996,3 +998,8 @@ async fn the_grant_call_seq_migration_keeps_the_place_of_old_cursors() {
         .await
         .unwrap();
 }
+
+/// The key ring key of the tests in this file, random for each process.
+/// `CodeQL` (`rust/hard-coded-cryptographic-value`) reports a key in the
+/// source, also in a test.
+static TEST_KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);

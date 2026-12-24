@@ -178,8 +178,8 @@ fn fake_provider() -> MemoryTransport {
 
 /// Builds the service with one integration and one imported connection.
 async fn san_mateo(fake: &MemoryTransport) -> Result<SanMateo, BoxError> {
-    let mut key = [0_u8; 32];
-    OsEntropy.fill(&mut key);
+    // A new random key for each run.
+    let key: [u8; 32] = rand::random();
     let secret_key = format!("sk_example_{}", OsEntropy.hex(16));
     let san = SanMateo::builder()
         .environment(EnvironmentConfig::new(ENV, secret_key))

@@ -202,7 +202,7 @@ mod tests {
         let san = SanMateo::builder()
             .server_url("https://sm.example.com")
             .environment(EnvironmentConfig::new("dev", "sk_test"))
-            .key_ring(crate::KeyRing::new("k1", [7; 32]).unwrap())
+            .key_ring(crate::KeyRing::new("k1", rand::random()).unwrap())
             .transport(Arc::new(crate::MemoryTransport::new()))
             .build()
             .unwrap();

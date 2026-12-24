@@ -362,12 +362,12 @@ pub async fn run(
     seed_calls(san, total * 4).await;
     probe.analyze().await;
     clock.advance(chrono::Duration::minutes(5));
-    let reads = measure(probe, || record_reads(san, &readers)).await;
-    let prunes = measure(probe, || record_prunes(san, &readers)).await;
+    let reads = measure(probe, san, || record_reads(san, &readers)).await;
+    let prunes = measure(probe, san, || record_prunes(san, &readers)).await;
     let state = feed_state(san, &readers).await;
-    let audit = measure(probe, || audit_export(san)).await;
+    let audit = measure(probe, san, || audit_export(san)).await;
     clock.set(t0() + chrono::Duration::hours(25));
-    let sweeps = measure(probe, || sweep(san, clock)).await;
+    let sweeps = measure(probe, san, || sweep(san, clock)).await;
     let mut report = String::new();
     writeln!(
         report,
