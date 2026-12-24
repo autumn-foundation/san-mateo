@@ -25,6 +25,17 @@ version change can break the API.
   pushes each SET to its streams, with retries. The key set is at
   `GET /ssf/{env}/jwks.json`, the metadata at
   `GET /.well-known/ssf-configuration/ssf/{env}`. New `sig::rs256_public`.
+- **A GitHub App in the `[san_mateo]` table.** `integration.app_link` is
+  the public link of the app. `apply_integrations` puts it in
+  `custom.app_link` and keeps the other custom keys. A file with no
+  `app_link` keeps the stored link. The plan shows a new link
+  (`IntegrationPlan::app_link_changes`), and the Python
+  `Settings.integrations` has the key. Code that builds
+  `IntegrationSettings` or `IntegrationPlan` with a struct literal needs
+  the new field. (#130)
+- **A JSON schema of the `[san_mateo]` table.** The new feature `schemars`
+  of `san-mateo` derives `JsonSchema` on `Settings` and each table below
+  it. It is off by default. (#130)
 
 ### Fixed
 
@@ -374,6 +385,11 @@ version change can break the API.
   call. Now it gives `allowed: false` with `connection_refresh_backoff` or
   `connection_refresh_exhausted`. `refresh_first` and `refresh_on_401` are
   `false` while a refresh cannot start. Issue #84.
+- **A grant fit or runway of exactly 1000 calls is complete.** With 1000
+  entries in a call log, `GET /grants/{id}/fit` and the runway routes read
+  each entry but gave `complete: false`. Now `complete` is `false` only
+  when the log has an entry that the read did not count. For the runway,
+  that entry must also be in the window. Issue #140.
 - **One approval sends one call.** An agent could add `Retries` and
   `Retry-On` to a call that a person approved. After a 5xx the proxy then
   sent the approved write up to 10 times. Now an approved call gets

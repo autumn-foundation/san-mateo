@@ -380,9 +380,27 @@ client_secret_env = "GITHUB_CLIENT_SECRET"
 scopes = ["repo"]
 ```
 
+A GitHub App has the `github-app` provider and `app_link`, the public link
+of the app. The `client_id` is the app id, and the variable holds the PEM
+private key:
+
+```toml
+[[san_mateo.integration]]
+key = "my-app"
+provider = "github-app"
+client_id = "123456"
+client_secret_env = "GITHUB_APP_PRIVATE_KEY"
+app_link = "https://github.com/apps/my-app"
+```
+
 `apply_integrations` adds the new integrations and updates the others. It
 never deletes one. It reads every variable first, so a missing variable
-changes nothing.
+changes nothing. An integration with no `client_secret_env` keeps its
+stored secret, and one with no `app_link` keeps its stored link.
+
+With the feature `schemars` of the `san-mateo` crate, `Settings` derives
+`JsonSchema`. An app that has the `[san_mateo]` table in its own config can
+then put it in its own schema.
 
 ```rust,no_run
 use san_mateo::{SanMateo, Settings};
@@ -452,8 +470,8 @@ fn main() -> san_mateo::Result<()> {
 
 `plan_integrations` takes the same arguments as `apply_integrations` and
 writes nothing. For each integration it shows the action (`create`,
-`update`, `unchanged`, or a fact that makes apply fail), the client id
-and scope changes, and what happens to the secret. It also reads the
+`update`, `unchanged`, or a fact that makes apply fail), the client id,
+app link and scope changes, and what happens to the secret. It also reads the
 granted scopes of each connection and names the connections that need a
 reconnect for a scope of the file.
 
@@ -589,7 +607,7 @@ clock of the sender. See [ADR 0035](docs/adr/0035-webhook-explain.md).
 
 A client of a hosted San Mateo names the remote. The remote keeps the
 client secrets, so the client file has no `client_id`, `client_secret_env`,
-`scopes`, `bind` or `catalog`:
+`scopes`, `app_link`, `bind` or `catalog`:
 
 ```toml
 [san_mateo]
