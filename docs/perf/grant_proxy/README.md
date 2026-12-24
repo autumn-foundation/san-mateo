@@ -1,0 +1,77 @@
+# grant_proxy: profiles of the grant proxy path
+
+`cargo xtask bench grant_proxy` writes these numbers. See `docs/xtask.md` and
+the bench in `crates/san-mateo/benches/grant_proxy.rs`. An agent sends
+`GET /grant/proxy/crm/...` through `api::router` with a grant token, a goal
+and an intent. The grant is the child of a root grant (a chain of two). The
+environment has 50 end users with one connection each, in a `MemoryStore`.
+The fake upstream returns 4 KiB of JSON. The counts are for one call, from
+valgrind callgrind (instructions) and DHAT (heap). They do not use the clock.
+They change by less than 1 % between runs.
+
+## Baseline (main @ 16003d5)
+
+| Counter | Value for each call |
+|---|---|
+| Instructions | 130,349 |
+| Heap blocks | 188 |
+| Heap bytes | 22,396 |
+
+The same call through `GET /proxy` (`proxy_load`) is about 89,000
+instructions and 129 heap blocks. The grant steps add the rest.
+
+Top inclusive costs in `SanMateo::grant_proxy` (instructions for each call):
+
+| Function | Instructions | Share of the call |
+|---|---|---|
+| `SanMateo::prepare` | 16,863 | 12.9 % |
+| `SanMateo::open_credentials` (AES-GCM open, serde) | 15,217 | 11.7 % |
+| `SanMateo::grant_by_token` (lookup HMAC, soft SHA-256 under valgrind) | 14,174 | 10.9 % |
+| `SanMateo::grant_connection` (the end-user connection pick) | 10,794 | 8.3 % |
+| `SanMateo::grant_chain` (copies the grant row) | 3,455 | 2.7 % |
+| `grants::policy_call` (with no policy hook) | 2,825 | 2.2 % |
+| `MemoryStore::get_connection` (the second read of the picked row) | 2,857 | 2.2 % |
+
+Heap blocks with a grant cause (DHAT, blocks for each call):
+
+| Site | Blocks |
+|---|---|
+| `grants::policy_call`: the `PolicyCall` copy of the call, also with no hook | 10 |
+| `proxy_charged` reads the connection row again (`get_connection`) | 8 |
+| `grant_chain` copies the grant row and grows the chain | 6 |
+
+## After: one connection read, no policy call with no hook, no grant row copy
+
+- `grant_proxy` gives the connection row that `grant_connection` picked to
+  `SanMateo::connection_from_row`, and `proxy_charged` takes the open
+  connection. The proxy does not read the row from the store again. On
+  Postgres and SQLite this is one `SELECT` less for each grant call.
+- `policy_verdict` takes a closure. With no policy hook, it does not make the
+  `PolicyCall`.
+- `grant_chain_of` moves the grant row into the chain, and `grant_proxy` uses
+  the last item of the chain as the grant.
+
+| Counter | Baseline | After | Change |
+|---|---|---|---|
+| Instructions | 130,349 | 121,353 | -6.9 % |
+| Heap blocks | 188 | 162 | -13.8 % |
+| Heap bytes | 22,396 | 21,507 | -4.0 % |
+
+`GET /proxy` (`proxy_load`) on the same machine: 89,789 -> 90,502
+instructions (+0.8 %, less than the 1 % noise floor of a moved harness),
+129 -> 129 heap blocks, 14,564 -> 14,340 heap bytes.
+
+## Again on main @ 2026-12-23 (after the approval, DPoP and finer grant steps)
+
+Main added steps to the grant call (ADR 0046, ADR 0047, ADR 0050), so the
+numbers above are old. The same bench, on the same machine in one session:
+main with this change taken out, then main with this change.
+
+| Counter | Main | With this change | Change |
+|---|---|---|---|
+| Instructions | 163,271 | 154,735 | -5.2 % |
+| Heap blocks | 213 | 187 | -12.2 % |
+| Heap bytes | 23,495 | 24,176 | +2.9 % |
+
+The heap bytes go up because the boxed handler future is larger. The blocks
+go down by the same 26 as before.
