@@ -63,6 +63,28 @@ impl CallPurpose {
         })
     }
 
+    /// Returns the texts that [`CallPurpose::checked`] accepts. A text that
+    /// it refuses becomes `None`. The call log of a refused call keeps
+    /// these, so a bad text never gets into the log.
+    #[must_use]
+    pub fn valid_texts(self) -> Self {
+        Self {
+            goal: check("goal", self.goal, MAX_GOAL_CHARS).unwrap_or_default(),
+            intent: check("intent", self.intent, MAX_INTENT_CHARS).unwrap_or_default(),
+        }
+    }
+
+    /// Reads the texts of the header values that
+    /// [`CallPurpose::from_headers`] accepts. A bad value becomes `None`.
+    #[must_use]
+    pub fn valid_from_headers(goal: Option<&str>, intent: Option<&str>) -> Self {
+        Self {
+            goal: goal.and_then(|v| decode(GOAL_HEADER, v).ok()),
+            intent: intent.and_then(|v| decode(INTENT_HEADER, v).ok()),
+        }
+        .valid_texts()
+    }
+
     /// The headers that carry the purpose to `/grant/proxy`. The values are
     /// percent-encoded UTF-8.
     #[must_use]
@@ -183,6 +205,20 @@ mod tests {
     fn bad_header_values_are_refused() {
         assert!(CallPurpose::from_headers(Some("%FF%FE"), None).is_err());
         assert!(CallPurpose::from_headers(None, Some("a%0Ab")).is_err());
+        assert_eq!(
+            CallPurpose::valid_from_headers(Some("%FF%FE"), Some("read%20it")),
+            CallPurpose {
+                goal: None,
+                intent: Some("read it".to_owned()),
+            }
+        );
+        assert_eq!(
+            CallPurpose::valid_from_headers(Some(" a goal "), Some("a%0Ab")),
+            CallPurpose {
+                goal: Some("a goal".to_owned()),
+                intent: None,
+            }
+        );
         assert_eq!(
             CallPurpose::from_headers(None, None).unwrap(),
             CallPurpose::default()

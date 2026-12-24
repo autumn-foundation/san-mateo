@@ -13,10 +13,11 @@ use san_mateo::records::{
     next_write_time,
 };
 use san_mateo::store::{
-    ApiKeyRow, ConnectSessionRow, ConnectionFilter, ConnectionRow, EnvironmentStateRow, GrantActor,
-    GrantCallRow, GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow,
-    McpRefreshFamilyRow, McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, Store,
-    SyncStateRow, Upserted,
+    ApiKeyRow, ApprovalMode, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
+    EnvironmentStateRow, GrantActor, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow,
+    GrantWindowRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow,
+    McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
+    charge_window,
 };
 use san_mateo::{Error, Result};
 use uuid::Uuid;
@@ -345,6 +346,15 @@ fn connection_list_sql(env: &str, filter: &ConnectionFilter) -> (String, Vec<Str
             "SELECT {CONNECTION_COLUMNS} FROM sm_connection_routes AS r \
              CROSS JOIN sm_connections ON sm_connections.id = r.connection \
              WHERE r.key = ? AND r.value = ? AND environment = ?"
+        )
+    } else if filter.end_user_id.is_some() && filter.connection_id.is_none() {
+        // An end user has few connections. Without `INDEXED BY`, SQLite
+        // takes a list index for the `ORDER BY` and reads each connection
+        // of the integration or of the environment. The sort of the few
+        // rows of the end user costs less.
+        format!(
+            "SELECT {CONNECTION_COLUMNS} FROM sm_connections \
+             INDEXED BY sm_connections_end_user WHERE environment = ?"
         )
     } else {
         format!("SELECT {CONNECTION_COLUMNS} FROM sm_connections WHERE environment = ?")
@@ -756,8 +766,8 @@ impl Store for DoStore {
                 &new.connection_id,
             )?
             .is_none();
-            // A replace keeps `id` and `created_at`, and adds one to
-            // `version`.
+            // A replace keeps `id`, `created_at` and `last_fetched_at`, and
+            // adds one to `version`.
             let stored = tx.query_row(
                 &format!(
                     "INSERT INTO sm_connections ({CONNECTION_COLUMNS}) VALUES \
@@ -858,8 +868,9 @@ impl Store for DoStore {
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>> {
         let new = ConnectionDb::from_row(row)?;
         self.write(move |c| {
-            // `?21` is the version that the caller read. Parameter `?14`
-            // (`created_at`) is not used: a write keeps it.
+            // `?21` is the version that the caller read. Parameters `?14`
+            // (`created_at`) and `?16` (`last_fetched_at`) are not used: a
+            // write keeps them.
             c.query_row(
                 &format!(
                     "UPDATE sm_connections SET {}, version = ?21 + 1 \
@@ -1193,7 +1204,8 @@ impl Store for DoStore {
                 let a = tx.execute(
                     &format!(
                         "INSERT INTO sm_mcp_refresh_families ({FAMILY_COLUMNS}) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING"
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                         ON CONFLICT DO NOTHING"
                     ),
                     params![
                         row.id.to_string(),
@@ -1206,6 +1218,7 @@ impl Store for DoStore {
                         us(row.created_at),
                         us(row.expires_at),
                         row.revoked_at.map(us),
+                        row.dpop_jkt,
                     ],
                 )?;
                 let b = tx.execute(
@@ -1704,8 +1717,8 @@ impl Store for DoStore {
             .write(move |c| {
                 c.execute(
                     "INSERT INTO sm_api_keys (id, environment, display_name, key_hash, scopes, \
-                     created_at, last_used_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-                     ON CONFLICT DO NOTHING",
+                     created_at, last_used_at, expires_at, dpop_jkt) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT DO NOTHING",
                     params![
                         row.id.to_string(),
                         row.environment,
@@ -1715,6 +1728,7 @@ impl Store for DoStore {
                         us(row.created_at),
                         row.last_used_at.map(us),
                         row.expires_at.map(us),
+                        row.dpop_jkt,
                     ],
                 )
             })
@@ -1797,10 +1811,10 @@ impl Store for DoStore {
                 let n = tx.execute(
                     "INSERT INTO sm_grants (id, environment, parent_id, display_name, \
                      end_user_id, token_hash, integrations, expires_at, max_uses, uses, \
-                     created_at, revoked_at, last_used_at, require_purpose, actor_issuer, \
-                     actor_subject) \
+                     created_at, revoked_at, last_used_at, require_purpose, require_dpop, \
+                     dpop_jkt, actor_issuer, actor_subject, approval) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
-                     ?16) \
+                     ?16, ?17, ?18, ?19) \
                      ON CONFLICT DO NOTHING",
                     params![
                         row.id.to_string(),
@@ -1817,8 +1831,11 @@ impl Store for DoStore {
                         row.revoked_at.map(us),
                         row.last_used_at.map(us),
                         row.require_purpose,
+                        row.require_dpop,
+                        row.dpop_jkt,
                         row.actor.as_ref().map(|a| a.issuer.clone()),
                         row.actor.as_ref().map(|a| a.subject.clone()),
+                        row.approval.as_str(),
                     ],
                 )?;
                 tx.commit()?;
@@ -1879,6 +1896,19 @@ impl Store for DoStore {
         .await
     }
 
+    async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
+        let (env, end_user) = (env.to_owned(), end_user_id.to_owned());
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {GRANT_COLUMNS} FROM sm_grants WHERE environment = ?1 \
+                 AND end_user_id = ?2 ORDER BY created_at, id"
+            ))?
+            .query_map(params![env, end_user], read_grant)?
+            .collect()
+        })
+        .await
+    }
+
     async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
         let env = env.to_owned();
         let n = self
@@ -1893,11 +1923,28 @@ impl Store for DoStore {
         Ok(n > 0)
     }
 
-    async fn charge_grants(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<bool> {
-        let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+    async fn bind_grant_key(&self, env: &str, id: Uuid, jkt: &str) -> Result<bool> {
+        let env = env.to_owned();
+        let jkt = jkt.to_owned();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sm_grants SET dpop_jkt = ?3 \
+                     WHERE id = ?1 AND environment = ?2 AND require_dpop = 1 \
+                     AND dpop_jkt IS NULL",
+                    params![id.to_string(), env, jkt],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn charge_grants(&self, charges: &[GrantCharge], at: DateTime<Utc>) -> Result<bool> {
+        let charges = charges.to_vec();
         self.write(move |c| {
             let tx = write_tx(c)?;
-            for id in &ids {
+            for charge in &charges {
+                let id = charge.id.to_string();
                 let n = tx.execute(
                     "UPDATE sm_grants SET uses = uses + 1, last_used_at = ?2 \
                      WHERE id = ?1 AND revoked_at IS NULL \
@@ -1908,11 +1955,216 @@ impl Store for DoStore {
                     // Dropping the transaction rolls back the charges so far.
                     return Ok(false);
                 }
+                let Some(rate) = &charge.rate else {
+                    continue;
+                };
+                let row = tx
+                    .query_row(
+                        "SELECT window_start, uses FROM sm_grant_windows \
+                         WHERE grant_id = ?1 AND integration = ?2",
+                        params![id, rate.integration],
+                        |r| {
+                            let uses: i64 = r.get(1)?;
+                            Ok(GrantWindowRow {
+                                grant_id: charge.id,
+                                integration: rate.integration.clone(),
+                                window_start: get_time(r, 0)?,
+                                uses: u64::try_from(uses).unwrap_or(0),
+                            })
+                        },
+                    )
+                    .optional()?;
+                // The kernel decides. The write transaction holds the grant
+                // row, so no other charge moves the window in between.
+                let Some((start, uses)) = charge_window(row.as_ref(), rate.window, at) else {
+                    return Ok(false);
+                };
+                tx.execute(
+                    "INSERT INTO sm_grant_windows (grant_id, integration, window_start, uses) \
+                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT (grant_id, integration) \
+                     DO UPDATE SET window_start = excluded.window_start, uses = excluded.uses",
+                    params![id, rate.integration, us(start), count(uses)],
+                )?;
             }
             tx.commit()?;
             Ok(true)
         })
         .await
+    }
+
+    async fn list_grant_windows(&self, ids: &[Uuid]) -> Result<Vec<GrantWindowRow>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let args: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        let marks = (1..=args.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT grant_id, integration, window_start, uses FROM sm_grant_windows \
+                 WHERE grant_id IN ({marks}) ORDER BY grant_id, integration"
+            ))?
+            .query_map(sql::params_from_iter(args), |r| {
+                let uses: i64 = r.get(3)?;
+                Ok(GrantWindowRow {
+                    grant_id: get_uuid(r, 0)?,
+                    integration: r.get(1)?,
+                    window_start: get_time(r, 2)?,
+                    uses: u64::try_from(uses).unwrap_or(0),
+                })
+            })?
+            .collect()
+        })
+        .await
+    }
+
+    async fn insert_grant_approval(&self, row: GrantApprovalRow) -> Result<()> {
+        let (id, grant_id) = (row.id, row.grant_id);
+        let outcome = self
+            .write(move |c| {
+                let tx = write_tx(c)?;
+                let found: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM sm_grants WHERE id = ?1 AND environment = ?2",
+                        params![row.grant_id.to_string(), row.environment],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if found.is_none() {
+                    return Ok(GrantInsert::UnknownParent);
+                }
+                let n = tx.execute(
+                    "INSERT INTO sm_grant_approvals (id, environment, grant_id, integration, \
+                     method, path, call_hash, goal, intent, state, created_at, expires_at, \
+                     decided_at, used_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                     ON CONFLICT DO NOTHING",
+                    params![
+                        row.id.to_string(),
+                        row.environment,
+                        row.grant_id.to_string(),
+                        row.integration,
+                        row.method,
+                        row.path,
+                        row.call_hash,
+                        row.goal,
+                        row.intent,
+                        row.state.as_str(),
+                        us(row.created_at),
+                        us(row.expires_at),
+                        row.decided_at.map(us),
+                        row.used_at.map(us),
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(if n == 0 {
+                    GrantInsert::Conflict
+                } else {
+                    GrantInsert::Done
+                })
+            })
+            .await?;
+        match outcome {
+            GrantInsert::Done => Ok(()),
+            GrantInsert::Conflict => Err(Error::Conflict(format!("approval {id} exists"))),
+            GrantInsert::UnknownParent => Err(Error::UnknownGrant(grant_id.to_string())),
+        }
+    }
+
+    async fn get_grant_approval(&self, env: &str, id: Uuid) -> Result<Option<GrantApprovalRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.query_row(
+                &format!(
+                    "SELECT {GRANT_APPROVAL_COLUMNS} FROM sm_grant_approvals \
+                     WHERE id = ?1 AND environment = ?2"
+                ),
+                params![id.to_string(), env],
+                read_grant_approval,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn find_grant_approval(
+        &self,
+        env: &str,
+        grant_id: Uuid,
+        call_hash: &str,
+    ) -> Result<Option<GrantApprovalRow>> {
+        let (env, hash) = (env.to_owned(), call_hash.to_owned());
+        self.read(move |c| {
+            c.query_row(
+                &format!(
+                    "SELECT {GRANT_APPROVAL_COLUMNS} FROM sm_grant_approvals \
+                     WHERE environment = ?1 AND grant_id = ?2 AND call_hash = ?3 \
+                     ORDER BY created_at DESC, id DESC LIMIT 1"
+                ),
+                params![env, grant_id.to_string(), hash],
+                read_grant_approval,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn list_grant_approvals(
+        &self,
+        env: &str,
+        state: Option<ApprovalState>,
+        limit: u32,
+    ) -> Result<Vec<GrantApprovalRow>> {
+        let env = env.to_owned();
+        let state = state.map(ApprovalState::as_str);
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {GRANT_APPROVAL_COLUMNS} FROM sm_grant_approvals \
+                 WHERE environment = ?1 AND (?2 IS NULL OR state = ?2) \
+                 ORDER BY created_at DESC, id DESC LIMIT ?3"
+            ))?
+            .query_map(params![env, state, limit], read_grant_approval)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn decide_grant_approval(
+        &self,
+        env: &str,
+        id: Uuid,
+        state: ApprovalState,
+        at: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<bool> {
+        let env = env.to_owned();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sm_grant_approvals SET state = ?3, decided_at = ?4, expires_at = ?5 \
+                     WHERE id = ?1 AND environment = ?2 AND state = 'pending' AND expires_at > ?4",
+                    params![id.to_string(), env, state.as_str(), us(at), us(until)],
+                )
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    async fn use_grant_approval(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+        let env = env.to_owned();
+        let n = self
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sm_grant_approvals SET used_at = ?3 \
+                     WHERE id = ?1 AND environment = ?2 AND state = 'approved' \
+                     AND used_at IS NULL AND expires_at > ?3",
+                    params![id.to_string(), env, us(at)],
+                )
+            })
+            .await?;
+        Ok(n > 0)
     }
 
     async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {
@@ -2019,7 +2271,36 @@ impl Store for DoStore {
 
 const GRANT_COLUMNS: &str = "id, environment, parent_id, display_name, end_user_id, token_hash, \
      integrations, expires_at, max_uses, uses, created_at, revoked_at, last_used_at, \
-     require_purpose, actor_issuer, actor_subject";
+     require_purpose, require_dpop, dpop_jkt, actor_issuer, actor_subject, approval";
+
+const GRANT_APPROVAL_COLUMNS: &str = "id, environment, grant_id, integration, method, path, \
+     call_hash, goal, intent, state, created_at, expires_at, decided_at, used_at";
+
+fn read_grant_approval(r: &Row<'_>) -> sql::Result<GrantApprovalRow> {
+    let state: String = r.get(9)?;
+    Ok(GrantApprovalRow {
+        id: get_uuid(r, 0)?,
+        environment: r.get(1)?,
+        grant_id: get_uuid(r, 2)?,
+        integration: r.get(3)?,
+        method: r.get(4)?,
+        path: r.get(5)?,
+        call_hash: r.get(6)?,
+        goal: r.get(7)?,
+        intent: r.get(8)?,
+        state: ApprovalState::parse(&state).ok_or_else(|| {
+            conversion(
+                9,
+                Type::Text,
+                std::io::Error::other("unknown approval state"),
+            )
+        })?,
+        created_at: get_time(r, 10)?,
+        expires_at: get_time(r, 11)?,
+        decided_at: get_opt_time(r, 12)?,
+        used_at: get_opt_time(r, 13)?,
+    })
+}
 
 const GRANT_CALL_COLUMNS: &str = "id, environment, grant_id, integration, connection_id, method, \
      path, status, verdict, at, goal, intent";
@@ -2079,7 +2360,19 @@ fn read_grant(r: &Row<'_>) -> sql::Result<GrantRow> {
         revoked_at: get_opt_time(r, 11)?,
         last_used_at: get_opt_time(r, 12)?,
         require_purpose: r.get(13)?,
-        actor: read_actor(r.get(14)?, r.get(15)?),
+        require_dpop: r.get(14)?,
+        dpop_jkt: r.get(15)?,
+        actor: read_actor(r.get(16)?, r.get(17)?),
+        approval: {
+            let mode: String = r.get(18)?;
+            ApprovalMode::parse(&mode).ok_or_else(|| {
+                conversion(
+                    18,
+                    Type::Text,
+                    std::io::Error::other("unknown approval mode"),
+                )
+            })?
+        },
     })
 }
 
@@ -2091,8 +2384,8 @@ fn read_actor(issuer: Option<String>, subject: Option<String>) -> Option<GrantAc
     }
 }
 
-const API_KEY_COLUMNS: &str =
-    "id, environment, display_name, key_hash, scopes, created_at, last_used_at, expires_at";
+const API_KEY_COLUMNS: &str = "id, environment, display_name, key_hash, scopes, created_at, last_used_at, expires_at, \
+     dpop_jkt";
 
 fn read_api_key(r: &Row<'_>) -> sql::Result<ApiKeyRow> {
     Ok(ApiKeyRow {
@@ -2104,6 +2397,7 @@ fn read_api_key(r: &Row<'_>) -> sql::Result<ApiKeyRow> {
         created_at: get_time(r, 5)?,
         last_used_at: get_opt_time(r, 6)?,
         expires_at: get_opt_time(r, 7)?,
+        dpop_jkt: r.get(8)?,
     })
 }
 
@@ -2134,7 +2428,7 @@ fn read_mcp_auth(r: &Row<'_>) -> sql::Result<McpAuthRequestRow> {
 }
 
 const FAMILY_COLUMNS: &str = "id, environment, client_id, client_name, resource, approval, \
-     access_id, created_at, expires_at, revoked_at";
+     access_id, created_at, expires_at, revoked_at, dpop_jkt";
 
 fn read_family(r: &Row<'_>) -> sql::Result<McpRefreshFamilyRow> {
     let access: Option<String> = r.get(6)?;
@@ -2149,6 +2443,7 @@ fn read_family(r: &Row<'_>) -> sql::Result<McpRefreshFamilyRow> {
         created_at: get_time(r, 7)?,
         expires_at: get_time(r, 8)?,
         revoked_at: get_opt_time(r, 9)?,
+        dpop_jkt: r.get(10)?,
     })
 }
 

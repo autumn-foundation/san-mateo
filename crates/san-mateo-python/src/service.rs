@@ -471,12 +471,14 @@ impl SanMateo {
     /// integration key to `"read"` or `"write"`. `display_name` names the
     /// agent (1 to 255 chars). `expires_in` is seconds or a `timedelta`.
     /// `require_purpose` refuses each call with no goal or no intent.
+    /// `require_dpop` takes only DPoP requests, and `dpop_jkt` binds the
+    /// grant to the key with that RFC 7638 thumbprint (ADR 0046).
     /// Returns an awaitable of a `GrantCreated`.
     ///
     /// # Errors
     ///
     /// `InvalidInput` for wrong arguments.
-    #[pyo3(signature = (end_user_id, integrations, *, expires_in, display_name, max_uses = None, require_purpose = false))]
+    #[pyo3(signature = (end_user_id, integrations, *, expires_in, display_name, max_uses = None, require_purpose = false, require_dpop = false, dpop_jkt = None))]
     #[allow(
         clippy::too_many_arguments,
         reason = "the keyword arguments of the Python method"
@@ -490,6 +492,8 @@ impl SanMateo {
         display_name: String,
         max_uses: Option<u64>,
         require_purpose: bool,
+        require_dpop: bool,
+        dpop_jkt: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let spec = GrantSpec {
             display_name,
@@ -498,6 +502,9 @@ impl SanMateo {
             expires_in_ms: millis(expires_in)?,
             max_uses,
             require_purpose,
+            approval: san_mateo::store::ApprovalMode::None,
+            require_dpop,
+            dpop_jkt,
         };
         let san = self.inner.clone();
         let env = self.env.clone();
@@ -744,6 +751,18 @@ impl PyGrant {
     #[getter]
     const fn require_purpose(&self) -> bool {
         self.inner.require_purpose
+    }
+
+    /// `True` when the grant takes only DPoP requests (ADR 0046).
+    #[getter]
+    const fn require_dpop(&self) -> bool {
+        self.inner.require_dpop
+    }
+
+    /// The key thumbprint of the holder, or `None`.
+    #[getter]
+    fn dpop_jkt(&self) -> Option<String> {
+        self.inner.dpop_jkt.clone()
     }
 
     /// The calls so far.

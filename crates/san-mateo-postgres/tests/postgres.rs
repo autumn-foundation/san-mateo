@@ -201,8 +201,9 @@ async fn the_service_runs_on_postgres() {
         .store(Arc::new(s.clone()))
         .key_ring(KeyRing::new("k1", [3; 32]).unwrap())
         .transport(Arc::new(http.clone()))
-        // A far-future time: the purge in the parallel conformance test does
-        // not remove the connect session and the OAuth session of this test.
+        // A far-future clock: the conformance suite purges expired rows of
+        // the shared database at times near 1_700_000_000, and that purge
+        // must not drop the OAuth state of this test.
         .clock(Arc::new(ManualClock::new(
             Utc.timestamp_opt(4_100_000_000, 0).unwrap(),
         )))
@@ -480,6 +481,9 @@ async fn the_route_migration_fills_the_table_for_old_connections() {
         .position(|(v, _)| *v == "20261212120000_connection_routes")
         .unwrap();
     let (before, after) = san_mateo_postgres::MIGRATIONS.split_at(at);
+    let empty = PgStore::connect(&scoped, 1).unwrap();
+    assert!(!empty.is_migrated().await.unwrap(), "the schema is empty");
+    drop(empty);
     let after: Vec<&str> = after.iter().map(|(v, _)| *v).collect();
     {
         let mut c = AsyncPgConnection::establish(&scoped).await.unwrap();
@@ -514,6 +518,7 @@ async fn the_route_migration_fills_the_table_for_old_connections() {
         .unwrap();
     }
     let s = PgStore::connect(&scoped, 2).unwrap();
+    assert!(s.is_migrated().await.unwrap(), "an older version migrated");
     assert_eq!(s.migrate().await.unwrap(), after);
     let find = async |key: &str, value: &str| {
         let filter = san_mateo::store::ConnectionFilter {

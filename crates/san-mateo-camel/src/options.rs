@@ -3,6 +3,7 @@
 use camel_api::CamelError;
 use camel_component_api::uri::parse_bool_param;
 use camel_component_api::{OptionKind, UriOption, parse_uri};
+use san_mateo::CallPurpose;
 
 use crate::{DEFAULT_MAX_BODY_SIZE, SCHEME};
 
@@ -31,6 +32,8 @@ const PROXY_ONLY: &[&str] = &[
     "throwExceptionOnFailure",
     "allowHeaderOverrides",
     "retryNonIdempotent",
+    "goal",
+    "intent",
 ];
 
 /// The largest `retries` value. The core counts at most this many retries.
@@ -44,7 +47,8 @@ pub struct EndpointOptions {
     pub integration: String,
     /// The default connection id.
     pub connection_id: Option<String>,
-    /// The San Mateo environment.
+    /// The San Mateo environment. Empty for a component with a caller: the
+    /// grant has the environment.
     pub environment: String,
     /// The default upper-case HTTP method.
     pub method: String,
@@ -70,10 +74,13 @@ pub struct EndpointOptions {
     pub retry_non_idempotent: bool,
     /// What the endpoint does with an exchange.
     pub operation: Operation,
+    /// The goal and the intent of each call (ADR 0023). Only a component
+    /// with a caller takes them.
+    pub purpose: CallPurpose,
 }
 
 impl EndpointOptions {
-    /// Parses a `san-mateo:` URI.
+    /// Parses a `san-mateo:` URI of a component with a `SanMateo`.
     ///
     /// `default_environment` and `default_max_body_size` come from the
     /// component.
@@ -88,6 +95,69 @@ impl EndpointOptions {
         default_environment: Option<&str>,
         default_max_body_size: usize,
     ) -> Result<Self, CamelError> {
+        let (mut options, environment) = Self::read(uri, default_max_body_size)?;
+        if options.purpose != CallPurpose::default() {
+            return Err(bad_uri(
+                "goal and intent need a grant: use SanMateoComponent::with_caller".to_owned(),
+            ));
+        }
+        options.environment = environment
+            .or_else(|| default_environment.map(str::to_owned))
+            .ok_or_else(|| {
+                CamelError::Config(format!(
+                    "no San Mateo environment for {SCHEME}:{}: set the environment \
+                     option or SanMateoComponent::environment",
+                    options.integration
+                ))
+            })?;
+        Ok(options)
+    }
+
+    /// Parses a `san-mateo:` URI of a component with a `ProviderCaller`
+    /// (ADR 0053). The grant of the caller picks the environment and the
+    /// connection, and it calls only the base URL of the provider.
+    ///
+    /// # Errors
+    ///
+    /// [`CamelError::InvalidUri`] for a URI problem, and for an option that
+    /// a grant cannot use.
+    pub(crate) fn parse_for_caller(
+        uri: &str,
+        default_max_body_size: usize,
+    ) -> Result<Self, CamelError> {
+        let (options, environment) = Self::read(uri, default_max_body_size)?;
+        let refused = [
+            (
+                options.operation == Operation::Webhook,
+                "operation=webhook",
+                "a caller cannot receive a webhook",
+            ),
+            (
+                options.connection_id.is_some(),
+                "connectionId",
+                "the grant picks the connection of its end user",
+            ),
+            (
+                environment.is_some(),
+                "environment",
+                "the grant has the environment",
+            ),
+            (
+                options.base_url_override.is_some(),
+                "baseUrlOverride",
+                "a grant call uses the base URL of the provider",
+            ),
+        ];
+        match refused.into_iter().find(|(set, ..)| *set) {
+            Some((_, option, why)) => Err(bad_uri(format!(
+                "{option} does not work with SanMateoComponent::with_caller: {why}"
+            ))),
+            None => Ok(options),
+        }
+    }
+
+    /// Reads the options, and the `environment` option on its own.
+    fn read(uri: &str, default_max_body_size: usize) -> Result<(Self, Option<String>), CamelError> {
         let parts = parse_uri(uri)?;
         if parts.scheme != SCHEME {
             return Err(bad_uri(format!(
@@ -115,6 +185,7 @@ impl EndpointOptions {
             allow_header_overrides: false,
             retry_non_idempotent: false,
             operation: Operation::Proxy,
+            purpose: CallPurpose::default(),
         };
         let mut proxy_only: Option<&str> = None;
         let mut environment = None;
@@ -159,6 +230,8 @@ impl EndpointOptions {
                     options.retry_non_idempotent =
                         parse_bool_param(value).map_err(|e| bad_uri(format!("{key}: {e}")))?;
                 }
+                "goal" => options.purpose.goal = Some(non_empty(key, value)?),
+                "intent" => options.purpose.intent = Some(non_empty(key, value)?),
                 other => {
                     return Err(bad_uri(format!(
                         "unknown {SCHEME}: option '{other}'; the options are {}",
@@ -168,15 +241,11 @@ impl EndpointOptions {
             }
         }
         check_operation(options.operation, proxy_only)?;
-        options.environment = environment
-            .or_else(|| default_environment.map(str::to_owned))
-            .ok_or_else(|| {
-                CamelError::Config(format!(
-                    "no San Mateo environment for {SCHEME}:{integration}: set the environment \
-                     option or SanMateoComponent::environment"
-                ))
-            })?;
-        Ok(options)
+        options.purpose = options
+            .purpose
+            .checked()
+            .map_err(|e| bad_uri(e.to_string()))?;
+        Ok((options, environment))
     }
 }
 
@@ -354,6 +423,16 @@ pub fn uri_options() -> Vec<UriOption> {
             OptionKind::Bool,
         )
         .with_default("false"),
+        UriOption::new(
+            "goal",
+            "The task that the user asked for, for the call log. Only for a component with a caller. The SanMateoGoal header gives it when the URI does not.",
+            OptionKind::String,
+        ),
+        UriOption::new(
+            "intent",
+            "The reason for this call, for the call log. Only for a component with a caller. The SanMateoIntent header gives it when the URI does not.",
+            OptionKind::String,
+        ),
     ]
 }
 
@@ -517,6 +596,8 @@ mod tests {
                 "maxBodySize",
                 "allowHeaderOverrides",
                 "retryNonIdempotent",
+                "goal",
+                "intent",
             ]
         );
         for o in &opts {
