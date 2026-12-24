@@ -4,6 +4,8 @@
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
+use std::sync::LazyLock;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -212,7 +214,7 @@ pub async fn ready() -> Harness {
         .environment(EnvironmentConfig::new(ENV, SECRET))
         .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
         .store(store.clone())
-        .key_ring(KeyRing::new("k1", [42; 32]).unwrap())
+        .key_ring(KeyRing::new("k1", *TEST_KEY).unwrap())
         .transport(Arc::new(http.clone()))
         .clock(clock.clone())
         .entropy(Arc::new(SeqEntropy::default()))
@@ -301,3 +303,8 @@ pub fn assert_no_secrets(text: &str) {
         assert!(!text.contains(secret), "a secret leaked: {text}");
     }
 }
+
+/// The key ring key of the tests in this file, random for each process.
+/// `CodeQL` (`rust/hard-coded-cryptographic-value`) reports a key in the
+/// source, also in a test.
+static TEST_KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);

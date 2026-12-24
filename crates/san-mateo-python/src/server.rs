@@ -40,8 +40,9 @@ impl Server {
         let addr = listener
             .local_addr()
             .map_err(|e| to_py(&san_mateo::Error::Internal(format!("bind: {e}"))))?;
-        let app =
-            san_mateo::api::router(san).layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES));
+        let app = san_mateo::api::router(san)
+            .fallback(san_mateo::api::unknown_route)
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES));
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             axum::serve(listener, app)

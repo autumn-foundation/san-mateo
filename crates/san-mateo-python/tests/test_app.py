@@ -228,3 +228,24 @@ def test_the_server_serves_the_rest_api(fake: san_mateo.FakeTransport) -> None:
         await server.stop()
 
     run(scenario)
+
+
+def test_the_server_answers_an_unknown_path_with_the_error_shape(
+    fake: san_mateo.FakeTransport,
+) -> None:
+    async def scenario() -> None:
+        san = await open_san(fake)
+        server = await san.serve()
+        try:
+            req = urllib.request.Request(
+                f"{server.url}/grants/", headers={"Authorization": f"Bearer {SECRET_KEY}"}
+            )
+            with pytest.raises(urllib.error.HTTPError) as info:
+                urllib.request.urlopen(req)
+            assert info.value.code == 404
+            assert info.value.headers["San-Mateo-Error"] == "unknown_route"
+            assert json.load(info.value)["error"]["code"] == "unknown_route"
+        finally:
+            await server.stop()
+
+    run(scenario)

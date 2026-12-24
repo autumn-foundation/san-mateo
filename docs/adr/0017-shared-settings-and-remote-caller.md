@@ -40,7 +40,10 @@ Mateo from a provider reply with the same status.
   the provider status in `error.upstream_status`, so `is_retryable` gives
   the same answer from both callers (issue #73).
 - `RemoteClient` sends only `https`, refuses `Base-Url-Override`, and
-  checks the integration key and the endpoint before it sends.
+  checks the integration key and the endpoint before it sends. The
+  endpoint is untrusted text of an agent: the URL after the parse must be
+  below `/grant/proxy/<integration>/`, so a `..` segment cannot take the
+  grant token to another route.
 
 ## Amendment 2026-12-24: `app_link` and a JSON schema
 

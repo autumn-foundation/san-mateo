@@ -12,6 +12,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
+use std::sync::LazyLock;
+
 mod common;
 
 use std::collections::BTreeMap;
@@ -49,8 +51,8 @@ hub:
             header: x-hub-event
 ";
 
-const DEV_HOOK_SECRET: &str = "dev-hub-webhook-secret";
-const PROD_HOOK_SECRET: &str = "prod-hub-webhook-secret";
+static DEV_HOOK_SECRET: LazyLock<String> = LazyLock::new(common::random_secret);
+static PROD_HOOK_SECRET: LazyLock<String> = LazyLock::new(common::random_secret);
 /// The access token of the victim connection in `dev`. It must not come
 /// back in any reply to a `prod` caller.
 const DEV_SENTINEL: &str = "dev-sentinel-access-token";
@@ -106,9 +108,9 @@ async fn two_environments() -> (Harness, Arc<Mutex<Vec<(String, String)>>>) {
         CATALOG,
     );
     for (env, key, secret) in [
-        ("dev", "hub", DEV_HOOK_SECRET),
-        ("dev", "devonly", DEV_HOOK_SECRET),
-        ("prod", "hub", PROD_HOOK_SECRET),
+        ("dev", "hub", DEV_HOOK_SECRET.as_str()),
+        ("dev", "devonly", DEV_HOOK_SECRET.as_str()),
+        ("prod", "hub", PROD_HOOK_SECRET.as_str()),
     ] {
         h.san
             .create_integration(
@@ -215,24 +217,24 @@ async fn a_webhook_for_one_environment_never_reaches_another() {
     let body = r#"{"installation":{"id":42}}"#;
 
     // The signature of `dev` does not open the route of `prod`.
-    let status = hook(&h, "/webhook/prod/hub", DEV_HOOK_SECRET, body).await;
+    let status = hook(&h, "/webhook/prod/hub", DEV_HOOK_SECRET.as_str(), body).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     // A valid `prod` webhook cannot name the `dev` connection.
     let status = hook(
         &h,
         "/webhook/prod/hub?connectionId=v1",
-        PROD_HOOK_SECRET,
+        PROD_HOOK_SECRET.as_str(),
         body,
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     // A `dev`-only integration key is unknown under `prod`.
-    let status = hook(&h, "/webhook/prod/devonly", PROD_HOOK_SECRET, body).await;
+    let status = hook(&h, "/webhook/prod/devonly", PROD_HOOK_SECRET.as_str(), body).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock());
 
     // The routing value 42 of `prod` reaches only the `prod` connection.
-    let status = hook(&h, "/webhook/prod/hub", PROD_HOOK_SECRET, body).await;
+    let status = hook(&h, "/webhook/prod/hub", PROD_HOOK_SECRET.as_str(), body).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         *seen.lock().unwrap(),
@@ -240,7 +242,7 @@ async fn a_webhook_for_one_environment_never_reaches_another() {
     );
 
     // Control: the `dev` webhook reaches the `dev` connection.
-    let status = hook(&h, "/webhook/dev/hub", DEV_HOOK_SECRET, body).await;
+    let status = hook(&h, "/webhook/dev/hub", DEV_HOOK_SECRET.as_str(), body).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         seen.lock().unwrap().last(),
@@ -346,7 +348,7 @@ async fn a_key_or_session_of_one_environment_never_reaches_another() {
     // Give the `dev` connection a record with the sentinel.
     let body = r#"{"installation":{"id":42}}"#;
     assert_eq!(
-        hook(&h, "/webhook/dev/hub", DEV_HOOK_SECRET, body).await,
+        hook(&h, "/webhook/dev/hub", DEV_HOOK_SECRET.as_str(), body).await,
         StatusCode::OK
     );
     assert_eq!(seen.lock().unwrap().len(), 1);
