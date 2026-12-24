@@ -142,6 +142,7 @@ const fn grant_reason(verdict: u8) -> &'static str {
         crate::policy::GRANT_POLICY_UNAVAILABLE => "the call policy gave no decision",
         crate::policy::GRANT_APPROVAL_PENDING => "the call waits for an approval",
         crate::policy::GRANT_APPROVAL_DENIED => "a person denied the call",
+        crate::policy::GRANT_INVALID_REQUEST => "the request is not valid",
         // Another end user and a missing integration look the same, so a
         // caller cannot learn which connections exist.
         _ => "no such integration",
@@ -188,6 +189,7 @@ const fn grant_code(verdict: u8) -> &'static str {
         crate::policy::GRANT_POLICY_UNAVAILABLE => "grant_policy_unavailable",
         crate::policy::GRANT_APPROVAL_PENDING => "approval_pending",
         crate::policy::GRANT_APPROVAL_DENIED => "approval_denied",
+        crate::policy::GRANT_INVALID_REQUEST => "invalid_body",
         _ => "unknown_provider_config",
     }
 }
@@ -204,7 +206,7 @@ const fn grant_status(verdict: u8) -> u16 {
         | crate::policy::GRANT_APPROVAL_PENDING
         | crate::policy::GRANT_APPROVAL_DENIED => 403,
         crate::policy::GRANT_EXHAUSTED | crate::policy::GRANT_RATE_LIMITED => 429,
-        crate::policy::GRANT_NO_PURPOSE => 400,
+        crate::policy::GRANT_NO_PURPOSE | crate::policy::GRANT_INVALID_REQUEST => 400,
         crate::policy::GRANT_POLICY_UNAVAILABLE => 503,
         _ => 404,
     }
@@ -311,12 +313,22 @@ impl Error {
     }
 
     /// Returns the API body: `{"error": {"code", "message"}}`. A held call
-    /// adds `approval`, the ticket to wait for (ADR 0050).
+    /// adds `approval`, the ticket to wait for (ADR 0050). A provider error
+    /// adds `upstream_status`, the HTTP status of the provider, when the
+    /// provider gave one. A remote caller needs it for
+    /// [`Error::is_retryable`].
     #[must_use]
     pub fn body_json(&self) -> serde_json::Value {
         let mut error = serde_json::json!({"code": self.code(), "message": self.public_message()});
         if let Self::ApprovalPending(ticket) = self {
             error["approval"] = ticket.to_json();
+        }
+        if let Self::Provider {
+            status: Some(status),
+            ..
+        } = self
+        {
+            error["upstream_status"] = serde_json::json!(status);
         }
         serde_json::json!({ "error": error })
     }

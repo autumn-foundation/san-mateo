@@ -175,7 +175,7 @@ The server reads these variables:
 | `SAN_MATEO_LOOKUP_KEY_ID` | Key id for lookup hashes. Default: the active key. Required with old keys. |
 | `SAN_MATEO_ENVIRONMENTS` | Environment ids, comma separated. Default `dev`. |
 | `SAN_MATEO_<ENV>_SECRET_KEY` | Secret key of each environment. Required. |
-| `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. |
+| `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. Default: `<server URL>/oauth/callback`. Another host or path must get to that route, through a proxy or a redirect. The browser then goes to the default URL to end the flow. |
 | `SAN_MATEO_<ENV>_WEBHOOK_URL`, `..._WEBHOOK_URL_SECONDARY` | Webhook URLs. |
 | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. See [Grants for agents](#grants-for-agents). |
 | `SAN_MATEO_<ENV>_GRANT_APPROVAL_URL` | The page of the app where a person approves a held grant call. See [Approval-gated grants](#approval-gated-grants). |
@@ -474,8 +474,10 @@ async fn show_plan(san: &SanMateo, file: &str) -> san_mateo::Result<()> {
 ```
 
 The server does the same with `san-mateo plan`. Run it with the
-environment of the server. It runs no migration. The exit code is 0 when
-apply can run and 3 when apply would fail:
+environment of the server. It runs no migration and makes no database
+file. When the SQLite file or the tables do not exist yet, a warning on
+stderr says so, and the plan shows each integration as new. The exit code
+is 0 when apply can run and 3 when apply would fail:
 
 ```text
 plan for environment prod
@@ -557,7 +559,8 @@ config are `REDACTED`:
 ```
 
 A refused call gives `allowed: false` and the `refusal` of the proxy, for
-example `forbidden_host`. See [ADR 0034](docs/adr/0034-proxy-explain.md).
+example `forbidden_host`, or `connection_refresh_backoff` when the token
+has expired and its refresh failed a short time ago. See [ADR 0034](docs/adr/0034-proxy-explain.md).
 
 Why does a provider webhook get 401, or go to no connection? Send the same
 raw body, headers and query to `POST /explain/webhook/{key}` (scope
@@ -956,6 +959,8 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   grant of it. A revoked grant stops each grant under it.
 - **Call log.** `GET /grants/{id}/calls` lists each call, allowed or
   refused, with its verdict. It holds no body, header or query string.
+  A call that San Mateo cannot read (a bad goal, intent, header or body)
+  has the verdict `invalid_request`, and the log keeps no bad text.
 - **Fit.** `GET /grants/{id}/fit` reads the call log of the grant and of
   its children, and gives the narrowest grant that allows each past call:
   each integration is `drop` (no call), `read` (no write) or `write`.

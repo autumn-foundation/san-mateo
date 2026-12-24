@@ -100,14 +100,23 @@ fn check_field(name: &str, schema: &crate::provider::FieldSchema, value: &str) -
         let re = regex::Regex::new(pattern)
             .map_err(|_| Error::Internal(format!("the catalog pattern of {name} is not valid")))?;
         if !re.is_match(value) {
+            // The pattern is hard to read. Give the catalog example too, but
+            // only one that passes.
+            let example = schema
+                .example
+                .as_deref()
+                .filter(|e| re.is_match(e))
+                .map(|e| format!(" (example: {e})"))
+                .unwrap_or_default();
             return Err(invalid(format!(
-                "connection config {name} does not match its pattern"
+                "connection config {name} does not match its pattern {pattern}{example}"
             )));
         }
     }
     if !schema.allowed.is_empty() && !schema.allowed.iter().any(|a| a == value) {
         return Err(invalid(format!(
-            "connection config {name} is not an allowed value"
+            "connection config {name} is not an allowed value; use one of: {}",
+            schema.allowed.join(", ")
         )));
     }
     Ok(())
@@ -515,17 +524,38 @@ impl SanMateo {
             .collect()
     }
 
+    /// The callback route below `server_url`. The browser holds the flow
+    /// cookie for this URL.
+    pub(crate) fn server_callback_url(&self) -> String {
+        format!(
+            "{}/oauth/callback",
+            self.inner.config.server_url.trim_end_matches('/')
+        )
+    }
+
     pub(super) fn redirect_uri(&self, env: &str) -> Result<String> {
         Ok(self
             .environment(env)?
             .callback_url
             .clone()
-            .unwrap_or_else(|| {
-                format!(
-                    "{}/oauth/callback",
-                    self.inner.config.server_url.trim_end_matches('/')
-                )
-            }))
+            .unwrap_or_else(|| self.server_callback_url()))
+    }
+
+    /// True when an environment has a callback URL on another origin or
+    /// path than [`Self::server_callback_url`].
+    pub(crate) fn has_other_callback_url(&self) -> bool {
+        let place = |url: &str| {
+            url::Url::parse(url)
+                .ok()
+                .map(|u| (u.origin(), u.path().to_owned()))
+        };
+        let server = place(&self.server_callback_url());
+        self.inner
+            .config
+            .environments
+            .iter()
+            .filter_map(|e| e.callback_url.as_deref())
+            .any(|url| place(url) != server)
     }
 
     /// Starts an `OAuth2` flow. Returns the provider URL for the browser.
@@ -1332,5 +1362,34 @@ impl SanMateo {
             Some(&input),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_config_value_shows_what_is_right() {
+        let mut schema = crate::provider::FieldSchema {
+            pattern: Some("^[a-z]+$".to_owned()),
+            example: Some("acme".to_owned()),
+            ..Default::default()
+        };
+        let message = |schema: &crate::provider::FieldSchema| {
+            check_field("team", schema, "ACME!")
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            message(&schema),
+            "invalid input: connection config team does not match its pattern ^[a-z]+$ (example: acme)"
+        );
+        // An example that fails the pattern does not help the person.
+        schema.example = Some("ACME.example".to_owned());
+        assert!(message(&schema).ends_with("its pattern ^[a-z]+$"));
+        schema.pattern = None;
+        schema.allowed = vec!["eu".to_owned(), "us".to_owned()];
+        assert!(message(&schema).ends_with("use one of: eu, us"));
     }
 }

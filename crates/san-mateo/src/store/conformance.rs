@@ -42,6 +42,7 @@ where
     connection_upsert_and_get(make().await).await;
     connection_compare_and_set(make().await).await;
     connection_touch_keeps_the_version(make().await).await;
+    connection_writes_keep_the_read_time(make().await).await;
     connection_list_filters(make().await).await;
     connection_list_of_an_environment_orders_ties_by_id(make().await).await;
     connection_list_of_an_end_user_orders_ties_by_id(make().await).await;
@@ -285,6 +286,32 @@ pub async fn connection_touch_keeps_the_version(s: Arc<dyn Store>) {
     assert!(s.update_connection(&w).await.unwrap().is_some());
     // A touch of a missing row is not an error.
     s.touch_connection(Uuid::new_v4(), t(51)).await.unwrap();
+}
+
+/// Only a touch changes the read time of a stored connection. A replace (a
+/// reconnect) and a write from an older read keep it.
+pub async fn connection_writes_keep_the_read_time(s: Arc<dyn Store>) {
+    let e = env();
+    let before = s
+        .upsert_connection(connection(&e, "gh", "c1"))
+        .await
+        .unwrap()
+        .row;
+    s.touch_connection(before.id, t(50)).await.unwrap();
+
+    let up = s
+        .upsert_connection(connection(&e, "gh", "c1"))
+        .await
+        .unwrap();
+    assert!(!up.created);
+    assert_eq!(up.row.last_fetched_at, Some(t(50)));
+
+    // `up.row` holds the read time 50. A read at 60 comes before its write.
+    s.touch_connection(before.id, t(60)).await.unwrap();
+    let written = s.update_connection(&up.row).await.unwrap().unwrap();
+    assert_eq!(written.last_fetched_at, Some(t(60)));
+    let stored = s.get_connection(&e, "gh", "c1").await.unwrap().unwrap();
+    assert_eq!(stored.last_fetched_at, Some(t(60)));
 }
 
 pub async fn connection_list_filters(s: Arc<dyn Store>) {

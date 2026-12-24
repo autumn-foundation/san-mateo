@@ -1090,6 +1090,9 @@ pub const APPROVAL_DENIED: u8 = 2;
 pub const GRANT_APPROVAL_PENDING: u8 = 14;
 /// The verdict of a grant check: a person denied the call.
 pub const GRANT_APPROVAL_DENIED: u8 = 15;
+/// The verdict of a call that San Mateo refuses before the grant check: a
+/// goal, an intent, a header or a body that it cannot take (ADR 0023).
+pub const GRANT_INVALID_REQUEST: u8 = 16;
 
 /// Returns `true` when a grant with approval mode `mode` holds a call until
 /// a person approves it (ADR 0050).
@@ -1654,6 +1657,7 @@ mod tests {
             GRANT_EXPIRED,
             GRANT_READ_ONLY,
             GRANT_EXHAUSTED,
+            GRANT_INVALID_REQUEST,
         ] {
             assert_eq!(ocsf_outcome(v, true, 200), (OCSF_FAILURE, OCSF_MEDIUM));
         }
