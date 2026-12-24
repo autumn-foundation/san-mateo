@@ -225,7 +225,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The refresh sweep, the sync scheduler and the session purge.
     let background = san.start_background(Default::default());
     // Merge your own routes into this router, or nest it in your app.
-    let app: axum::Router = san_mateo::api::router(san);
+    // `unknown_route`: a wrong path gets the API error shape, not an empty 404.
+    let app: axum::Router =
+        san_mateo::api::router(san).fallback(san_mateo::api::unknown_route);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3003").await?;
     axum::serve(listener, app)
         .with_graceful_shutdown(async {

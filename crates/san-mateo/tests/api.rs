@@ -2131,6 +2131,84 @@ async fn the_connect_page_announces_each_form_result() {
     ));
 }
 
+/// Sends `method uri` to `app` and returns the status, the headers and the
+/// JSON body.
+async fn send_to(app: axum::Router, method: &str, uri: &str) -> Reply {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(AUTH.0, AUTH.1)
+        .body(Body::empty())
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    Reply {
+        status,
+        headers,
+        body,
+    }
+}
+
+/// A wrong method on a known path gives the API error shape, not an empty
+/// 405. The `Allow` header stays.
+#[tokio::test]
+async fn a_wrong_method_gives_the_error_shape() {
+    let h = ready().await;
+    for (m, p) in [
+        ("POST", "/connect/session"),
+        ("DELETE", "/integrations"),
+        ("PUT", "/connections/abc"),
+    ] {
+        let r = call(&h, m, p, &[AUTH], None).await;
+        assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{m} {p}");
+        assert_eq!(r.header("san-mateo-error"), Some("method_not_allowed"));
+        assert!(r.header("allow").is_some(), "{m} {p}: the Allow header");
+        let v = r.json();
+        assert_eq!(v["error"]["code"], "method_not_allowed");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.contains(m) && msg.contains(p), "{msg}");
+    }
+}
+
+/// With `unknown_route` as the fallback, a path that no route has gives the
+/// API error shape. A path with a slash at the end gets a recovery hint. The
+/// message names the path, but not the query.
+#[tokio::test]
+async fn an_unknown_path_gives_the_error_shape() {
+    let h = ready().await;
+    let app = san_mateo::api::router(h.san.clone()).fallback(san_mateo::api::unknown_route);
+    let r = send_to(app.clone(), "GET", "/integration?token=hidden").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.header("san-mateo-error"), Some("unknown_route"));
+    let v = r.json();
+    assert_eq!(v["error"]["code"], "unknown_route");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("GET /integration"), "{msg}");
+    assert!(msg.contains("openapi.yaml"), "{msg}");
+    assert!(!msg.contains("hidden"), "no query in the message: {msg}");
+
+    let r = send_to(app.clone(), "GET", "/connections/").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let msg = r.json()["error"]["message"].as_str().unwrap().to_owned();
+    assert!(msg.contains("slash at the end"), "{msg}");
+
+    // Nested under a prefix (the embedded shape), the message names the
+    // full path.
+    let nested = axum::Router::new().nest(
+        "/sm",
+        san_mateo::api::router(h.san.clone()).fallback(san_mateo::api::unknown_route),
+    );
+    let r = send_to(nested, "GET", "/sm/v1/connections").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let msg = r.json()["error"]["message"].as_str().unwrap().to_owned();
+    assert!(msg.contains("/sm/v1/connections"), "{msg}");
+}
+
 /// Runs a browser OAuth flow for `key` up to the callback. `query` goes to
 /// the callback with the state.
 async fn browser_callback(h: &Harness, key: &str, query: &str) -> Reply {

@@ -688,9 +688,12 @@ async fn open(config: &ServerConfig, migrate: bool) -> Result<SanMateo> {
     Ok(san)
 }
 
-/// Returns the HTTP app: the API with a body limit.
+/// Returns the HTTP app: the API with a body limit, and the API error
+/// shape for a path that no route has.
 pub fn app(san: SanMateo) -> axum::Router {
-    san_mateo::api::router(san).layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+    san_mateo::api::router(san)
+        .fallback(san_mateo::api::unknown_route)
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
 /// Serves `app` on `listener` until `shutdown` ends.

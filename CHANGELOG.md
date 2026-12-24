@@ -8,6 +8,14 @@ version change can break the API.
 
 ### Added
 
+- **Error shape for a wrong path or method.** A wrong method on a known
+  path gives 405 with the error code `method_not_allowed` in the API error
+  shape; the `Allow` header stays. New `api::unknown_route`: the fallback
+  that gives 404 with the code `unknown_route` and a hint (the slash at the
+  end, `openapi.yaml`). The `san-mateo` server and the Python server use
+  it. `api::router` has no fallback, so a merge with an app fallback still
+  works; add `.fallback(san_mateo::api::unknown_route)` when San Mateo is
+  the whole app or a nested part of it.
 - **Revocation signals (SSF receiver).** An environment can list SSF
   transmitters (`signal_issuers`, `[[san_mateo.signal_issuer]]`). The
   identity provider pushes Security Event Tokens to `POST /ssf/{env}/push`
