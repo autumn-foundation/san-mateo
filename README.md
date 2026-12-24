@@ -1431,8 +1431,9 @@ authorization_env = "ACME_SSF_AUTHORIZATION"   # optional
   grant of the end user, and the grants narrowed from them. Each grant
   sign-in of the end user ends too: it cannot refresh, also when its
   access token was expired before the event.
-- Other events, the verification event and a replay get 202 and change
-  nothing. A refused SET gets the RFC 8935 error object.
+- Other events, the verification event, a replay, and a `session-revoked`
+  that names a `session` and no `user` get 202 and change nothing. A
+  refused SET gets the RFC 8935 error object.
 
 San Mateo can also be the transmitter. It signs a SET when a grant ends
 early (the owner revokes it, the holder releases it, a security event
@@ -1452,10 +1453,11 @@ authorization_env = "RP_SSF_AUTHORIZATION"      # optional
 - The issuer is `<server_url>/ssf/<env>`. The key set is at
   `/ssf/<env>/jwks.json`, the SSF metadata at
   `/.well-known/ssf-configuration/ssf/<env>`.
-- A grant gives a CAEP `session-revoked` with a `complex` subject: `user`
-  is the end user, `session` the grant. Each live grant below it gives one
-  too. A deleted connection gives a CAEP `credential-change` with
-  `change_type` `delete`.
+- A grant gives a CAEP `session-revoked` with a `complex` subject:
+  `session` is the grant. Each live grant below it gives one too. Only a
+  revocation of the owner also names the end user, as `user`: a San Mateo
+  receiver ends each grant of that person. A deleted connection gives a
+  CAEP `credential-change` with `change_type` `delete`.
 
 See [ADR 0044](docs/adr/0044-revocation-signals.md).
 

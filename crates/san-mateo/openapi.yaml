@@ -2766,7 +2766,8 @@ paths:
         event revoke each live grant of the end user that the subject
         names. Each MCP grant sign-in of that end user can then not
         refresh, also when its access token was expired before the event. A
-        verification event, another event and a replayed `jti` also get
+        verification event, another event, a replayed `jti` and a
+        `session-revoked` that names a `session` and no `user` also get
         202 and change nothing. A transmitter with an `authorization`
         setting must send that `Authorization` header.
       requestBody:
@@ -2812,8 +2813,9 @@ paths:
         The issuer is `<server_url>/ssf/<env>`. Delivery is push only
         (`urn:ietf:rfc:8935`), to the streams of the configuration. A
         revoked, released, exhausted or signal-revoked grant gives a CAEP
-        `session-revoked` (subject `complex`: `user` the end user, `session`
-        the grant), and so does each live grant below it. A deleted
+        `session-revoked` (subject `complex`: `session` the grant), and so
+        does each live grant below it. Only an owner revocation also has
+        `user`, the end user. A deleted
         connection gives a CAEP `credential-change` with `change_type`
         `delete` (`application` the integration).
       responses:
