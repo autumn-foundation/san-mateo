@@ -6,10 +6,11 @@
 //! secret key.
 
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{FromRequestParts, Path, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, Uri};
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -397,32 +398,23 @@ fn runway_json(r: &GrantRunway) -> Value {
     }})
 }
 
-/// The reply of a tree route. It holds no token.
+/// The reply of a tree route. Each node is the grant as [`grant_json`]
+/// gives it, with its place in the tree. It holds no token.
 fn tree_json(t: &GrantTree) -> Value {
     let nodes: Vec<Value> = t
         .nodes
         .iter()
         .map(|n| {
-            let g = &n.grant;
-            json!({
-                "id": g.id,
-                "parent_id": g.parent_id,
-                "depth": n.depth,
-                "display_name": g.display_name,
-                "integrations": g.integrations,
-                "expires_at": rfc3339(g.expires_at),
-                "last_used_at": g.last_used_at.map(rfc3339),
-                "actor": g.actor,
-                "uses": g.uses,
-                "max_uses": g.max_uses,
-                "calls_left": n.calls_left,
-                "standing": standing_name(n.standing),
-                "effective_standing": standing_name(n.effective_standing),
-                "effective_calls_left": n.effective_calls_left,
-                "children": n.children,
-                "promised": n.promised,
-                "oversubscribed": n.oversubscribed(),
-            })
+            let mut v = grant_json(&n.grant);
+            v["depth"] = json!(n.depth);
+            v["calls_left"] = json!(n.calls_left);
+            v["standing"] = json!(standing_name(n.standing));
+            v["effective_standing"] = json!(standing_name(n.effective_standing));
+            v["effective_calls_left"] = json!(n.effective_calls_left);
+            v["children"] = json!(n.children);
+            v["promised"] = json!(n.promised);
+            v["oversubscribed"] = json!(n.oversubscribed());
+            v
         })
         .collect();
     json!({ "data": {
@@ -456,7 +448,7 @@ const fn fit_name(fit: u8) -> &'static str {
 const DEFAULT_AUDIT_PAGE: u32 = 100;
 
 /// `GET /audit/ocsf`: the grant call log as OCSF API Activity events
-/// (ADR 0022), oldest first, with a cursor.
+/// (ADR 0022), in the order in which the calls ended, with a cursor.
 pub(super) async fn audit_ocsf(
     Env(env): Env,
     State(san): State<SanMateo>,
@@ -576,12 +568,20 @@ pub(super) async fn release_grant(
 ) -> ApiResult<axum::Json<Value>> {
     let token = holder.0.as_str();
     // A release cannot be undone. Take only an object or no body, so that
-    // a JSON array (which serde reads as a struct) does not release.
-    let b = match body_json::<Option<Value>>(&body)? {
-        None => ReleaseBody::default(),
-        Some(v @ Value::Object(_)) => serde_json::from_value::<ReleaseBody>(v)
-            .map_err(|e| invalid(format!("the body is not valid: {e}")))?,
-        Some(_) => return Err(invalid("the body must be a JSON object")),
+    // a JSON array (which serde reads as a struct) does not release. A
+    // `null` is an id that the caller did not set, not the default: an
+    // agent that means to end a child must not end itself.
+    let b = if body.is_empty() {
+        ReleaseBody::default()
+    } else {
+        match body_json::<Value>(&body)? {
+            Value::Object(m) if m.get("grant_id").is_some_and(Value::is_null) => {
+                return Err(invalid("grant_id must be a grant id, not null"));
+            }
+            v @ Value::Object(_) => serde_json::from_value::<ReleaseBody>(v)
+                .map_err(|e| invalid(format!("the body is not valid: {e}")))?,
+            _ => return Err(invalid("the body must be a JSON object")),
+        }
     };
     let target = b.grant_id.as_deref().map(grant_id).transpose()?;
     let released = san.release_grant(token, target).await?;
@@ -618,8 +618,36 @@ pub(super) async fn narrow_grant(
     Ok(axum::Json(created_json(&created)))
 }
 
+/// Writes the call log entry of a grant call that a route refuses because
+/// it cannot read the request (ADR 0023). The route then gives its own
+/// refusal.
+async fn log_unread(
+    san: &SanMateo,
+    token: &str,
+    integration: &str,
+    call: &GrantCall<'_>,
+    headers: &HeaderMap,
+) -> ApiResult<()> {
+    let purpose = CallPurpose::valid_from_headers(
+        header_str(headers, GOAL_HEADER),
+        header_str(headers, INTENT_HEADER),
+    );
+    san.log_invalid_grant_call(token, integration, call, purpose)
+        .await?;
+    Ok(())
+}
+
+/// The goal and the intent of the request headers.
+fn header_purpose(headers: &HeaderMap) -> ApiResult<CallPurpose> {
+    Ok(CallPurpose::from_headers(
+        header_str(headers, GOAL_HEADER),
+        header_str(headers, INTENT_HEADER),
+    )?)
+}
+
 /// `ANY /grant/proxy/{key}/{*path}`: the agent calls the provider for the
 /// end user of its grant. The headers and retries are those of `/proxy`.
+/// A request that this route cannot read is in the call log too.
 pub(super) async fn grant_proxy(
     State(san): State<SanMateo>,
     Path((key, _path)): Path<(String, String)>,
@@ -627,7 +655,7 @@ pub(super) async fn grant_proxy(
     uri: Uri,
     holder: GrantHolder,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Response> {
     let token = holder.0.as_str();
     let path_and_query = uri
@@ -640,11 +668,29 @@ pub(super) async fn grant_proxy(
         .and_then(|r| r.split_once('/'))
         .map(|(_, r)| format!("/{r}"))
         .ok_or_else(|| invalid("the proxy path is not valid"))?;
-    let mut request = proxy_request(&method, rest, &headers, &body)?;
-    request.purpose = CallPurpose::from_headers(
-        header_str(&headers, GOAL_HEADER),
-        header_str(&headers, INTENT_HEADER),
-    )?;
+    let path = rest.split_once('?').map_or(rest.as_str(), |(p, _)| p);
+    let call = GrantCall::Proxy {
+        method: method.as_str(),
+        path: Some(path),
+    };
+    let body = match body {
+        Ok(body) => body,
+        Err(refusal) => {
+            log_unread(&san, token, &key, &call, &headers).await?;
+            return Ok(refusal.into_response());
+        }
+    };
+    let read = proxy_request(&method, rest.clone(), &headers, &body).and_then(|mut request| {
+        request.purpose = header_purpose(&headers)?;
+        Ok(request)
+    });
+    let request = match read {
+        Ok(request) => request,
+        Err(refusal) => {
+            log_unread(&san, token, &key, &call, &headers).await?;
+            return Err(refusal);
+        }
+    };
     let reply = san.grant_proxy(token, &key, request).await?;
     Ok(proxy_response(reply))
 }
@@ -658,22 +704,33 @@ struct GrantToolBody {
 
 /// `POST /grant/tools/{key}/{name}`: the agent calls a tool (action) of an
 /// integration for the end user of its grant (ADR 0047). The integration
-/// must name the tool in each grant of the chain.
+/// must name the tool in each grant of the chain. A request that this route
+/// cannot read is in the call log too.
 pub(super) async fn grant_tool(
     State(san): State<SanMateo>,
     Path((key, name)): Path<(String, String)>,
     holder: GrantHolder,
     headers: HeaderMap,
-    body: Bytes,
-) -> ApiResult<axum::Json<Value>> {
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<Response> {
     let token = holder.0.as_str();
-    let b: Option<GrantToolBody> = body_json(&body)?;
-    let purpose = CallPurpose::from_headers(
-        header_str(&headers, GOAL_HEADER),
-        header_str(&headers, INTENT_HEADER),
-    )?;
-    let output = san
-        .grant_tool(token, &key, &name, b.unwrap_or_default().input, purpose)
-        .await?;
-    Ok(axum::Json(output))
+    let call = GrantCall::Tool { name: &name };
+    let body = match body {
+        Ok(body) => body,
+        Err(refusal) => {
+            log_unread(&san, token, &key, &call, &headers).await?;
+            return Ok(refusal.into_response());
+        }
+    };
+    let read = body_json::<Option<GrantToolBody>>(&body)
+        .and_then(|b| Ok((b.unwrap_or_default().input, header_purpose(&headers)?)));
+    let (input, purpose) = match read {
+        Ok(read) => read,
+        Err(refusal) => {
+            log_unread(&san, token, &key, &call, &headers).await?;
+            return Err(refusal);
+        }
+    };
+    let output = san.grant_tool(token, &key, &name, input, purpose).await?;
+    Ok(axum::Json(output).into_response())
 }

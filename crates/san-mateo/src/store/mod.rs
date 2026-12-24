@@ -747,6 +747,13 @@ pub struct GrantCallRow {
     pub intent: Option<String>,
 }
 
+/// The error of [`Store::list_environment_grant_calls`] for an `after` that
+/// is not in the call log of the environment.
+#[must_use]
+pub fn unknown_grant_call() -> crate::Error {
+    crate::Error::Invalid("the cursor names no call in the log of this environment".to_owned())
+}
+
 /// Stored settings of an environment that change at run time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvironmentStateRow {
@@ -806,7 +813,9 @@ pub trait Store: Send + Sync + 'static {
     async fn delete_integration(&self, env: &str, key: &str) -> Result<bool>;
 
     /// Adds or replaces a connection, by (environment, integration, connection
-    /// id). A replace keeps `id` and `created_at` and adds one to `version`.
+    /// id). A replace keeps `id`, `created_at` and `last_fetched_at`, and adds
+    /// one to `version`. A reconnect is not a read, so it does not change the
+    /// read time.
     async fn upsert_connection(&self, row: ConnectionRow) -> Result<Upserted>;
     /// Reads a connection.
     async fn get_connection(
@@ -867,7 +876,8 @@ pub trait Store: Send + Sync + 'static {
     }
     /// Writes a connection when its `version` is the stored version. Returns
     /// the stored row (with `version + 1`), or `None` when the version is
-    /// stale or the row is gone.
+    /// stale or the row is gone. It keeps the stored `last_fetched_at`, so a
+    /// writer with an older row does not undo a [`Store::touch_connection`].
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>>;
     /// Sets `last_fetched_at` of a connection. It does not change `version`,
     /// so a read does not make a compare-and-set write fail. A missing row
@@ -1105,6 +1115,23 @@ pub trait Store: Send + Sync + 'static {
     async fn get_grant_by_hash(&self, token_hash: &str) -> Result<Option<GrantRow>>;
     /// Lists the grants of an environment, sorted by creation time and id.
     async fn list_grants(&self, env: &str) -> Result<Vec<GrantRow>>;
+    /// Lists the grants of the end user `end_user_id` in `env`, sorted by
+    /// creation time and id (the order of [`Store::list_grants`]). Revoked
+    /// and expired grants are in the list. The id must be equal, byte for
+    /// byte.
+    ///
+    /// A narrowed grant has the end user of its parent, so this list has
+    /// the full delegation tree of each grant in it. The default reads all
+    /// grants of the environment. A store overrides it with a statement
+    /// that reads only the grants of the end user.
+    async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
+        Ok(self
+            .list_grants(env)
+            .await?
+            .into_iter()
+            .filter(|g| g.end_user_id == end_user_id)
+            .collect())
+    }
     /// Revokes a grant. A second revocation keeps the first time. Returns
     /// `false` when the grant does not exist.
     async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool>;
@@ -1132,19 +1159,40 @@ pub trait Store: Send + Sync + 'static {
         grant_id: Uuid,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>>;
-    /// Lists the call log of an environment, oldest first: sorted by
-    /// `(at, id)`, with only the rows after `after`, at most `limit` rows.
-    /// The OCSF export pages with it (ADR 0022).
+    /// Lists the call log of an environment in the order in which
+    /// [`Store::insert_grant_call`] added the rows, at most `limit` rows.
+    /// `after`: only the rows that came after the row with this id. The OCSF
+    /// export pages with it (ADR 0022).
+    ///
+    /// The order is not the order of `at`: a row comes after its call ended.
+    /// When a reader sees a row, each row before it must be visible too, and
+    /// no later insert may go before it. So a store with more than one
+    /// writer numbers the rows in the order of their commits.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Invalid`] when `after` is not a row of `env`
+    /// ([`unknown_grant_call`]). An empty page would tell a collector that
+    /// nothing is new.
     async fn list_environment_grant_calls(
         &self,
         env: &str,
-        after: Option<(DateTime<Utc>, Uuid)>,
+        after: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>>;
-    /// Adds an approval request. [`crate::Error::Conflict`] when one has the
-    /// same id. [`crate::Error::UnknownGrant`] when `grant_id` names no grant
-    /// of the same environment.
-    async fn insert_grant_approval(&self, row: GrantApprovalRow) -> Result<()>;
+    /// Finds the live approval request of the call of `row`, or adds `row`,
+    /// in one atomic step. Returns the request that the call has now.
+    ///
+    /// A request is live at `row.created_at` when it has the same
+    /// environment, grant and `call_hash`, no call used it, and its
+    /// `expires_at` is after that time. Of many live requests, the newest
+    /// one counts. Of two equal calls that race, one adds its row and the
+    /// other gets that row, so a person never sees two requests for them.
+    ///
+    /// [`crate::Error::Conflict`] when no request is live and a request has
+    /// the same id. [`crate::Error::UnknownGrant`] when `grant_id` names no
+    /// grant of the same environment.
+    async fn park_grant_approval(&self, row: GrantApprovalRow) -> Result<GrantApprovalRow>;
     /// Reads an approval request of an environment.
     async fn get_grant_approval(&self, env: &str, id: Uuid) -> Result<Option<GrantApprovalRow>>;
     /// Finds the newest approval request of `grant_id` with `call_hash`:

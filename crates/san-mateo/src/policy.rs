@@ -1090,6 +1090,9 @@ pub const APPROVAL_DENIED: u8 = 2;
 pub const GRANT_APPROVAL_PENDING: u8 = 14;
 /// The verdict of a grant check: a person denied the call.
 pub const GRANT_APPROVAL_DENIED: u8 = 15;
+/// The verdict of a call that San Mateo refuses before the grant check: a
+/// goal, an intent, a header or a body that it cannot take (ADR 0023).
+pub const GRANT_INVALID_REQUEST: u8 = 16;
 
 /// Returns `true` when a grant with approval mode `mode` holds a call until
 /// a person approves it (ADR 0050).
@@ -1201,6 +1204,20 @@ pub const fn txn_token_expiry_ms(now_ms: u64, ttl_ms: u64, chain_expires_at_ms: 
     } else {
         chain_expires_at_ms
     }
+}
+
+/// Returns `true` when a transaction token that expires at
+/// `expires_at_ms` is live at `now_ms`, as the upstream reads it.
+///
+/// The `exp` claim holds whole seconds, so the token ends at the start of
+/// the second of `expires_at_ms`. The grant proxy asks this before each
+/// send, and sends no token that is not live (ADR 0045).
+///
+/// The Verus spec proves that a token with a life of 1 second or more is
+/// live when it is made, until the last part-second of the grant chain.
+#[must_use]
+pub const fn txn_token_live(now_ms: u64, expires_at_ms: u64) -> bool {
+    now_ms / 1000 < expires_at_ms / 1000
 }
 
 // ---------------------------------------------------------- security events
@@ -1654,6 +1671,7 @@ mod tests {
             GRANT_EXPIRED,
             GRANT_READ_ONLY,
             GRANT_EXHAUSTED,
+            GRANT_INVALID_REQUEST,
         ] {
             assert_eq!(ocsf_outcome(v, true, 200), (OCSF_FAILURE, OCSF_MEDIUM));
         }
@@ -2103,6 +2121,7 @@ mod tests {
             "approval_decidable",
             "exchange_access",
             "txn_token_expiry_ms",
+            "txn_token_live",
             "set_check",
             "dpop_proof_check",
             "sender_check",
@@ -2152,7 +2171,28 @@ mod tests {
         assert_eq!(txn_token_expiry_ms(now, 60_000, now), now, "an ended chain");
     }
 
+    #[test]
+    fn a_txn_token_ends_at_the_start_of_the_second_of_its_expiry() {
+        assert!(txn_token_live(1_999, 2_000));
+        assert!(!txn_token_live(2_000, 2_000));
+        assert!(txn_token_live(1_999, 2_999));
+        assert!(!txn_token_live(2_000, 2_999), "exp is 2 s");
+        assert!(!txn_token_live(3_000, 2_000));
+        assert!(!txn_token_live(0, 999));
+    }
+
     proptest! {
+        #[test]
+        fn a_new_txn_token_is_live_until_the_last_part_second_of_its_chain(
+            now in 0..u64::MAX - MAX_TXN_TOKEN_TTL_MS,
+            ttl in 1_000_u64..,
+            left in 0_u64..5_000,
+        ) {
+            let chain = now.saturating_add(left);
+            let exp = txn_token_expiry_ms(now, ttl, chain);
+            prop_assert_eq!(txn_token_live(now, exp), now < chain / 1000 * 1000);
+        }
+
         #[test]
         fn a_txn_token_never_outlives_its_chain(now: u64, ttl: u64, chain: u64) {
             let exp = txn_token_expiry_ms(now, ttl, chain);

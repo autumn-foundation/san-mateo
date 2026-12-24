@@ -483,6 +483,9 @@ async fn the_route_migration_fills_the_table_for_old_connections() {
         .position(|(v, _)| *v == "20261212120000_connection_routes")
         .unwrap();
     let (before, after) = san_mateo_postgres::MIGRATIONS.split_at(at);
+    let empty = PgStore::connect(&scoped, 1).unwrap();
+    assert!(!empty.is_migrated().await.unwrap(), "the schema is empty");
+    drop(empty);
     let after: Vec<&str> = after.iter().map(|(v, _)| *v).collect();
     {
         let mut c = AsyncPgConnection::establish(&scoped).await.unwrap();
@@ -517,6 +520,7 @@ async fn the_route_migration_fills_the_table_for_old_connections() {
         .unwrap();
     }
     let s = PgStore::connect(&scoped, 2).unwrap();
+    assert!(s.is_migrated().await.unwrap(), "an older version migrated");
     assert_eq!(s.migrate().await.unwrap(), after);
     let find = async |key: &str, value: &str| {
         let filter = san_mateo::store::ConnectionFilter {
@@ -763,6 +767,159 @@ async fn a_sync_state_write_is_one_statement_and_does_not_lock_the_connection() 
         s.put_sync_state(missing).await,
         Err(san_mateo::Error::UnknownConnection(_))
     ));
+}
+
+/// A grant call log entry of `env` that started at second `at`.
+fn grant_call(env: &str, at: i64) -> san_mateo::store::GrantCallRow {
+    san_mateo::store::GrantCallRow {
+        id: Uuid::new_v4(),
+        environment: env.to_owned(),
+        grant_id: Uuid::new_v4(),
+        integration: "gh".to_owned(),
+        connection_id: None,
+        method: "GET".to_owned(),
+        path: "/user".to_owned(),
+        status: Some(200),
+        verdict: 0,
+        at: Utc.timestamp_opt(1_700_000_000 + at, 0).unwrap(),
+        goal: None,
+        intent: None,
+    }
+}
+
+/// Two servers log a call at the same time. The insert of the second one
+/// waits for the commit of the first one, so the export never shows the
+/// second row while a row before it is not visible (issue 164). An insert
+/// in another environment does not wait.
+#[tokio::test]
+async fn grant_calls_of_an_environment_commit_in_the_order_of_the_export() {
+    use diesel_async::{AsyncConnection as _, AsyncPgConnection, SimpleAsyncConnection as _};
+    let Some(s) = store().await else { return };
+    let url = std::env::var("SAN_MATEO_TEST_DATABASE_URL").unwrap();
+    let env = format!("env-{}", Uuid::new_v4());
+    let (first, second) = (Uuid::new_v4(), grant_call(&env, 1));
+    // The SQL of a server of the version before `seq`: a trigger numbers it.
+    let mut open = AsyncPgConnection::establish(&url).await.unwrap();
+    open.batch_execute(&format!(
+        "BEGIN; INSERT INTO sm_grant_calls (id, environment, grant_id, integration, method, \
+         path, verdict, at) VALUES ('{first}', '{env}', '{first}', 'gh', 'GET', '/a', 0, now())"
+    ))
+    .await
+    .unwrap();
+    let task = tokio::spawn({
+        let (s, second) = (s.clone(), second.clone());
+        async move { s.insert_grant_call(second).await }
+    });
+    // The other environment goes through while the first insert is open.
+    let other = grant_call(&format!("env-{}", Uuid::new_v4()), 1);
+    s.insert_grant_call(other).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!task.is_finished(), "the second insert must wait");
+    assert!(
+        s.list_environment_grant_calls(&env, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    open.batch_execute("COMMIT").await.unwrap();
+    task.await.unwrap().unwrap();
+    let ids: Vec<Uuid> = s
+        .list_environment_grant_calls(&env, None, 10)
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(ids, [first, second.id]);
+}
+
+/// The `seq` migration keeps the order `(at, id)` for the rows that exist,
+/// so a cursor from before the upgrade still points at the same place. The
+/// new rows come after all of them.
+#[tokio::test]
+async fn the_grant_call_seq_migration_keeps_the_place_of_old_cursors() {
+    use diesel_async::{AsyncConnection as _, AsyncPgConnection, SimpleAsyncConnection as _};
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+        return;
+    };
+    let schema = format!("seq_{}", Uuid::new_v4().simple());
+    let mut admin = AsyncPgConnection::establish(&url).await.unwrap();
+    admin
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{url}{sep}options=-csearch_path%3D{schema}");
+    let at = san_mateo_postgres::MIGRATIONS
+        .iter()
+        .position(|(v, _)| *v == "20261224013728_grant_call_seq")
+        .unwrap();
+    let (before, after) = san_mateo_postgres::MIGRATIONS.split_at(at);
+    let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+    {
+        let mut c = AsyncPgConnection::establish(&scoped).await.unwrap();
+        c.batch_execute(
+            "CREATE TABLE sm_schema_migrations (version TEXT PRIMARY KEY, \
+             applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+        )
+        .await
+        .unwrap();
+        for (version, sql) in before {
+            c.batch_execute(sql).await.unwrap();
+            c.batch_execute(&format!(
+                "INSERT INTO sm_schema_migrations (version) VALUES ('{version}')"
+            ))
+            .await
+            .unwrap();
+        }
+        // The inserts are not in the order of the export: 3, 1, 2.
+        for (id, sec) in [(ids[2], 9), (ids[0], 5), (ids[1], 5)] {
+            c.batch_execute(&format!(
+                "INSERT INTO sm_grant_calls (id, environment, grant_id, integration, method, \
+                 path, verdict, at) \
+                 VALUES ('{id}', 'prod', '{id}', 'gh', 'GET', '/a', 0, to_timestamp({sec}))"
+            ))
+            .await
+            .unwrap();
+        }
+    }
+    let s = PgStore::connect(&scoped, 2).unwrap();
+    let after: Vec<&str> = after.iter().map(|(v, _)| *v).collect();
+    assert_eq!(s.migrate().await.unwrap(), after);
+    // A call that started long ago ends after the upgrade.
+    let new = san_mateo::store::GrantCallRow {
+        at: Utc.timestamp_opt(1, 0).unwrap(),
+        ..grant_call("prod", 0)
+    };
+    s.insert_grant_call(new.clone()).await.unwrap();
+    let list = async |after: Option<Uuid>| {
+        s.list_environment_grant_calls("prod", after, 10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(list(None).await, [ids[0], ids[1], ids[2], new.id]);
+    assert_eq!(list(Some(ids[0])).await, [ids[1], ids[2], new.id]);
+    // `down.sql` runs, and the migration applies again after it.
+    let mut c = AsyncPgConnection::establish(&scoped).await.unwrap();
+    c.batch_execute(include_str!(
+        "../migrations/20261224013728_grant_call_seq/down.sql"
+    ))
+    .await
+    .unwrap();
+    c.batch_execute(include_str!(
+        "../migrations/20261224013728_grant_call_seq/up.sql"
+    ))
+    .await
+    .unwrap();
+    drop(s);
+    admin
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
 }
 
 /// The key ring key of the tests in this file, random for each process.

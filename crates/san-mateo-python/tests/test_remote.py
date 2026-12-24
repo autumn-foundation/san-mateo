@@ -38,6 +38,9 @@ def test_a_call_goes_to_the_grant_proxy_route(fake: san_mateo.FakeTransport) -> 
         ("forbidden_host", 403, san_mateo.Forbidden),
         ("connection_refresh_backoff", 409, san_mateo.ProviderError),
         ("invalid_body", 400, san_mateo.InvalidInput),
+        ("invalid_template", 400, san_mateo.InvalidInput),
+        ("refresh_failed", 502, san_mateo.ProviderError),
+        ("token_exchange_failed", 502, san_mateo.ProviderError),
     ],
 )
 def test_a_refusal_has_the_same_class_as_in_process(

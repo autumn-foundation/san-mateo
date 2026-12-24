@@ -17,8 +17,9 @@ pub fn json<T: Serialize>(v: &T) -> Result<String> {
 
 /// The columns that a connection write changes, with their parameter
 /// numbers in [`ConnectionDb::params`]. A write keeps `id` (`?1`),
-/// `created_at` (`?14`) and `version` (`?21`).
-pub const CHANGE_COLUMNS: [(&str, u8); 18] = [
+/// `created_at` (`?14`), `last_fetched_at` (`?16`) and `version` (`?21`).
+/// Only `touch_connection` changes the read time of a stored row.
+pub const CHANGE_COLUMNS: [(&str, u8); 17] = [
     ("environment", 2),
     ("provider_config_key", 3),
     ("connection_id", 4),
@@ -32,7 +33,6 @@ pub const CHANGE_COLUMNS: [(&str, u8); 18] = [
     ("end_user_id", 12),
     ("webhook_url_override", 13),
     ("updated_at", 15),
-    ("last_fetched_at", 16),
     ("last_refresh_success", 17),
     ("last_refresh_failure", 18),
     ("refresh_attempts", 19),
@@ -255,8 +255,9 @@ mod tests {
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), CHANGE_COLUMNS.len());
-        // `id`, `created_at` and `version` are not in the list.
-        assert!(!seen.contains(&1) && !seen.contains(&14) && !seen.contains(&21));
+        // `id`, `created_at`, `last_fetched_at` and `version` are not in the
+        // list.
+        assert!([1, 14, 16, 21].iter().all(|n| !seen.contains(n)));
         assert!(seen.iter().all(|n| (2..=20).contains(n)));
     }
 
@@ -268,5 +269,6 @@ mod tests {
         let ex = connection_change(true);
         assert!(ex.contains("credentials = excluded.credentials"));
         assert!(!ex.contains("created_at"));
+        assert!(!ex.contains("last_fetched_at"));
     }
 }

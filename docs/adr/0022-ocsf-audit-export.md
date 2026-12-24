@@ -22,17 +22,15 @@ roadmap (Phase 3, theme 5) asks for the audit as OCSF events.
 log of the environment as OCSF 1.3.0 events of the class API Activity
 (`class_uid` 6003, category Application Activity 6).
 
-- **Order and paging.** The events come in the order `(at, id)`, oldest
-  first. The reply has `next_cursor` when more rows exist. The cursor is
-  opaque: it holds the `(at, id)` of the last row. A collector stores the
-  cursor and asks again later. Because the order is strict, a page never
-  repeats or skips a row that was written before the request. A row can be
-  written with an `at` before a cursor that a collector holds, when two
-  calls end at the same time on two servers. Such a row is missed. The
-  export is at least once only inside one store order. Do not claim more.
+- **Order and paging.** The events come in the order in which the calls
+  entered the log. A call enters the log when it ends. The reply has
+  `next_cursor` when more rows exist. The cursor is opaque: it names the
+  last row. A collector stores the cursor and asks again later. A new row
+  always goes after each row that a reader can see, so a page never repeats
+  or skips a row. See the amendment below for the reason.
 - **Store.** `Store::list_environment_grant_calls(env, after, limit)`, with
-  a conformance case. Both database stores get an index on
-  `(environment, at, id)`.
+  a conformance case. Both database stores have a column `seq` and a unique
+  index on `(environment, seq)`.
 - **Mapping.** One event for each call.
   - `activity_id` from the method: `GET`, `HEAD`, `OPTIONS` are Read (2),
     `POST` is Create (1), `PUT` and `PATCH` are Update (3), `DELETE` is
@@ -67,3 +65,43 @@ log of the environment as OCSF 1.3.0 events of the class API Activity
   intent of each tool call.
 - A push to a collector (webhook or a camel route) is later work. A pull
   with a cursor needs no new delivery state.
+
+## Amendment 1 (2026-12-24): the order of the log, not of the start times
+
+The first version paged in the order `(at, id)`. `at` is the start of the
+call, but the row is written after the provider replied. So a slow call got
+a place before a cursor that the collector already had, and the collector
+never saw it (issue 164). One server and one slow call were enough.
+
+- **Decision.** Each row has a `seq`, one series for each environment. The
+  export pages on it.
+- **Postgres.** A trigger takes the next `seq` from the row of the
+  environment in `sm_grant_call_seqs`. The insert keeps the lock of that row
+  until its commit, so the rows become visible in the order of `seq`. A
+  Postgres sequence does not do: it gives out a number before the commit,
+  and the lower of two numbers can become visible last. The trigger also
+  numbers the rows of an older server during a rolling upgrade.
+- **SQLite and Durable Objects.** The insert takes `MAX(seq) + 1`. Only one
+  writer runs at a time.
+- **Cost.** On Postgres, the log inserts of one environment wait for each
+  other, one commit each. Environments do not wait for each other.
+- **Old cursors.** The migration numbers the old rows in the order
+  `(at, id)`, and the form of the cursor does not change. A stored cursor
+  points at the same place as before.
+- **An unknown cursor is an error.** The store looks up the row of the
+  cursor. When it is not in the log of the environment, the reply is 400. An
+  empty page would hide the loss. A later change that deletes old rows must
+  keep the row of the last `seq` on SQLite, and must decide what an old
+  cursor gets.
+
+Rejected:
+
+- **Write the row at the start and complete it at the end.** The log is
+  append-only, and a collector would get a call with no result.
+- **Stop each page before a safe time.** A call with retries has no short
+  upper bound, so each event would come late, and a longer call would still
+  be missed.
+
+A row that San Mateo never writes is still missing: the process stopped
+during the call, or the store refused the insert (a warning in the server
+log).

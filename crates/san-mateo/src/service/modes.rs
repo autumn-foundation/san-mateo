@@ -40,6 +40,24 @@ fn provider_error(code: &'static str, status: Option<u16>, message: impl Into<St
     }
 }
 
+/// Reads the `error` that a provider puts in the callback query, if any.
+///
+/// `server_error` and `temporarily_unavailable` are failures of the provider
+/// (RFC 6749, section 4.1.2.1), so they are `authorization_failed`. Each
+/// other value is a refusal: `authorization_denied`.
+pub(super) fn redirect_error(query: &BTreeMap<String, String>) -> Option<Error> {
+    let error = query.get("error")?;
+    let code = match error.as_str() {
+        "server_error" | "temporarily_unavailable" => "authorization_failed",
+        _ => "authorization_denied",
+    };
+    let message = query
+        .get("error_description")
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| error.clone(), |d| format!("{error}: {d}"));
+    Some(provider_error(code, None, message))
+}
+
 /// Reads a reply error message, if any: `message`, `error_description` or
 /// `error`.
 fn reply_message(body: &[u8]) -> Option<String> {
@@ -282,8 +300,8 @@ impl SanMateo {
         query: &BTreeMap<String, String>,
         session: Option<&ConnectSession>,
     ) -> Result<Connection> {
-        if let Some(error) = query.get("error") {
-            return Err(provider_error("authorization_denied", None, error.clone()));
+        if let Some(e) = redirect_error(query) {
+            return Err(e);
         }
         let id = query
             .get("installation_id")
@@ -465,8 +483,17 @@ impl SanMateo {
         query: &BTreeMap<String, String>,
         session: Option<&ConnectSession>,
     ) -> Result<Connection> {
-        if let Some(denied) = query.get("denied").or_else(|| query.get("error")) {
-            return Err(provider_error("authorization_denied", None, denied.clone()));
+        // `denied` holds the temporary token. Keep it out of the message: the
+        // message goes to the result page and to the failure webhook.
+        if query.contains_key("denied") {
+            return Err(provider_error(
+                "authorization_denied",
+                None,
+                "the user denied the authorization",
+            ));
+        }
+        if let Some(e) = redirect_error(query) {
+            return Err(e);
         }
         let temp = query
             .get("oauth_token")
