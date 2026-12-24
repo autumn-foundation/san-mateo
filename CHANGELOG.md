@@ -53,6 +53,11 @@ version change can break the API.
   store finds the live request or adds one in one step
   (`Store::park_grant_approval`). Approval-gated grants are not in a
   release yet. (#157)
+- **A security event token with two events revokes.** The SSF receiver
+  read only the first event of a SET, in the byte order of the event
+  URIs. Thus a CAEP `session-revoked` next to an event whose URI sorts
+  before it got 202 and revoked nothing. Now a SET revokes when any of its
+  events revokes. The receiver is not in a release yet. (#146)
 
 ### Security
 

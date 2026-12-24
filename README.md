@@ -1462,6 +1462,7 @@ authorization_env = "ACME_SSF_AUTHORIZATION"   # optional
   grant of the end user, and the grants narrowed from them. Each grant
   sign-in of the end user ends too: it cannot refresh, also when its
   access token was expired before the event.
+- A SET with more than one event revokes when any of them revokes.
 - Other events, the verification event, a replay, and a `session-revoked`
   that names a `session` and no `user` get 202 and change nothing. A
   refused SET gets the RFC 8935 error object.
