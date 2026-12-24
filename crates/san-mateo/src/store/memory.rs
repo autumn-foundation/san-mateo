@@ -16,6 +16,7 @@ use super::{
     EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow, GrantWindowRow,
     IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation,
     OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted, charge_window,
+    unknown_grant_call,
 };
 use crate::error::{Error, Result};
 use crate::records::{
@@ -1086,19 +1087,16 @@ impl Store for MemoryStore {
     async fn list_environment_grant_calls(
         &self,
         env: &str,
-        after: Option<(DateTime<Utc>, Uuid)>,
+        after: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>> {
-        let mut rows: Vec<GrantCallRow> = self
-            .lock()
-            .grant_calls
-            .iter()
-            .filter(|c| c.environment == env && after.is_none_or(|a| (c.at, c.id) > a))
-            .cloned()
-            .collect();
-        rows.sort_by_key(|a| (a.at, a.id));
-        rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-        Ok(rows)
+        let data = self.lock();
+        let mut rows = data.grant_calls.iter().filter(|c| c.environment == env);
+        if let Some(id) = after {
+            rows.find(|c| c.id == id).ok_or_else(unknown_grant_call)?;
+        }
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(rows.take(limit).cloned().collect())
     }
 
     async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {

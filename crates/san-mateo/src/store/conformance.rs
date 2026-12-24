@@ -2615,14 +2615,12 @@ pub async fn environment_grant_calls_page_in_order(s: Arc<dyn Store>) {
         goal: None,
         intent: None,
     };
-    // Two calls at one time: the id breaks the tie. The ids are new on
-    // each run, because a Postgres test database keeps its rows.
-    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-    let (low, high) = if a < b { (a, b) } else { (b, a) };
+    // The times go back, as when a slow call ends after a fast one that
+    // started later. The order is the order of the inserts.
     let rows = [
         call(g2.id, 9, Uuid::new_v4()),
-        call(g1.id, 5, high),
-        call(g2.id, 5, low),
+        call(g1.id, 5, Uuid::new_v4()),
+        call(g2.id, 5, Uuid::new_v4()),
         call(g1.id, 7, Uuid::new_v4()),
     ];
     for r in &rows {
@@ -2635,35 +2633,37 @@ pub async fn environment_grant_calls_page_in_order(s: Arc<dyn Store>) {
     })
     .await
     .unwrap();
-    let want = vec![
-        rows[2].clone(),
-        rows[1].clone(),
-        rows[3].clone(),
-        rows[0].clone(),
-    ];
     assert_eq!(
         s.list_environment_grant_calls(&e, None, 10).await.unwrap(),
-        want
+        rows
     );
     // Page by two: no row repeats and none is skipped.
     let first = s.list_environment_grant_calls(&e, None, 2).await.unwrap();
-    assert_eq!(first, want[..2]);
-    let last = first.last().map(|r| (r.at, r.id));
+    assert_eq!(first, rows[..2]);
+    let last = Some(rows[1].id);
     let second = s.list_environment_grant_calls(&e, last, 2).await.unwrap();
-    assert_eq!(second, want[2..]);
-    let end = second.last().map(|r| (r.at, r.id));
+    assert_eq!(second, rows[2..]);
+    let end = Some(rows[3].id);
     assert!(
         s.list_environment_grant_calls(&e, end, 2)
             .await
             .unwrap()
             .is_empty()
     );
-    // The cursor of the low tie row gives the high one next.
-    let tie = Some((t(5), low));
+    // A call that started before each row, but ended now, comes after the
+    // cursor of the last row (issue 164).
+    let late = call(g1.id, 1, Uuid::new_v4());
+    s.insert_grant_call(late.clone()).await.unwrap();
     assert_eq!(
-        s.list_environment_grant_calls(&e, tie, 1).await.unwrap(),
-        want[1..2]
+        s.list_environment_grant_calls(&e, end, 2).await.unwrap(),
+        vec![late]
     );
+    // A cursor that names no call of the environment is an error, not an
+    // empty page.
+    for (env, id) in [(&e, Uuid::new_v4()), (&other, rows[0].id)] {
+        let got = s.list_environment_grant_calls(env, Some(id), 2).await;
+        assert!(matches!(got, Err(Error::Invalid(_))), "{got:?}");
+    }
     assert_eq!(
         s.list_environment_grant_calls(&other, None, 10)
             .await

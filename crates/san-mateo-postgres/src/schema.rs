@@ -239,6 +239,8 @@ diesel::table! {
         at -> Timestamptz,
         goal -> Nullable<Text>,
         intent -> Nullable<Text>,
+        // A trigger sets it, so `GrantCallDb` does not have it.
+        seq -> Int8,
     }
 }
 

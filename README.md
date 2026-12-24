@@ -1469,7 +1469,7 @@ the host to San Mateo. See
 
 San Mateo logs each grant call, with its verdict. `GET /audit/ocsf` returns
 that log as [OCSF](https://schema.ocsf.io/1.3.0/classes/api_activity) 1.3.0
-API Activity events, oldest first, for a SIEM. The key needs the scope
+API Activity events, for a SIEM. The key needs the scope
 `environment:audit:read`, and it reads no other data.
 
 ```text
@@ -1478,7 +1478,13 @@ GET /audit/ocsf?limit=500&cursor=<next_cursor>
 ```
 
 - The body is `{"data": [...], "next_cursor": "..."}`. A null cursor means
-  no more rows exist now. Keep the last cursor and ask again later.
+  no more rows exist now. Keep the last cursor and ask again later. Rows
+  after that cursor can come again: `metadata.uid` is the id of the call.
+- The events come in the order in which the calls ended. `time` is the
+  start of a call, so it can go back. A slow call comes after the calls
+  that ended before it, and a collector that keeps its cursor gets it.
+- A cursor of a call that is not in the log, for example after a restore of
+  an old backup, gives 400. Start again with no cursor.
 - `actor.user.uid` is the end user, `actor.session.uid` the grant, and
   `actor.app_name` the name of the grant.
 - A refused call is `Failure` with severity `Medium`. An allowed call with

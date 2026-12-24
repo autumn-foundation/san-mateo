@@ -448,7 +448,7 @@ const fn fit_name(fit: u8) -> &'static str {
 const DEFAULT_AUDIT_PAGE: u32 = 100;
 
 /// `GET /audit/ocsf`: the grant call log as OCSF API Activity events
-/// (ADR 0022), oldest first, with a cursor.
+/// (ADR 0022), in the order in which the calls ended, with a cursor.
 pub(super) async fn audit_ocsf(
     Env(env): Env,
     State(san): State<SanMateo>,

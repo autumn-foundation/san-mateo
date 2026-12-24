@@ -401,6 +401,22 @@ version change can break the API.
   feature of `serde_json`, the parse can give a different `f64` for some
   numbers: a save of `4.02378584955572e-28` came back as
   `4.0237858495557197e-28`. `SanMateo::list_records` still parses.
+- **The audit export gives each call to a collector that keeps its
+  cursor.** `GET /audit/ocsf` paged on the start time of the calls, but a
+  call enters the log when it ends. A collector whose cursor passed the
+  start of a slow call never got that call. Now the export pages in the
+  order in which the calls entered the log, so `time` can go back between
+  two events. A cursor from before the upgrade still works. A cursor that
+  names no call of the environment gives 400. Calls that a collector missed
+  before the upgrade do not come again: read the export once with no
+  cursor, and drop the known `metadata.uid` values. **Breaking for a
+  `Store` of your own:** `after` of `list_environment_grant_calls` is the
+  id of a row, and the rows come in the order of their inserts. The
+  database stores add the migration `20261224013728_grant_call_seq`. It
+  writes each row of `sm_grant_calls` once and holds the lock of the table
+  on Postgres, so plan for it with a large log. On SQLite, stop each
+  process of the older version first: its new rows get no place in the
+  export. ADR 0022, issue #164.
 
 ## 2026-12-17 release
 
