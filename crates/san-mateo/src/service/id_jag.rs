@@ -58,6 +58,7 @@ pub(crate) type KeySetCache =
 
 /// The ID-JAG claim that names the end user of a grant.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum EndUserClaim {
     /// `sub`: the id of the person at the identity provider.

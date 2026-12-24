@@ -73,6 +73,7 @@ pub const REVOKING_EVENTS: &[&str] = &[
 
 /// The subject identifier format (RFC 9493) that names an end user.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SignalSubject {
     /// `iss_sub`: the `sub` of the person at an issuer. The `iss` must be

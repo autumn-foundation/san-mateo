@@ -5227,6 +5227,7 @@ dependencies = [
  "rsa",
  "rustls",
  "rustls-pki-types",
+ "schemars",
  "serde",
  "serde_json",
  "serde_norway",

@@ -25,6 +25,17 @@ version change can break the API.
   pushes each SET to its streams, with retries. The key set is at
   `GET /ssf/{env}/jwks.json`, the metadata at
   `GET /.well-known/ssf-configuration/ssf/{env}`. New `sig::rs256_public`.
+- **A GitHub App in the `[san_mateo]` table.** `integration.app_link` is
+  the public link of the app. `apply_integrations` puts it in
+  `custom.app_link` and keeps the other custom keys. A file with no
+  `app_link` keeps the stored link. The plan shows a new link
+  (`IntegrationPlan::app_link_changes`), and the Python
+  `Settings.integrations` has the key. Code that builds
+  `IntegrationSettings` or `IntegrationPlan` with a struct literal needs
+  the new field. (#130)
+- **A JSON schema of the `[san_mateo]` table.** The new feature `schemars`
+  of `san-mateo` derives `JsonSchema` on `Settings` and each table below
+  it. It is off by default. (#130)
 
 ### Fixed
 

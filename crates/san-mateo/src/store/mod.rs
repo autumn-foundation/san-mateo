@@ -398,6 +398,7 @@ pub struct McpAuthDecision {
 /// rule, except `tools`: a grant with no tool list calls no tool. An
 /// unknown field is an error, so that a typo cannot widen a grant.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct GrantIntegration {
     /// The integration key (`provider_config_key`).
@@ -438,6 +439,7 @@ impl GrantIntegration {
 /// `window_ms` milliseconds (ADR 0047). A window starts at the first call
 /// after the last window ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RateWindow {
     /// The most calls in one window.
@@ -578,6 +580,7 @@ pub struct GrantActor {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ApprovalMode {
     /// No call waits.
