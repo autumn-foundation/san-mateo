@@ -44,7 +44,11 @@ did the call. A `POST` can then occur two times. Nango also accepts any
   host in `proxy.allowed_hosts`. The check renders the URL with two probe
   values and compares the last two host labels. A pattern fixes the domain
   when it rejects the probe hosts `san-mateo-probe.invalid` and
-  `sanmateoprobe`. Values from the session defaults come from the developer.
+  `sanmateoprobe`, and also rejects the value with its host, or the last
+  two labels of its host, replaced by a probe host. Thus a pattern for a
+  full URL, such as `^https://.*$`, does not fix the domain. A host that is
+  not in the text of the value (numeric, percent-encoded or non-ASCII), or
+  a host with no dot, does not pass with a pattern. Values from the session defaults come from the developer.
   They need no check. Callback values (`redirect_uri_metadata`) get the same
   check before the token URL renders.
 - An import (`POST /connections`) checks each connection config value

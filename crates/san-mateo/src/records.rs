@@ -491,7 +491,11 @@ pub(crate) mod tests {
             record_id(Uuid::from_u128(1), "contacts", "42").to_string(),
             "e2667ab0-488c-5351-97d6-dc854f70857e"
         );
-        let k = KeyRing::new("k", [1; 32]).unwrap();
+        let k = KeyRing::new(
+            "k",
+            crate::test_data::key("test-only-golden-records-key.hex"),
+        )
+        .unwrap();
         assert_eq!(
             data_hash(&k, &json!({"b": [true, null, "x"], "a": 1})),
             "8a0977254a6f07b84a66044774b888d6ed2584ab86e636f57f1b02958006f5e6"
@@ -500,7 +504,7 @@ pub(crate) mod tests {
 
     #[test]
     fn data_hasher_matches_data_hash() {
-        let k = KeyRing::new("k", [1; 32]).unwrap();
+        let k = KeyRing::new("k", rand::random()).unwrap();
         let h = data_hasher(&k);
         for v in [
             json!({"b": [true, null, "x"], "a": 1}),
@@ -537,14 +541,14 @@ pub(crate) mod tests {
 
     #[test]
     fn hashes_ignore_key_order_and_use_the_key() {
-        let k = KeyRing::new("k", [1; 32]).unwrap();
+        let k = KeyRing::new("k", rand::random()).unwrap();
         let h1 = data_hash(&k, &json!({"a": 1, "b": 2}));
         assert_eq!(h1, data_hash(&k, &json!({"b": 2, "a": 1})));
         assert_ne!(h1, data_hash(&k, &json!({"a": 1, "b": 3})));
         assert_ne!(
             h1,
             data_hash(
-                &KeyRing::new("k", [2; 32]).unwrap(),
+                &KeyRing::new("k", rand::random()).unwrap(),
                 &json!({"a": 1, "b": 2})
             )
         );
