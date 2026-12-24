@@ -1017,3 +1017,82 @@ async fn a_dpop_bound_subject_grant_needs_its_key_to_be_exchanged() {
     assert!(child.require_dpop);
     assert_eq!(child.dpop_jkt.as_deref(), Some(jkt.as_str()));
 }
+
+/// `GET /grant` with the DPoP scheme and a proof of `key`.
+async fn dpop_grant_view(f: &Fixture, token: &str, key: &SigningKey, jti: &str) -> StatusCode {
+    let proof = key.sign(
+        &json!({"typ": "dpop+jwt", "jwk": key.jwk()}),
+        &json!({"jti": jti, "htm": "GET", "htu": format!("{SERVER}/grant"),
+                "iat": now(&f.h).timestamp(), "ath": san_mateo::dpop::token_hash(token)}),
+    );
+    let req = Request::builder()
+        .uri("/grant")
+        .header("authorization", format!("DPoP {token}"))
+        .header("dpop", proof)
+        .body(Body::empty())
+        .unwrap();
+    san_mateo::api::router(f.h.san.clone())
+        .oneshot(req)
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn the_first_proof_of_an_exchange_binds_the_subject_grant() {
+    let f = fixture().await;
+    let agent = SigningKey::p256("agent");
+    let other = SigningKey::p256("other");
+    let jkt = san_mateo::jwt::PublicJwk::from_value(&agent.jwk())
+        .unwrap()
+        .thumbprint()
+        .to_owned();
+    let body = json!({
+        "display_name": "orchestrator",
+        "end_user_id": "user-1",
+        "integrations": [{"key": "crm", "write": true}],
+        "expires_in_ms": DAY_MS,
+        "require_dpop": true,
+    })
+    .to_string();
+    let (status, v) = http(&f.h, "POST", "/grants", Some(AUTH), &body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let parent = v["data"]["token"].as_str().unwrap().to_owned();
+    let id = v["data"]["id"].as_str().unwrap().to_owned();
+
+    // An exchange with no proof is refused and binds nothing.
+    let r = exchange(&f, "dev", &parent, None, &[]).await;
+    assert_eq!(error_of(&r).0, "invalid_dpop_proof");
+    let v = owner_view(&f, AUTH, &id).await;
+    assert_eq!(v["dpop_jkt"], Value::Null);
+
+    // The first good proof binds the subject grant, not only the child.
+    let r = dpop_exchange(&f, &parent, &token_proof(&f, &agent, "b1")).await;
+    assert_eq!(r.0, StatusCode::OK, "{}", r.1);
+    let v = owner_view(&f, AUTH, &id).await;
+    assert_eq!(v["dpop_jkt"], json!(jkt));
+
+    // Another key can neither use nor exchange the grant. The holder can.
+    let status = dpop_grant_view(&f, &parent, &other, "b2").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let r = dpop_exchange(&f, &parent, &token_proof(&f, &other, "b3")).await;
+    assert_eq!(error_of(&r).0, "invalid_dpop_proof");
+    let status = dpop_grant_view(&f, &parent, &agent, "b4").await;
+    assert_eq!(status, StatusCode::OK);
+    let r = dpop_exchange(&f, &parent, &token_proof(&f, &agent, "b5")).await;
+    assert_eq!(r.0, StatusCode::OK, "{}", r.1);
+}
+
+#[tokio::test]
+async fn an_exchange_with_a_proof_does_not_bind_a_bearer_grant() {
+    let f = fixture().await;
+    let (id, parent) = parent_grant(&f).await;
+    let agent = SigningKey::p256("agent");
+    let r = dpop_exchange(&f, &parent, &token_proof(&f, &agent, "c1")).await;
+    assert_eq!(r.0, StatusCode::OK, "{}", r.1);
+    assert_eq!(r.1["token_type"], "DPoP");
+    let v = owner_view(&f, AUTH, &id).await;
+    assert_eq!(v["dpop_jkt"], Value::Null);
+    let (status, _) = http(&f.h, "GET", "/grant", Some(&parent), "").await;
+    assert_eq!(status, StatusCode::OK, "the parent stays a bearer grant");
+}

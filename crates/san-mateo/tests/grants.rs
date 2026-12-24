@@ -568,7 +568,7 @@ async fn fit_of_an_unused_grant_and_bad_requests() {
 }
 
 #[tokio::test]
-async fn fit_of_a_full_call_log_is_not_complete() {
+async fn fit_is_not_complete_only_past_the_read_limit() {
     use san_mateo::store::{GrantCallRow, Store as _};
     let h = ready().await;
     let (id, _) = new_grant(&h, crm_grant("user-1", false)).await;
@@ -588,19 +588,26 @@ async fn fit_of_a_full_call_log_is_not_complete() {
         goal: None,
         intent: None,
     };
-    for n in 0..san_mateo::service::MAX_GRANT_CALLS - 1 {
+    let max = san_mateo::service::MAX_GRANT_CALLS;
+    for n in 0..max {
         h.store.insert_grant_call(row(n)).await.unwrap();
     }
     let f = fit(&h, &id).await;
-    assert_eq!(f["complete"], true, "one less than the limit");
-    assert_eq!(f["calls_read"], 999);
-    h.store
-        .insert_grant_call(row(san_mateo::service::MAX_GRANT_CALLS))
-        .await
-        .unwrap();
-    let f = fit(&h, &id).await;
-    assert_eq!(f["complete"], false, "at the limit, older calls can exist");
+    assert_eq!(f["complete"], true, "the fit read each entry");
     assert_eq!(f["calls_read"], 1000);
+    assert_eq!(f["integrations"][0]["calls"], 1000);
+    h.store.insert_grant_call(row(max)).await.unwrap();
+    let f = fit(&h, &id).await;
+    assert_eq!(
+        f["complete"], false,
+        "the fit did not read the oldest entry"
+    );
+    assert_eq!(f["calls_read"], 1000);
+    assert_eq!(
+        san_mateo::clock::parse_instant(&f["since"]),
+        Some(start + chrono::Duration::milliseconds(1)),
+        "the oldest entry that the fit read"
+    );
     assert_eq!(f["integrations"][0]["calls"], 1000);
     assert_eq!(f["change"], "none");
 }
