@@ -16,6 +16,7 @@ use super::{
     EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow, GrantWindowRow,
     IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation,
     OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted, charge_window,
+    unknown_grant_call,
 };
 use crate::error::{Error, Result};
 use crate::records::{
@@ -965,19 +966,33 @@ impl Store for MemoryStore {
             .collect())
     }
 
-    async fn insert_grant_approval(&self, row: GrantApprovalRow) -> Result<()> {
+    async fn park_grant_approval(&self, row: GrantApprovalRow) -> Result<GrantApprovalRow> {
         let mut g = self.lock();
-        if g.grant_approvals.contains_key(&row.id) {
-            return Err(Error::Conflict(format!("approval {} exists", row.id)));
-        }
         if g.grants
             .get(&row.grant_id)
             .is_none_or(|p| p.environment != row.environment)
         {
             return Err(Error::UnknownGrant(row.grant_id.to_string()));
         }
-        g.grant_approvals.insert(row.id, row);
-        Ok(())
+        let live = g
+            .grant_approvals
+            .values()
+            .filter(|a| {
+                a.environment == row.environment
+                    && a.grant_id == row.grant_id
+                    && a.call_hash == row.call_hash
+                    && a.used_at.is_none()
+                    && a.expires_at > row.created_at
+            })
+            .max_by_key(|a| (a.created_at, a.id));
+        if let Some(live) = live {
+            return Ok(live.clone());
+        }
+        if g.grant_approvals.contains_key(&row.id) {
+            return Err(Error::Conflict(format!("approval {} exists", row.id)));
+        }
+        g.grant_approvals.insert(row.id, row.clone());
+        Ok(row)
     }
 
     async fn get_grant_approval(&self, env: &str, id: Uuid) -> Result<Option<GrantApprovalRow>> {
@@ -1086,19 +1101,16 @@ impl Store for MemoryStore {
     async fn list_environment_grant_calls(
         &self,
         env: &str,
-        after: Option<(DateTime<Utc>, Uuid)>,
+        after: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>> {
-        let mut rows: Vec<GrantCallRow> = self
-            .lock()
-            .grant_calls
-            .iter()
-            .filter(|c| c.environment == env && after.is_none_or(|a| (c.at, c.id) > a))
-            .cloned()
-            .collect();
-        rows.sort_by_key(|a| (a.at, a.id));
-        rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-        Ok(rows)
+        let data = self.lock();
+        let mut rows = data.grant_calls.iter().filter(|c| c.environment == env);
+        if let Some(id) = after {
+            rows.find(|c| c.id == id).ok_or_else(unknown_grant_call)?;
+        }
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(rows.take(limit).cloned().collect())
     }
 
     async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {

@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::SanMateo;
+use super::id_jag::key_source_fault;
 use crate::error::{Error, Result};
-use crate::jwt::{Jwks, Jwt};
+use crate::jwt::Jwt;
 use crate::policy::{
     SET_ACCEPT, SET_MALFORMED, SET_NOT_YET_VALID, SET_TOO_OLD, SET_UNTRUSTED, SET_WRONG_AUDIENCE,
     set_check,
@@ -148,18 +149,8 @@ impl SignalIssuer {
         if self.issuer.trim().is_empty() {
             return Err(Error::Invalid("a signal issuer needs an issuer".to_owned()));
         }
-        match (&self.jwks_uri, &self.jwks) {
-            (Some(uri), None) => {
-                if !url::Url::parse(uri).is_ok_and(|u| u.scheme() == "https") {
-                    return Err(bad("jwks_uri must be an https URL"));
-                }
-            }
-            (None, Some(set)) => {
-                if !Jwks::from_value(set).is_ok_and(|k| !k.is_empty()) {
-                    return Err(bad("jwks has no RS256 or ES256 signing key"));
-                }
-            }
-            _ => return Err(bad("set jwks_uri or jwks, not both")),
+        if let Some(why) = key_source_fault(self.jwks_uri.as_deref(), self.jwks.as_ref()) {
+            return Err(bad(why));
         }
         if self
             .audience
@@ -392,11 +383,13 @@ impl SanMateo {
                 )));
             }
         }
-        let keys = match (&issuer.jwks, &issuer.jwks_uri) {
-            (Some(set), _) => Jwks::from_value(set),
-            (None, Some(uri)) => self.key_set(uri, jwt.header_str("kid")).await,
-            (None, None) => Ok(Jwks::default()),
-        };
+        let keys = self
+            .issuer_keys(
+                issuer.jwks.as_ref(),
+                issuer.jwks_uri.as_deref(),
+                jwt.header_str("kid"),
+            )
+            .await;
         let trusted = jwt.header_str("typ") == Some(SET_TYP) && keys.is_ok_and(|k| k.verify(&jwt));
         let audience = issuer
             .audience
@@ -510,10 +503,10 @@ impl SanMateo {
         let (live, expired): (Vec<_>, Vec<_>) = self
             .inner
             .store
-            .list_grants(env)
+            .list_end_user_grants(env, end_user_id)
             .await?
             .into_iter()
-            .filter(|g| g.end_user_id == end_user_id && g.revoked_at.is_none())
+            .filter(|g| g.revoked_at.is_none())
             .partition(|g| g.expires_at > now);
         for g in live {
             if self.inner.store.revoke_grant(env, g.id, now).await? {
@@ -660,6 +653,59 @@ mod tests {
         let mut bad = t;
         bad.authorization = Some(Secret::new(""));
         assert!(bad.validate().is_err());
+    }
+
+    /// Characterization of the key source rule (clone class "issuer key
+    /// source"): the exact message for each bad pair of `jwks_uri` and
+    /// `jwks`.
+    #[test]
+    fn key_source_messages_are_fixed() {
+        let set = || Some(crate::jwt::testing::SigningKey::p256("k").jwks());
+        let uri = |u: &str| Some(u.to_owned());
+        let cases = [
+            (uri("https://idp.example.com/keys"), None, None),
+            (None, set(), None),
+            (
+                uri("http://idp.example.com/keys"),
+                None,
+                Some("jwks_uri must be an https URL"),
+            ),
+            (
+                uri("not a url"),
+                None,
+                Some("jwks_uri must be an https URL"),
+            ),
+            (
+                None,
+                Some(json!({"keys": []})),
+                Some("jwks has no RS256 or ES256 signing key"),
+            ),
+            (
+                None,
+                Some(json!("text")),
+                Some("jwks has no RS256 or ES256 signing key"),
+            ),
+            (
+                uri("https://idp.example.com/keys"),
+                set(),
+                Some("set jwks_uri or jwks, not both"),
+            ),
+            (None, None, Some("set jwks_uri or jwks, not both")),
+        ];
+        for (jwks_uri, jwks, want) in cases {
+            let mut t = issuer(SignalSubject::IssSub);
+            t.jwks_uri = jwks_uri;
+            t.jwks = jwks;
+            let got = match t.validate() {
+                Ok(()) => None,
+                Err(Error::Invalid(m)) => Some(m),
+                Err(e) => panic!("not Invalid: {e}"),
+            };
+            assert_eq!(
+                got,
+                want.map(|w| format!("signal issuer {}: {w}", t.issuer))
+            );
+        }
     }
 
     #[test]

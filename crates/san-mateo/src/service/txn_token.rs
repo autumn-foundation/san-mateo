@@ -20,6 +20,8 @@
 //! The upstream checks the signature with the key set at
 //! `GET /txn-token/{env}/jwks`. The token never outlives its grant chain
 //! and lives at most [`MAX_TXN_TOKEN_TTL_MS`]: the Verus spec proves both.
+//! Each retry of a call gets a new token with the same `txn`, so a token is
+//! live when it goes out.
 
 use std::collections::BTreeSet;
 
@@ -31,7 +33,7 @@ use uuid::Uuid;
 
 use super::{SanMateo, invalid};
 use crate::error::{Error, Result};
-use crate::policy::{MAX_TXN_TOKEN_TTL_MS, txn_token_expiry_ms};
+use crate::policy::{GRANT_EXPIRED, MAX_TXN_TOKEN_TTL_MS, txn_token_expiry_ms, txn_token_live};
 use crate::secret::Secret;
 use crate::store::GrantRow;
 
@@ -168,8 +170,33 @@ pub struct TxnCall<'a> {
     pub write: bool,
     /// The intent of the call, when the agent gave one.
     pub intent: Option<&'a str>,
-    /// The time of the call.
+    /// The time of the send.
     pub at: DateTime<Utc>,
+}
+
+/// The transaction tokens of the sends of one grant call.
+pub(super) struct TxnTokens<'a> {
+    /// The grants of the call, root first.
+    pub(super) chain: &'a [GrantRow],
+    /// The facts of the call. Its `at` is not used: each token has the time
+    /// of its send.
+    pub(super) call: TxnCall<'a>,
+    /// The token of the next send.
+    pub(super) current: SignedTxnToken,
+}
+
+/// One signed transaction token.
+pub(super) struct SignedTxnToken {
+    pub(super) token: String,
+    expires_at_ms: u64,
+}
+
+impl SignedTxnToken {
+    /// Tells whether the token is live at `now_ms`, as the upstream reads
+    /// it.
+    pub(super) const fn live(&self, now_ms: u64) -> bool {
+        txn_token_live(now_ms, self.expires_at_ms)
+    }
 }
 
 /// The `sub` of the actor of a grant.
@@ -180,6 +207,12 @@ pub fn grant_actor(id: Uuid) -> String {
 
 fn ms(t: DateTime<Utc>) -> u64 {
     u64::try_from(t.timestamp_millis()).unwrap_or(0)
+}
+
+/// The expiry of a token that is made at `now` for a call through `chain`.
+fn expiry_ms(chain: &[GrantRow], now: u64, ttl_ms: u64) -> u64 {
+    let chain_end = chain.iter().map(|g| ms(g.expires_at)).min().unwrap_or(0);
+    txn_token_expiry_ms(now, ttl_ms, chain_end)
 }
 
 /// The claims of the transaction token of `call` through `chain` (root
@@ -201,8 +234,7 @@ pub fn txn_token_claims(
         .split_last()
         .ok_or_else(|| Error::Internal("a grant call has no grant chain".to_owned()))?;
     let now = ms(call.at);
-    let chain_end = chain.iter().map(|g| ms(g.expires_at)).min().unwrap_or(0);
-    let exp = txn_token_expiry_ms(now, ttl_ms, chain_end);
+    let exp = expiry_ms(chain, now, ttl_ms);
     let actchain: Vec<Value> = above
         .iter()
         .map(|g| {
@@ -276,24 +308,49 @@ impl SanMateo {
         }]})))
     }
 
-    /// The signed transaction token of a grant call. `None` when the
-    /// environment gives none to the integration of the call.
+    /// Tells whether a token that is made at `now_ms` for a call to
+    /// `integration` through `chain` is live. `true` when the environment
+    /// gives no token to the integration: the call needs none.
+    pub(super) fn txn_token_can_live(
+        &self,
+        env: &str,
+        chain: &[GrantRow],
+        integration: &str,
+        now_ms: u64,
+    ) -> Result<bool> {
+        Ok(self
+            .environment(env)?
+            .txn_tokens
+            .as_ref()
+            .filter(|c| c.audience_of(integration).is_some())
+            .is_none_or(|c| txn_token_live(now_ms, expiry_ms(chain, now_ms, c.ttl_ms))))
+    }
+
+    /// The signed transaction token of one send of a grant call. `None` when
+    /// the environment gives none to the integration of the call.
     ///
     /// # Errors
     ///
-    /// [`Error::Internal`] when the key does not sign.
+    /// [`Error::GrantRefused`] with [`GRANT_EXPIRED`] when the chain ends
+    /// before the next whole second, because `exp` has whole seconds and the
+    /// token is dead at once. [`Error::Internal`] when the key does not sign.
     pub(super) fn txn_token(
         &self,
         env: &str,
         chain: &[GrantRow],
         call: &TxnCall<'_>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<SignedTxnToken>> {
         let Some(config) = self.environment(env)?.txn_tokens.as_ref() else {
             return Ok(None);
         };
         let Some(audience) = config.audience_of(call.integration) else {
             return Ok(None);
         };
+        let now = ms(call.at);
+        let expires_at_ms = expiry_ms(chain, now, config.ttl_ms);
+        if !txn_token_live(now, expires_at_ms) {
+            return Err(Error::GrantRefused(GRANT_EXPIRED));
+        }
         let claims = txn_token_claims(
             &self.txn_token_issuer(env),
             audience,
@@ -310,10 +367,10 @@ impl SanMateo {
         );
         let signature = crate::sig::rs256_sign(config.key.expose(), input.as_bytes())
             .map_err(|_| Error::Internal("the transaction token key does not sign".to_owned()))?;
-        Ok(Some(format!(
-            "{input}.{}",
-            URL_SAFE_NO_PAD.encode(signature)
-        )))
+        Ok(Some(SignedTxnToken {
+            token: format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)),
+            expires_at_ms,
+        }))
     }
 }
 
