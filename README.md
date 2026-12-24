@@ -175,7 +175,7 @@ The server reads these variables:
 | `SAN_MATEO_LOOKUP_KEY_ID` | Key id for lookup hashes. Default: the active key. Required with old keys. |
 | `SAN_MATEO_ENVIRONMENTS` | Environment ids, comma separated. Default `dev`. |
 | `SAN_MATEO_<ENV>_SECRET_KEY` | Secret key of each environment. Required. |
-| `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. |
+| `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. Default: `<server URL>/oauth/callback`. Another host or path must get to that route, through a proxy or a redirect. The browser then goes to the default URL to end the flow. |
 | `SAN_MATEO_<ENV>_WEBHOOK_URL`, `..._WEBHOOK_URL_SECONDARY` | Webhook URLs. |
 | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. See [Grants for agents](#grants-for-agents). |
 | `SAN_MATEO_<ENV>_GRANT_APPROVAL_URL` | The page of the app where a person approves a held grant call. See [Approval-gated grants](#approval-gated-grants). |

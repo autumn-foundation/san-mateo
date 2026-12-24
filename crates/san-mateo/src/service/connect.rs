@@ -524,17 +524,38 @@ impl SanMateo {
             .collect()
     }
 
+    /// The callback route below `server_url`. The browser holds the flow
+    /// cookie for this URL.
+    pub(crate) fn server_callback_url(&self) -> String {
+        format!(
+            "{}/oauth/callback",
+            self.inner.config.server_url.trim_end_matches('/')
+        )
+    }
+
     pub(super) fn redirect_uri(&self, env: &str) -> Result<String> {
         Ok(self
             .environment(env)?
             .callback_url
             .clone()
-            .unwrap_or_else(|| {
-                format!(
-                    "{}/oauth/callback",
-                    self.inner.config.server_url.trim_end_matches('/')
-                )
-            }))
+            .unwrap_or_else(|| self.server_callback_url()))
+    }
+
+    /// True when an environment has a callback URL on another origin or
+    /// path than [`Self::server_callback_url`].
+    pub(crate) fn has_other_callback_url(&self) -> bool {
+        let place = |url: &str| {
+            url::Url::parse(url)
+                .ok()
+                .map(|u| (u.origin(), u.path().to_owned()))
+        };
+        let server = place(&self.server_callback_url());
+        self.inner
+            .config
+            .environments
+            .iter()
+            .filter_map(|e| e.callback_url.as_deref())
+            .any(|url| place(url) != server)
     }
 
     /// Starts an `OAuth2` flow. Returns the provider URL for the browser.

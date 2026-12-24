@@ -199,11 +199,46 @@ fn has_flow_cookie(headers: &HeaderMap, binding: &str) -> bool {
         .any(|(n, v)| n == name && constant_time_eq(v.as_bytes(), binding.as_bytes()))
 }
 
+/// The query parameter of a callback that already went back to `server_url`.
+/// It stops a redirect loop.
+const RETURNED_PARAM: &str = "sm_returned";
+
+/// Sends a callback with no flow cookie to the callback route of
+/// `server_url`, with the same query.
+///
+/// The flow cookie is host-only on `server_url`. The callback URL of an
+/// environment can have another host or path, and there the browser does not
+/// send the cookie. The redirect opens no flow: the callback on `server_url`
+/// still requires the cookie. `None` when the callback already came back, or
+/// when each callback URL is the one of `server_url`.
+fn return_to_server(
+    san: &SanMateo,
+    raw_query: &str,
+    query: &BTreeMap<String, String>,
+) -> Option<Response> {
+    if query.contains_key(RETURNED_PARAM) || !san.has_other_callback_url() {
+        return None;
+    }
+    let to = format!(
+        "{}?{raw_query}&{RETURNED_PARAM}=1",
+        san.server_callback_url()
+    );
+    // The query holds the authorization code: no cache keeps it, and no
+    // `Referer` header sends it.
+    let headers = [
+        (header::LOCATION, to),
+        (header::CACHE_CONTROL, "no-store".to_owned()),
+        (header::REFERRER_POLICY, "no-referrer".to_owned()),
+    ];
+    Some((StatusCode::FOUND, headers).into_response())
+}
+
 /// `GET /oauth/callback`: ends the OAuth flow and shows the result.
 ///
 /// The browser must hold the flow cookie that `GET /oauth/connect/{key}`
-/// set. A callback from another browser does not use the state, so the
-/// browser that started the flow can still finish it.
+/// set. A callback on another host or path than `server_url` goes there
+/// first, see [`return_to_server`]. A callback from another browser does not
+/// use the state, so the browser that started the flow can still finish it.
 pub(crate) async fn oauth_callback(
     State(san): State<SanMateo>,
     RawQuery(q): RawQuery,
@@ -214,6 +249,13 @@ pub(crate) async fn oauth_callback(
         return error_page(&san, &Error::InvalidOAuthState, ErrorPlace::Result);
     };
     if !has_flow_cookie(&headers, &binding) {
+        if let Some(redirect) = return_to_server(&san, q.as_deref().unwrap_or_default(), &query) {
+            return redirect;
+        }
+        tracing::warn!(
+            "an OAuth callback came without its flow cookie: another browser started the flow, \
+             or the connect page is not on the host of the server URL"
+        );
         return error_page(&san, &Error::InvalidOAuthState, ErrorPlace::Result);
     }
     let clear = format!(
