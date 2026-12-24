@@ -152,19 +152,8 @@ impl TrustedIssuer {
                 "a trusted issuer needs an issuer".to_owned(),
             ));
         }
-        match (&self.jwks_uri, &self.jwks) {
-            (Some(uri), None) => {
-                let ok = url::Url::parse(uri).is_ok_and(|u| u.scheme() == "https");
-                if !ok {
-                    return Err(bad("jwks_uri must be an https URL"));
-                }
-            }
-            (None, Some(set)) => {
-                if !Jwks::from_value(set).is_ok_and(|k| !k.is_empty()) {
-                    return Err(bad("jwks has no RS256 or ES256 signing key"));
-                }
-            }
-            _ => return Err(bad("set jwks_uri or jwks, not both")),
+        if let Some(why) = key_source_fault(self.jwks_uri.as_deref(), self.jwks.as_ref()) {
+            return Err(bad(why));
         }
         if self.mcp_scopes.is_empty() && self.integrations.is_empty() {
             return Err(bad("give mcp_scopes or integrations"));
@@ -180,6 +169,23 @@ impl TrustedIssuer {
         }
         super::grants::check_ttl(self.expires_in_ms)?;
         Ok(())
+    }
+}
+
+/// Checks the key source of an issuer: exactly one of an `https`
+/// `jwks_uri` and an inline `jwks` with an RS256 or ES256 signing key.
+/// Returns the fault, or `None` for a good pair. Clone class "issuer key
+/// source": see [`SanMateo::issuer_keys`].
+pub(super) fn key_source_fault(
+    jwks_uri: Option<&str>,
+    jwks: Option<&Value>,
+) -> Option<&'static str> {
+    match (jwks_uri, jwks) {
+        (Some(uri), None) => (!url::Url::parse(uri).is_ok_and(|u| u.scheme() == "https"))
+            .then_some("jwks_uri must be an https URL"),
+        (None, Some(set)) => (!Jwks::from_value(set).is_ok_and(|k| !k.is_empty()))
+            .then_some("jwks has no RS256 or ES256 signing key"),
+        _ => Some("set jwks_uri or jwks, not both"),
     }
 }
 
@@ -358,6 +364,24 @@ impl SanMateo {
     #[must_use]
     pub fn accepts_id_jag(&self, env: &str) -> bool {
         !self.trusted_issuers(env).is_empty()
+    }
+
+    /// Returns the keys of an issuer from its key source: the inline
+    /// `jwks` if set, else the key set at `jwks_uri` (see [`Self::key_set`]),
+    /// else no key. Clone class "issuer key source": a trusted issuer
+    /// (ADR 0021), a signal issuer (ADR 0044) and a trusted workload
+    /// (ADR 0048) use this one rule. [`key_source_fault`] checks the pair.
+    pub(super) async fn issuer_keys(
+        &self,
+        jwks: Option<&Value>,
+        jwks_uri: Option<&str>,
+        kid: Option<&str>,
+    ) -> Result<Jwks> {
+        match (jwks, jwks_uri) {
+            (Some(set), _) => Jwks::from_value(set),
+            (None, Some(uri)) => self.key_set(uri, kid).await,
+            (None, None) => Ok(Jwks::default()),
+        }
     }
 
     /// Returns a key set from the cache or the network. An unknown `kid`
@@ -553,11 +577,13 @@ impl SanMateo {
         ) else {
             return Ok(Err(grant_error("the ID-JAG needs sub, jti, iat and exp")));
         };
-        let keys = match (&issuer.jwks, &issuer.jwks_uri) {
-            (Some(set), _) => Jwks::from_value(set),
-            (None, Some(uri)) => self.key_set(uri, jwt.header_str("kid")).await,
-            (None, None) => Ok(Jwks::default()),
-        };
+        let keys = self
+            .issuer_keys(
+                issuer.jwks.as_ref(),
+                issuer.jwks_uri.as_deref(),
+                jwt.header_str("kid"),
+            )
+            .await;
         let tenant_ok = issuer
             .tenant
             .as_deref()
@@ -794,6 +820,59 @@ mod tests {
             "integration:b:read",
         ]));
         assert_eq!(asked, vec![gi("a", true), gi("b", false)]);
+    }
+
+    /// Characterization of the key source rule (clone class "issuer key
+    /// source"): the exact message for each bad pair of `jwks_uri` and
+    /// `jwks`.
+    #[test]
+    fn key_source_messages_are_fixed() {
+        let set = || Some(crate::jwt::testing::SigningKey::p256("k").jwks());
+        let uri = |u: &str| Some(u.to_owned());
+        let cases = [
+            (uri("https://idp.example.com/keys"), None, None),
+            (None, set(), None),
+            (
+                uri("http://idp.example.com/keys"),
+                None,
+                Some("jwks_uri must be an https URL"),
+            ),
+            (
+                uri("not a url"),
+                None,
+                Some("jwks_uri must be an https URL"),
+            ),
+            (
+                None,
+                Some(serde_json::json!({"keys": []})),
+                Some("jwks has no RS256 or ES256 signing key"),
+            ),
+            (
+                None,
+                Some(serde_json::json!("text")),
+                Some("jwks has no RS256 or ES256 signing key"),
+            ),
+            (
+                uri("https://idp.example.com/keys"),
+                set(),
+                Some("set jwks_uri or jwks, not both"),
+            ),
+            (None, None, Some("set jwks_uri or jwks, not both")),
+        ];
+        for (jwks_uri, jwks, want) in cases {
+            let mut t = issuer();
+            t.jwks_uri = jwks_uri;
+            t.jwks = jwks;
+            let got = match t.validate() {
+                Ok(()) => None,
+                Err(Error::Invalid(m)) => Some(m),
+                Err(e) => panic!("not Invalid: {e}"),
+            };
+            assert_eq!(
+                got,
+                want.map(|w| format!("trusted issuer {}: {w}", t.issuer))
+            );
+        }
     }
 
     #[test]

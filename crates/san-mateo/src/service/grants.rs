@@ -42,9 +42,9 @@ use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
 use crate::policy::{
     GRANT_ALLOW, GRANT_APPROVAL_DENIED, GRANT_APPROVAL_PENDING, GRANT_EXHAUSTED,
-    GRANT_OTHER_END_USER, GRANT_RATE_LIMITED, PDP_DENY, PDP_ERROR, PDP_PERMIT, approval_check,
-    approval_live, approval_needed, grant_check, grant_narrow_approval, grant_narrow_purpose,
-    policy_hook_verdict, purpose_check, rate_window_charge,
+    GRANT_INVALID_REQUEST, GRANT_OTHER_END_USER, GRANT_RATE_LIMITED, PDP_DENY, PDP_ERROR,
+    PDP_PERMIT, approval_check, approval_live, approval_needed, grant_check, grant_narrow_approval,
+    grant_narrow_purpose, policy_hook_verdict, purpose_check, rate_window_charge,
 };
 use crate::proxy::{ProxyRequest, ProxyResponse};
 use crate::purpose::CallPurpose;
@@ -728,7 +728,6 @@ impl SanMateo {
         mut request: ProxyRequest,
     ) -> Result<ProxyResponse> {
         let grant = self.grant_by_token(token).await?;
-        let purpose = std::mem::take(&mut request.purpose).checked()?;
         let path = request
             .endpoint
             .split_once('?')
@@ -739,6 +738,10 @@ impl SanMateo {
             method: &method,
             path: Some(&path),
         };
+        let purpose = std::mem::take(&mut request.purpose);
+        let purpose = self
+            .purpose_or_log(&grant, integration, &call, purpose)
+            .await?;
         let (connection, charges, mut log) = self
             .admit_grant_call(
                 grant,
@@ -783,8 +786,10 @@ impl SanMateo {
         purpose: CallPurpose,
     ) -> Result<Value> {
         let grant = self.grant_by_token(token).await?;
-        let purpose = purpose.checked()?;
         let call = GrantCall::Tool { name: tool };
+        let purpose = self
+            .purpose_or_log(&grant, integration, &call, purpose)
+            .await?;
         let (connection, _charges, mut log) = self
             .admit_grant_call(grant, integration, &call, purpose, (None, Some(&input)))
             .await?;
@@ -793,6 +798,92 @@ impl SanMateo {
         log.status = Some(if result.is_ok() { 200 } else { 500 });
         self.log_grant_call(log).await;
         result
+    }
+
+    /// Writes the call log entry of a call that the app refuses before
+    /// [`SanMateo::grant_proxy`] or [`SanMateo::grant_tool`], because it
+    /// cannot read the request. The verdict is
+    /// [`GRANT_INVALID_REQUEST`]. The REST routes use it for a bad header
+    /// or body. The entry keeps only the texts of `purpose` that are valid,
+    /// and no reason: the caller gets that in the reply. No grant is
+    /// charged.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unauthorized`] for an unknown token.
+    pub async fn log_invalid_grant_call(
+        &self,
+        token: &str,
+        integration: &str,
+        call: &GrantCall<'_>,
+        purpose: CallPurpose,
+    ) -> Result<()> {
+        let grant = self.grant_by_token(token).await?;
+        self.log_invalid_call(&grant, integration, call, purpose)
+            .await;
+        Ok(())
+    }
+
+    async fn log_invalid_call(
+        &self,
+        grant: &GrantRow,
+        integration: &str,
+        call: &GrantCall<'_>,
+        purpose: CallPurpose,
+    ) {
+        let mut log = self.call_entry(grant, integration, call, purpose.valid_texts());
+        log.verdict = GRANT_INVALID_REQUEST;
+        self.log_grant_call(log).await;
+    }
+
+    /// The checked `purpose` of `call`. A purpose with a bad text writes
+    /// the call log entry and gives the error.
+    async fn purpose_or_log(
+        &self,
+        grant: &GrantRow,
+        integration: &str,
+        call: &GrantCall<'_>,
+        purpose: CallPurpose,
+    ) -> Result<CallPurpose> {
+        match purpose.clone().checked() {
+            Ok(checked) => Ok(checked),
+            Err(e) => {
+                self.log_invalid_call(grant, integration, call, purpose)
+                    .await;
+                Err(e)
+            }
+        }
+    }
+
+    /// A new call log entry of `call`, with no connection, no status and
+    /// the verdict [`GRANT_ALLOW`].
+    fn call_entry(
+        &self,
+        grant: &GrantRow,
+        integration: &str,
+        call: &GrantCall<'_>,
+        purpose: CallPurpose,
+    ) -> GrantCallRow {
+        let (method, path) = match call {
+            GrantCall::Proxy { method, path } => {
+                ((*method).to_owned(), path.unwrap_or_default().to_owned())
+            }
+            GrantCall::Tool { name } => (TOOL_CALL_METHOD.to_owned(), (*name).to_owned()),
+        };
+        GrantCallRow {
+            id: self.inner.entropy.uuid(),
+            environment: grant.environment.clone(),
+            grant_id: grant.id,
+            integration: integration.to_owned(),
+            connection_id: None,
+            method,
+            path,
+            status: None,
+            verdict: GRANT_ALLOW,
+            at: self.now(),
+            goal: purpose.goal,
+            intent: purpose.intent,
+        }
     }
 
     /// Checks one call against the chain of `grant` and charges it. On a
@@ -812,27 +903,9 @@ impl SanMateo {
         let chain = self.grant_chain_of(grant).await?;
         let grant = chain.last().ok_or_else(empty_chain)?;
         let connection = self.grant_connection(grant, integration).await?;
-        let now = self.now();
-        let (method, path) = match call {
-            GrantCall::Proxy { method, path } => {
-                ((*method).to_owned(), path.unwrap_or_default().to_owned())
-            }
-            GrantCall::Tool { name } => (TOOL_CALL_METHOD.to_owned(), (*name).to_owned()),
-        };
-        let log = GrantCallRow {
-            id: self.inner.entropy.uuid(),
-            environment: env.clone(),
-            grant_id: grant.id,
-            integration: integration.to_owned(),
-            connection_id: connection.as_ref().map(|c| c.connection_id.clone()),
-            method,
-            path,
-            status: None,
-            verdict: GRANT_ALLOW,
-            at: now,
-            goal: purpose.goal,
-            intent: purpose.intent,
-        };
+        let mut log = self.call_entry(grant, integration, call, purpose);
+        log.connection_id = connection.as_ref().map(|c| c.connection_id.clone());
+        let now = log.at;
         let windows = self.chain_windows(&chain, integration).await?;
         let verdict = chain_verdict(
             &chain,
