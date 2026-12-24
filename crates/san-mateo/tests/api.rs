@@ -1460,6 +1460,7 @@ hub:
 #[tokio::test]
 async fn provider_webhooks_come_in_with_no_secret_key() {
     let h = harness_with_catalog(Registry::new(), SIGNED_CATALOG);
+    let whk = random_secret();
     let r = call(
         &h,
         "POST",
@@ -1468,7 +1469,7 @@ async fn provider_webhooks_come_in_with_no_secret_key() {
         Some(json!({
             "unique_key": "hub",
             "provider": "hub",
-            "credentials": {"type": "OAUTH2", "client_id": "i", "client_secret": "s", "webhook_secret": "whk"}
+            "credentials": {"type": "OAUTH2", "client_id": "i", "client_secret": "s", "webhook_secret": whk}
         })),
     )
     .await;
@@ -1478,7 +1479,7 @@ async fn provider_webhooks_come_in_with_no_secret_key() {
         format!("{SERVER}/webhook/dev/hub")
     );
     assert_eq!(r.json()["data"]["allow_unverified_webhooks"], false);
-    assert!(!r.text().contains("whk"), "the secret never comes back");
+    assert!(!r.text().contains(&whk), "the secret never comes back");
     let r = call(
         &h,
         "GET",
@@ -1492,7 +1493,7 @@ async fn provider_webhooks_come_in_with_no_secret_key() {
     let body = json!({"action": "opened"});
     let sig = format!(
         "sha256={}",
-        san_mateo::webhook::sign("whk", body.to_string().as_bytes())
+        san_mateo::webhook::sign(&whk, body.to_string().as_bytes())
     );
     let r = call(
         &h,
@@ -1529,7 +1530,7 @@ async fn provider_webhooks_come_in_with_no_secret_key() {
     let check = json!({"type": "check", "challenge": "c-42"});
     let sig = format!(
         "sha256={}",
-        san_mateo::webhook::sign("whk", check.to_string().as_bytes())
+        san_mateo::webhook::sign(&whk, check.to_string().as_bytes())
     );
     let r = call(
         &h,

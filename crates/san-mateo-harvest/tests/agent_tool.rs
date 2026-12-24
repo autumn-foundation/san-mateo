@@ -10,6 +10,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::LazyLock;
+
 mod common;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -53,7 +55,7 @@ async fn service_with(page: Option<&str>) -> (SanMateo, MemoryTransport) {
         .environment(env)
         .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
         .store(Arc::new(MemoryStore::new()))
-        .key_ring(KeyRing::new("k1", [42; 32]).unwrap())
+        .key_ring(KeyRing::new("k1", *TEST_KEY).unwrap())
         .transport(Arc::new(http.clone()))
         .clock(Arc::new(ManualClock::new(start())))
         .entropy(Arc::new(SeqEntropy::default()))
@@ -426,3 +428,8 @@ async fn answer_connected_resumes_each_wait_of_the_user_on_postgres() {
     worker.shutdown();
     running.abort();
 }
+
+/// The key ring key of the tests in this file, random for each process.
+/// `CodeQL` (`rust/hard-coded-cryptographic-value`) reports a key in the
+/// source, also in a test.
+static TEST_KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);

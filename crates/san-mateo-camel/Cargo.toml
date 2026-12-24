@@ -24,6 +24,8 @@ tower.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# The tests make each key at run time: CodeQL reports a key in the source.
+rand.workspace = true
 axum.workspace = true
 camel-builder = "0.72"
 camel-component-direct = "0.72"

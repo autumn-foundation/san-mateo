@@ -6,20 +6,36 @@
 //! come from `aes-gcm` 0.10, `hmac` 0.12 and `sha2` 0.10. A new version of
 //! these crates must open, find and sign with the same bytes. Python
 //! `hmac` and `cryptography` (AES-GCM) give the same values from the key
-//! and secret of `common`.
+//! and the secret in `tests/data/test-only-stored-formats-*`.
+//!
+//! The key and the secret are in data files, not in the source. `CodeQL`
+//! (`rust/hard-coded-cryptographic-value`) reports a key in the source.
 
 #![allow(clippy::unwrap_used, missing_docs)]
 
-mod common;
+use san_mateo::KeyRing;
 
-use common::keys as ring;
+/// Reads a file of `tests/data`, with no end of line.
+fn data(name: &str) -> String {
+    let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(path).unwrap().trim_end().to_owned()
+}
+
+/// The ring of the pinned values.
+fn ring() -> KeyRing {
+    let key: [u8; 32] = hex::decode(data("test-only-stored-formats-key.hex"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    KeyRing::new("k1", key).unwrap()
+}
 
 #[test]
 fn a_secret_sealed_by_an_earlier_release_opens() {
     let sealed = "sm1.k1.AAECAwQFBgcICQoL.PkgyOvlQSxPqXG2OvJHz4kGf92UmNl6mFSF9pc_QNcw_ZJQ";
     let opened = ring().open(sealed, b"connections|env|c1").unwrap();
-    assert!(
-        opened == b"refresh-token-value",
+    assert_eq!(
+        opened, b"refresh-token-value",
         "the sealed value did not open to its text"
     );
     assert!(
@@ -55,7 +71,7 @@ fn the_keyed_hash_is_the_same() {
 fn the_webhook_signature_is_the_same() {
     // HMAC-SHA256 of the body with the secret, as hex.
     assert_eq!(
-        san_mateo::webhook::sign(common::WHSEC, b"{\"a\":1}"),
+        san_mateo::webhook::sign(&data("test-only-stored-formats-whsec.txt"), b"{\"a\":1}"),
         "51426af50a41dd7ff2cd3f116594734766d4018d15d6fb07169aee5d2959adf5"
     );
 }

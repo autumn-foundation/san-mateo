@@ -5,6 +5,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
+use std::sync::LazyLock;
+
 mod common;
 
 use std::collections::BTreeMap;
@@ -42,7 +44,7 @@ hub:
               connection_config: installation_id
 "#;
 
-const HUB_SECRET: &str = "hub-webhook-secret";
+static HUB_SECRET: LazyLock<String> = LazyLock::new(common::random_secret);
 /// The installation of the victim tenant.
 const VICTIM_INSTALLATION: &str = "77";
 const TOKEN_URL: &str = "https://api.gh.example.com/app/installations/77/access_tokens";
@@ -74,7 +76,7 @@ async fn harness() -> Harness {
                 provider: "hub".to_owned(),
                 client_id: Some("id".to_owned()),
                 client_secret: Some(Secret::new("secret")),
-                webhook_secret: Some(Secret::new(HUB_SECRET)),
+                webhook_secret: Some(Secret::new(HUB_SECRET.as_str())),
                 ..NewIntegration::default()
             },
         )
@@ -265,7 +267,7 @@ async fn an_end_user_value_does_not_route_webhooks_of_another_tenant() {
         r#"{"action":"opened","installation":{"id":77},"secret":"SENTINEL_VICTIM_EVENT"}"#;
     let sig = format!(
         "sha256={}",
-        san_mateo::webhook::sign(HUB_SECRET, payload.as_bytes())
+        san_mateo::webhook::sign(HUB_SECRET.as_str(), payload.as_bytes())
     );
     let req = Request::builder()
         .method("POST")
