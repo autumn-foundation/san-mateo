@@ -932,7 +932,7 @@ impl SanMateo {
         integration: &str,
         call: &GrantCall<'_>,
         purpose: CallPurpose,
-        parts: (Option<&mut ProxyRequest>, Option<&Value>),
+        (mut request, tool_input): (Option<&mut ProxyRequest>, Option<&Value>),
     ) -> Result<Admitted> {
         let env = grant.environment.clone();
         let chain = self.grant_chain(grant).await?;
@@ -968,10 +968,11 @@ impl SanMateo {
         // call sends no request of the agent, so it carries no token. The
         // hash of the call is taken before the new token goes in, so the
         // same call sent again has the same hash (ADR 0050).
-        let (txn, hash) = match self.sign_and_hash(&chain, &log, call, parts) {
-            Err(Error::GrantRefused(verdict)) => return refuse(log, verdict).await,
-            signed => signed?,
-        };
+        let (txn, hash) =
+            match self.sign_and_hash(&chain, &log, call, (request.as_deref_mut(), tool_input)) {
+                Err(Error::GrantRefused(verdict)) => return refuse(log, verdict).await,
+                signed => signed?,
+            };
         let ids: Vec<Uuid> = chain.iter().map(|g| g.id).collect();
         // The hook decides after the chain and before the charge, so a
         // refused call costs no call of the budget (ADR 0049). It decides
