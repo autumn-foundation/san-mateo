@@ -2287,11 +2287,12 @@ paths:
       summary: Exports the grant call log as OCSF API Activity events.
       description: |
         Each call through a grant is one OCSF 1.3.0 event of the class API
-        Activity (`class_uid` 6003). The events come oldest first, in the
-        order of the store. Send `next_cursor` as `cursor` to read the next
-        page. An event never holds a body, a header, a query string or a
-        token. A call that the grant refused is a Failure of severity
-        Medium. See ADR 0022.
+        Activity (`class_uid` 6003). The events come in the order in which
+        the calls ended, so `time`, the start of a call, can go back. Send
+        `next_cursor` as `cursor` to read the next page. A cursor of a call
+        that is not in the log gives 400. An event never holds a body, a
+        header, a query string or a token. A call that the grant refused is a
+        Failure of severity Medium. See ADR 0022.
       parameters:
         - name: cursor
           in: query
@@ -2363,7 +2364,7 @@ paths:
         schema: { type: string }
       - name: Retries
         in: header
-        description: Retries after a failed send. Each retry uses one call of the budget of each grant of the chain. The proxy stops the retries when a grant has no call left.
+        description: Retries after a failed send. Each retry uses one call of the budget of each grant of the chain. The proxy stops the retries when a grant has no call left. A call that a person approved gets no retry (ADR 0050).
         schema: { type: integer, minimum: 0, maximum: 10 }
       - name: Retry-On
         in: header
@@ -2650,7 +2651,9 @@ paths:
         `ath`. The reply then has `token_type` `DPoP`. A bad proof is
         `invalid_dpop_proof`. A refresh of a bound sign-in needs a proof of
         its key; a refresh with no proof or another key revokes the
-        sign-in. An ID-JAG with `cnf.jkt` needs a proof of that key.
+        sign-in. An ID-JAG with `cnf.jkt` needs a proof of that key. A
+        token exchange of a grant with `require_dpop` needs a proof of the
+        key of that grant. If the grant has no key, the proof binds it.
       parameters:
         - name: DPoP
           in: header
@@ -2766,7 +2769,8 @@ paths:
         event revoke each live grant of the end user that the subject
         names. Each MCP grant sign-in of that end user can then not
         refresh, also when its access token was expired before the event. A
-        verification event, another event and a replayed `jti` also get
+        verification event, another event, a replayed `jti` and a
+        `session-revoked` that names a `session` and no `user` also get
         202 and change nothing. A transmitter with an `authorization`
         setting must send that `Authorization` header.
       requestBody:
@@ -2812,8 +2816,9 @@ paths:
         The issuer is `<server_url>/ssf/<env>`. Delivery is push only
         (`urn:ietf:rfc:8935`), to the streams of the configuration. A
         revoked, released, exhausted or signal-revoked grant gives a CAEP
-        `session-revoked` (subject `complex`: `user` the end user, `session`
-        the grant), and so does each live grant below it. A deleted
+        `session-revoked` (subject `complex`: `session` the grant), and so
+        does each live grant below it. Only an owner revocation also has
+        `user`, the end user. A deleted
         connection gives a CAEP `credential-change` with `change_type`
         `delete` (`application` the integration).
       responses:

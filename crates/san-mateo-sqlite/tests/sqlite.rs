@@ -669,3 +669,70 @@ on_each_kind!(
     the_service_runs_on_sqlite,
     sync_state_writes_keep_json_types_and_old_rows,
 );
+
+/// The `seq` migration keeps the order `(at, id)` for the rows that exist,
+/// so a cursor from before the upgrade still points at the same place. The
+/// new rows come after all of them (issue 164).
+#[tokio::test]
+async fn the_grant_call_seq_migration_keeps_the_place_of_old_cursors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let at = MIGRATIONS
+        .iter()
+        .position(|(v, _)| *v == "20261224013728_grant_call_seq")
+        .unwrap();
+    let (before, after) = MIGRATIONS.split_at(at);
+    let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+    {
+        let c = san_mateo_sqlite::rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE sm_schema_migrations \
+             (version TEXT PRIMARY KEY NOT NULL, applied_at INTEGER NOT NULL) STRICT",
+        )
+        .unwrap();
+        for (version, sql) in before {
+            c.execute_batch(sql).unwrap();
+            c.execute(
+                "INSERT INTO sm_schema_migrations (version, applied_at) VALUES (?1, 0)",
+                [version],
+            )
+            .unwrap();
+        }
+        // The inserts are not in the order of the export: 3, 1, 2.
+        for (id, sec) in [(ids[2], 9), (ids[0], 5), (ids[1], 5)] {
+            c.execute_batch(&format!(
+                "INSERT INTO sm_grant_calls (id, environment, grant_id, integration, method, \
+                 path, verdict, at) VALUES ('{id}', 'prod', '{id}', 'gh', 'GET', '/a', 0, {sec})"
+            ))
+            .unwrap();
+        }
+    }
+    let s = open(Kind::Open, &path);
+    let after: Vec<&str> = after.iter().map(|(v, _)| *v).collect();
+    assert_eq!(s.migrate().await.unwrap(), after);
+    let new = san_mateo::store::GrantCallRow {
+        id: Uuid::new_v4(),
+        environment: "prod".to_owned(),
+        grant_id: ids[0],
+        integration: "gh".to_owned(),
+        connection_id: None,
+        method: "GET".to_owned(),
+        path: "/late".to_owned(),
+        status: Some(200),
+        verdict: 0,
+        at: Utc.timestamp_opt(0, 0).unwrap(),
+        goal: None,
+        intent: None,
+    };
+    s.insert_grant_call(new.clone()).await.unwrap();
+    let list = async |after: Option<Uuid>| {
+        s.list_environment_grant_calls("prod", after, 10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(list(None).await, [ids[0], ids[1], ids[2], new.id]);
+    assert_eq!(list(Some(ids[0])).await, [ids[1], ids[2], new.id]);
+}
