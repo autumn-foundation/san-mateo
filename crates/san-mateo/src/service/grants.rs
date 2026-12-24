@@ -539,6 +539,23 @@ impl SanMateo {
             .collect())
     }
 
+    /// The grants of the end user of the grant `id`, sorted by creation
+    /// time. A narrowed grant keeps the end user of its parent
+    /// ([`Self::narrow_grant`]), so the full delegation tree of `id`, above
+    /// and below it, is in the list.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownGrant`]. Store errors.
+    pub(super) async fn end_user_grants_of(&self, env: &str, id: Uuid) -> Result<Vec<GrantRow>> {
+        let store = &self.inner.store;
+        let grant = store
+            .get_grant(env, id)
+            .await?
+            .ok_or_else(|| Error::UnknownGrant(id.to_string()))?;
+        store.list_end_user_grants(env, &grant.end_user_id).await
+    }
+
     /// Reads one grant.
     ///
     /// # Errors

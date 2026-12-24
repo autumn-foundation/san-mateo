@@ -1893,6 +1893,20 @@ impl Store for PgStore {
         rows.into_iter().map(rows::GrantDb::into_row).collect()
     }
 
+    async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
+        use schema::sm_grants::dsl as g;
+        let mut c = self.conn().await?;
+        let rows: Vec<rows::GrantDb> = g::sm_grants
+            .filter(g::environment.eq(env))
+            .filter(g::end_user_id.eq(end_user_id))
+            .order((g::created_at.asc(), g::id.asc()))
+            .select(rows::GrantDb::as_select())
+            .load(&mut c)
+            .await
+            .map_err(db)?;
+        rows.into_iter().map(rows::GrantDb::into_row).collect()
+    }
+
     async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
         use diesel::dsl::sql;
         use diesel::sql_types::Nullable;

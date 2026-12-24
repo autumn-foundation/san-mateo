@@ -486,10 +486,10 @@ impl SanMateo {
         let (live, expired): (Vec<_>, Vec<_>) = self
             .inner
             .store
-            .list_grants(env)
+            .list_end_user_grants(env, end_user_id)
             .await?
             .into_iter()
-            .filter(|g| g.end_user_id == end_user_id && g.revoked_at.is_none())
+            .filter(|g| g.revoked_at.is_none())
             .partition(|g| g.expires_at > now);
         for g in live {
             if self.inner.store.revoke_grant(env, g.id, now).await? {
