@@ -47,8 +47,18 @@ def test_a_document_gives_its_san_mateo_table() -> None:
             "client_id": "Iv1.0123456789abcdef",
             "client_secret_env": "GITHUB_CLIENT_SECRET",
             "scopes": ["repo"],
+            "app_link": None,
         }
     ]
+
+
+def test_a_github_app_has_its_public_link() -> None:
+    text = '[[integration]]\nkey = "app"\nprovider = "github-app"\napp_link = "{}"\n'
+    link = "https://github.com/apps/my-app"
+    s = san_mateo.Settings.from_toml(text.format(link))
+    assert s.integrations[0]["app_link"] == link
+    with pytest.raises(san_mateo.InvalidInput, match="integration.app_link"):
+        san_mateo.Settings.from_toml(text.format("http://github.com/apps/my-app"))
 
 
 def test_the_section_alone_has_the_default_environment() -> None:

@@ -116,6 +116,8 @@ mod grant_tree;
 pub use grant_tree::{GrantTree, GrantTreeNode};
 mod grant_release;
 pub use grant_release::GrantRelease;
+mod catalog_diff;
+pub use catalog_diff::{CatalogDiff, CatalogVerdict, HostChange, ProviderDiff};
 mod grant_approval;
 mod grant_runway;
 pub use grant_approval::{
@@ -1198,6 +1200,11 @@ impl SanMateo {
         let Ok(mut settings) = self.environment(env).map(|e| e.webhooks.clone()) else {
             return;
         };
+        // With no URL, or with the event type off, nothing goes out: do not
+        // read the rotated signing key.
+        if !event.sends(&settings, url_override.as_deref()) {
+            return;
+        }
         let sender = self.inner.webhooks.clone();
         let san = self.clone();
         let env = env.to_owned();

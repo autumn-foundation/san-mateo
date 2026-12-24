@@ -40,7 +40,25 @@ Mateo from a provider reply with the same status.
   the provider status in `error.upstream_status`, so `is_retryable` gives
   the same answer from both callers (issue #73).
 - `RemoteClient` sends only `https`, refuses `Base-Url-Override`, and
-  checks the integration key and the endpoint before it sends.
+  checks the integration key and the endpoint before it sends. The
+  endpoint is untrusted text of an agent: the URL after the parse must be
+  below `/grant/proxy/<integration>/`, so a `..` segment cannot take the
+  grant token to another route.
+
+## Amendment 2026-12-24: `app_link` and a JSON schema
+
+Issue #130. Two things kept littleguy and zerg on their own loaders.
+
+- `integration.app_link` is the public link of a GitHub App. It must be an
+  `https` URL with no user, no query and no fragment. `apply_integrations`
+  puts it in the custom config under `APP_LINK` and keeps the other custom
+  keys. A file with no `app_link` keeps the stored link, as for the client
+  secret: an operator can also set the link through the API. In remote mode
+  the file cannot have it.
+- The feature `schemars` derives `JsonSchema` on `Settings` and on each
+  table below it. It is off by default, so the core gets no new dependency.
+  The derive does not read a serde alias. A transform adds `bearer_env`,
+  and a `oneOf` asks for exactly one of `token_env` and `bearer_env`.
 
 ## Consequences
 

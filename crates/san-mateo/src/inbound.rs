@@ -222,6 +222,17 @@ pub fn subscribed(subscriptions: &[String], event: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::LazyLock;
+
+    /// Secrets made at run time. `CodeQL` (`rust/hard-coded-cryptographic-value`)
+    /// reports a key in the source, also in a test.
+    fn random_secret() -> String {
+        rand::random::<u128>().to_string()
+    }
+
+    static S3CRET: LazyLock<String> = LazyLock::new(random_secret);
+    static SK: LazyLock<String> = LazyLock::new(random_secret);
     use crate::policy::{WebhookCheck, webhook_check};
     use serde_json::json;
 
@@ -271,10 +282,13 @@ mod tests {
     #[test]
     fn a_github_signature_verifies() {
         let body = r#"{"action":"opened"}"#;
-        let sig = format!("sha256={}", crate::webhook::sign("s3cret", body.as_bytes()));
+        let sig = format!(
+            "sha256={}",
+            crate::webhook::sign(S3CRET.as_str(), body.as_bytes())
+        );
         let ok = hmac_facts(
             &github(),
-            Some("s3cret"),
+            Some(S3CRET.as_str()),
             &req(&[("X-Hub-Signature-256", &sig)], body),
             0,
         );
@@ -282,11 +296,11 @@ mod tests {
         // An upper-case digest is the same digest.
         let upper = format!(
             "sha256={}",
-            crate::webhook::sign("s3cret", body.as_bytes()).to_uppercase()
+            crate::webhook::sign(S3CRET.as_str(), body.as_bytes()).to_uppercase()
         );
         let ok = hmac_facts(
             &github(),
-            Some("s3cret"),
+            Some(S3CRET.as_str()),
             &req(&[("x-hub-signature-256", &upper)], body),
             0,
         );
@@ -296,16 +310,19 @@ mod tests {
     #[test]
     fn a_bad_signature_is_refused_also_when_unverified_is_allowed() {
         let body = r#"{"action":"opened"}"#;
-        let good = crate::webhook::sign("s3cret", body.as_bytes());
+        let good = crate::webhook::sign(S3CRET.as_str(), body.as_bytes());
         for bad in [
-            format!("sha256={}", crate::webhook::sign("other", body.as_bytes())),
+            format!(
+                "sha256={}",
+                crate::webhook::sign(&random_secret(), body.as_bytes())
+            ),
             good.clone(),
             "sha256=zz".to_owned(),
             format!("sha1={good}"),
         ] {
             let f = hmac_facts(
                 &github(),
-                Some("s3cret"),
+                Some(S3CRET.as_str()),
                 &req(&[("x-hub-signature-256", &bad)], body),
                 0,
             );
@@ -316,7 +333,7 @@ mod tests {
         let sig = format!("sha256={good}");
         let f = hmac_facts(
             &github(),
-            Some("s3cret"),
+            Some(S3CRET.as_str()),
             &req(&[("x-hub-signature-256", &sig)], "{}"),
             0,
         );
@@ -326,7 +343,10 @@ mod tests {
     #[test]
     fn no_secret_or_no_signature_is_unverified() {
         let body = "{}";
-        let sig = format!("sha256={}", crate::webhook::sign("s3cret", body.as_bytes()));
+        let sig = format!(
+            "sha256={}",
+            crate::webhook::sign(S3CRET.as_str(), body.as_bytes())
+        );
         let no_secret = hmac_facts(
             &github(),
             None,
@@ -338,17 +358,17 @@ mod tests {
         assert_eq!(decide(no_secret, true), WebhookCheck::Unverified);
         let empty_secret = hmac_facts(
             &github(),
-            Some(""),
+            Some(String::new().as_str()),
             &req(&[("x-hub-signature-256", &sig)], body),
             0,
         );
         assert!(!empty_secret.secret_set);
-        let no_sig = hmac_facts(&github(), Some("s3cret"), &req(&[], body), 0);
+        let no_sig = hmac_facts(&github(), Some(S3CRET.as_str()), &req(&[], body), 0);
         assert!(!no_sig.signature_present);
         assert_eq!(decide(no_sig, true), WebhookCheck::Unverified);
         let blank = hmac_facts(
             &github(),
-            Some("s3cret"),
+            Some(S3CRET.as_str()),
             &req(&[("x-hub-signature-256", " ")], body),
             0,
         );
@@ -359,32 +379,42 @@ mod tests {
     fn a_slack_signature_checks_the_time() {
         let body = "token=x&team_id=T1";
         let base = format!("v0:1700000000:{body}");
-        let sig = format!("v0={}", crate::webhook::sign("sk", base.as_bytes()));
+        let sig = format!("v0={}", crate::webhook::sign(&SK, base.as_bytes()));
         let headers = [
             ("x-slack-signature", sig.as_str()),
             ("x-slack-request-timestamp", "1700000000"),
         ];
         let now = 1_700_000_000_000;
-        let f = hmac_facts(&slack(), Some("sk"), &req(&headers, body), now + 300_000);
+        let f = hmac_facts(
+            &slack(),
+            Some(SK.as_str()),
+            &req(&headers, body),
+            now + 300_000,
+        );
         assert_eq!(decide(f, false), WebhookCheck::Verified);
-        let stale = hmac_facts(&slack(), Some("sk"), &req(&headers, body), now + 300_001);
+        let stale = hmac_facts(
+            &slack(),
+            Some(SK.as_str()),
+            &req(&headers, body),
+            now + 300_001,
+        );
         assert!(stale.signature_valid && !stale.fresh);
         assert_eq!(decide(stale, true), WebhookCheck::Reject);
         // No time header: the signed text is not complete and the time is
         // not known.
-        let f = hmac_facts(&slack(), Some("sk"), &req(&headers[..1], body), now);
+        let f = hmac_facts(&slack(), Some(SK.as_str()), &req(&headers[..1], body), now);
         assert!(!f.signature_valid && !f.fresh);
         let junk = [
             ("x-slack-signature", sig.as_str()),
             ("x-slack-request-timestamp", "soon"),
         ];
-        assert!(!hmac_facts(&slack(), Some("sk"), &req(&junk, body), now).fresh);
+        assert!(!hmac_facts(&slack(), Some(SK.as_str()), &req(&junk, body), now).fresh);
     }
 
     #[test]
     fn base64_signatures_verify() {
         let body = "{}";
-        let mac = crate::webhook::hmac_sha256(b"k", body.as_bytes());
+        let mac = crate::webhook::hmac_sha256(SK.as_bytes(), body.as_bytes());
         let b64 = base64::engine::general_purpose::STANDARD.encode(mac);
         let sig = WebhookSignature {
             header: "x-sig".into(),
@@ -394,8 +424,12 @@ mod tests {
             timestamp_header: None,
             tolerance_secs: None,
         };
-        assert!(hmac_facts(&sig, Some("k"), &req(&[("x-sig", &b64)], body), 0).signature_valid);
-        assert!(!hmac_facts(&sig, Some("k"), &req(&[("x-sig", "!!")], body), 0).signature_valid);
+        assert!(
+            hmac_facts(&sig, Some(SK.as_str()), &req(&[("x-sig", &b64)], body), 0).signature_valid
+        );
+        assert!(
+            !hmac_facts(&sig, Some(SK.as_str()), &req(&[("x-sig", "!!")], body), 0).signature_valid
+        );
     }
 
     #[test]

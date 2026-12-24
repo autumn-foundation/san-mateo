@@ -3,9 +3,9 @@
 //!
 //! An identity provider pushes Security Event Tokens (RFC 8417) to
 //! `POST /ssf/{env}/push` (RFC 8935). The environment lists the
-//! transmitters that it trusts. When a CAEP or RISC event says that the
-//! session or the account of a person ended, San Mateo revokes each live
-//! grant of that end user. The grants narrowed from them end too, and an
+//! transmitters that it trusts. When any CAEP or RISC event of a SET says
+//! that the session or the account of a person ended, San Mateo revokes
+//! each live grant of that end user. The grants narrowed from them end too, and an
 //! MCP grant sign-in of that end user cannot refresh, also when its
 //! current grant was expired before the event.
 //!
@@ -14,8 +14,10 @@
 //! keeps each used `jti` for that time. A replay is accepted and does
 //! nothing.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::SanMateo;
 use super::id_jag::key_source_fault;
@@ -74,6 +76,7 @@ pub const REVOKING_EVENTS: &[&str] = &[
 
 /// The subject identifier format (RFC 9493) that names an end user.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SignalSubject {
     /// `iss_sub`: the `sub` of the person at an issuer. The `iss` must be
@@ -242,20 +245,22 @@ pub enum SignalOutcome {
     /// A revoking event: the grants of the end user that were live are
     /// revoked now.
     Revoked {
-        /// The event type.
+        /// The event type. With more than one revoking event in the SET,
+        /// the first in byte order.
         event: String,
         /// The end user of the subject, with the prefix.
         end_user_id: String,
         /// The grants that this SET revoked.
         grants: u64,
     },
-    /// A verification event. It changes nothing.
+    /// A verification event, and no revoking event. It changes nothing.
     Verified,
-    /// An event type that San Mateo does not act on, a credential change
+    /// Only event types that San Mateo does not act on, a credential change
     /// that is not a `revoke` or a `delete`, or a `session-revoked` for one
     /// session that names no person.
     Ignored {
-        /// The event type.
+        /// The event type. With more than one event in the SET, the first
+        /// in byte order.
         event: String,
     },
     /// The `jti` came before. The SET changes nothing.
@@ -303,6 +308,48 @@ fn revokes(event: &str, body: &Value) -> bool {
         );
     }
     REVOKING_EVENTS.contains(&event)
+}
+
+/// The events of a SET that revoke grants, in byte order, each with its
+/// subject.
+///
+/// SSF puts the subject in `sub_id`. CAEP and RISC events of older
+/// transmitters put it in the event as `subject`.
+fn revoking_events<'a>(
+    sub_id: Option<&'a Value>,
+    events: &'a Map<String, Value>,
+) -> Vec<(&'a str, Option<&'a Value>)> {
+    events
+        .iter()
+        .filter(|(event, body)| revokes(event, body))
+        .map(|(event, body)| (event.as_str(), sub_id.or_else(|| body.get("subject"))))
+        .filter(|(event, subject)| !subject.is_some_and(|s| ends_one_foreign_session(event, s)))
+        .collect()
+}
+
+/// The one end user whose grants the revoking events of a SET revoke.
+///
+/// An event that names no end user takes the name from the others: the
+/// events of a SET are about one subject (RFC 8417, section 2).
+fn end_user_of_events(
+    issuer: &SignalIssuer,
+    revoking: &[(&str, Option<&Value>)],
+) -> std::result::Result<String, SignalError> {
+    let named: BTreeSet<String> = revoking
+        .iter()
+        .filter_map(|(_, subject)| issuer.end_user_of((*subject)?))
+        .collect();
+    let mut named = named.into_iter();
+    match (named.next(), named.next()) {
+        (Some(id), None) => Ok(id),
+        (Some(_), Some(_)) => Err(SignalError::request(
+            "the revoking events name more than one end user: send one SET for each",
+        )),
+        (None, _) => Err(SignalError::request(format!(
+            "the subject names no end user: this receiver reads the {} format",
+            issuer.subject.format()
+        ))),
+    }
 }
 
 /// `true` for a CAEP `session-revoked` whose `complex` subject has a
@@ -430,35 +477,23 @@ impl SanMateo {
             Err(e) => return Ok(Err(e)),
         };
         let iat = jwt.time_ms("iat").unwrap_or(0);
-        let Some((event, body)) = jwt
-            .claim("events")
-            .and_then(Value::as_object)
-            .and_then(|e| e.iter().next())
-        else {
+        let Some(events) = jwt.claim("events").and_then(Value::as_object) else {
             return Ok(Err(SignalError::request("the SET has no event")));
         };
-        if event == SSF_VERIFICATION {
-            tracing::info!(env, issuer = %issuer.issuer, "SSF verification event received");
-            return Ok(Ok(SignalOutcome::Verified));
-        }
-        if !revokes(event, body) {
-            return Ok(Ok(SignalOutcome::Ignored {
-                event: event.clone(),
-            }));
-        }
-        // SSF puts the subject in `sub_id`. CAEP and RISC events of older
-        // transmitters put it in the event as `subject`.
-        let subject = jwt.claim("sub_id").or_else(|| body.get("subject"));
-        if subject.is_some_and(|s| ends_one_foreign_session(event, s)) {
-            return Ok(Ok(SignalOutcome::Ignored {
-                event: event.clone(),
-            }));
-        }
-        let Some(end_user_id) = subject.and_then(|s| issuer.end_user_of(s)) else {
-            return Ok(Err(SignalError::request(format!(
-                "the subject names no end user: this receiver reads the {} format",
-                issuer.subject.format()
-            ))));
+        // A SET can hold more than one event. The map has them in byte
+        // order, so no decision depends on the place of an event.
+        let revoking = revoking_events(jwt.claim("sub_id"), events);
+        let Some((event, _)) = revoking.first() else {
+            if events.contains_key(SSF_VERIFICATION) {
+                tracing::info!(env, issuer = %issuer.issuer, "SSF verification event received");
+                return Ok(Ok(SignalOutcome::Verified));
+            }
+            let event = events.keys().next().cloned().unwrap_or_default();
+            return Ok(Ok(SignalOutcome::Ignored { event }));
+        };
+        let end_user_id = match end_user_of_events(issuer, &revoking) {
+            Ok(id) => id,
+            Err(e) => return Ok(Err(e)),
         };
         let jti = jwt.claim_str("jti").unwrap_or_default();
         let keep_until = iat.saturating_add(MAX_SET_AGE_MS);
@@ -477,7 +512,7 @@ impl SanMateo {
             "a security event revoked the grants of an end user"
         );
         Ok(Ok(SignalOutcome::Revoked {
-            event: event.clone(),
+            event: (*event).to_owned(),
             end_user_id,
             grants,
         }))

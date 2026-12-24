@@ -61,6 +61,16 @@
 //! each stored value, 3 when it does not. See [`keys`], [`reseal`] and
 //! ADR 0052.
 //!
+//! `san-mateo catalog-diff <file>...` reads the same variables and writes
+//! what a new catalog changes for the integrations in use: the built-in
+//! catalog of this build with each file added in order, against the
+//! catalog of the current settings. It shows each host that gets a secret,
+//! the tokens or the end user under the new catalog and not under the
+//! current one. It runs no migration and writes nothing. The exit code is
+//! 0 when the new catalog can go live, 3 when a provider in use is gone,
+//! changes its auth mode or gets a new host. See [`catalog_diff`] and ADR
+//! 0050.
+//!
 //! ```toml
 //! [san_mateo]
 //! environment = "dev"
@@ -86,9 +96,9 @@ use std::time::Duration;
 
 use san_mateo::call_policy::{AuthzenConfig, DEFAULT_POLICY_TIMEOUT};
 use san_mateo::{
-    BackgroundSettings, Catalog, EnvironmentConfig, Error, IntegrationsPlan, KeyExchange,
-    KeyReport, KeyRing, MemoryStore, ProxySettings, ResealReport, Result, SanMateo, Secret,
-    Settings, Store, WebhookSettings,
+    BackgroundSettings, Catalog, CatalogDiff, EnvironmentConfig, Error, IntegrationsPlan,
+    KeyExchange, KeyReport, KeyRing, MemoryStore, ProxySettings, ResealReport, Result, SanMateo,
+    Secret, Settings, Store, WebhookSettings,
 };
 use san_mateo_postgres::PgStore;
 
@@ -530,6 +540,29 @@ pub async fn plan(config: &ServerConfig) -> Result<Option<IntegrationsPlan>> {
     .map(Some)
 }
 
+/// Returns what the catalog of `files` changes for the integrations in
+/// use.
+///
+/// The integrations in use are the stored integrations of each
+/// environment, and the integrations of `SAN_MATEO_CONFIG`. The new catalog is the built-in catalog with each
+/// file added in order. It runs no migration and writes nothing.
+///
+/// # Errors
+///
+/// The errors of [`build`] other than those of apply, a file that does not
+/// parse, and the errors of [`SanMateo::catalog_diff`].
+pub async fn catalog_diff(
+    config: &ServerConfig,
+    files: &[impl AsRef<std::path::Path> + Sync],
+) -> Result<CatalogDiff> {
+    let mut next = Catalog::builtin()?;
+    for file in files {
+        next = next.merge(Catalog::from_file(file)?);
+    }
+    let san = open(config, false).await?;
+    san.catalog_diff(&next, config.settings.as_ref()).await
+}
+
 fn integration_secret(config: &ServerConfig, var: &str) -> Option<String> {
     config
         .integration_secrets
@@ -674,9 +707,12 @@ fn service(config: &ServerConfig, store: Arc<dyn Store>) -> Result<SanMateo> {
     Ok(san)
 }
 
-/// Returns the HTTP app: the API with a body limit.
+/// Returns the HTTP app: the API with a body limit, and the API error
+/// shape for a path that no route has.
 pub fn app(san: SanMateo) -> axum::Router {
-    san_mateo::api::router(san).layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+    san_mateo::api::router(san)
+        .fallback(san_mateo::api::unknown_route)
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
 /// Serves `app` on `listener` until `shutdown` ends.
@@ -899,6 +935,43 @@ pub async fn key_command_exit_code(
         }
         Err(e) => {
             eprintln!("san-mateo: the key command failed: {e}");
+            1
+        }
+    }
+}
+
+/// Runs `san-mateo catalog-diff <file>...`.
+///
+/// Reads the settings with `get`, then writes what the catalog of `files`
+/// changes to `out`. Returns the exit code: 0 when the new catalog can go
+/// live, 3 when it blocks (a provider in use is gone, changes its auth
+/// mode, or sends a secret, the tokens or the end user to a new host), 1
+/// when the diff fails, 2 when the settings are wrong or no file is given.
+pub async fn catalog_diff_exit_code(
+    get: impl Fn(&str) -> Option<String>,
+    files: &[String],
+    out: &mut impl std::io::Write,
+) -> u8 {
+    let config = match ServerConfig::from_env(get) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("san-mateo: {e}");
+            return 2;
+        }
+    };
+    if files.is_empty() {
+        eprintln!("san-mateo: usage: san-mateo catalog-diff <catalog file>...");
+        return 2;
+    }
+    match catalog_diff(&config, files).await {
+        Ok(diff) => {
+            if writeln!(out, "{diff}").is_err() {
+                return 1;
+            }
+            if diff.blocks() { 3 } else { 0 }
+        }
+        Err(e) => {
+            eprintln!("san-mateo: the catalog diff failed: {e}");
             1
         }
     }

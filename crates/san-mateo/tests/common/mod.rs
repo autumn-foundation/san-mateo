@@ -4,7 +4,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use chrono::{TimeZone, Utc};
 use san_mateo::clock::{Clock, ManualClock, SeqEntropy};
@@ -22,7 +22,6 @@ pub const SECRET: &str = "sk_test_dev_0123456789";
 pub const PROD_SECRET: &str = "sk_test_prod_0123456789";
 pub const SERVER: &str = "https://sm.example.com";
 pub const HOOK: &str = "https://hooks.example.com/sm";
-pub const WHSEC: &str = "whsec_test";
 /// The page of the app where an end user connects an account for a grant.
 pub const GRANT_CONNECT: &str = "https://app.example.com/grant-connect";
 /// The grant approval page of the `dev` environment (ADR 0050).
@@ -121,15 +120,45 @@ pub struct Harness {
     pub keys: KeyRing,
 }
 
+/// Returns a new random key.
+///
+/// The tests take each key and secret at run time. `CodeQL`
+/// (`rust/hard-coded-cryptographic-value`) reports a key or a secret in
+/// the source, also in a test.
+pub fn random_key() -> [u8; 32] {
+    rand::random()
+}
+
+/// Returns a new random secret text.
+pub fn random_secret() -> String {
+    rand::random::<u128>().to_string()
+}
+
+/// The key of [`keys`]. It is the same for each call in one test process.
+static KEY: LazyLock<[u8; 32]> = LazyLock::new(random_key);
+
+/// The webhook signing secret of [`webhooks`].
+static WHSEC: LazyLock<String> = LazyLock::new(random_secret);
+
+/// Returns the key bytes of [`keys`].
+pub fn key_bytes() -> [u8; 32] {
+    *KEY
+}
+
+/// Returns the webhook signing secret of [`webhooks`].
+pub fn whsec() -> &'static str {
+    &WHSEC
+}
+
 pub fn keys() -> KeyRing {
-    KeyRing::new("k1", [42; 32]).unwrap()
+    KeyRing::new("k1", key_bytes()).unwrap()
 }
 
 pub fn webhooks() -> WebhookSettings {
     WebhookSettings {
         primary_url: Some(HOOK.to_owned()),
         secondary_url: None,
-        signing_secret: Some(Secret::new(WHSEC)),
+        signing_secret: Some(Secret::new(whsec())),
         retries: 0,
         initial_backoff_ms: 0,
         ..WebhookSettings::default()

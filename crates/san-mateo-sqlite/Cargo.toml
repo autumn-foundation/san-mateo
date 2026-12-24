@@ -44,6 +44,8 @@ store = [
 trace = ["store", "rusqlite/trace"]
 
 [dev-dependencies]
+# The tests make each key at run time: CodeQL reports a key in the source.
+rand.workspace = true
 san-mateo = { workspace = true, features = ["test-support"] }
 # The `desktop` example: the loopback OAuth callback and the browser.
 axum.workspace = true

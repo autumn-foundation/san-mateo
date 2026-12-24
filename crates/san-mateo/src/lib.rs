@@ -63,6 +63,8 @@ pub mod settings;
 pub mod sig;
 pub mod store;
 pub mod template;
+#[cfg(test)]
+mod test_data;
 pub mod tokens;
 pub mod transport;
 #[cfg(feature = "wasm-functions")]
@@ -86,20 +88,21 @@ pub use runtime::Runtime;
 pub use runtime::TokioRuntime;
 pub use secret::Secret;
 pub use service::{
-    ApiKey, ApiKeyCreated, Background, BackgroundSettings, CheckVerdict, Config, ConnectOptions,
-    ConnectSession, ConnectSessionCreated, ConnectSessionInput, Connection, ConnectionHealth,
-    ConnectionHealthItem, ConnectionPatch, ConnectionSummary, EnvironmentConfig, ExplainRefusal,
-    ExplainedHeader, GRANT_TOKEN_PREFIX, GetOptions, Grant, GrantCreated, GrantIntegrationView,
-    GrantSpec, GrantView, HeaderSource, HealthCounts, HealthQuery, HealthState, ImportConnection,
-    InboundReply, InboundReport, Integration, IntegrationPatch, IntegrationPlan,
-    IntegrationScopeGaps, IntegrationsPlan, KeyReport, KeyState, KeyUse, MAX_GRANT_CALLS,
-    MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest,
-    McpEndpoint, McpSignIn, McpSignInStatus, McpToken, McpTokenError, McpTokenRequest, NarrowSpec,
-    NewIntegration, PlanAction, Principal, ProxyExplain, PruneOutcome, RecordPage, RecordsRequest,
-    RefreshReport, ResealReport, RoutedBy, SanMateo, SanMateoBuilder, ScopeGaps, SecretPlan,
-    ShortConnection, SignatureExplain, SignatureMode, SyncRunReport, SyncStatusEntry,
-    TXN_TOKEN_HEADER, TargetExplain, TokenPresentation, TriggerOptions, TxnTokenAudience,
-    TxnTokenConfig, WebhookExplain, WebhookOutcome,
+    ApiKey, ApiKeyCreated, Background, BackgroundSettings, CatalogDiff, CatalogVerdict,
+    CheckVerdict, Config, ConnectOptions, ConnectSession, ConnectSessionCreated,
+    ConnectSessionInput, Connection, ConnectionHealth, ConnectionHealthItem, ConnectionPatch,
+    ConnectionSummary, EnvironmentConfig, ExplainRefusal, ExplainedHeader, GRANT_TOKEN_PREFIX,
+    GetOptions, Grant, GrantCreated, GrantIntegrationView, GrantSpec, GrantView, HeaderSource,
+    HealthCounts, HealthQuery, HealthState, ImportConnection, InboundReply, InboundReport,
+    Integration, IntegrationPatch, IntegrationPlan, IntegrationScopeGaps, IntegrationsPlan,
+    KeyReport, KeyState, KeyUse, MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, McpApproval,
+    McpAuthorizeOutcome, McpAuthorizeRequest, McpEndpoint, McpSignIn, McpSignInStatus, McpToken,
+    McpTokenError, McpTokenRequest, NarrowSpec, NewIntegration, PlanAction, Principal,
+    ProxyExplain, PruneOutcome, RecordPage, RecordsRequest, RefreshReport, ResealReport, RoutedBy,
+    SanMateo, SanMateoBuilder, ScopeGaps, SecretPlan, ShortConnection, SignatureExplain,
+    SignatureMode, SyncRunReport, SyncStatusEntry, TXN_TOKEN_HEADER, TargetExplain,
+    TokenPresentation, TriggerOptions, TxnTokenAudience, TxnTokenConfig, WebhookExplain,
+    WebhookOutcome,
 };
 pub use settings::{Applied, IntegrationSettings, RemoteSettings, Settings};
 pub use store::{MemoryStore, Store};

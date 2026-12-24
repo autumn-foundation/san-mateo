@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadInOut, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -158,12 +158,12 @@ impl KeyRing {
     /// Fails only when the cipher fails.
     pub fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<String> {
         let key = self.keys.get(&self.active).ok_or(Error::Crypto)?;
-        let cipher = Aes256Gcm::new(aes_gcm::Key::<Aes256Gcm>::from_slice(&key.0));
+        let cipher = Aes256Gcm::new(&key.0.into());
         let mut nonce = [0_u8; 12];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
         let ct = cipher
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg: plaintext,
                     aad,
@@ -218,9 +218,9 @@ impl KeyRing {
         if nonce_len != nonce_bytes.len() {
             return Err(Error::Crypto);
         }
-        let cipher = Aes256Gcm::new(aes_gcm::Key::<Aes256Gcm>::from_slice(&key.0));
+        let cipher = Aes256Gcm::new(&key.0.into());
         cipher
-            .decrypt_in_place(Nonce::from_slice(&nonce_bytes), aad, &mut buf)
+            .decrypt_in_place(&Nonce::from(nonce_bytes), aad, &mut buf)
             .map_err(|_| Error::Crypto)?;
         Ok(buf)
     }
@@ -282,7 +282,9 @@ impl KeyRing {
             .finalize()
             .into_bytes()
             .into();
-        KeyedHasher(<Hmac<Sha256> as Mac>::new_from_slice(&key).unwrap_or_else(|_| unreachable!()))
+        KeyedHasher(
+            <Hmac<Sha256> as KeyInit>::new_from_slice(&key).unwrap_or_else(|_| unreachable!()),
+        )
     }
 }
 
@@ -330,12 +332,12 @@ impl std::fmt::Write for MacText {
 /// The HMAC with the lookup key that comes from `base`, with no data yet.
 fn lookup_mac(base: &[u8; 32]) -> Hmac<Sha256> {
     let lookup_key = hmac(base, b"san-mateo/lookup/v1");
-    <Hmac<Sha256> as Mac>::new_from_slice(&lookup_key).unwrap_or_else(|_| unreachable!())
+    <Hmac<Sha256> as KeyInit>::new_from_slice(&lookup_key).unwrap_or_else(|_| unreachable!())
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
     // HMAC accepts a key of any length.
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).unwrap_or_else(|_| unreachable!());
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).unwrap_or_else(|_| unreachable!());
     mac.update(data);
     mac.finalize().into_bytes().into()
 }
@@ -409,8 +411,18 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    /// The key of [`ring`], random for each test process. `CodeQL`
+    /// (`rust/hard-coded-cryptographic-value`) reports a key in the source.
+    static TEST_KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(rand::random);
+
     fn ring() -> KeyRing {
-        KeyRing::new("k1", [7; 32]).unwrap()
+        KeyRing::new("k1", *TEST_KEY).unwrap()
+    }
+
+    /// The ring of the golden values. Its key is in a data file, not in
+    /// the source.
+    fn golden_ring() -> KeyRing {
+        KeyRing::new("k1", crate::test_data::key("test-only-golden-ring-key.hex")).unwrap()
     }
 
     #[test]
@@ -467,7 +479,7 @@ mod tests {
     #[test]
     fn unknown_key_fails() {
         let s = ring().seal(b"x", b"").unwrap();
-        let other = KeyRing::new("k2", [7; 32]).unwrap();
+        let other = KeyRing::new("k2", *TEST_KEY).unwrap();
         assert_eq!(other.open(&s, b""), Err(Error::Crypto));
     }
 
@@ -481,7 +493,11 @@ mod tests {
     fn rotation_keeps_old_data_readable() {
         let old = ring();
         let sealed_old = old.seal(b"old", b"r").unwrap();
-        let rotated = old.with_key("k2", [9; 32]).unwrap().activate("k2").unwrap();
+        let rotated = old
+            .with_key("k2", rand::random())
+            .unwrap()
+            .activate("k2")
+            .unwrap();
         assert_eq!(rotated.active_key_id(), "k2");
         assert_eq!(rotated.open(&sealed_old, b"r").unwrap(), b"old");
         let sealed_new = rotated.seal(b"new", b"r").unwrap();
@@ -516,19 +532,19 @@ mod tests {
     #[test]
     fn key_ids_are_checked() {
         for bad in ["", "a.b", "has space", "x".repeat(33).as_str()] {
-            assert!(KeyRing::new(bad, [1; 32]).is_err(), "{bad}");
+            assert!(KeyRing::new(bad, rand::random()).is_err(), "{bad}");
         }
         for good in ["a_b", "a-b", "_", "-", "K1", "x".repeat(32).as_str()] {
-            assert!(KeyRing::new(good, [1; 32]).is_ok(), "{good}");
+            assert!(KeyRing::new(good, rand::random()).is_ok(), "{good}");
         }
         for bad in ["k.1", "k 1", "k/1", "k\u{e9}", "x".repeat(33).as_str()] {
             assert!(
-                matches!(ring().with_key(bad, [2; 32]), Err(Error::Invalid(_))),
+                matches!(ring().with_key(bad, rand::random()), Err(Error::Invalid(_))),
                 "{bad}"
             );
         }
-        assert!(ring().with_key("k_2-b", [2; 32]).is_ok());
-        assert!(ring().with_key("k1", [2; 32]).is_err());
+        assert!(ring().with_key("k_2-b", rand::random()).is_ok());
+        assert!(ring().with_key("k1", rand::random()).is_err());
         assert!(ring().activate("nope").is_err());
         assert!(ring().lookup_with("nope").is_err());
     }
@@ -553,19 +569,21 @@ mod tests {
         assert_eq!(h.len(), 64);
         assert_eq!(h, r.lookup_hash("token"));
         assert_ne!(h, r.lookup_hash("token2"));
-        assert_ne!(h, KeyRing::new("k1", [8; 32]).unwrap().lookup_hash("token"));
+        assert_ne!(
+            h,
+            KeyRing::new("k1", rand::random())
+                .unwrap()
+                .lookup_hash("token")
+        );
         assert_ne!(
             r.keyed_hash("records", b"token"),
             r.keyed_hash("other", b"token")
         );
-        let moved = r
-            .with_key("k9", [5; 32])
-            .unwrap()
-            .lookup_with("k9")
-            .unwrap();
+        let k9_key: [u8; 32] = rand::random();
+        let moved = r.with_key("k9", k9_key).unwrap().lookup_with("k9").unwrap();
         assert_ne!(moved.lookup_hash("token"), h);
         // A moved lookup key gives the hashes of a ring that started with it.
-        let k9 = KeyRing::new("k9", [5; 32]).unwrap();
+        let k9 = KeyRing::new("k9", k9_key).unwrap();
         assert_eq!(moved.lookup_hash("token"), k9.lookup_hash("token"));
         assert_eq!(
             moved.keyed_hash("records", b"token"),
@@ -573,7 +591,7 @@ mod tests {
         );
         // A new active key does not change the lookup key.
         let rotated = ring()
-            .with_key("k2", [6; 32])
+            .with_key("k2", rand::random())
             .unwrap()
             .activate("k2")
             .unwrap();
@@ -584,7 +602,7 @@ mod tests {
     fn lookup_hashes_are_golden() {
         // Stored rows hold these hashes. If a value changes, stored tokens
         // and records are not found again.
-        let r = ring();
+        let r = golden_ring();
         assert_eq!(
             r.lookup_hash("token"),
             "51bfe4b279e903f4135eb2c05b8fdb4b78fc1cd2e8cdfefd09dfdfebfbff8df3"
@@ -601,7 +619,7 @@ mod tests {
 
     #[test]
     fn keyed_hasher_matches_keyed_hash() {
-        let r = ring();
+        let r = golden_ring();
         let h = r.keyed_hasher("records");
         for data in [&b""[..], b"token", &[7_u8; 300]] {
             assert_eq!(h.hash(data), r.keyed_hash("records", data));
@@ -690,8 +708,11 @@ mod tests {
         if nonce.len() != 12 {
             return Err(Error::Crypto);
         }
-        Aes256Gcm::new(aes_gcm::Key::<Aes256Gcm>::from_slice(&key.0))
-            .decrypt(Nonce::from_slice(&nonce), Payload { msg: &ct, aad })
+        Aes256Gcm::new(&key.0.into())
+            .decrypt(
+                &Nonce::try_from(nonce.as_slice()).map_err(|_| Error::Crypto)?,
+                Payload { msg: &ct, aad },
+            )
             .map_err(|_| Error::Crypto)
     }
 
@@ -740,7 +761,7 @@ mod tests {
 
         #[test]
         fn sealed_text_has_the_documented_layout(data in proptest::collection::vec(any::<u8>(), 0..512), id in "[A-Za-z0-9_-]{1,32}") {
-            let r = KeyRing::new(&id, [9; 32]).unwrap();
+            let r = KeyRing::new(&id, rand::random()).unwrap();
             let s = r.seal(&data, b"row").unwrap();
             let parts: Vec<&str> = s.split('.').collect();
             prop_assert_eq!(parts.len(), 4);

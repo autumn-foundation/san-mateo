@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequestParts, MatchedPath, Path, RawQuery, State};
+use axum::extract::{FromRequestParts, MatchedPath, OriginalUri, Path, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
@@ -384,6 +384,9 @@ pub fn router(san: SanMateo) -> Router {
         .route("/txn-token/{env}/jwks", get(txn_token::jwks))
         .merge(ssf::routes())
         .merge(mcp_oauth::routes(&san))
+        // After all routes: it applies only to the routes before it. It is
+        // not a router fallback, so a merge with an app fallback still works.
+        .method_not_allowed_fallback(method_not_allowed)
         .with_state(san)
 }
 
@@ -431,6 +434,61 @@ fn dpop_challenge(verdict: u8) -> HeaderValue {
     let algs = crate::dpop::DPOP_ALGS.join(" ");
     HeaderValue::from_str(&format!("DPoP algs=\"{algs}\"{error}"))
         .unwrap_or_else(|_| HeaderValue::from_static("DPoP"))
+}
+
+/// The API error reply: `{"error": {"code", "message"}}`, the status, and
+/// the code in the `san-mateo-error` header.
+fn error_reply(status: StatusCode, code: &'static str, message: &str) -> Response {
+    (
+        status,
+        [(crate::caller::ERROR_HEADER, code)],
+        axum::Json(json!({"error": {"code": code, "message": message}})),
+    )
+        .into_response()
+}
+
+/// The fallback for a path that no route has: 404 with the code
+/// `unknown_route` in the API error shape, not an empty body.
+///
+/// [`router`] has no fallback, so an app can merge it with its own. When San
+/// Mateo is the whole app, or a nested part of it, add this one:
+///
+/// ```no_run
+/// # fn app(san: san_mateo::SanMateo) -> axum::Router {
+/// san_mateo::api::router(san).fallback(san_mateo::api::unknown_route)
+/// # }
+/// ```
+///
+/// The message names the method and the path, but not the query: a query
+/// can hold a token.
+#[allow(clippy::unused_async, reason = "axum takes an async fn as a fallback")]
+pub async fn unknown_route(method: Method, OriginalUri(uri): OriginalUri) -> Response {
+    let path = uri.path();
+    let hint = if path.len() > 1 && path.ends_with('/') {
+        " Try the path with no slash at the end."
+    } else {
+        ""
+    };
+    error_reply(
+        StatusCode::NOT_FOUND,
+        "unknown_route",
+        &format!(
+            "no route matches {method} {path}.{hint} The API document (openapi.yaml) lists the routes."
+        ),
+    )
+}
+
+/// The fallback for a known path with a wrong method: 405 with the code
+/// `method_not_allowed`. The `Allow` header names the methods of the path.
+async fn method_not_allowed(method: Method, OriginalUri(uri): OriginalUri) -> Response {
+    let path = uri.path();
+    error_reply(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        &format!(
+            "{method} is not a method of {path}. The Allow header names the methods of this path."
+        ),
+    )
 }
 
 type ApiResult<T> = std::result::Result<T, ApiError>;
