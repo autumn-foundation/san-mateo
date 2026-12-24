@@ -34,6 +34,8 @@ use crate::schema::MIGRATIONS;
 #[cfg(test)]
 use crate::schema::full_migrations_sql;
 
+mod read_only;
+
 /// The longest wait for the write lock of the file.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -464,6 +466,25 @@ impl SqliteStore {
         })
         .await
         .map_err(db)?
+    }
+
+    /// Returns `true` when [`SqliteStore::migrate`] ran on the database, also
+    /// when it ran in an older version. `false` means that the database has
+    /// no San Mateo tables. It writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`san_mateo::Error::Store`] when SQLite cannot read the file.
+    pub async fn is_migrated(&self) -> Result<bool> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema \
+                 WHERE type = 'table' AND name = 'sm_schema_migrations')",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .await
     }
 
     /// Applies the migrations that are not applied yet. Returns the versions
@@ -936,8 +957,8 @@ impl Store for SqliteStore {
                 &new.connection_id,
             )?
             .is_none();
-            // A replace keeps `id` and `created_at`, and adds one to
-            // `version`.
+            // A replace keeps `id`, `created_at` and `last_fetched_at`, and
+            // adds one to `version`.
             let stored = tx.query_row(
                 &format!(
                     "INSERT INTO sm_connections ({CONNECTION_COLUMNS}) VALUES \
@@ -1038,8 +1059,9 @@ impl Store for SqliteStore {
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>> {
         let new = ConnectionDb::from_row(row)?;
         self.write(move |c| {
-            // `?21` is the version that the caller read. Parameter `?14`
-            // (`created_at`) is not used: a write keeps it.
+            // `?21` is the version that the caller read. Parameters `?14`
+            // (`created_at`) and `?16` (`last_fetched_at`) are not used: a
+            // write keeps them.
             c.query_row(
                 &format!(
                     "UPDATE sm_connections SET {}, version = ?21 + 1 \
@@ -2065,6 +2087,19 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
+        let (env, end_user) = (env.to_owned(), end_user_id.to_owned());
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {GRANT_COLUMNS} FROM sm_grants WHERE environment = ?1 \
+                 AND end_user_id = ?2 ORDER BY created_at, id"
+            ))?
+            .query_map(params![env, end_user], read_grant)?
+            .collect()
+        })
+        .await
+    }
+
     async fn revoke_grant(&self, env: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
         let env = env.to_owned();
         let n = self
@@ -2730,7 +2765,12 @@ mod tests {
         for (column, n) in rows::CHANGE_COLUMNS {
             assert_eq!(columns[usize::from(n) - 1], column);
         }
-        for (n, column) in [(1, "id"), (14, "created_at"), (21, "version")] {
+        for (n, column) in [
+            (1, "id"),
+            (14, "created_at"),
+            (16, "last_fetched_at"),
+            (21, "version"),
+        ] {
             assert_eq!(columns[n - 1], column);
         }
     }

@@ -36,7 +36,9 @@ Mateo from a provider reply with the same status.
 - Each API error response has the header `San-Mateo-Error: <code>`. A
   provider reply through the proxy never has it: the proxy removes it. `RemoteClient` reads the
   header and gives the same `Error` variant as `GrantCaller` for each code
-  that an agent acts on.
+  that an agent acts on. A provider error, such as `refresh_failed`, has
+  the provider status in `error.upstream_status`, so `is_retryable` gives
+  the same answer from both callers (issue #73).
 - `RemoteClient` sends only `https`, refuses `Base-Url-Override`, and
   checks the integration key and the endpoint before it sends.
 

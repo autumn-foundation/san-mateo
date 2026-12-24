@@ -142,7 +142,10 @@ pub struct EnvironmentConfig {
     pub id: String,
     /// The secret key for the API.
     pub secret_key: Secret,
-    /// The OAuth callback URL. Default: `<server_url>/oauth/callback`.
+    /// The OAuth callback URL. Default: `<server_url>/oauth/callback`. It
+    /// can have another host or path, if that URL gets to the callback route
+    /// of this server. The route then sends the browser to the default URL,
+    /// where the browser has the flow cookie.
     pub callback_url: Option<String>,
     /// Webhook settings.
     pub webhooks: WebhookSettings,

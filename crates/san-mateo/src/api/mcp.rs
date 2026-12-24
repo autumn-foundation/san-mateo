@@ -7,14 +7,15 @@
 //! REST route, and `tools/list` shows only the tools that the key can call.
 
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, Method, Request, header};
 use axum::response::Response;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 
-use super::{ApiResult, Caller, Env, mcp_protocol, route_scope, router};
+use super::tool_router::ToolRouter;
+use super::{ApiResult, Caller, Env, mcp_protocol, route_scope};
 use crate::error::Error;
 use crate::service::{Principal, SanMateo};
 
@@ -655,7 +656,11 @@ fn proxy_call(
 }
 
 /// Sends a tool call to the REST router as the caller.
-async fn run(san: &SanMateo, principal: &Principal, call: Call) -> Result<(u16, Bytes), RpcError> {
+async fn run(
+    tools: &ToolRouter,
+    principal: &Principal,
+    call: Call,
+) -> Result<(u16, Bytes), RpcError> {
     let mut uri = call.path;
     if !call.query.is_empty() {
         uri.push('?');
@@ -682,7 +687,8 @@ async fn run(san: &SanMateo, principal: &Principal, call: Call) -> Result<(u16, 
         .map_err(|_| bad_params("the arguments do not make a valid request"))?;
     // The inner request runs as the caller, with the same scopes.
     req.extensions_mut().insert(principal.clone());
-    let reply = router(san.clone())
+    let reply = tools
+        .get()
         .oneshot(req)
         .await
         .map_err(|_| rpc_error(-32603, "the tool call failed"))?;
@@ -717,6 +723,7 @@ fn functions_list(san: &SanMateo, args: &Map<String, Value>) -> Value {
 
 async fn call_tool(
     san: &SanMateo,
+    tools: &ToolRouter,
     principal: &Principal,
     params: &Value,
 ) -> Result<Value, RpcError> {
@@ -744,7 +751,7 @@ async fn call_tool(
     if tool.route.is_none() {
         return Ok(tool_result(200, &functions_list(san, &args)));
     }
-    let (status, body) = run(san, principal, plan(name, &args)?).await?;
+    let (status, body) = run(tools, principal, plan(name, &args)?).await?;
     let value = serde_json::from_slice::<Value>(&body)
         .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
     Ok(tool_result(status, &value))
@@ -812,6 +819,7 @@ pub(super) async fn post_mcp(
     Env(_env): Env,
     Caller(principal): Caller,
     State(san): State<SanMateo>,
+    Extension(tools): Extension<ToolRouter>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
@@ -829,7 +837,7 @@ pub(super) async fn post_mcp(
         ("ping", false) => Ok(json!({})),
         ("server/discover", _) => Ok(mcp_protocol::discover(INSTRUCTIONS)),
         ("tools/list", _) => Ok(list_tools(&principal)),
-        ("tools/call", _) => call_tool(&san, &principal, &env.params).await,
+        ("tools/call", _) => call_tool(&san, &tools, &principal, &env.params).await,
         (other, _) => Err(mcp_protocol::unknown_method(other)),
     };
     Ok(mcp_protocol::finish(&env, "san-mateo", result))
