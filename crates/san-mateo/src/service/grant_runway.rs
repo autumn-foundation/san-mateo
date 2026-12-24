@@ -161,7 +161,7 @@ impl SanMateo {
     pub async fn grant_runway(&self, env: &str, id: Uuid, window_ms: u64) -> Result<GrantRunway> {
         check_runway_window(window_ms)?;
         self.environment(env)?;
-        let rows = self.inner.store.list_grants(env).await?;
+        let rows = self.end_user_grants_of(env, id).await?;
         let by_id: HashMap<Uuid, &GrantRow> = rows.iter().map(|r| (r.id, r)).collect();
         if !by_id.contains_key(&id) {
             return Err(Error::UnknownGrant(id.to_string()));

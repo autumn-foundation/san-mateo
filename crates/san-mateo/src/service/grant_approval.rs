@@ -13,7 +13,8 @@
 //! with `GET /grant/approvals/{id}`, then sends the same call again. The
 //! proxy finds the request by the lookup hash of the whole call: the
 //! integration, the method, the endpoint with its query, the headers and
-//! the body. An approval lets one call through, before its time ends. A
+//! the body. An approval lets one call through, before its time ends. The
+//! proxy drops the retries that the agent asks for on such a call. A
 //! denial refuses the same call until its time ends.
 //!
 //! The Verus spec proves the kernel: a held call goes through only with a
@@ -340,12 +341,13 @@ impl SanMateo {
         })
     }
 
-    /// Makes a new pending request for a held call.
+    /// Gives the live request of a held call, or makes a new pending one.
+    /// One store step does both, so equal calls at once share one request.
     #[allow(
         clippy::too_many_arguments,
         reason = "the fields of one held call, from grant_proxy"
     )]
-    pub(super) async fn new_approval(
+    pub(super) async fn park_approval(
         &self,
         grant: &GrantRow,
         integration: &str,
@@ -372,8 +374,7 @@ impl SanMateo {
             decided_at: None,
             used_at: None,
         };
-        self.inner.store.insert_grant_approval(row.clone()).await?;
-        Ok(row)
+        self.inner.store.park_grant_approval(row).await
     }
 
     /// Lists the approval requests of an environment, newest first.
