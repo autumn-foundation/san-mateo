@@ -51,6 +51,17 @@ verdicts: `GRANT_METHOD` (403 `grant_method`), `GRANT_PATH` (403
   `#`, a control character or an empty segment before the last one
   matches no pattern. A URL parser can turn each of these into a path
   that no pattern allowed, for example `/repos/acme/%2e%2e/admin`.
+- Some providers run the method that the call names in a header or a
+  query parameter, not the method of the request: `X-HTTP-Method-Override`
+  (Google APIs), `X-HTTP-Method` (OData), `_HttpMethod` (Salesforce) and
+  `_method` (WordPress, also on a `GET`). The rules, the policy hook, the
+  approval request and the call log see the method of the request only. So
+  the proxy refuses a grant call where such a name asks for another method
+  with `GRANT_METHOD`, with or without a method list. The proxy does not
+  strip the name: the provider would then run a call that the agent did
+  not ask for. The proxy does not read the body, so a provider that takes
+  a method from the body needs a path rule or a tool in place of a method
+  rule.
 - A tool call counts as a call that can change something, so a read
   grant never calls a tool, and the proof that a read grant never writes
   still holds. The calls that the action makes run as the connection, as

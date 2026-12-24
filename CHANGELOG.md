@@ -153,12 +153,25 @@ version change can break the API.
   bound only the child, so another key could still take the subject grant.
   Now it binds the subject grant too. DPoP grants are not in a release
   yet. (#159)
+- **A method override does not pass the rules of a grant.** Some providers
+  run the method that a header or a query parameter names. Thus an agent
+  with a read grant could send a `GET` with `_method=DELETE` to a WordPress
+  API, and an agent with only `POST` in its `methods` could delete with
+  `X-HTTP-Method-Override: DELETE` on a Google API. The approval request and
+  the call log showed the method of the request. Now a grant call that asks
+  for another method with `X-HTTP-Method-Override`, `X-HTTP-Method`,
+  `X-Method-Override`, `_method` or `_HttpMethod` gets 403 `grant_method`.
+  Read grants are in 0.3. Method lists and approvals are not in a release
+  yet.
 
 ### Upgrade
 
 - An app that gives an agent `GrantTool` with a `RemoteClient` must update.
   `RemoteClient` still takes an endpoint with `..` that stays below its
   integration: it sends the resolved path.
+- A grant call with a method override that differs from its method now gets
+  403 `grant_method`. Send the call with the method that the provider must
+  run. `SanMateo::proxy` and `/proxy` do not change.
 - A grant call with a dot segment, a `\` or a `#` in its path now gets 403
   `grant_path`. Send the resolved path. In Rust, the endpoint of
   `SanMateo::grant_proxy` must be a path, not a full URL.

@@ -19,6 +19,7 @@ use crate::policy::{
     METHOD_POST, METHOD_PUT, METHODS_ANY, SEG_ONE, SEG_REST, grant_detail_check,
     grant_narrow_methods, path_glob_covers, path_glob_matches, tool_check,
 };
+use crate::proxy::ProxyRequest;
 use crate::store::{GrantIntegration, RateWindow};
 
 /// The most entries in one rule list of an integration.
@@ -158,6 +159,63 @@ pub fn path_sent_unchanged(path: &str) -> bool {
     let path = call_path(path);
     url::Url::parse(&format!("https://upstream.invalid{path}"))
         .is_ok_and(|url| percent_decode_str(url.path()).eq(percent_decode_str(&path)))
+}
+
+/// The names of the headers and the query parameters that ask a provider to
+/// run another method, in the form of [`override_name`]:
+/// `X-HTTP-Method-Override` (Google APIs), `X-HTTP-Method` (`OData`),
+/// `X-Method-Override`, `_method` (`WordPress`) and `_HttpMethod`
+/// (Salesforce).
+const METHOD_OVERRIDES: [&str; 5] = [
+    "x_http_method_override",
+    "x_http_method",
+    "x_method_override",
+    "_method",
+    "_httpmethod",
+];
+
+/// The form in which a server can read a header or parameter name: PHP and
+/// CGI drop the case of a header, read each other character as `_`, cut the
+/// leading spaces of a parameter, and read `name[]` as `name`.
+fn override_name(name: &str) -> String {
+    name.split(['[', '\0'])
+        .next()
+        .unwrap_or_default()
+        .trim_start()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Returns `true` when a header or a query parameter of `request` asks the
+/// provider to run a method other than the method of the request.
+///
+/// The rules of the grant, the call policy hook, the call log and the
+/// person who approves the call see the method of the request only. The URL
+/// parser reads the query here, because it removes tabs and line ends from
+/// the endpoint before the provider gets it. The check does not read the
+/// body.
+pub(super) fn overrides_method(request: &ProxyRequest) -> bool {
+    let differs = |name: &str, value: &str| {
+        METHOD_OVERRIDES.contains(&override_name(name).as_str())
+            && !value.trim().eq_ignore_ascii_case(&request.method)
+    };
+    let pair_differs = |(name, value): &(String, String)| differs(name, value);
+    if request.headers.iter().any(pair_differs) || request.params.iter().any(pair_differs) {
+        return true;
+    }
+    let Some((_, query)) = request.endpoint.split_once('?') else {
+        return false;
+    };
+    // A query that does not parse never goes upstream.
+    url::Url::parse(&format!("https://upstream.invalid/?{query}"))
+        .is_ok_and(|url| url.query_pairs().any(|(k, v)| differs(&k, &v)))
 }
 
 /// Gives each literal segment text one id, from 2 up. The wildcards are
@@ -635,6 +693,35 @@ mod tests {
                 GRANT_ALLOW,
                 "{good}"
             );
+        }
+    }
+
+    #[test]
+    fn an_override_of_the_method_is_seen_in_each_form() {
+        let post = |endpoint: &str| ProxyRequest::new("POST", endpoint);
+        for bad in [
+            post("/a?_method=DELETE"),
+            post("/a?_method"),
+            post("/a?_method[]=DELETE"),
+            post("/a?+.method=DELETE"),
+            post("/a?x=1&_me\tthod=DELETE"),
+            post("/a?x?&_HTTPMETHOD=PATCH"),
+            post("/a").query("_method", "DELETE"),
+            post("/a").header("X-Http-Method", "MERGE"),
+            post("/a")
+                .header("x-method-override", "POST")
+                .header("x-method-override", "DELETE"),
+        ] {
+            assert!(overrides_method(&bad), "{bad:?}");
+        }
+        for good in [
+            post("/a"),
+            post("/a?method=DELETE&q=_method"),
+            post("/a?_method=post").header("x-http-method-override", " Post "),
+            post("/_method=DELETE"),
+            post("/a").header("x-method", "DELETE"),
+        ] {
+            assert!(!overrides_method(&good), "{good:?}");
         }
     }
 
