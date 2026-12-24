@@ -5,6 +5,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::connections::RefreshMode;
+use super::txn_token::{TXN_TOKEN_HEADER, TxnCall, TxnTokens};
 use super::{Connection, GetOptions, SanMateo, invalid};
 use crate::error::{Error, Result};
 use crate::functions::PaginateOptions;
@@ -13,7 +14,7 @@ use crate::paginate::Paginator;
 use crate::policy::{self, Outcome, RetryRule, Step};
 use crate::provider::Provider;
 use crate::proxy::{self as px, ProxyRequest, ProxyResponse};
-use crate::transport::{HttpRequest, TransportError};
+use crate::transport::{HttpRequest, HttpResponse, TransportError};
 
 /// The default page limit of [`SanMateo::paginate`].
 const DEFAULT_MAX_PAGES: u32 = 100;
@@ -123,7 +124,7 @@ impl SanMateo {
         request: ProxyRequest,
     ) -> Result<ProxyResponse> {
         let conn = self.get_connection(env, key, GetOptions::default()).await?;
-        self.proxy_charged(env, key, conn, request, &[]).await
+        self.proxy_charged(env, key, conn, request, &[], None).await
     }
 
     /// Does [`Self::proxy`], and charges one call to each grant of
@@ -137,6 +138,11 @@ impl SanMateo {
     /// the first send with a 401. `conn` is the connection of `key`, which
     /// the caller has read with [`Self::get_connection`] or
     /// [`Self::connection_from_row`].
+    ///
+    /// With `txn`, each send carries a transaction token that is live at
+    /// the time of the send (ADR 0045). When the grant chain ends before a
+    /// send, no live token exists: the proxy sends nothing more and gives
+    /// the last reply, or [`Error::GrantRefused`] when there is none.
     pub(super) async fn proxy_charged(
         &self,
         env: &str,
@@ -144,6 +150,7 @@ impl SanMateo {
         mut conn: Connection,
         request: ProxyRequest,
         grants: &[crate::store::GrantCharge],
+        mut txn: Option<TxnTokens<'_>>,
     ) -> Result<ProxyResponse> {
         let provider = self.catalog().require(&conn.provider)?;
         let retry = provider.proxy.as_ref().and_then(|p| p.retry.as_ref());
@@ -161,10 +168,24 @@ impl SanMateo {
         };
         let mut refreshed = false;
         let mut attempt = 1_u32;
+        // The result of the send before this one.
+        let mut last = None;
         loop {
+            if let Some(t) = &mut txn {
+                match self.renew_txn_token(env, t, attempt) {
+                    Ok(()) => {}
+                    Err(e @ Error::GrantRefused(_)) => return last.map_or(Err(e), proxy_result),
+                    Err(e) => return Err(e),
+                }
+            }
             let mut send =
                 HttpRequest::new(&request.method, prepared.url.clone()).body(request.body.clone());
             send.headers.clone_from(&prepared.headers);
+            if let Some(t) = &txn {
+                send.headers.retain(|(name, _)| name != TXN_TOKEN_HEADER);
+                send.headers
+                    .push((TXN_TOKEN_HEADER.to_owned(), t.current.token.clone()));
+            }
             let send = self.oauth1_sign(&provider, &conn.credentials, client, send)?;
             let result = self.inner.transport.send(send).await;
             let step = match &result {
@@ -184,6 +205,7 @@ impl SanMateo {
                             prepared = self.prepare(&conn, &provider, &request, client)?;
                             attempt += 1;
                             rule.max_attempts = rule.max_attempts.saturating_add(1);
+                            last = Some(result);
                             continue;
                         }
                     }
@@ -206,16 +228,8 @@ impl SanMateo {
                 ),
             };
             let step = match step {
-                Step::Retry(_)
-                    if !grants.is_empty()
-                        && !self.inner.store.charge_grants(grants, self.now()).await? =>
-                {
+                Step::Retry(wait) if !self.admit_retry(env, grants, txn.as_ref(), wait).await? => {
                     Step::GiveUp
-                }
-                Step::Retry(wait) if !grants.is_empty() => {
-                    let ids: Vec<uuid::Uuid> = grants.iter().map(|g| g.id).collect();
-                    self.signal_exhausted(env, &ids).await?;
-                    Step::Retry(wait)
                 }
                 other => other,
             };
@@ -226,19 +240,55 @@ impl SanMateo {
                         .sleep(Duration::from_millis(wait_ms))
                         .await;
                     attempt += 1;
+                    last = Some(result);
                 }
-                Step::Done | Step::GiveUp => {
-                    return match result {
-                        Ok(reply) => Ok(ProxyResponse {
-                            status: reply.status,
-                            headers: px::strip_hop_by_hop(reply.headers),
-                            body: reply.body,
-                        }),
-                        Err(e) => Err(Error::Upstream(e.to_string())),
-                    };
-                }
+                Step::Done | Step::GiveUp => return proxy_result(result),
             }
         }
+    }
+
+    /// Charges one retry after `wait_ms` to `grants`. `false`: the retry must
+    /// not go out, because no transaction token can be live then or a grant
+    /// has no call left. Such a retry is not charged.
+    async fn admit_retry(
+        &self,
+        env: &str,
+        grants: &[crate::store::GrantCharge],
+        txn: Option<&TxnTokens<'_>>,
+        wait_ms: u64,
+    ) -> Result<bool> {
+        if let Some(t) = txn {
+            let at = self.now_ms().saturating_add(wait_ms);
+            if !self.txn_token_can_live(env, t.chain, t.call.integration, at)? {
+                return Ok(false);
+            }
+        }
+        if grants.is_empty() {
+            return Ok(true);
+        }
+        if !self.inner.store.charge_grants(grants, self.now()).await? {
+            return Ok(false);
+        }
+        let ids: Vec<uuid::Uuid> = grants.iter().map(|g| g.id).collect();
+        self.signal_exhausted(env, &ids).await?;
+        Ok(true)
+    }
+
+    /// Makes the token of `txn` ready for send number `attempt`. The first
+    /// send uses the token that the grant check made, while it is live.
+    /// Each other send gets a new token with the same `txn` claim.
+    fn renew_txn_token(&self, env: &str, txn: &mut TxnTokens<'_>, attempt: u32) -> Result<()> {
+        if attempt == 1 && txn.current.live(self.now_ms()) {
+            return Ok(());
+        }
+        let call = TxnCall {
+            at: self.now(),
+            ..txn.call
+        };
+        if let Some(token) = self.txn_token(env, txn.chain, &call)? {
+            txn.current = token;
+        }
+        Ok(())
     }
 
     /// Reads all pages of a list call and returns all records.
@@ -300,6 +350,20 @@ impl SanMateo {
             }
         }
         Ok(records)
+    }
+}
+
+/// The answer of the proxy for the result of its last send.
+fn proxy_result(
+    result: std::result::Result<HttpResponse, TransportError>,
+) -> Result<ProxyResponse> {
+    match result {
+        Ok(reply) => Ok(ProxyResponse {
+            status: reply.status,
+            headers: px::strip_hop_by_hop(reply.headers),
+            body: reply.body,
+        }),
+        Err(e) => Err(Error::Upstream(e.to_string())),
     }
 }
 

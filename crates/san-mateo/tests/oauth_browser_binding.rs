@@ -344,7 +344,7 @@ async fn an_oauth1_denial_needs_the_browser_that_started_the_flow() {
     assert_eq!(other.status, StatusCode::BAD_REQUEST, "{}", other.body);
 
     let done = get(&h, callback, Some(&cookie_header(&start.cookies))).await;
-    assert_eq!(done.status, StatusCode::BAD_GATEWAY, "{}", done.body);
+    assert_eq!(done.status, StatusCode::BAD_REQUEST, "{}", done.body);
     assert!(
         done.body.contains("authorization_denied"),
         "the page does not show the denial: {}",

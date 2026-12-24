@@ -95,6 +95,11 @@ it in the event as `subject`. A `complex` subject names the person in its
 identifiers. A revoking event whose subject names no end user gives 400,
 so that the operator of the transmitter sees it.
 
+One event is an exception: a CAEP `session-revoked` whose `complex`
+subject has a `session` and no `user`. It ends one session of the
+transmitter, and no grant of this environment is that session. It gets 202
+and changes nothing. A San Mateo transmitter sends it (see below).
+
 A revoking event revokes each grant of the end user that is live when the
 SET arrives: not revoked and not expired. A grant narrowed from one of
 them has the same end user, so it ends too. San Mateo does not compare
@@ -151,8 +156,25 @@ These changes give a SET:
 | A charge uses the last call of a grant | CAEP `session-revoked` | `policy` |
 | The owner deletes a connection | CAEP `credential-change`, `change_type` `delete` | `admin` |
 
-The subject of a grant event is `complex`: `user` is the end user and
-`session` the grant id, each `opaque`. A revoked or exhausted grant also
+The subject of a grant event is `complex`: `session` is the grant id, as
+`opaque`. A revocation of the owner also has `user`, the end user, as
+`opaque`. The other three have no `user`. A receiver ends each grant of the
+`user` that an event names, as it must for an identity provider. Thus an
+event with a `user` ends more than one grant:
+
+- A holder causes a release and a last call. With a `user`, a sub-agent
+  could end the grants of the other agents of the person in the receiver.
+  With SETs in both directions, it could also end the grant above it. A
+  holder does not reach those grants (ADR 0040).
+- A signal causes the third event. With a `user`, two environments that
+  send to each other return each signal, and one revocation of the owner
+  ends each grant of the person in both.
+
+A receiver that keeps the grant id drops it by `session`. A receiver that
+must act on the events of the identity provider needs its own stream from
+that identity provider: San Mateo does not relay the person. (#151)
+
+A revoked or exhausted grant also
 gives one event for each grant below it that was live in itself, because
 the grant proxy now refuses those too. The events of one change share one
 `txn`. The subject of a connection event has `user` (when the connection
@@ -168,7 +190,9 @@ Delivery is at least once. A receiver drops a second `jti`.
 A SET of one San Mateo environment is a valid SET for the receiver of
 another: the tests push one into a receiver that trusts the published key
 set, with the `opaque` subject format, and it revokes the grant of the
-same end user there.
+same end user there. `tests/signal_release_reach.rs` connects two
+environments in both directions, and checks that a holder ends no other
+grant and that an owner revocation does not come back.
 
 ## Not in this ADR
 
@@ -194,5 +218,8 @@ same end user there.
   transmitter, not a silent miss.
 - A grant call that uses a last call reads the chain one more time, only
   when the environment has a stream.
+- An owner revocation of one grant ends each grant of the person in a San
+  Mateo receiver. It does not end the other grants of the person in its
+  own environment.
 - No stream management API: a receiver cannot add itself. The owner
   lists each stream.

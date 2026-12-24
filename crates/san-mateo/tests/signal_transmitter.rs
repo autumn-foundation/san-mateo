@@ -229,6 +229,7 @@ async fn a_release_sends_one_set_and_a_second_release_none() {
         all[0]["events"][CAEP_SESSION_REVOKED]["initiating_entity"],
         "user"
     );
+    assert!(all[0]["sub_id"].get("user").is_none(), "no person");
 }
 
 #[tokio::test]
