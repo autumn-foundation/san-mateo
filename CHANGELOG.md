@@ -40,6 +40,14 @@ version change can break the API.
   pushes each SET to its streams, with retries. The key set is at
   `GET /ssf/{env}/jwks.json`, the metadata at
   `GET /.well-known/ssf-configuration/ssf/{env}`. New `sig::rs256_public`.
+- **Learn the path rules of a grant from its calls.** `GET
+  /grants/{id}/fit/paths` (scope `environment:grants:read`) and
+  `SanMateo::grant_path_fit` read the call log of a grant and give at most
+  16 path patterns for each integration, for example
+  `/repos/acme/web/issues/*`. `narrow` is a body for `POST
+  /grants/narrow`: it allows each past call, and no path that the grant
+  refuses. `verus/policy.rs` proves that a joined pattern loses no path.
+  `IntegrationFit` has the new fields `paths` and `used_paths`. ADR 0055.
 - **A GitHub App in the `[san_mateo]` table.** `integration.app_link` is
   the public link of the app. `apply_integrations` puts it in
   `custom.app_link` and keeps the other custom keys. A file with no
@@ -91,6 +99,12 @@ version change can break the API.
   and ended the grant of the caller and each grant below it. Now a `null`
   `grant_id` or a `null` body gives 400 `invalid_body` and ends nothing.
   To end your own grant, send no body or `{}`.
+- **A record filter with more than one action stays in its connection on
+  Postgres.** `GET /records?filter=added,updated` matched the later actions
+  in all connections, models and environments of the database. A sealed
+  record of another connection made the read fail. A pruned record has no
+  sealed data, so the reply gave its external id and times. `SqliteStore`,
+  `DoStore` and `MemoryStore` did not have the error.
 - **A revoked grant ends its MCP sign-in.** A grant sign-in refreshed to a
   new grant after the owner revoked the current one, or after the holder
   released it. Now that refresh revokes the sign-in and gives
@@ -470,6 +484,21 @@ version change can break the API.
 
 ### Changed
 
+- **`paginate` makes no copy of the records of a page.** Each page was
+  copied two times: one time to count the records and one time to return
+  them. Now `SanMateo::paginate`, and `paginate` of a sync or an action,
+  move the records out of the parsed reply. The results do not change.
+  `cargo xtask bench sync_run` (a sync that reads and saves 1,000
+  contacts): instructions -25.2 %, heap blocks -58.3 %, heap bytes
+  -39.5 % for each run (`docs/perf/sync_run/README.md`).
+- **A grant proxy call reads its connection one time.** `grant_proxy`
+  picks the connection of the end user, then the proxy read the same row
+  from the store again. Now the proxy uses the row that the grant picked:
+  one `SELECT` less for each grant call on Postgres and SQLite. With no
+  call policy hook, the call makes no `PolicyCall`. The `grant_proxy`
+  workload (`cargo xtask bench grant_proxy`) goes from 163,271 to 154,735
+  instructions (-5.2 %) and from 213 to 187 heap blocks (-12.2 %) for each
+  call (`docs/perf/grant_proxy/README.md`).
 - **The core uses the 0.11 generation of the RustCrypto hashes and AEAD.**
   `hmac` 0.13, `sha1` 0.11, `sha2` 0.11 and `aes-gcm` 0.11, with no
   default features that the core does not use. These crates are not in
@@ -543,6 +572,15 @@ version change can break the API.
   the uses before that one. `cargo xtask bench webhook_receive` (a GitHub
   `push` of 5 KiB): instructions -21.7 %, heap blocks -43.4 % for each
   call (`docs/perf/webhook_receive/README.md`).
+- **A page of the refresh sweep starts at its cursor on Postgres.** Tokens
+  that expired and have no refresh token stay in the range of the sweep, so
+  each tick reads all of them in pages. `PgStore` asked for the rows after
+  the cursor with an `OR` that is no start bound of the index, so each page
+  read all rows before its cursor again. Now it compares
+  `(credentials_expires_at, id)` as one row. In the ledger profile at 8,000
+  connections (one hour of ticks), the pages go from 502,084 to 94,790
+  buffers (-81 %), with the same results. No schema change. See
+  `docs/perf/ledger/refresh-sweep-*`.
 
 ### Fixed
 
