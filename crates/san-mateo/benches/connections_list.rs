@@ -92,7 +92,7 @@ async fn service(connections: usize) -> SanMateo {
         .environment(EnvironmentConfig::new("dev", SECRET))
         .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
         .store(Arc::new(MemoryStore::new()))
-        .key_ring(KeyRing::new("k1", [42; 32]).unwrap())
+        .key_ring(KeyRing::new("k1", rand::random()).unwrap())
         .build()
         .unwrap();
     for i in 0..INTEGRATIONS {

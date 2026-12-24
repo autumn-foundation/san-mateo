@@ -75,7 +75,7 @@ fn main() {
         .environment(EnvironmentConfig::new("dev", SECRET))
         .catalog(catalog(size))
         .store(Arc::new(MemoryStore::new()))
-        .key_ring(KeyRing::new("k1", [42; 32]).unwrap())
+        .key_ring(KeyRing::new("k1", rand::random()).unwrap())
         .build()
         .unwrap();
     let app = san_mateo::api::router(san);
