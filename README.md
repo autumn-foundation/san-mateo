@@ -1088,7 +1088,9 @@ curl -s -X POST "$SM/grant/proxy/stripe/v1/refunds" \
 - **One call.** The approval binds the whole call: the integration, the
   method, the endpoint with its query, the headers and the body. It lets
   one call through, in the 5 minutes after the decision. Another call
-  asks again. A held call uses no call of the budget.
+  asks again. A held call uses no call of the budget. An approved call
+  gets no retry: San Mateo ignores `Retries` and `Retry-On` on it. After
+  a failure, the same call asks again.
 - **Time.** A person has 15 minutes to decide. A denial refuses the same
   call (403 `approval_denied`) for 5 minutes. After that, the same call
   asks again.

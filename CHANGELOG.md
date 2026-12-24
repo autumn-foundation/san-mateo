@@ -331,6 +331,11 @@ version change can break the API.
   call. Now it gives `allowed: false` with `connection_refresh_backoff` or
   `connection_refresh_exhausted`. `refresh_first` and `refresh_on_401` are
   `false` while a refresh cannot start. Issue #84.
+- **One approval sends one call.** An agent could add `Retries` and
+  `Retry-On` to a call that a person approved. After a 5xx the proxy then
+  sent the approved write up to 10 times. Now an approved call gets
+  no retry, and the next send asks a person again. The send after a token
+  refresh does not change. ADR 0050 (#158).
 
 ### Changed
 
