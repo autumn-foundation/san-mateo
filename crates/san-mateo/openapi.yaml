@@ -2650,7 +2650,9 @@ paths:
         `ath`. The reply then has `token_type` `DPoP`. A bad proof is
         `invalid_dpop_proof`. A refresh of a bound sign-in needs a proof of
         its key; a refresh with no proof or another key revokes the
-        sign-in. An ID-JAG with `cnf.jkt` needs a proof of that key.
+        sign-in. An ID-JAG with `cnf.jkt` needs a proof of that key. A
+        token exchange of a grant with `require_dpop` needs a proof of the
+        key of that grant. If the grant has no key, the proof binds it.
       parameters:
         - name: DPoP
           in: header

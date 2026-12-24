@@ -80,6 +80,11 @@ version change can break the API.
   `proxy.allowed_hosts`. This needs a catalog entry whose host is a free
   config value with no pattern. The built-in catalog and the Nango catalog
   have no such `OAUTH1` entry.
+- **A token exchange binds its subject grant.** The first good DPoP proof
+  binds a grant with `require_dpop` and no `dpop_jkt`. A token exchange
+  bound only the child, so another key could still take the subject grant.
+  Now it binds the subject grant too. DPoP grants are not in a release
+  yet. (#159)
 
 ### Upgrade
 

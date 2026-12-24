@@ -34,7 +34,7 @@ use crate::jwt::{Jwks, Jwt};
 use crate::policy::{
     ASSERTION_ACCEPT, ASSERTION_EXPIRED, ASSERTION_NOT_YET_VALID, ASSERTION_TOO_LONG,
     ASSERTION_UNTRUSTED, ASSERTION_WRONG_AUDIENCE, ASSERTION_WRONG_CLIENT, FIT_DROP, FIT_READ,
-    FIT_WRITE, assertion_check, exchange_access,
+    FIT_WRITE, SENDER_ALLOW, assertion_check, exchange_access,
 };
 use crate::scopes::ScopeSet;
 use crate::store::{ApprovalMode, GrantActor, GrantIntegration, GrantRow};
@@ -749,11 +749,29 @@ impl SanMateo {
             .map_err(|why| request_error(format!("actor_token: {why}")))
     }
 
+    /// Checks the DPoP key of a token exchange against its subject grant
+    /// (ADR 0046), and binds a subject grant that requires DPoP and has no
+    /// key, as each holder route does. `None`: the proof is absent or of
+    /// another key. A subject grant that does not require DPoP takes a
+    /// request with or without a proof: that proof is for the child only.
+    async fn subject_sender(
+        &self,
+        parent: GrantRow,
+        jkt: Option<&str>,
+    ) -> Result<Option<GrantRow>> {
+        if !parent.require_dpop {
+            return Ok(Some(parent));
+        }
+        let (parent, v) = self.check_or_bind(parent, jkt.is_some(), jkt).await?;
+        Ok((v == SENDER_ALLOW).then_some(parent))
+    }
+
     /// Token exchange with a grant token as the subject. `target` is the
     /// resource and the key of the DPoP proof of the request. A subject
     /// grant that requires DPoP needs a proof of its key, so a stolen bound
-    /// token does not become an unbound child (ADR 0046). The child is
-    /// bound to the key of the proof.
+    /// token does not become an unbound child (ADR 0046). The first good
+    /// proof binds a subject grant with no key. The child is bound to the
+    /// key of the proof.
     async fn exchange_grant(
         &self,
         env: &str,
@@ -779,9 +797,12 @@ impl SanMateo {
         let Some(parent) = parent else {
             return Ok(Err(request_error("subject_token is not valid")));
         };
-        if let Err(e) = subject_key_check(&parent, jkt) {
-            return Ok(Err(e));
-        }
+        let Some(parent) = self.subject_sender(parent, jkt).await? else {
+            return Ok(Err(token_error(
+                "invalid_dpop_proof",
+                "the subject grant needs a DPoP proof of its key",
+            )));
+        };
         let actor = match self.exchange_actor(env, request, now).await {
             Ok(a) => a,
             Err(e) => return Ok(Err(e)),
@@ -852,27 +873,6 @@ fn exchange_reply(created: super::GrantCreated, now: DateTime<Utc>) -> McpToken 
         issued_token_type: Some(ACCESS_TOKEN_TYPE),
         authorization_details: Some(super::to_authorization_details(&created.grant.integrations)),
         dpop_jkt: created.grant.dpop_jkt,
-    }
-}
-
-/// Checks the DPoP key of a token exchange against its subject grant
-/// (ADR 0046). A grant that requires DPoP needs a proof, and a bound grant
-/// needs a proof of its key.
-fn subject_key_check(
-    parent: &GrantRow,
-    jkt: Option<&str>,
-) -> std::result::Result<(), McpTokenError> {
-    let wrong_key = match (&parent.dpop_jkt, jkt) {
-        (Some(bound), Some(key)) => bound != key,
-        _ => parent.require_dpop && jkt.is_none(),
-    };
-    if wrong_key {
-        Err(token_error(
-            "invalid_dpop_proof",
-            "the subject grant needs a DPoP proof of its key",
-        ))
-    } else {
-        Ok(())
     }
 }
 
