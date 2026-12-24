@@ -33,7 +33,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::grant_rules::{GrantCall, checked_rules, narrow_rules, rules_verdict};
+use super::grant_rules::{GrantCall, call_path, checked_rules, narrow_rules, rules_verdict};
 use super::transmitter::GrantEnd;
 use super::txn_token::{SignedTxnToken, TXN_TOKEN_HEADER, TxnCall, TxnTokens};
 use super::{Principal, SanMateo, invalid};
@@ -712,12 +712,16 @@ impl SanMateo {
     /// The path never picks the host: any base URL override is dropped.
     /// Each grant of the chain must allow the call, and each is charged one
     /// call for each send: a retry is charged too, and the budget stops
-    /// the retries. Each call, allowed or refused, gets an entry in the call log,
+    /// the retries. A call that needed an approval gets no retry (ADR 0050).
+    /// Each call, allowed or refused, gets an entry in the call log,
     /// with no body, header or query string. The entry has the goal and the
     /// intent of `request.purpose`, which never go upstream. A grant with
     /// `require_purpose` refuses a call without them (ADR 0023). The method
     /// and the path must pass the finer rules of each grant of the chain,
-    /// and each send counts against their rate windows (ADR 0047).
+    /// and each send counts against their rate windows (ADR 0047). A path
+    /// that the URL parser changes, for example one with a dot segment, is
+    /// refused with [`crate::policy::GRANT_PATH`], so the hook, the call
+    /// log and the provider get the same path (ADR 0049).
     ///
     /// For an integration that the environment lists in
     /// [`super::TxnTokenConfig`], the call carries a signed transaction
@@ -741,11 +745,9 @@ impl SanMateo {
         mut request: ProxyRequest,
     ) -> Result<ProxyResponse> {
         let grant = self.grant_by_token(token).await?;
-        let path = request
-            .endpoint
-            .split_once('?')
-            .map_or(request.endpoint.as_str(), |(p, _)| p)
-            .to_owned();
+        // The hook, the call log and the approval get the path that goes
+        // upstream. The rules refuse a path that the URL parser changes.
+        let path = call_path(&request.endpoint).into_owned();
         let method = request.method.clone();
         let call = GrantCall::Proxy {
             method: &method,
@@ -987,17 +989,23 @@ impl SanMateo {
         if verdict != GRANT_ALLOW {
             return refuse(log, verdict).await;
         }
-        if chain_needs_approval(&chain, call.needs_write())
-            && let Err(e) = self.pass_approval(grant, integration, hash, &log).await
-        {
-            let mut log = log;
-            if let Error::GrantRefused(v) = &e {
-                log.verdict = *v;
-            } else if matches!(e, Error::ApprovalPending(_)) {
-                log.verdict = GRANT_APPROVAL_PENDING;
+        if chain_needs_approval(&chain, call.needs_write()) {
+            if let Err(e) = self.pass_approval(grant, integration, hash, &log).await {
+                let mut log = log;
+                if let Error::GrantRefused(v) = &e {
+                    log.verdict = *v;
+                } else if matches!(e, Error::ApprovalPending(_)) {
+                    log.verdict = GRANT_APPROVAL_PENDING;
+                }
+                self.log_grant_call(log).await;
+                return Err(e);
             }
-            self.log_grant_call(log).await;
-            return Err(e);
+            // One approval lets one call through. After a 5xx or a network
+            // error the provider possibly did the call, so a retry can do
+            // it twice. The person did not see the retries of the agent.
+            if let Some(request) = request.as_deref_mut() {
+                request.retries = 0;
+            }
         }
         let charges = chain_charges(&chain, integration);
         if !self.inner.store.charge_grants(&charges, now).await? {
@@ -1154,7 +1162,7 @@ impl SanMateo {
                         GrantCall::Tool { .. } => TOOL_CALL_METHOD.to_owned(),
                     },
                     path: match call {
-                        GrantCall::Proxy { path, .. } => path.map(str::to_owned),
+                        GrantCall::Proxy { path, .. } => path.map(|p| call_path(p).into_owned()),
                         GrantCall::Tool { name } => Some(name.to_owned()),
                     },
                     write: call.needs_write(),
@@ -1215,48 +1223,46 @@ impl SanMateo {
     ) -> Result<()> {
         let env = &grant.environment;
         let now = self.now();
-        let found = self
+        let mut live = self
             .inner
             .store
             .find_grant_approval(env, grant.id, &hash)
-            .await?;
-        let live = found
-            .as_ref()
+            .await?
             .filter(|a| approval_live(a.used_at.is_some(), ms(now), ms(a.expires_at)));
-        let verdict = approval_check(
-            true,
-            live.is_some(),
-            live.map_or(crate::policy::APPROVAL_PENDING, |a| a.state.policy()),
-        );
-        match (verdict, live) {
-            (GRANT_ALLOW, Some(a)) => {
-                if self.inner.store.use_grant_approval(env, a.id, now).await? {
-                    return Ok(());
+        // Each turn after the first one means that an equal call used an
+        // approval in between, so the loop ends when those calls end.
+        loop {
+            if let Some(a) = &live {
+                match approval_check(true, true, a.state.policy()) {
+                    GRANT_ALLOW => {
+                        if self.inner.store.use_grant_approval(env, a.id, now).await? {
+                            return Ok(());
+                        }
+                        // Another call used the approval first. This call
+                        // waits for the next request.
+                    }
+                    GRANT_APPROVAL_PENDING => {
+                        return Err(Error::ApprovalPending(Box::new(self.approval_ticket(a)?)));
+                    }
+                    _ => return Err(Error::GrantRefused(GRANT_APPROVAL_DENIED)),
                 }
-                // Another call used the approval first. This call waits
-                // for a new one.
             }
-            (GRANT_APPROVAL_PENDING, Some(a)) => {
-                return Err(Error::ApprovalPending(Box::new(self.approval_ticket(a)?)));
-            }
-            (GRANT_APPROVAL_PENDING | GRANT_ALLOW, None) => {}
-            _ => return Err(Error::GrantRefused(GRANT_APPROVAL_DENIED)),
+            // An equal call can add its request after the read above. Then
+            // the store gives that request, which can also be decided.
+            live = Some(
+                self.park_approval(
+                    grant,
+                    integration,
+                    &log.method,
+                    &log.path,
+                    hash.clone(),
+                    log.goal.clone(),
+                    log.intent.clone(),
+                    now,
+                )
+                .await?,
+            );
         }
-        let row = self
-            .new_approval(
-                grant,
-                integration,
-                &log.method,
-                &log.path,
-                hash,
-                log.goal.clone(),
-                log.intent.clone(),
-                now,
-            )
-            .await?;
-        Err(Error::ApprovalPending(Box::new(
-            self.approval_ticket(&row)?,
-        )))
     }
 
     /// The verdict of the call policy hook for `call`: [`GRANT_ALLOW`]
