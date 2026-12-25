@@ -71,3 +71,28 @@ What is left (callgrind, inclusive, from the call records):
 
 The next cost is the copies of the reply body: `json!` serializes a `Value`
 that the code owns into a new `Value`. A move can remove them.
+
+## Baseline: each tool reply makes three deep copies of the body (main @ d3b3eec)
+
+`cargo xtask bench grant_mcp`:
+
+| Counter | Value for each call |
+|---|---|
+| Instructions | 1,309,141 |
+| Heap blocks | 1,561 |
+| Heap bytes | 152,207 |
+
+The parsed reply of the route is one `Value` tree of 268 heap blocks. The
+code owns that tree, but copies it three times on the way to the client:
+
+| Copy | Heap blocks for each call | Instructions for each call | Part of the instructions |
+|---|---|---|---|
+| `json!({"status", "body"})` in `proxy_tool` | 283 | 106,326 | 8.1 % |
+| `value.clone()` in `mcp::tool_result` | 269 | 72,626 | 5.5 % |
+| `json!({"jsonrpc", "id", "result"})` in `mcp_protocol::finish` | 263 | 152,883 | 11.7 % |
+
+Together they are 52 % of the heap blocks and 25.3 % of the instructions,
+before the cost to drop the copies. The heap blocks are DHAT sites, and the
+instructions are from the callgrind call records. The test
+`crates/san-mateo/tests/mcp_reply_bytes.rs` keeps the exact bytes of the
+replies.
