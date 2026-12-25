@@ -509,6 +509,17 @@ version change can break the API.
 
 ### Changed
 
+- **A poll of the pending approval requests reads no old requests.** A
+  store keeps each approval request, and a request with no decision keeps
+  the state `pending`. So `GET /grant-approvals?status=pending` read back
+  through all requests of the environment. Now the list for `pending`
+  starts 15 minutes in the past and the list for `approved` 20 minutes
+  (`policy::approval_live_since`, proved in Verus): no older request can
+  be live. The replies do not change. With 16,000 requests, a poll goes
+  from 64,845 to 17 VM steps on SQLite and from 5,442 to 2 buffers on
+  Postgres (`docs/perf/ledger/README.md`). `Store::list_grant_approvals`
+  has the new parameter `since`. Approval-gated grants are not in a
+  release yet.
 - **`paginate` makes no copy of the records of a page.** Each page was
   copied two times: one time to count the records and one time to return
   them. Now `SanMateo::paginate`, and `paginate` of a sync or an action,

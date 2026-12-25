@@ -14,7 +14,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::*;
 use san_mateo::caller::{GrantCaller, ProviderCaller, RemoteClient, call_when_approved};
-use san_mateo::service::ApprovalStatus;
+use san_mateo::clock::Clock as _;
+use san_mateo::service::{APPROVAL_USE_MS, APPROVAL_WAIT_MS, ApprovalStatus};
 use san_mateo::store::ApprovalMode;
 use san_mateo::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError};
 use san_mateo::{Error, NarrowSpec, ProxyRequest, Secret, policy};
@@ -892,4 +893,73 @@ async fn an_approved_call_still_gets_the_send_after_a_token_refresh() {
     let (status, body) = post_note(&h, &bearer, "hello").await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(posts(&h), 2);
+}
+
+/// The list of a status reads only the time in which a request can have
+/// it. It must give the same requests as a filter of the full list, also
+/// one millisecond before and after each end.
+#[tokio::test]
+async fn the_list_of_a_status_misses_no_request() {
+    let h = ready().await;
+    let (_, bearer) = with_grant(&h, "writes").await;
+    let ms = chrono::Duration::milliseconds;
+    let wait = ms(i64::try_from(APPROVAL_WAIT_MS).unwrap());
+    let use_time = ms(i64::try_from(APPROVAL_USE_MS).unwrap());
+    // Requests one minute and a part of a millisecond apart, with no
+    // decision, an early one, or one in the last millisecond of the wait.
+    let start = h.clock.now();
+    let mut ends = Vec::new();
+    for n in 0..8 {
+        let at = start + (chrono::Duration::minutes(1) + chrono::Duration::microseconds(300)) * n;
+        h.clock.set(at);
+        let (_, body) = post_note(&h, &bearer, &format!("note {n}")).await;
+        let id: Uuid = body["error"]["approval"]["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let decided = match n % 4 {
+            0 => None,
+            1 => Some((at + ms(1), true)),
+            2 => Some((at + wait - ms(1), true)),
+            _ => Some((at + ms(1), false)),
+        };
+        if let Some((decided, approve)) = decided {
+            h.clock.set(decided);
+            h.san
+                .decide_grant_approval("dev", id, approve)
+                .await
+                .unwrap();
+            ends.push(decided + use_time);
+        }
+        ends.push(at + wait);
+    }
+    let mut seen = std::collections::BTreeMap::new();
+    for end in ends {
+        for off in [-2, -1, 0, 1, 2] {
+            h.clock.set(end + ms(off));
+            let all = h.san.list_grant_approvals("dev", None, 100).await.unwrap();
+            assert_eq!(all.len(), 8);
+            for status in [
+                ApprovalStatus::Pending,
+                ApprovalStatus::Approved,
+                ApprovalStatus::Denied,
+                ApprovalStatus::Used,
+                ApprovalStatus::Expired,
+            ] {
+                let filtered: Vec<_> = all.iter().filter(|a| a.status == status).cloned().collect();
+                let got = h
+                    .san
+                    .list_grant_approvals("dev", Some(status), 100)
+                    .await
+                    .unwrap();
+                assert_eq!(got, filtered, "{} at {end} {off:+} ms", status.as_str());
+                *seen.entry(status.as_str()).or_insert(0) += got.len();
+            }
+        }
+    }
+    // The times show live and ended requests of each status but `used`.
+    for status in ["pending", "approved", "denied", "expired"] {
+        assert!(seen[status] > 0, "no {status} request");
+    }
 }

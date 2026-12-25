@@ -153,6 +153,13 @@ it. One approval lets one call through.
   `TrustedIssuer`, `TrustedWorkload` and `McpApproval::Grant` have a new field, and
   `ProviderCaller` has a new method. Code that builds them with a struct
   literal, or implements the trait, must add it.
+- A store deletes no request, and a request with no decision keeps the
+  state `pending`. So the list for `pending` starts at now less the wait
+  time, and the list for `approved` at now less the wait time and the use
+  time (`Store::list_grant_approvals`, `since`).
+  `policy::approval_live_since` gives the start, and the Verus spec proves
+  that no live request is older. A longer wait or use time must go through
+  the same two constants.
 - Two new `GRANT_*` verdicts: `GRANT_APPROVAL_PENDING` (14) and
   `GRANT_APPROVAL_DENIED` (15). The values leave 8 to 13 to the finer grants and the policy hook.
 - The Python bindings make grants with mode `none` only. A binding for

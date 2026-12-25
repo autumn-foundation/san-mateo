@@ -471,9 +471,12 @@ impl Store for Flaky {
         &self,
         env: &str,
         state: Option<ApprovalState>,
+        since: Option<DateTime<Utc>>,
         limit: u32,
     ) -> Result<Vec<GrantApprovalRow>> {
-        self.inner.list_grant_approvals(env, state, limit).await
+        self.inner
+            .list_grant_approvals(env, state, since, limit)
+            .await
     }
     async fn decide_grant_approval(
         &self,

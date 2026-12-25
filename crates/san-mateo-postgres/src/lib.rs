@@ -2158,6 +2158,7 @@ impl Store for PgStore {
         &self,
         env: &str,
         state: Option<ApprovalState>,
+        since: Option<DateTime<Utc>>,
         limit: u32,
     ) -> Result<Vec<GrantApprovalRow>> {
         use schema::sm_grant_approvals::dsl as a;
@@ -2167,6 +2168,9 @@ impl Store for PgStore {
             .into_boxed();
         if let Some(state) = state {
             q = q.filter(a::state.eq(state.as_str()));
+        }
+        if let Some(since) = since {
+            q = q.filter(a::created_at.ge(since));
         }
         let rows: Vec<rows::GrantApprovalDb> = q
             .order((a::created_at.desc(), a::id.desc()))

@@ -1294,10 +1294,14 @@ pub trait Store: Send + Sync + 'static {
     ) -> Result<Option<GrantApprovalRow>>;
     /// Lists the approval requests of an environment, newest first, at most
     /// `limit` rows. `state`: only the requests with this decision.
+    /// `since`: only the requests with `created_at` at or after this time. A
+    /// database store starts its index read there, and does not read the
+    /// older requests.
     async fn list_grant_approvals(
         &self,
         env: &str,
         state: Option<ApprovalState>,
+        since: Option<DateTime<Utc>>,
         limit: u32,
     ) -> Result<Vec<GrantApprovalRow>>;
     /// Decides a pending request whose `expires_at` is after `at`: sets

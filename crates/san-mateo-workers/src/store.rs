@@ -2140,17 +2140,21 @@ impl Store for DoStore {
         &self,
         env: &str,
         state: Option<ApprovalState>,
+        since: Option<DateTime<Utc>>,
         limit: u32,
     ) -> Result<Vec<GrantApprovalRow>> {
         let env = env.to_owned();
         let state = state.map(ApprovalState::as_str);
+        // No start: the earliest time. With `?3 IS NULL OR created_at >= ?3`
+        // SQLite has no bound for the index, and reads each older row.
+        let since = us(since.unwrap_or(DateTime::<Utc>::MIN_UTC));
         self.read(move |c| {
             c.prepare(&format!(
                 "SELECT {GRANT_APPROVAL_COLUMNS} FROM sm_grant_approvals \
                  WHERE environment = ?1 AND (?2 IS NULL OR state = ?2) \
-                 ORDER BY created_at DESC, id DESC LIMIT ?3"
+                 AND created_at >= ?3 ORDER BY created_at DESC, id DESC LIMIT ?4"
             ))?
-            .query_map(params![env, state, limit], read_grant_approval)?
+            .query_map(params![env, state, since, limit], read_grant_approval)?
             .collect()
         })
         .await
