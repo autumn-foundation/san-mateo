@@ -184,9 +184,23 @@ version change can break the API.
   `X-Method-Override`, `_method` or `_HttpMethod` gets 403 `grant_method`.
   Read grants are in 0.3. Method lists and approvals are not in a release
   yet.
+- **A nested config value cannot set the host of a token URL.** A URL
+  template can read a path with dots, such as
+  `https://${connectionConfig.tenant.host}/oauth/token`. The end-user host
+  check did not see a value with the key `tenant.host`, and with a `||` in
+  the template it did not see an object `tenant`. Thus an end user in a
+  connect session, or an import (`environment:connections:create`), could
+  send the client secret of the integration to its own host. Now the check
+  finds the value where the template reads it. This needs a custom catalog
+  entry: the built-in catalog has no such URL, and the Nango catalog has one
+  only as a proxy base URL (`teamwork`).
 
 ### Upgrade
 
+- A URL host that comes from a path with dots now needs what each other
+  host value needs: an `allowed` list or a pattern that fixes the domain in
+  the catalog, a value in the session defaults, or a host in the allowed
+  hosts of the proxy.
 - An app that gives an agent `GrantTool` with a `RemoteClient` must update.
   `RemoteClient` still takes an endpoint with `..` that stays below its
   integration: it sends the resolved path.
