@@ -3065,6 +3065,17 @@ pub const APPROVAL_APPROVED: u8 = 1;
 /// The state of an approval request: a person denied the call.
 pub const APPROVAL_DENIED: u8 = 2;
 
+/// The precedent of an approval request: no person decided a like call.
+pub const PRECEDENT_NEW: u8 = 0;
+/// The precedent of an approval request: each decision on a like call was
+/// an approval.
+pub const PRECEDENT_APPROVED: u8 = 1;
+/// The precedent of an approval request: a person denied a like call.
+pub const PRECEDENT_DENIED: u8 = 2;
+/// The precedent of an approval request: San Mateo did not read each
+/// decision, and those that it read do not settle it.
+pub const PRECEDENT_UNKNOWN: u8 = 3;
+
 /// The verdict of a grant check: the call waits until a person approves it.
 pub const GRANT_APPROVAL_PENDING: u8 = 14;
 /// The verdict of a grant check: a person denied the call.
@@ -3214,6 +3225,82 @@ proof fn lemma_a_decision_is_final(now: int, expires_at: int)
     ensures
         !spec_approval_decidable(APPROVAL_APPROVED, now, expires_at),
         !spec_approval_decidable(APPROVAL_DENIED, now, expires_at),
+{
+}
+
+/// Spec: what the earlier decisions on like calls say (ADR 0056).
+pub open spec fn spec_approval_precedent(
+    approved: int,
+    denied: int,
+    all_approved: bool,
+    all_denied: bool,
+) -> u8 {
+    if denied > 0 {
+        PRECEDENT_DENIED
+    } else if !all_denied {
+        PRECEDENT_UNKNOWN
+    } else if approved > 0 {
+        PRECEDENT_APPROVED
+    } else if !all_approved {
+        PRECEDENT_UNKNOWN
+    } else {
+        PRECEDENT_NEW
+    }
+}
+
+/// Returns the `PRECEDENT_*` verdict of an approval request.
+pub fn approval_precedent(approved: u64, denied: u64, all_approved: bool, all_denied: bool) -> (r: u8)
+    ensures
+        r == spec_approval_precedent(approved as int, denied as int, all_approved, all_denied),
+        r == PRECEDENT_APPROVED ==> approved > 0 && denied == 0 && all_denied,
+        r == PRECEDENT_NEW ==> approved == 0 && denied == 0 && all_approved && all_denied,
+{
+    if denied > 0 {
+        PRECEDENT_DENIED
+    } else if !all_denied {
+        PRECEDENT_UNKNOWN
+    } else if approved > 0 {
+        PRECEDENT_APPROVED
+    } else if !all_approved {
+        PRECEDENT_UNKNOWN
+    } else {
+        PRECEDENT_NEW
+    }
+}
+
+/// No number of approvals hides a denial.
+proof fn lemma_approvals_never_hide_a_denial(
+    approved: int,
+    denied: int,
+    all_approved: bool,
+    all_denied: bool,
+)
+    requires
+        denied > 0,
+    ensures
+        spec_approval_precedent(approved, denied, all_approved, all_denied) == PRECEDENT_DENIED,
+{
+}
+
+/// A part of the history never says `approved` or `new` when the full
+/// history has a denial. `seen` is the part that San Mateo read, and
+/// `total` is each denial. When it read all of them, the two are equal.
+proof fn lemma_a_part_of_the_history_never_clears_a_call(
+    approved: int,
+    seen: int,
+    total: int,
+    all_approved: bool,
+    all_denied: bool,
+)
+    requires
+        0 <= seen <= total,
+        all_denied ==> seen == total,
+        total > 0,
+    ensures
+        ({
+            let r = spec_approval_precedent(approved, seen, all_approved, all_denied);
+            r == PRECEDENT_DENIED || r == PRECEDENT_UNKNOWN
+        }),
 {
 }
 

@@ -1160,6 +1160,14 @@ curl -s -X POST "$SM/grant/proxy/stripe/v1/refunds" \
   `approval_url`: the page with `approval_id` and `grant_id`. The page
   signs in the person, reads `GET /grant-approvals/{id}`, and decides. An
   app with no page lists `GET /grant-approvals?status=pending`.
+- **History.** `GET /grant-approvals/{id}/history` counts how a person
+  decided the earlier calls of the same end user that are like the held
+  call: `same_call`, `same_path` and `similar` (each id in the path as
+  `*`). `precedent` is `new`, `approved`, `denied` or `unknown`, and one
+  denial counts more than each approval. Show it on the page, so a new
+  call does not look like a routine one. It is advice: do not approve a
+  call from it with a program. See
+  [ADR 0056](docs/adr/0056-approval-history.md).
 - **Scopes.** `environment:grant_approvals:read` lists and reads,
   `environment:grant_approvals:write` decides. A grant token never
   decides.

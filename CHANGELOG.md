@@ -48,6 +48,14 @@ version change can break the API.
   /grants/narrow`: it allows each past call, and no path that the grant
   refuses. `verus/policy.rs` proves that a joined pattern loses no path.
   `IntegrationFit` has the new fields `paths` and `used_paths`. ADR 0055.
+- **The history of an approval request.** `GET
+  /grant-approvals/{id}/history` (scope
+  `environment:grant_approvals:read`) and
+  `SanMateo::grant_approval_history` show how a person decided the
+  earlier calls of the same end user that are like the held call: the same
+  call, the same path, and the same path with each id as `*`. `precedent`
+  is `new`, `approved`, `denied` or `unknown`. `verus/policy.rs` proves
+  that no number of approvals hides a denial. ADR 0056.
 - **A GitHub App in the `[san_mateo]` table.** `integration.app_link` is
   the public link of the app. `apply_integrations` puts it in
   `custom.app_link` and keeps the other custom keys. A file with no
