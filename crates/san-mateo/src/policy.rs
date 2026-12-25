@@ -1102,6 +1102,17 @@ pub const APPROVAL_APPROVED: u8 = 1;
 /// The state of an approval request: a person denied the call.
 pub const APPROVAL_DENIED: u8 = 2;
 
+/// The precedent of an approval request: no person decided a like call.
+pub const PRECEDENT_NEW: u8 = 0;
+/// The precedent of an approval request: each decision on a like call was
+/// an approval.
+pub const PRECEDENT_APPROVED: u8 = 1;
+/// The precedent of an approval request: a person denied a like call.
+pub const PRECEDENT_DENIED: u8 = 2;
+/// The precedent of an approval request: San Mateo did not read each
+/// decision, and those that it read do not settle it.
+pub const PRECEDENT_UNKNOWN: u8 = 3;
+
 /// The verdict of a grant check: the call waits until a person approves it
 /// (ADR 0050).
 pub const GRANT_APPROVAL_PENDING: u8 = 14;
@@ -1171,6 +1182,34 @@ pub const fn approval_check(needed: bool, live: bool, state: u8) -> u8 {
 #[must_use]
 pub const fn approval_decidable(state: u8, now_ms: u64, expires_at_ms: u64) -> bool {
     state == APPROVAL_PENDING && now_ms < expires_at_ms
+}
+
+/// Returns the `PRECEDENT_*` verdict of an approval request: what the
+/// earlier decisions on like calls say (ADR 0056).
+///
+/// `approved` and `denied` count the decisions that San Mateo read.
+/// `all_approved` and `all_denied` tell that it read each decision of that
+/// kind. The Verus spec proves that no number of approvals hides a denial,
+/// and that a part of the history never gives [`PRECEDENT_APPROVED`] or
+/// [`PRECEDENT_NEW`] when the full history has a denial.
+#[must_use]
+pub const fn approval_precedent(
+    approved: u64,
+    denied: u64,
+    all_approved: bool,
+    all_denied: bool,
+) -> u8 {
+    if denied > 0 {
+        PRECEDENT_DENIED
+    } else if !all_denied {
+        PRECEDENT_UNKNOWN
+    } else if approved > 0 {
+        PRECEDENT_APPROVED
+    } else if !all_approved {
+        PRECEDENT_UNKNOWN
+    } else {
+        PRECEDENT_NEW
+    }
 }
 
 // ------------------------------------------------------------ token exchange
@@ -1993,6 +2032,18 @@ mod tests {
     }
 
     #[test]
+    fn precedent_rules() {
+        assert_eq!(approval_precedent(0, 0, true, true), PRECEDENT_NEW);
+        assert_eq!(approval_precedent(3, 0, true, true), PRECEDENT_APPROVED);
+        assert_eq!(approval_precedent(3, 0, false, true), PRECEDENT_APPROVED);
+        // A denial counts, also beside many approvals.
+        assert_eq!(approval_precedent(900, 1, false, false), PRECEDENT_DENIED);
+        // A denial can be in the part that nobody read.
+        assert_eq!(approval_precedent(3, 0, true, false), PRECEDENT_UNKNOWN);
+        assert_eq!(approval_precedent(0, 0, false, true), PRECEDENT_UNKNOWN);
+    }
+
+    #[test]
     fn approval_rules() {
         // The mode decides which calls wait.
         assert!(!approval_needed(APPROVAL_NONE, true));
@@ -2259,6 +2310,7 @@ mod tests {
             "approval_live",
             "approval_check",
             "approval_decidable",
+            "approval_precedent",
             "exchange_access",
             "txn_token_expiry_ms",
             "txn_token_live",

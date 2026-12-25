@@ -120,7 +120,9 @@ mod grant_release;
 pub use grant_release::GrantRelease;
 mod catalog_diff;
 pub use catalog_diff::{CatalogDiff, CatalogVerdict, HostChange, ProviderDiff};
+mod approval_history;
 mod grant_approval;
+pub use approval_history::{ApprovalHistory, DecisionCounts, PastDecision, Precedent};
 mod grant_runway;
 pub use grant_approval::{
     APPROVAL_USE_MS, APPROVAL_WAIT_MS, ApprovalStatus, ApprovalTicket, GrantApproval,

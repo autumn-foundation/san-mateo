@@ -12,7 +12,9 @@ use uuid::Uuid;
 use super::grants::GrantHolder;
 use super::{ApiError, ApiResult, Env, invalid, query_get, query_pairs};
 use crate::error::Error;
-use crate::service::{ApprovalStatus, GrantApproval, MAX_GRANT_APPROVALS, SanMateo};
+use crate::service::{
+    ApprovalHistory, ApprovalStatus, DecisionCounts, GrantApproval, MAX_GRANT_APPROVALS, SanMateo,
+};
 
 /// The default number of rows of the list.
 const DEFAULT_APPROVALS: u32 = 100;
@@ -27,6 +29,7 @@ pub(super) fn routes() -> axum::Router<SanMateo> {
     axum::Router::new()
         .route("/grant-approvals", get(list_approvals))
         .route("/grant-approvals/{id}", get(get_approval))
+        .route("/grant-approvals/{id}/history", get(approval_history))
         .route("/grant-approvals/{id}/approve", post(approve))
         .route("/grant-approvals/{id}/deny", post(deny))
         .route("/grant/approvals/{id}", get(holder_approval))
@@ -77,6 +80,40 @@ pub(super) async fn get_approval(
 ) -> ApiResult<axum::Json<Value>> {
     let a = san.get_grant_approval(&env, approval_id(&id)?).await?;
     Ok(axum::Json(json!({ "data": a.to_json() })))
+}
+
+/// `GET /grant-approvals/{id}/history`: how a person decided the earlier
+/// calls that are like the held call (ADR 0056).
+pub(super) async fn approval_history(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(id): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    let h = san.grant_approval_history(&env, approval_id(&id)?).await?;
+    Ok(axum::Json(json!({ "data": history_json(&h) })))
+}
+
+fn history_json(h: &ApprovalHistory) -> Value {
+    let part = |c: &DecisionCounts| {
+        json!({
+            "approved": c.approved,
+            "denied": c.denied,
+            "last": c.last.map(|d| json!({
+                "id": d.id,
+                "decision": if d.approved { "approved" } else { "denied" },
+                "decided_at": d.decided_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            })),
+        })
+    };
+    json!({
+        "approval_id": h.approval_id,
+        "precedent": h.precedent.as_str(),
+        "same_call": part(&h.same_call),
+        "same_path": part(&h.same_path),
+        "similar": part(&h.similar),
+        "similar_path": h.similar_path,
+        "complete": h.complete,
+    })
 }
 
 /// `POST /grant-approvals/{id}/approve`: the next same call goes through,

@@ -187,6 +187,11 @@ pub const ROUTES: &[RouteSpec] = &[
         "environment:grant_approvals:read",
     ),
     r(
+        "GET",
+        "/grant-approvals/{id}/history",
+        "environment:grant_approvals:read",
+    ),
+    r(
         "POST",
         "/grant-approvals/{id}/approve",
         "environment:grant_approvals:write",

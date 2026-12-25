@@ -206,6 +206,19 @@ fn looks_like_id(s: &str) -> bool {
                     && all(|b| b.is_ascii_alphanumeric() || *b == b'_'))))
 }
 
+/// The path with `*` for each segment that looks like an id. A path that is
+/// not plain ([`call_segments`]) stays as it is.
+pub(super) fn path_shape(path: &str) -> String {
+    let Some(segments) = call_segments(path) else {
+        return path.to_owned();
+    };
+    let shape: Vec<&str> = segments
+        .into_iter()
+        .map(|s| if looks_like_id(s) { "*" } else { s })
+        .collect();
+    format!("/{}", shape.join("/"))
+}
+
 /// Joins patterns that differ in one segment only, until the list has at
 /// most [`MAX_FIT_PATHS`]. Larger groups go first, then later segments. A
 /// join that the grant does not cover is not made.

@@ -1931,6 +1931,32 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /grant-approvals/{id}/history:
+    get:
+      tags: [Grants]
+      operationId: getGrantApprovalHistory
+      x-scope: "environment:grant_approvals:read"
+      summary: Shows how a person decided the earlier calls that are like the held call.
+      description: |
+        Counts the decisions on the requests of the same end user, through
+        each of its grants. The decision on the request itself does not
+        count. Each part holds the decisions of the part before it:
+        `same_call`, `same_path`, `similar`. The history is advice for the
+        person who decides. It writes nothing (ADR 0056).
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The history.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/GrantApprovalHistory" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /grant-approvals/{id}/approve:
     post:
       tags: [Grants]
@@ -3461,6 +3487,31 @@ components:
         expires_at: { type: string, format: date-time, description: The end of the decision time, or of the use time after a decision. }
         decided_at: { type: [string, "null"], format: date-time }
         used_at: { type: [string, "null"], format: date-time }
+    GrantApprovalHistory:
+      type: object
+      properties:
+        approval_id: { type: string, format: uuid }
+        precedent:
+          type: string
+          enum: [new, approved, denied, unknown]
+          description: "What the decisions of `similar` say. `new`: no person decided a like call. `approved`: each decision was an approval. `denied`: a person denied a like call, also when others were approved. `unknown`: San Mateo did not read each decision."
+        same_call: { $ref: "#/components/schemas/ApprovalDecisions" }
+        same_path: { $ref: "#/components/schemas/ApprovalDecisions" }
+        similar: { $ref: "#/components/schemas/ApprovalDecisions" }
+        similar_path: { type: string, description: "The path of the request, with `*` for each segment that looks like an id. The text comes from the agent." }
+        complete: { type: boolean, description: "`false` when the environment has 1000 or more approvals or denials. San Mateo reads the newest 1000 of each." }
+    ApprovalDecisions:
+      type: object
+      properties:
+        approved: { type: integer, minimum: 0 }
+        denied: { type: integer, minimum: 0 }
+        last:
+          type: [object, "null"]
+          description: The newest decision.
+          properties:
+            id: { type: string, format: uuid, description: The id of the approval request. }
+            decision: { type: string, enum: [approved, denied] }
+            decided_at: { type: string, format: date-time }
     GrantWithToken:
       allOf:
         - $ref: "#/components/schemas/Grant"

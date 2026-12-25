@@ -253,7 +253,8 @@ that need a reconnect, a refresh or a review, ADR 0033),
 webhook, with no forward, ADR 0035), `/grants/:id/fit` (the
 narrowest grant that allows each past call, ADR 0038),
 `/grants/:id/fit/paths` (that grant with the path patterns of the past
-calls, ADR 0055), and
+calls, ADR 0055), `/grant-approvals/:id/history` (how a person decided
+the earlier calls that are like a held call, ADR 0056), and
 `/grants/:id/tree` (the delegation tree of a grant, with the standing
 and the shared calls of each grant in its chain, ADR 0039), and
 `/grant/release` (the holder of a grant token ends its grant or a grant
