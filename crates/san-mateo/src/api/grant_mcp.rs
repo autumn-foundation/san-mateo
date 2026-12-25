@@ -28,7 +28,6 @@ use axum::response::Response;
 use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 
-use super::ApiResult;
 use super::grants::{GrantHolder, SenderChecked};
 use super::mcp::{
     MAX_TOOL_REPLY, PROTOCOL_VERSIONS, RpcError, bad_params, opt_str, origin_allowed, rpc_error,
@@ -36,6 +35,7 @@ use super::mcp::{
 };
 use super::mcp_protocol::{self, Envelope};
 use super::tool_router::ToolRouter;
+use super::{ApiResult, object};
 use crate::caller::ERROR_HEADER;
 use crate::error::Error;
 use crate::purpose::{
@@ -378,7 +378,7 @@ async fn proxy_tool(
         }
         return Ok(tool_result(
             reply.status,
-            &Value::String(format!(
+            Value::String(format!(
                 "The end user has no connection for {key}. {message} Open: {url}"
             )),
         ));
@@ -387,11 +387,11 @@ async fn proxy_tool(
         return Ok(approval_reply(&key, &reply, env));
     }
     if reply.refusal.is_some() {
-        return Ok(tool_result(reply.status, &reply.body));
+        return Ok(tool_result(reply.status, reply.body));
     }
     Ok(tool_result(
         reply.status,
-        &json!({"status": reply.status, "body": reply.body}),
+        object([("status", reply.status.into()), ("body", reply.body)]),
     ))
 }
 
@@ -425,7 +425,7 @@ fn approval_reply(key: &str, reply: &Reply, env: &Envelope) -> Value {
         .map_or_else(String::new, |u| format!(" Open: {u}"));
     tool_result(
         reply.status,
-        &Value::String(format!(
+        Value::String(format!(
             "The grant holds this call until a person approves it. Approval id: {id}. Wait with grant_approval, then make the same call again.{link}"
         )),
     )
@@ -490,7 +490,7 @@ async fn call_tool(tools: &ToolRouter, token: &str, env: &Envelope) -> Result<Va
         other => return Err(bad_params(format!("unknown tool {other}"))),
     };
     let reply = run(tools, token, call).await?;
-    Ok(tool_result(reply.status, &reply.body))
+    Ok(tool_result(reply.status, reply.body))
 }
 
 /// The REST call of the `tool_call` tool.

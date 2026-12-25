@@ -530,6 +530,12 @@ version change can break the API.
   its tool calls. The first tool call makes it. A `proxy` tool call with a
   4 KiB reply uses 48.2 % fewer instructions and 50.9 % fewer heap blocks.
   The replies do not change. See `docs/perf/grant_mcp/`.
+- **An MCP tool call makes no copy of the reply body.** The tools of
+  `POST /mcp` and `POST /grant/mcp` copied the parsed reply two or three
+  times on its way to the client. Now the body moves into the reply. A
+  `proxy` tool call with a 4 KiB reply uses 37.1 % fewer instructions and
+  52.0 % fewer heap blocks. The replies do not change. See
+  `docs/perf/grant_mcp/`.
 - **The connect pages tell the person what to do next.** Each error page
   and each form error has a next step, such as "Go back to the app to get
   a new link". A provider error shows no developer text, and the code has

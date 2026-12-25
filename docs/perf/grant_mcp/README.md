@@ -96,3 +96,30 @@ before the cost to drop the copies. The heap blocks are DHAT sites, and the
 instructions are from the callgrind call records. The test
 `crates/san-mateo/tests/mcp_reply_bytes.rs` keeps the exact bytes of the
 replies.
+
+## After: the reply body moves into the tool reply
+
+`api::object` makes a JSON object from values that it takes. `proxy_tool`,
+`mcp::tool_result` and `mcp_protocol::finish` use it in place of `json!`, so
+the parsed body goes to the client with no copy. The two MCP servers share
+`tool_result` and `finish`, thus each tool of `/mcp` gets the same change.
+
+`cargo xtask bench grant_mcp`, same machine and session:
+
+| Counter | Before | After | Change |
+|---|---|---|---|
+| Instructions | 1,309,141 | 823,243 | -37.1 % |
+| Heap blocks | 1,561 | 749 | -52.0 % |
+| Heap bytes | 152,207 | 93,448 | -38.6 % |
+
+What is left (callgrind, inclusive, from the call records):
+
+| Function | Instructions for each call | Part of the call |
+|---|---|---|
+| `grant_mcp::run` (the inner request and the parse of its reply) | 342,778 | 41.6 % |
+| `mcp_protocol::finish` (write the reply) | 242,771 | 29.5 % |
+| `mcp::tool_result` (the text of the body) | 59,874 | 7.3 % |
+| `mcp_protocol::parse` | 30,071 | 3.7 % |
+
+MCP needs the body two times, as text and as structured content, so most of
+the write is inherent.

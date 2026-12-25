@@ -20,6 +20,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::mcp::{PROTOCOL_VERSIONS, RpcError, rpc_error};
+use super::object;
 
 /// The protocol version with no handshake.
 pub const MODERN_VERSION: &str = "2026-07-28";
@@ -252,7 +253,12 @@ pub fn finish(env: &Envelope, server: &str, result: Result<Value, RpcError>) -> 
             }
             (
                 StatusCode::OK,
-                axum::Json(json!({"jsonrpc": "2.0", "id": env.id, "result": r})),
+                // The result can be large, so it moves into the reply.
+                axum::Json(object([
+                    ("jsonrpc", "2.0".into()),
+                    ("id", env.id.clone()),
+                    ("result", r),
+                ])),
             )
                 .into_response()
         }
