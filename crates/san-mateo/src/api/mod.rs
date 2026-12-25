@@ -1897,14 +1897,22 @@ fn proxy_request(
     })
 }
 
-/// Makes the reply `{key: [items]}`. It moves the items into the reply.
+/// Makes a JSON object. It moves the values into the object.
 ///
-/// Do not use `json!` for a list of values: it serializes each value again
-/// into a new `Value`, a deep copy. See `docs/perf/records_page/README.md`.
-fn list_reply(key: &str, items: Vec<Value>) -> Value {
+/// Do not use `json!` around a `Value` that the code owns: it serializes
+/// the value again into a new `Value`, a deep copy. See
+/// `docs/perf/records_page/README.md` and `docs/perf/grant_mcp/README.md`.
+fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     let mut body = Map::new();
-    body.insert(key.to_owned(), Value::Array(items));
+    for (key, value) in fields {
+        body.insert(key.to_owned(), value);
+    }
     Value::Object(body)
+}
+
+/// Makes the reply `{key: [items]}`. It moves the items into the reply.
+fn list_reply(key: &str, items: Vec<Value>) -> Value {
+    object([(key, Value::Array(items))])
 }
 
 /// Makes the reply `{key: [items], "next_cursor": cursor}` of a page. It
