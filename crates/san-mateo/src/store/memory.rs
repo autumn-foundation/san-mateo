@@ -1074,13 +1074,18 @@ impl Store for MemoryStore {
         &self,
         env: &str,
         state: Option<ApprovalState>,
+        since: Option<DateTime<Utc>>,
         limit: u32,
     ) -> Result<Vec<GrantApprovalRow>> {
         let mut rows: Vec<GrantApprovalRow> = self
             .lock()
             .grant_approvals
             .values()
-            .filter(|a| a.environment == env && state.is_none_or(|s| a.state == s))
+            .filter(|a| {
+                a.environment == env
+                    && state.is_none_or(|s| a.state == s)
+                    && since.is_none_or(|t| a.created_at >= t)
+            })
             .cloned()
             .collect();
         rows.sort_by_key(|a| std::cmp::Reverse((a.created_at, a.id)));

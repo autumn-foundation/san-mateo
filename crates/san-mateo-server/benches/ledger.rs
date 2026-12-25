@@ -34,6 +34,8 @@
 //!   user (`ledger/grant_reads.rs`).
 //! - `refresh sweep`: one hour of refresh ticks, with expired tokens that
 //!   have no refresh token (`ledger/refresh_sweep.rs`).
+//! - `approval inbox` and `approval flow`: the approval page of an app and
+//!   ten held calls (`ledger/approvals.rs`).
 //!
 //! The counters do not use the clock:
 //!
@@ -91,6 +93,8 @@ use san_mateo_sqlite::rusqlite::{self, Connection, StatementStatus};
 use serde_json::{Map, json};
 use tower::ServiceExt as _;
 
+#[path = "ledger/approvals.rs"]
+mod approvals;
 #[path = "ledger/cursor_reads.rs"]
 mod cursor_reads;
 #[path = "ledger/grant_reads.rs"]
@@ -1690,6 +1694,8 @@ struct Counts {
     grant_cost: u64,
     /// The pages of the refresh sweep: statements and cost.
     sweep_pages: (u64, u64),
+    /// The lists of the `approval inbox` workload: statements and cost.
+    inbox_lists: (u64, u64),
 }
 
 async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
@@ -1760,6 +1766,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     let sweep_pages = refresh_sweep::pages(&sweep_m.profile);
     let sweep_plan = refresh_sweep::plan(probe, &sweep_m.profile).await;
     let cursor = cursor_reads::run(probe, &san, &clock, total, unit).await;
+    let approvals = approvals::run(probe, &san, &clock, total, unit).await;
     let all = [
         ("tick", &tick_m),
         ("sync status", &status_m),
@@ -1918,6 +1925,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     )
     .unwrap();
     out.push_str(&cursor.report);
+    out.push_str(&approvals.report);
     writeln!(
         out,
         "\n## webhook signing key reads (no webhook URL set)\n{key_line}; all workloads {key_reads}"
@@ -1937,6 +1945,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         grant_lists,
         grant_cost: grant_reads_m.profile.values().map(|s| s.cost).sum(),
         sweep_pages,
+        inbox_lists: approvals.inbox,
     };
     (out, counts)
 }
@@ -2021,6 +2030,7 @@ async fn main() {
                 grant_lists,
                 grant_cost,
                 sweep_pages,
+                inbox_lists,
             } = counts;
             // Write the profile before the checks: a failed check also shows
             // the profile.
@@ -2101,6 +2111,19 @@ async fn main() {
                 probe.name(),
                 sweep_pages.0,
                 sweep_pages.1
+            );
+            // A poll of the pending approval requests reads the requests
+            // that can still be pending, not all requests of the year.
+            let poll_limit = match probe {
+                Probe::Sqlite { .. } => 200,
+                Probe::Postgres { .. } => 20,
+            };
+            assert!(
+                inbox_lists.1 <= inbox_lists.0 * poll_limit,
+                "{}: {} polls of the pending approval requests cost {}",
+                probe.name(),
+                inbox_lists.0,
+                inbox_lists.1
             );
             if matches!(probe, Probe::Postgres { .. }) {
                 assert!(

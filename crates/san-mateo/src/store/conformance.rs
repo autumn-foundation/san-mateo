@@ -2765,29 +2765,54 @@ pub async fn grant_approvals(s: Arc<dyn Store>) {
     // The list is newest first, and filters by decision.
     let ids = |rows: Vec<GrantApprovalRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
     assert_eq!(
-        ids(s.list_grant_approvals(&e, None, 10).await.unwrap()),
+        ids(s.list_grant_approvals(&e, None, None, 10).await.unwrap()),
         vec![other_call.id, newer.id, a.id]
     );
     assert_eq!(
-        ids(s.list_grant_approvals(&e, None, 2).await.unwrap()),
+        ids(s.list_grant_approvals(&e, None, None, 2).await.unwrap()),
         vec![other_call.id, newer.id]
     );
     assert_eq!(
         ids(s
-            .list_grant_approvals(&e, Some(ApprovalState::Pending), 10)
+            .list_grant_approvals(&e, Some(ApprovalState::Pending), None, 10)
             .await
             .unwrap()),
         vec![other_call.id]
     );
     assert_eq!(
         ids(s
-            .list_grant_approvals(&e, Some(ApprovalState::Denied), 10)
+            .list_grant_approvals(&e, Some(ApprovalState::Denied), None, 10)
             .await
             .unwrap()),
         vec![newer.id]
     );
+    // `since` is a start that counts: a request of that time is in the list.
+    let from = async |state, since, limit| {
+        ids(s
+            .list_grant_approvals(&e, state, Some(since), limit)
+            .await
+            .unwrap())
+    };
+    let start = newer.created_at;
+    let us = chrono::Duration::microseconds(1);
+    let all = vec![other_call.id, newer.id, a.id];
+    assert_eq!(from(None, a.created_at, 10).await, all);
+    assert_eq!(from(None, DateTime::UNIX_EPOCH, 10).await, all);
+    assert_eq!(from(None, start, 10).await, all[..2]);
+    assert_eq!(from(None, start, 1).await, all[..1]);
+    assert_eq!(from(None, start + us, 10).await, all[..1]);
+    assert_eq!(
+        from(Some(ApprovalState::Denied), start, 10).await,
+        all[1..2]
+    );
     assert!(
-        s.list_grant_approvals(&env(), None, 10)
+        from(Some(ApprovalState::Denied), start + us, 10)
+            .await
+            .is_empty()
+    );
+    assert!(from(None, other_call.created_at + us, 10).await.is_empty());
+    assert!(
+        s.list_grant_approvals(&env(), None, None, 10)
             .await
             .unwrap()
             .is_empty()
@@ -2856,7 +2881,7 @@ pub async fn grant_approval_equal_calls_share_one_request(s: Arc<dyn Store>) {
             .collect();
         assert_eq!(ids.len(), 1, "round {round}");
     }
-    let rows = s.list_grant_approvals(&e, None, 100).await.unwrap();
+    let rows = s.list_grant_approvals(&e, None, None, 100).await.unwrap();
     assert_eq!(rows.len(), 10);
 }
 

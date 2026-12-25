@@ -1152,6 +1152,17 @@ pub const fn approval_live(used: bool, now_ms: u64, expires_at_ms: u64) -> bool 
     !used && now_ms < expires_at_ms
 }
 
+/// Returns the earliest creation time of an approval request that can still
+/// be live at `now_ms`. `life_ms` is the longest time from the creation of a
+/// request to its end.
+///
+/// A list of the live requests starts here, so it does not read the older
+/// ones. The Verus spec proves that no live request is older.
+#[must_use]
+pub const fn approval_live_since(now_ms: u64, life_ms: u64) -> u64 {
+    now_ms.saturating_sub(life_ms)
+}
+
 /// Returns the `GRANT_*` verdict of the approval step of one call.
 ///
 /// `needed` comes from [`approval_needed`] over the chain. `live` comes from
@@ -2065,6 +2076,10 @@ mod tests {
         assert!(approval_live(false, 9, 10));
         assert!(!approval_live(false, 10, 10));
         assert!(!approval_live(true, 9, 10));
+        // A live request is not older than the longest life.
+        assert_eq!(approval_live_since(100, 30), 70);
+        assert_eq!(approval_live_since(100, 101), 0);
+        assert_eq!(approval_live_since(100, u64::MAX), 0);
         // Only a live approved request lets a held call through.
         assert_eq!(approval_check(false, false, APPROVAL_DENIED), GRANT_ALLOW);
         assert_eq!(approval_check(true, true, APPROVAL_APPROVED), GRANT_ALLOW);
@@ -2308,6 +2323,7 @@ mod tests {
             "approval_needed",
             "grant_narrow_approval",
             "approval_live",
+            "approval_live_since",
             "approval_check",
             "approval_decidable",
             "approval_precedent",
