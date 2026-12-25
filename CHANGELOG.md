@@ -589,6 +589,15 @@ version change can break the API.
   the uses before that one. `cargo xtask bench webhook_receive` (a GitHub
   `push` of 5 KiB): instructions -21.7 %, heap blocks -43.4 % for each
   call (`docs/perf/webhook_receive/README.md`).
+- **A page of records starts at its cursor.** The stores asked for the
+  records after a cursor with `updated_at > ? OR (updated_at = ? AND id >
+  ?)`. The index had no start bound, so each page of `GET /records` read
+  all rows before its cursor again. Now `PgStore`, `SqliteStore` and
+  `DoStore` compare `(updated_at, id) > (?, ?)`. In the ledger profile at
+  8,000 connections (307 record pages), they go from 3,120,451 to 485,584
+  VM steps on SQLite (-84 %) and from 37,926 to 7,032 buffers on Postgres
+  (-81 %), with the same results. No schema change. See
+  `docs/perf/ledger/cursor-reads-*`.
 - **A page of the refresh sweep starts at its cursor on Postgres.** Tokens
   that expired and have no refresh token stay in the range of the sweep, so
   each tick reads all of them in pages. `PgStore` asked for the rows after

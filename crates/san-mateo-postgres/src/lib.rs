@@ -1622,17 +1622,21 @@ impl Store for PgStore {
 
     async fn list_records(&self, connection: Uuid, query: &RecordQuery) -> Result<Vec<RecordRow>> {
         use schema::sm_records::dsl as r;
+        type Key = Record<(Timestamptz, SqlUuid)>;
         let mut q = r::sm_records
             .filter(r::connection.eq(connection))
             .filter(r::model.eq(&query.model))
             .into_boxed();
         if let Some(cur) = query.cursor {
             let ts = from_micros(cur.updated_at_us)?;
-            q = q.filter(
-                r::updated_at
-                    .gt(ts)
-                    .or(r::updated_at.eq(ts).and(r::id.gt(cur.id))),
-            );
+            // A row comparison is a bound of `sm_records_cursor`: the page
+            // starts at the cursor. With `updated_at > $1 OR (updated_at =
+            // $1 AND id > $2)`, Postgres reads each row before the cursor
+            // and filters it.
+            q = q.filter(RowAfter::new(
+                (r::updated_at, r::id).into_sql::<Key>(),
+                (ts, cur.id).into_sql::<Key>(),
+            ));
         }
         if let Some(us) = query.modified_after_us {
             q = q.filter(r::updated_at.ge(from_micros(us)?));
