@@ -2311,6 +2311,99 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /grants/{id}/rehearse:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Grants]
+      operationId: rehearseGrant
+      x-scope: "environment:grants:read"
+      summary: Shows what a narrower grant would do with the past calls of the grant.
+      description: |
+        Takes the calls in the log of the grant, and of each grant that was
+        narrowed from it, that the grant allowed. Runs them again, oldest
+        first and at their own times, through the child grant that the body
+        asks for. The body has the fields of `POST /grants/narrow` that
+        decide on a past call. An empty object asks for the grant itself.
+        The verdicts are those of the grant proxy, also for the rate window
+        and `max_uses`. With no `max_uses`, the child has no call limit.
+        `calls` is the sum of `allowed`, `held` and the counts in
+        `refused`. `held` counts the calls that wait until a person
+        approves them; the rehearsal takes each one as approved. It makes no
+        grant, sends nothing and charges nothing, so it takes a `read`
+        scope. The grant can be revoked or expired. The rehearsal does not
+        ask the call policy hook, and the log does not show the retries of a
+        call, so the child can reach a limit earlier. The paths are caller
+        text. The reply holds no token and no body. See ADR 0057.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              description: Give `integrations` or `authorization_details`, not both.
+              properties:
+                integrations:
+                  type: array
+                  items: { $ref: "#/components/schemas/GrantIntegration" }
+                authorization_details:
+                  type: array
+                  items: { $ref: "#/components/schemas/AuthorizationDetail" }
+                max_uses: { type: integer, minimum: 0 }
+                require_purpose: { type: boolean, default: false }
+                approval: { type: string, enum: [none, writes, all], default: none }
+      responses:
+        "200":
+          description: The rehearsal.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [grant_id, grants, calls_read, complete, since, integrations, calls, allowed, held, refused, refused_groups, refused_calls]
+                    properties:
+                      grant_id: { type: string, format: uuid }
+                      grants: { type: integer, description: The grant and each grant that was narrowed from it. }
+                      calls_read: { type: integer, description: "The log entries that the rehearsal read: at most the newest 1000 of each grant." }
+                      complete: { type: boolean, description: "false when a call log has more entries than the rehearsal reads." }
+                      since: { type: [string, "null"], format: date-time }
+                      integrations:
+                        type: array
+                        description: The integrations that the child gets, after the narrowing.
+                        items: { $ref: "#/components/schemas/GrantIntegration" }
+                      calls: { type: integer, description: The past calls that the grant allowed. }
+                      allowed: { type: integer, description: The calls that the child allows with no wait. }
+                      held: { type: integer, description: The calls that wait until a person approves them. }
+                      refused:
+                        type: object
+                        description: The number of refused calls for each reason.
+                        additionalProperties: { type: integer }
+                      refused_groups: { type: integer, description: The number of groups of refused calls. }
+                      refused_calls:
+                        type: array
+                        maxItems: 50
+                        description: The refused calls with the same integration, method, path and reason, the most calls first.
+                        items:
+                          type: object
+                          required: [integration, method, path, reason, calls, first_at, last_at]
+                          properties:
+                            integration: { type: string }
+                            method: { type: string, description: "The HTTP method, or `TOOL` for a tool call." }
+                            path: { type: string, description: The path, or the name of the tool. }
+                            reason: { type: string, enum: [no_integration, read_only, method, path, tool, no_purpose, rate_limited, exhausted] }
+                            calls: { type: integer }
+                            first_at: { type: string, format: date-time }
+                            last_at: { type: string, format: date-time }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /grants/{id}/tree:
     parameters:
       - name: id

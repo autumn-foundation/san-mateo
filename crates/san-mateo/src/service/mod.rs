@@ -114,6 +114,8 @@ mod grant_fit;
 pub use grant_fit::{FitChange, GrantFit, IntegrationFit, MAX_NOT_GRANTED};
 mod grant_path_fit;
 pub use grant_path_fit::{FitPath, GrantPathFit, MAX_FIT_PATHS, MAX_FIT_SEGMENTS, PathsKept};
+mod grant_rehearsal;
+pub use grant_rehearsal::{GrantRehearsal, MAX_REFUSED_GROUPS, RefusedCalls, RehearsalSpec};
 mod grant_tree;
 pub use grant_tree::{GrantTree, GrantTreeNode};
 mod grant_release;

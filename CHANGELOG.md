@@ -56,6 +56,13 @@ version change can break the API.
   call, the same path, and the same path with each id as `*`. `precedent`
   is `new`, `approved`, `denied` or `unknown`. `verus/policy.rs` proves
   that no number of approvals hides a denial. ADR 0056.
+- **Rehearse a narrower grant.** `POST /grants/{id}/rehearse` (scope
+  `environment:grants:read`) and `SanMateo::grant_rehearsal` run the past
+  calls of a grant through a child grant that nobody made yet. The reply
+  counts the calls that the child allows, holds for an approval and
+  refuses, and lists the refused calls with the reason. The rules, the
+  rate window and `max_uses` give the verdicts of the grant proxy, because
+  the rehearsal calls the same function. ADR 0057.
 - **A GitHub App in the `[san_mateo]` table.** `integration.app_link` is
   the public link of the app. `apply_integrations` puts it in
   `custom.app_link` and keeps the other custom keys. A file with no

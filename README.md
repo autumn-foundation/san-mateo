@@ -1025,6 +1025,14 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   is a body for `POST /grants/narrow` that allows each past call and no
   path that the grant refuses. Read the list before you use it. See
   [ADR 0055](docs/adr/0055-grant-path-fit.md).
+- **Rehearsal.** `POST /grants/{id}/rehearse` runs the past calls of the
+  grant through a narrower grant before you make it. The body takes
+  `integrations`, `max_uses`, `require_purpose` and `approval`, as
+  `POST /grants/narrow` does. The reply counts the calls that the new
+  grant allows, holds for a person and refuses, and lists the refused
+  calls with the reason. Use it after you edit the body of a fit, and to
+  pick a rate window or a call limit. It makes no grant and sends
+  nothing. See [ADR 0057](docs/adr/0057-grant-rehearsal.md).
 - **Tree.** `GET /grants/{id}/tree` shows the grant and each grant that
   was narrowed from it, depth first. Each node has the fields of
   `GET /grants/{id}`, for example `require_purpose` and `revoked_at`. It
