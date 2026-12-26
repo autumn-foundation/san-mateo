@@ -1,0 +1,594 @@
+# Ledger profile: postgres store, 8000 prod connections
+fixture: prod connections by integration {"app-00": 2578, "app-01": 1289, "app-02": 859, "app-03": 644, "app-04": 516, "app-05": 430, "app-06": 368, "app-07": 322, "app-08": 286, "app-09": 258, "app-10": 234, "app-11": 215}; dev env 10% of prod; prod sync states 13716 (paused 715, due 89); prod end_user NULL 3192; prod API key connections with an installation_id 2808
+
+## plans
+-- get_sync_state
+Limit (actual rows=1 loops=1)
+  Buffers: shared hit=3
+  ->  Index Scan using sm_sync_states_pkey on sm_sync_states (actual rows=1 loops=1)
+        Index Cond: ((connection = '26c912f6-24a8-48a7-bb45-5d75de214045'::uuid) AND (sync_name = 'contacts'::text))
+        Buffers: shared hit=3
+Planning:
+  Buffers: shared hit=37
+-- list_connections by integration
+Sort (actual rows=2578 loops=1)
+  Sort Key: created_at, id
+  Sort Method: quicksort  Memory: 1176kB
+  Buffers: shared hit=434
+  ->  Seq Scan on sm_connections (actual rows=2578 loops=1)
+        Filter: ((environment = 'prod'::text) AND (provider_config_key = 'app-00'::text))
+        Rows Removed by Filter: 6221
+        Buffers: shared hit=434
+Planning:
+  Buffers: shared hit=138
+-- list_connections by environment
+Sort (actual rows=7999 loops=1)
+  Sort Key: created_at, id
+  Sort Method: quicksort  Memory: 3258kB
+  Buffers: shared hit=434
+  ->  Seq Scan on sm_connections (actual rows=7999 loops=1)
+        Filter: (environment = 'prod'::text)
+        Rows Removed by Filter: 800
+        Buffers: shared hit=434
+-- list_connection_keys
+Sort (actual rows=2578 loops=1)
+  Sort Key: created_at, id
+  Sort Method: quicksort  Memory: 258kB
+  Buffers: shared hit=434
+  ->  Seq Scan on sm_connections (actual rows=2578 loops=1)
+        Filter: ((environment = 'prod'::text) AND (provider_config_key = 'app-00'::text))
+        Rows Removed by Filter: 6221
+        Buffers: shared hit=434
+-- list_connections by integration and end user (grant calls)
+Sort (actual rows=1 loops=1)
+  Sort Key: created_at, id
+  Sort Method: quicksort  Memory: 25kB
+  Buffers: shared hit=4
+  ->  Index Scan using sm_connections_end_user on sm_connections (actual rows=1 loops=1)
+        Index Cond: ((environment = 'prod'::text) AND (end_user_id = 'user-1'::text))
+        Filter: (provider_config_key = 'app-00'::text)
+        Rows Removed by Filter: 1
+        Buffers: shared hit=4
+-- list_connections by end user (GET /connections?endUserId)
+Sort (actual rows=2 loops=1)
+  Sort Key: created_at, id
+  Sort Method: quicksort  Memory: 25kB
+  Buffers: shared hit=4
+  ->  Index Scan using sm_connections_end_user on sm_connections (actual rows=2 loops=1)
+        Index Cond: ((environment = 'prod'::text) AND (end_user_id = 'user-1'::text))
+        Buffers: shared hit=4
+-- list_integration_sync_states
+Hash Join (actual rows=2578 loops=1)
+  Hash Cond: (s.connection = c.id)
+  Buffers: shared hit=1236
+  ->  Seq Scan on sm_sync_states s (actual rows=5199 loops=1)
+        Filter: (sync_name = 'contacts'::text)
+        Rows Removed by Filter: 9880
+        Buffers: shared hit=802
+  ->  Hash (actual rows=2578 loops=1)
+        Buckets: 4096  Batches: 1  Memory Usage: 153kB
+        Buffers: shared hit=434
+        ->  Seq Scan on sm_connections c (actual rows=2578 loops=1)
+              Filter: ((environment = 'prod'::text) AND (provider_config_key = 'app-00'::text))
+              Rows Removed by Filter: 6221
+              Buffers: shared hit=434
+Planning:
+  Buffers: shared hit=33
+-- list_connections by connection config (webhooks)
+Sort (actual rows=0 loops=1)
+  Sort Key: sm_connections.created_at, sm_connections.id
+  Sort Method: quicksort  Memory: 25kB
+  Buffers: shared hit=6
+  ->  Nested Loop (actual rows=0 loops=1)
+        Buffers: shared hit=6
+        ->  HashAggregate (actual rows=1 loops=1)
+              Group Key: r.connection
+              Batches: 1  Memory Usage: 24kB
+              Buffers: shared hit=3
+              ->  Index Scan using sm_connection_routes_lookup on sm_connection_routes r (actual rows=1 loops=1)
+                    Index Cond: (("left"(key, 200) = 'installation_id'::text) AND ("left"(value, 200) = '40000001'::text))
+                    Filter: ((value = '40000001'::text) AND (key = 'installation_id'::text))
+                    Buffers: shared hit=3
+        ->  Index Scan using sm_connections_pkey on sm_connections (actual rows=0 loops=1)
+              Index Cond: (id = r.connection)
+              Filter: ((environment = 'prod'::text) AND (provider_config_key = 'app-01'::text) AND ((connection_config ->> 'installation_id'::text) = '40000001'::text) AND (jsonb_typeof((connection_config -> 'installation_id'::text)) = ANY ('{string,number}'::text[])))
+              Rows Removed by Filter: 1
+              Buffers: shared hit=3
+Planning:
+  Buffers: shared hit=51
+
+## workload tick
+result digest: 50465ed4af7273d7  (syncs run: 98; refreshed: 0; purged: 0)
+statements: 531  buffers: 15455  distinct texts: 17  wal bytes: 143839
+
+top 10 by buffers:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      12   2.3%      11102  71.8%        0     0      0  SELECT "sm_sync_states"."connection", "sm_sync_states"."data" FROM ("sm_sync_states" INNER JOIN "sm_connections" ON ("sm_sync_states"."connection" = " ...
+     196  36.9%       1709  11.1%        0     0      0  INSERT INTO sm_sync_states (connection, sync_name, data) VALUES ($1, $2, $3) ON CONFLICT (connection, sync_name) DO UPDATE SET data = EXCLUDED.data || ...
+       6   1.1%       1315   8.5%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."connection_id" FROM "sm_connections" WHERE (("sm_connections"."environment" = $1) AND ("sm_connections ...
+      98  18.5%        431   2.8%        0     0      0  INSERT INTO sm_leases (name, owner, until) VALUES ($1, $2, $3) ON CONFLICT (name) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until WHERE s ...
+      98  18.5%        294   1.9%        0     0      0  DELETE FROM "sm_leases" WHERE (("sm_leases"."name" = $1) AND ("sm_leases"."owner" = $2))
+      98  18.5%        294   1.9%        0     0      0  SELECT "sm_sync_states"."data" FROM "sm_sync_states" WHERE (("sm_sync_states"."connection" = $1) AND ("sm_sync_states"."sync_name" = $2)) LIMIT $3
+       2   0.4%        292   1.9%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+       1   0.2%         10   0.1%        0     0      0  DELETE FROM "sm_leases" WHERE ("sm_leases"."until" <= $1)
+       6   1.1%          6   0.0%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+       1   0.2%          2   0.0%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+
+top 10 by calls:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+     196  36.9%       1709  11.1%        0     0      0  INSERT INTO sm_sync_states (connection, sync_name, data) VALUES ($1, $2, $3) ON CONFLICT (connection, sync_name) DO UPDATE SET data = EXCLUDED.data || ...
+      98  18.5%        294   1.9%        0     0      0  DELETE FROM "sm_leases" WHERE (("sm_leases"."name" = $1) AND ("sm_leases"."owner" = $2))
+      98  18.5%        431   2.8%        0     0      0  INSERT INTO sm_leases (name, owner, until) VALUES ($1, $2, $3) ON CONFLICT (name) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until WHERE s ...
+      98  18.5%        294   1.9%        0     0      0  SELECT "sm_sync_states"."data" FROM "sm_sync_states" WHERE (("sm_sync_states"."connection" = $1) AND ("sm_sync_states"."sync_name" = $2)) LIMIT $3
+      12   2.3%      11102  71.8%        0     0      0  SELECT "sm_sync_states"."connection", "sm_sync_states"."data" FROM ("sm_sync_states" INNER JOIN "sm_connections" ON ("sm_sync_states"."connection" = " ...
+       6   1.1%       1315   8.5%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."connection_id" FROM "sm_connections" WHERE (("sm_connections"."environment" = $1) AND ("sm_connections ...
+       6   1.1%          6   0.0%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+       4   0.8%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       4   0.8%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+       2   0.4%        292   1.9%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+scheduler reads: connection lists 6 (full rows 0), integration reads 6
+tick statements (no PRAGMA): 531; connection checks: 0; transactions: 0 (for 98 sync runs)
+
+## workload GET /sync/status?provider_config_key=app-00
+result digest: 8cc8eb3a3b09b2b6  (entries: 7734)
+statements: 7  buffers: 3845  distinct texts: 5  wal bytes: 1330
+
+top 10 by buffers:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+       3  42.9%       3404  88.5%        0     0      0  SELECT "sm_sync_states"."connection", "sm_sync_states"."data" FROM ("sm_sync_states" INNER JOIN "sm_connections" ON ("sm_sync_states"."connection" = " ...
+       1  14.3%        440  11.4%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."connection_id" FROM "sm_connections" WHERE (("sm_connections"."environment" = $1) AND ("sm_connections ...
+       1  14.3%          1   0.0%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+       1  14.3%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1  14.3%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+top 10 by calls:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+       3  42.9%       3404  88.5%        0     0      0  SELECT "sm_sync_states"."connection", "sm_sync_states"."data" FROM ("sm_sync_states" INNER JOIN "sm_connections" ON ("sm_sync_states"."connection" = " ...
+       1  14.3%        440  11.4%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."connection_id" FROM "sm_connections" WHERE (("sm_connections"."environment" = $1) AND ("sm_connections ...
+       1  14.3%          1   0.0%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+       1  14.3%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1  14.3%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+## workload GET /proxy/contacts: 5 pages x 20 connections (4 integrations)
+result digest: f7999a2f636cffed  (requests: 100)
+statements: 122  buffers: 707  distinct texts: 4  wal bytes: 17676
+
+top 10 by buffers:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      20  16.4%        390  55.2%        0     0      0  UPDATE "sm_connections" SET "last_fetched_at" = $1 WHERE ("sm_connections"."id" = $2)
+     100  82.0%        317  44.8%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+       1   0.8%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.8%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+top 10 by calls:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+     100  82.0%        317  44.8%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      20  16.4%        390  55.2%        0     0      0  UPDATE "sm_connections" SET "last_fetched_at" = $1 WHERE ("sm_connections"."id" = $2)
+       1   0.8%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.8%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+proxy connection writes: 20 for 100 calls
+
+## workload GET /connections + GET /connection/{id} x20
+result digest: 97f06fcad41226ba  (listed: 7999; reads: 20)
+statements: 43  buffers: 675  distinct texts: 5  wal bytes: 3502
+
+top 10 by buffers:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+       1   2.3%        436  64.6%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      20  46.5%        179  26.5%        0     0      0  UPDATE "sm_connections" SET "last_fetched_at" = $1 WHERE ("sm_connections"."id" = $2)
+      20  46.5%         60   8.9%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+       1   2.3%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   2.3%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+top 10 by calls:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      20  46.5%         60   8.9%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      20  46.5%        179  26.5%        0     0      0  UPDATE "sm_connections" SET "last_fetched_at" = $1 WHERE ("sm_connections"."id" = $2)
+       1   2.3%        436  64.6%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+       1   2.3%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   2.3%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+## workload records: save 100 + delete 20, for 20 connections
+result digest: 89974bf903742839  (save batches: 20 x 100; delete batches: 20 x 20)
+statements: 382  buffers: 23065  distinct texts: 14  wal bytes: 786060
+
+top 10 by buffers:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      40  10.5%       8532  37.0%        0     0      0  SELECT id, data_hash, deleted_at IS NOT NULL AS deleted, data = $4 AS pruned FROM sm_records WHERE connection = $1 AND model = $2 AND id = ANY($3) ORD ...
+      20   5.2%       6513  28.2%        0     0      0  UPDATE sm_records AS r SET data = u.data, data_hash = u.data_hash, updated_at = $3, pruned_at = $7 FROM unnest($4, $5, $6) AS u (id, data, data_hash)  ...
+      20   5.2%       2626  11.4%        0     0      0  UPDATE sm_records AS r SET external_id = u.external_id, data = u.data, data_hash = u.data_hash, created_at = $3, updated_at = $3, deleted_at = $8, pru ...
+      20   5.2%       2305  10.0%        0     0      0  UPDATE "sm_records" SET "deleted_at" = $1, "updated_at" = $2 WHERE ((("sm_records"."connection" = $3) AND ("sm_records"."model" = $4)) AND ("sm_record ...
+      20   5.2%       1404   6.1%        0     0      0  INSERT INTO sm_records (connection, model, id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at) SELECT $1, $2, u.id, u.ext ...
+      20   5.2%       1245   5.4%        0     0      0  UPDATE sm_records AS r SET data = u.data, pruned_at = $5 FROM unnest($3, $4) AS u (id, data) WHERE r.connection = $1 AND r.model = $2 AND r.id = u.id  ...
+      40  10.5%        160   0.7%        0     0      0  SELECT "sm_connections"."id" FROM "sm_connections" WHERE ("sm_connections"."id" = $1) LIMIT $2 FOR KEY SHARE
+      40  10.5%        160   0.7%        0     0      0  SELECT max("sm_records"."updated_at") FROM "sm_records" WHERE (("sm_records"."connection" = $1) AND ("sm_records"."model" = $2)) LIMIT $3
+      40  10.5%        120   0.5%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      40  10.5%          0   0.0%        0     0      0  BEGIN
+
+top 10 by calls:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      40  10.5%          0   0.0%        0     0      0  BEGIN
+      40  10.5%          0   0.0%        0     0      0  COMMIT
+      40  10.5%        160   0.7%        0     0      0  SELECT "sm_connections"."id" FROM "sm_connections" WHERE ("sm_connections"."id" = $1) LIMIT $2 FOR KEY SHARE
+      40  10.5%        120   0.5%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      40  10.5%       8532  37.0%        0     0      0  SELECT id, data_hash, deleted_at IS NOT NULL AS deleted, data = $4 AS pruned FROM sm_records WHERE connection = $1 AND model = $2 AND id = ANY($3) ORD ...
+      40  10.5%        160   0.7%        0     0      0  SELECT max("sm_records"."updated_at") FROM "sm_records" WHERE (("sm_records"."connection" = $1) AND ("sm_records"."model" = $2)) LIMIT $3
+      40  10.5%          0   0.0%        0     0      0  SELECT pg_advisory_xact_lock(hashtextextended($1, $2))
+      20   5.2%       1404   6.1%        0     0      0  INSERT INTO sm_records (connection, model, id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at) SELECT $1, $2, u.id, u.ext ...
+      20   5.2%       2305  10.0%        0     0      0  UPDATE "sm_records" SET "deleted_at" = $1, "updated_at" = $2 WHERE ((("sm_records"."connection" = $3) AND ("sm_records"."model" = $4)) AND ("sm_record ...
+      20   5.2%       6513  28.2%        0     0      0  UPDATE sm_records AS r SET data = u.data, data_hash = u.data_hash, updated_at = $3, pruned_at = $7 FROM unnest($4, $5, $6) AS u (id, data, data_hash)  ...
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+record state digest after the workload: b3975b9fdb4909cb
+record statements: 382 for 40 batches
+
+## workload webhooks: 3 API key integrations x (20 known + 4 unknown installations)
+result digest: d3882d6919f8262d  (webhooks: 72; connections found: 60)
+statements: 146  buffers: 464  distinct texts: 4  wal bytes: 0
+
+top 10 by buffers:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      72  49.3%        392  84.5%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      72  49.3%         72  15.5%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+       1   0.7%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.7%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+top 10 by calls:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      72  49.3%        392  84.5%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      72  49.3%         72  15.5%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+       1   0.7%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.7%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+## workload imports: 40 new + up to 40 replaced API key connections
+result digest: ffa5594dd8adb1e0  (imports: 40 new, 40 replaced)
+statements: 283  buffers: 2851  distinct texts: 7  wal bytes: 72802
+
+top 10 by buffers:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      80  28.3%       1367  47.9%        0     0      0  INSERT INTO "sm_connections" ("id", "environment", "provider_config_key", "connection_id", "provider", "credentials", "credentials_expires_at", "conne ...
+      40  14.1%        808  28.3%        0     0      0  UPDATE "sm_connections" SET "environment" = $1, "provider_config_key" = $2, "connection_id" = $3, "provider" = $4, "credentials" = $5, "credentials_ex ...
+       1   0.4%        396  13.9%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      80  28.3%        200   7.0%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      80  28.3%         80   2.8%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+       1   0.4%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.4%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+top 10 by calls:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      80  28.3%       1367  47.9%        0     0      0  INSERT INTO "sm_connections" ("id", "environment", "provider_config_key", "connection_id", "provider", "credentials", "credentials_expires_at", "conne ...
+      80  28.3%        200   7.0%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      80  28.3%         80   2.8%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+      40  14.1%        808  28.3%        0     0      0  UPDATE "sm_connections" SET "environment" = $1, "provider_config_key" = $2, "connection_id" = $3, "provider" = $4, "credentials" = $5, "credentials_ex ...
+       1   0.4%        396  13.9%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+       1   0.4%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.4%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+## workload grants: 20 grants x (GET /grant + POST /grant/check + 3 grant proxy calls) + GET /connections?endUserId x20
+result digest: b98e9fc6416f203a  (grants: 20; grant calls: 60; end-user lists: 20)
+statements: 582  buffers: 2255  distinct texts: 10  wal bytes: 53437
+
+top 10 by buffers:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      60  10.3%        895  39.7%        0     0      0  INSERT INTO "sm_grant_calls" ("id", "environment", "grant_id", "integration", "connection_id", "method", "path", "status", "verdict", "at", "goal", "i ...
+     100  17.2%        491  21.8%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      20   3.4%        311  13.8%        0     0      0  UPDATE "sm_connections" SET "last_fetched_at" = $1 WHERE ("sm_connections"."id" = $2)
+      60  10.3%        256  11.4%        0     0      0  UPDATE "sm_grants" SET "uses" = ("sm_grants"."uses" + $1), "last_used_at" = $2 WHERE ((("sm_grants"."id" = $3) AND ("sm_grants"."revoked_at" IS NULL)) ...
+     200  34.4%        200   8.9%        0     0      0  SELECT "sm_grants"."id", "sm_grants"."environment", "sm_grants"."parent_id", "sm_grants"."display_name", "sm_grants"."end_user_id", "sm_grants"."token ...
+      20   3.4%        102   4.5%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      60  10.3%          0   0.0%        0     0      0  BEGIN
+      60  10.3%          0   0.0%        0     0      0  COMMIT
+       1   0.2%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.2%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+top 10 by calls:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+     200  34.4%        200   8.9%        0     0      0  SELECT "sm_grants"."id", "sm_grants"."environment", "sm_grants"."parent_id", "sm_grants"."display_name", "sm_grants"."end_user_id", "sm_grants"."token ...
+     100  17.2%        491  21.8%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      60  10.3%          0   0.0%        0     0      0  BEGIN
+      60  10.3%          0   0.0%        0     0      0  COMMIT
+      60  10.3%        895  39.7%        0     0      0  INSERT INTO "sm_grant_calls" ("id", "environment", "grant_id", "integration", "connection_id", "method", "path", "status", "verdict", "at", "goal", "i ...
+      60  10.3%        256  11.4%        0     0      0  UPDATE "sm_grants" SET "uses" = ("sm_grants"."uses" + $1), "last_used_at" = $2 WHERE ((("sm_grants"."id" = $3) AND ("sm_grants"."revoked_at" IS NULL)) ...
+      20   3.4%        102   4.5%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      20   3.4%        311  13.8%        0     0      0  UPDATE "sm_connections" SET "last_fetched_at" = $1 WHERE ("sm_connections"."id" = $2)
+       1   0.2%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.2%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+end-user connection lists: 120 statements, 593 buffers
+
+grant fixture: prod grants 25447 (16000 root, 2581 live) of 3212 end users (grants for each: median 6, largest 68); call log 36101
+
+## grant plans
+-- list_grants
+Sort (actual rows=25467 loops=1)
+  Sort Key: created_at, id
+  Sort Method: external merge  Disk: 3448kB
+  Buffers: shared hit=908, temp read=431 written=432
+  ->  Seq Scan on sm_grants (actual rows=25467 loops=1)
+        Filter: (environment = 'prod'::text)
+        Buffers: shared hit=902
+Planning:
+  Buffers: shared hit=18
+-- list_end_user_grants
+Index Scan using sm_grants_end_user on sm_grants (actual rows=68 loops=1)
+  Index Cond: ((environment = 'prod'::text) AND (end_user_id = 'agent-user-1'::text))
+  Buffers: shared hit=62
+Planning:
+  Buffers: shared hit=18
+
+## workload grant reads: 20 holders x (tree + runway), 5 grants x (tree + runway + fit)
+result digest: ac00db1fd1649c9c  (requests: 55)
+statements: 257  buffers: 4282  distinct texts: 6  wal bytes: 4452
+
+top 10 by buffers:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      65  25.3%       2868  67.0%        0     0      0  SELECT "sm_grant_calls"."id", "sm_grant_calls"."environment", "sm_grant_calls"."grant_id", "sm_grant_calls"."integration", "sm_grant_calls"."connectio ...
+      55  21.4%        929  21.7%        0     0      0  SELECT "sm_grants"."id", "sm_grants"."environment", "sm_grants"."parent_id", "sm_grants"."display_name", "sm_grants"."end_user_id", "sm_grants"."token ...
+      80  31.1%        320   7.5%        0     0      0  SELECT "sm_grants"."id", "sm_grants"."environment", "sm_grants"."parent_id", "sm_grants"."display_name", "sm_grants"."end_user_id", "sm_grants"."token ...
+      55  21.4%        165   3.9%        0     0      0  SELECT "sm_grants"."id", "sm_grants"."environment", "sm_grants"."parent_id", "sm_grants"."display_name", "sm_grants"."end_user_id", "sm_grants"."token ...
+       1   0.4%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.4%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+top 10 by calls:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      80  31.1%        320   7.5%        0     0      0  SELECT "sm_grants"."id", "sm_grants"."environment", "sm_grants"."parent_id", "sm_grants"."display_name", "sm_grants"."end_user_id", "sm_grants"."token ...
+      65  25.3%       2868  67.0%        0     0      0  SELECT "sm_grant_calls"."id", "sm_grant_calls"."environment", "sm_grant_calls"."grant_id", "sm_grant_calls"."integration", "sm_grant_calls"."connectio ...
+      55  21.4%        929  21.7%        0     0      0  SELECT "sm_grants"."id", "sm_grants"."environment", "sm_grants"."parent_id", "sm_grants"."display_name", "sm_grants"."end_user_id", "sm_grants"."token ...
+      55  21.4%        165   3.9%        0     0      0  SELECT "sm_grants"."id", "sm_grants"."environment", "sm_grants"."parent_id", "sm_grants"."display_name", "sm_grants"."end_user_id", "sm_grants"."token ...
+       1   0.4%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.4%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+## workload security events: session revoked for 5 end users
+result digest: ea1c20a6e7a9d2be  (events: 5)
+statements: 50  buffers: 747  distinct texts: 5  wal bytes: 208712
+
+top 10 by buffers:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      38  76.0%        635  85.0%        0     0      0  UPDATE "sm_grants" SET "revoked_at" = COALESCE(revoked_at, $1) WHERE (("sm_grants"."id" = $2) AND ("sm_grants"."environment" = $3))
+       5  10.0%         79  10.6%        0     0      0  SELECT "sm_grants"."id", "sm_grants"."environment", "sm_grants"."parent_id", "sm_grants"."display_name", "sm_grants"."end_user_id", "sm_grants"."token ...
+       5  10.0%         33   4.4%        0     0      0  INSERT INTO sm_assertion_uses (key_hash, expires_at) VALUES ($1, $2) ON CONFLICT (key_hash) DO UPDATE SET expires_at = EXCLUDED.expires_at WHERE sm_as ...
+       1   2.0%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   2.0%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+top 10 by calls:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      38  76.0%        635  85.0%        0     0      0  UPDATE "sm_grants" SET "revoked_at" = COALESCE(revoked_at, $1) WHERE (("sm_grants"."id" = $2) AND ("sm_grants"."environment" = $3))
+       5  10.0%         33   4.4%        0     0      0  INSERT INTO sm_assertion_uses (key_hash, expires_at) VALUES ($1, $2) ON CONFLICT (key_hash) DO UPDATE SET expires_at = EXCLUDED.expires_at WHERE sm_as ...
+       5  10.0%         79  10.6%        0     0      0  SELECT "sm_grants"."id", "sm_grants"."environment", "sm_grants"."parent_id", "sm_grants"."display_name", "sm_grants"."end_user_id", "sm_grants"."token ...
+       1   2.0%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   2.0%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+grant state digest after the workload: 696fd3ac7440723c
+reads of all grants of the environment: 0 for 55 requests and 5 events
+
+## workload refresh sweep: 120 ticks of 30 s
+result digest: 1b72fba78c3572a6  (ticks: 120; refreshed: 725; skipped: 92800)
+statements: 6129  buffers: 124098  distinct texts: 9  wal bytes: 5104330
+
+top 10 by buffers:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+     936  15.3%      82941  66.8%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+     725  11.8%      15448  12.4%        0     0      0  UPDATE "sm_connections" SET "environment" = $1, "provider_config_key" = $2, "connection_id" = $3, "provider" = $4, "credentials" = $5, "credentials_ex ...
+     116   1.9%      11272   9.1%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+    2175  35.5%       6526   5.3%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+     725  11.8%       4006   3.2%        0     0      0  INSERT INTO sm_leases (name, owner, until) VALUES ($1, $2, $3) ON CONFLICT (name) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until WHERE s ...
+     725  11.8%       3180   2.6%        0     0      0  DELETE FROM "sm_leases" WHERE (("sm_leases"."name" = $1) AND ("sm_leases"."owner" = $2))
+     725  11.8%        725   0.6%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+       1   0.0%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.0%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+top 10 by calls:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+    2175  35.5%       6526   5.3%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+     936  15.3%      82941  66.8%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+     725  11.8%       3180   2.6%        0     0      0  DELETE FROM "sm_leases" WHERE (("sm_leases"."name" = $1) AND ("sm_leases"."owner" = $2))
+     725  11.8%       4006   3.2%        0     0      0  INSERT INTO sm_leases (name, owner, until) VALUES ($1, $2, $3) ON CONFLICT (name) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until WHERE s ...
+     725  11.8%        725   0.6%        0     0      0  SELECT "sm_integrations"."environment", "sm_integrations"."unique_key", "sm_integrations"."provider", "sm_integrations"."display_name", "sm_integratio ...
+     725  11.8%      15448  12.4%        0     0      0  UPDATE "sm_connections" SET "environment" = $1, "provider_config_key" = $2, "connection_id" = $3, "provider" = $4, "credentials" = $5, "credentials_ex ...
+     116   1.9%      11272   9.1%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+       1   0.0%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.0%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+sweep fixture: 800 expired connections with no refresh token, 160 exhausted
+connection state digest after the workload: 77528f33e545a1ed
+sweep pages: 1052 statements, 94213 buffers
+
+## plan of a sweep page with a cursor
+Limit (actual rows=100 loops=1)
+  Buffers: shared hit=101
+  ->  Index Scan using sm_connections_expiry on sm_connections (actual rows=100 loops=1)
+        Index Cond: ((credentials_expires_at < '2026-05-29 00:26:40+00'::timestamp with time zone) AND (ROW(credentials_expires_at, id) > ROW('2025-11-27 03:26:40+00'::timestamp with time zone, 'bc822936-f994-4166-91fe-73b5b20e1905'::uuid)))
+        Buffers: shared hit=101
+Planning:
+  Buffers: shared hit=89
+
+cursor fixture: feed-model records by connection [5463, 2731, 1821, 1366, 1093, 910, 780, 683, 607, 546]; grant calls 32000
+
+## workload record reads: GET /records, first load + 5 polls + modified_after load, 10 connections
+result digest: c123017323e46e9f  (first load pages: 165; polls: 50; modified_after pages: 92)
+statements: 616  buffers: 6456  distinct texts: 7  wal bytes: 0
+
+top 10 by buffers:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+     205  33.3%       3484  54.0%        0     0      0  SELECT "sm_records"."connection", "sm_records"."model", "sm_records"."id", "sm_records"."external_id", "sm_records"."data", "sm_records"."data_hash",  ...
+      82  13.3%       1663  25.8%        0     0      0  SELECT "sm_records"."connection", "sm_records"."model", "sm_records"."id", "sm_records"."external_id", "sm_records"."data", "sm_records"."data_hash",  ...
+     307  49.8%        921  14.3%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      10   1.6%        268   4.2%        0     0      0  SELECT "sm_records"."connection", "sm_records"."model", "sm_records"."id", "sm_records"."external_id", "sm_records"."data", "sm_records"."data_hash",  ...
+      10   1.6%        120   1.9%        0     0      0  SELECT "sm_records"."connection", "sm_records"."model", "sm_records"."id", "sm_records"."external_id", "sm_records"."data", "sm_records"."data_hash",  ...
+       1   0.2%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.2%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+top 10 by calls:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+     307  49.8%        921  14.3%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+     205  33.3%       3484  54.0%        0     0      0  SELECT "sm_records"."connection", "sm_records"."model", "sm_records"."id", "sm_records"."external_id", "sm_records"."data", "sm_records"."data_hash",  ...
+      82  13.3%       1663  25.8%        0     0      0  SELECT "sm_records"."connection", "sm_records"."model", "sm_records"."id", "sm_records"."external_id", "sm_records"."data", "sm_records"."data_hash",  ...
+      10   1.6%        120   1.9%        0     0      0  SELECT "sm_records"."connection", "sm_records"."model", "sm_records"."id", "sm_records"."external_id", "sm_records"."data", "sm_records"."data_hash",  ...
+      10   1.6%        268   4.2%        0     0      0  SELECT "sm_records"."connection", "sm_records"."model", "sm_records"."id", "sm_records"."external_id", "sm_records"."data", "sm_records"."data_hash",  ...
+       1   0.2%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.2%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+cursor reads of sm_records: 307 statements, 5535 buffers
+
+## workload record prunes: PATCH /records/prune to the middle, 10 connections
+result digest: 9126a3fd2ec2a527  (prune calls: 20)
+statements: 122  buffers: 148672  distinct texts: 8  wal bytes: 5562866
+
+top 10 by buffers:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      20  16.4%     126051  84.8%        0     0      0  UPDATE sm_records SET data = $7, pruned_at = $6 WHERE (connection, model, id) IN (SELECT connection, model, id FROM sm_records WHERE connection = $1 A ...
+      20  16.4%      22481  15.1%        0     0      0  SELECT EXISTS (SELECT "sm_records"."connection", "sm_records"."model", "sm_records"."id", "sm_records"."external_id", "sm_records"."data", "sm_records ...
+      20  16.4%         80   0.1%        0     0      0  SELECT "sm_connections"."id" FROM "sm_connections" WHERE ("sm_connections"."id" = $1) LIMIT $2 FOR KEY SHARE
+      20  16.4%         60   0.0%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      20  16.4%          0   0.0%        0     0      0  BEGIN
+      20  16.4%          0   0.0%        0     0      0  COMMIT
+       1   0.8%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.8%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+top 10 by calls:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      20  16.4%          0   0.0%        0     0      0  BEGIN
+      20  16.4%          0   0.0%        0     0      0  COMMIT
+      20  16.4%         80   0.1%        0     0      0  SELECT "sm_connections"."id" FROM "sm_connections" WHERE ("sm_connections"."id" = $1) LIMIT $2 FOR KEY SHARE
+      20  16.4%         60   0.0%        0     0      0  SELECT "sm_connections"."id", "sm_connections"."environment", "sm_connections"."provider_config_key", "sm_connections"."connection_id", "sm_connection ...
+      20  16.4%      22481  15.1%        0     0      0  SELECT EXISTS (SELECT "sm_records"."connection", "sm_records"."model", "sm_records"."id", "sm_records"."external_id", "sm_records"."data", "sm_records ...
+      20  16.4%     126051  84.8%        0     0      0  UPDATE sm_records SET data = $7, pruned_at = $6 WHERE (connection, model, id) IN (SELECT connection, model, id FROM sm_records WHERE connection = $1 A ...
+       1   0.8%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.8%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+cursor reads of sm_records: 40 statements, 148532 buffers
+
+## workload audit export: GET /audit/ocsf, full export + 20 polls
+result digest: 1c20f46f65284f94  (export pages: 69; polls: 20)
+statements: 336  buffers: 108905  distinct texts: 6  wal bytes: 0
+
+top 10 by buffers:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+      88  26.2%      67637  62.1%        0     0      0  SELECT "sm_grant_calls"."id", "sm_grant_calls"."environment", "sm_grant_calls"."grant_id", "sm_grant_calls"."integration", "sm_grant_calls"."connectio ...
+     157  46.7%      40059  36.8%        0     0      0  SELECT "sm_grants"."id", "sm_grants"."environment", "sm_grants"."parent_id", "sm_grants"."display_name", "sm_grants"."end_user_id", "sm_grants"."token ...
+       1   0.3%        857   0.8%        0     0      0  SELECT "sm_grant_calls"."id", "sm_grant_calls"."environment", "sm_grant_calls"."grant_id", "sm_grant_calls"."integration", "sm_grant_calls"."connectio ...
+      88  26.2%        352   0.3%        0     0      0  SELECT "sm_grant_calls"."seq" FROM "sm_grant_calls" WHERE (("sm_grant_calls"."environment" = $1) AND ("sm_grant_calls"."id" = $2)) LIMIT $3
+       1   0.3%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.3%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+top 10 by calls:
+   calls calls%    buffers  cost% fullscan  sort autoix  statement
+     157  46.7%      40059  36.8%        0     0      0  SELECT "sm_grants"."id", "sm_grants"."environment", "sm_grants"."parent_id", "sm_grants"."display_name", "sm_grants"."end_user_id", "sm_grants"."token ...
+      88  26.2%      67637  62.1%        0     0      0  SELECT "sm_grant_calls"."id", "sm_grant_calls"."environment", "sm_grant_calls"."grant_id", "sm_grant_calls"."integration", "sm_grant_calls"."connectio ...
+      88  26.2%        352   0.3%        0     0      0  SELECT "sm_grant_calls"."seq" FROM "sm_grant_calls" WHERE (("sm_grant_calls"."environment" = $1) AND ("sm_grant_calls"."id" = $2)) LIMIT $3
+       1   0.3%        857   0.8%        0     0      0  SELECT "sm_grant_calls"."id", "sm_grant_calls"."environment", "sm_grant_calls"."grant_id", "sm_grant_calls"."integration", "sm_grant_calls"."connectio ...
+       1   0.3%          0   0.0%        0     0      0  SET CLIENT_ENCODING TO 'UTF8'
+       1   0.3%          0   0.0%        0     0      0  SET TIME ZONE 'UTC'
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+cursor reads of sm_grant_calls: 89 statements, 68494 buffers
+
+audit export grant reads: 157 statements, 40059 buffers, for 89 pages
+
+feed state digest after the prunes: b23c14bca671b7bc
+
+## plans of the cursor reads and of the audit grant reads
+-- SELECT "sm_records"."connection", "sm_records"."model", "sm_records"."id", "sm_records"."external_id", "sm_records"."data", "sm_records"."data_hash", "sm_records"."created_at", "sm_records"."updated_at", "sm_records"."deleted_at", "sm_records"."pruned_at" FROM "sm_records" WHERE (("sm_records"."connection" = $1) AND ("sm_records"."model" = $2)) ORDER BY "sm_records"."updated_at" ASC, "sm_records"."id" ASC LIMIT $3
+Limit
+  ->  Index Scan using sm_records_cursor on sm_records
+        Index Cond: ((connection = $1) AND (model = $2))
+
+-- SELECT "sm_records"."connection", "sm_records"."model", "sm_records"."id", "sm_records"."external_id", "sm_records"."data", "sm_records"."data_hash", "sm_records"."created_at", "sm_records"."updated_at", "sm_records"."deleted_at", "sm_records"."pruned_at" FROM "sm_records" WHERE ((("sm_records"."connection" = $1) AND ("sm_records"."model" = $2)) AND ("sm_records"."updated_at" >= $3)) ORDER BY "sm_records"."updated_at" ASC, "sm_records"."id" ASC LIMIT $4
+Limit
+  ->  Index Scan using sm_records_cursor on sm_records
+        Index Cond: ((connection = $1) AND (model = $2) AND (updated_at >= $3))
+
+-- SELECT "sm_records"."connection", "sm_records"."model", "sm_records"."id", "sm_records"."external_id", "sm_records"."data", "sm_records"."data_hash", "sm_records"."created_at", "sm_records"."updated_at", "sm_records"."deleted_at", "sm_records"."pruned_at" FROM "sm_records" WHERE ((("sm_records"."connection" = $1) AND ("sm_records"."model" = $2)) AND ROW("sm_records"."updated_at", "sm_records"."id") > ROW($3, $4)) ORDER BY "sm_records"."updated_at" ASC, "sm_records"."id" ASC LIMIT $5
+Limit
+  ->  Index Scan using sm_records_cursor on sm_records
+        Index Cond: ((connection = $1) AND (model = $2) AND (ROW(updated_at, id) > ROW($3, $4)))
+
+-- SELECT "sm_records"."connection", "sm_records"."model", "sm_records"."id", "sm_records"."external_id", "sm_records"."data", "sm_records"."data_hash", "sm_records"."created_at", "sm_records"."updated_at", "sm_records"."deleted_at", "sm_records"."pruned_at" FROM "sm_records" WHERE (((("sm_records"."connection" = $1) AND ("sm_records"."model" = $2)) AND ROW("sm_records"."updated_at", "sm_records"."id") > ROW($3, $4)) AND ("sm_records"."updated_at" >= $5)) ORDER BY "sm_records"."updated_at" ASC, "sm_records"."id" ASC LIMIT $6
+Limit
+  ->  Index Scan using sm_records_cursor on sm_records
+        Index Cond: ((connection = $1) AND (model = $2) AND (ROW(updated_at, id) > ROW($3, $4)) AND (updated_at >= $5))
+
+-- SELECT EXISTS (SELECT "sm_records"."connection", "sm_records"."model", "sm_records"."id", "sm_records"."external_id", "sm_records"."data", "sm_records"."data_hash", "sm_records"."created_at", "sm_records"."updated_at", "sm_records"."deleted_at", "sm_records"."pruned_at" FROM "sm_records" WHERE (((("sm_records"."connection" = $1) AND ("sm_records"."model" = $2)) AND ("sm_records"."data" != $3)) AND (("sm_records"."updated_at" < $4) OR (("sm_records"."updated_at" = $5) AND ("sm_records"."id" <= $6)))))
+Result
+  InitPlan 1 (returns $0)
+    ->  Index Scan using sm_records_pkey on sm_records
+          Index Cond: ((connection = $1) AND (model = $2))
+          Filter: ((data <> $3) AND ((updated_at < $4) OR ((updated_at = $5) AND (id <= $6))))
+
+-- UPDATE sm_records SET data = $7, pruned_at = $6 WHERE (connection, model, id) IN (SELECT connection, model, id FROM sm_records WHERE connection = $1 AND model = $2 AND data <> $8 AND (updated_at < $3 OR (updated_at = $3 AND id <= $4)) ORDER BY updated_at, id LIMIT $5 FOR UPDATE)
+Update on sm_records
+  ->  Nested Loop
+        ->  HashAggregate
+              Group Key: "ANY_subquery".connection, "ANY_subquery".model, "ANY_subquery".id
+              ->  Subquery Scan on "ANY_subquery"
+                    ->  Limit
+                          ->  LockRows
+                                ->  Index Scan using sm_records_cursor on sm_records sm_records_1
+                                      Index Cond: ((connection = $1) AND (model = $2))
+                                      Filter: ((data <> $8) AND ((updated_at < $3) OR ((updated_at = $3) AND (id <= $4))))
+        ->  Index Scan using sm_records_pkey on sm_records
+              Index Cond: ((connection = "ANY_subquery".connection) AND (model = "ANY_subquery".model) AND (id = "ANY_subquery".id))
+
+-- SELECT "sm_grant_calls"."id", "sm_grant_calls"."environment", "sm_grant_calls"."grant_id", "sm_grant_calls"."integration", "sm_grant_calls"."connection_id", "sm_grant_calls"."method", "sm_grant_calls"."path", "sm_grant_calls"."status", "sm_grant_calls"."verdict", "sm_grant_calls"."at", "sm_grant_calls"."goal", "sm_grant_calls"."intent" FROM "sm_grant_calls" WHERE ("sm_grant_calls"."environment" = $1) ORDER BY "sm_grant_calls"."seq" ASC LIMIT $2
+Limit
+  ->  Index Scan using sm_grant_calls_env_seq on sm_grant_calls
+        Index Cond: (environment = $1)
+
+-- SELECT "sm_grant_calls"."id", "sm_grant_calls"."environment", "sm_grant_calls"."grant_id", "sm_grant_calls"."integration", "sm_grant_calls"."connection_id", "sm_grant_calls"."method", "sm_grant_calls"."path", "sm_grant_calls"."status", "sm_grant_calls"."verdict", "sm_grant_calls"."at", "sm_grant_calls"."goal", "sm_grant_calls"."intent" FROM "sm_grant_calls" WHERE (("sm_grant_calls"."environment" = $1) AND ("sm_grant_calls"."seq" > $2)) ORDER BY "sm_grant_calls"."seq" ASC LIMIT $3
+Limit
+  ->  Index Scan using sm_grant_calls_env_seq on sm_grant_calls
+        Index Cond: ((environment = $1) AND (seq > $2))
+
+-- SELECT "sm_grants"."id", "sm_grants"."environment", "sm_grants"."parent_id", "sm_grants"."display_name", "sm_grants"."end_user_id", "sm_grants"."token_hash", "sm_grants"."integrations", "sm_grants"."expires_at", "sm_grants"."max_uses", "sm_grants"."uses", "sm_grants"."created_at", "sm_grants"."revoked_at", "sm_grants"."last_used_at", "sm_grants"."require_purpose", "sm_grants"."require_dpop", "sm_grants"."dpop_jkt", "sm_grants"."actor_issuer", "sm_grants"."actor_subject", "sm_grants"."approval" FROM "sm_grants" WHERE (("sm_grants"."environment" = $1) AND ("sm_grants"."id" = ANY($2)))
+Bitmap Heap Scan on sm_grants
+  Recheck Cond: (id = ANY ($2))
+  Filter: (environment = $1)
+  ->  Bitmap Index Scan on sm_grants_pkey
+        Index Cond: (id = ANY ($2))
+
+
+
+## webhook signing key reads (no webhook URL set)
+tick 0, sync status 0, proxy 0, connections 0, records 0, webhooks 0, imports 0, grants 0, grant reads 0, security events 0, refresh sweep 0; all workloads 0

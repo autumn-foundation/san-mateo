@@ -1200,6 +1200,21 @@ pub trait Store: Send + Sync + 'static {
     async fn insert_grant(&self, row: GrantRow) -> Result<()>;
     /// Reads a grant of an environment.
     async fn get_grant(&self, env: &str, id: Uuid) -> Result<Option<GrantRow>>;
+    /// Reads the grants of `env` with the ids `ids`. An id with no grant in
+    /// `env` has no entry, and a repeated id has one. The order is not
+    /// fixed.
+    ///
+    /// The audit export uses it to read the grants of a page in one store
+    /// operation. The default reads each id with [`Store::get_grant`]. A
+    /// store overrides it with one statement.
+    async fn get_grants(&self, env: &str, ids: &[Uuid]) -> Result<Vec<GrantRow>> {
+        let ids: std::collections::BTreeSet<Uuid> = ids.iter().copied().collect();
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in ids {
+            rows.extend(self.get_grant(env, id).await?);
+        }
+        Ok(rows)
+    }
     /// Finds a grant by the lookup hash of its token.
     async fn get_grant_by_hash(&self, token_hash: &str) -> Result<Option<GrantRow>>;
     /// Lists the grants of an environment, sorted by creation time and id.

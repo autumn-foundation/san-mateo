@@ -84,6 +84,7 @@ where
     mcp_refresh_revoke_and_purge(make().await).await;
     assertion_uses(make().await).await;
     grants(make().await).await;
+    grants_by_id(make().await).await;
     end_user_grants_are_a_part_of_the_list(make().await).await;
     grant_charges_are_all_or_nothing(make().await).await;
     grant_rate_windows(make().await).await;
@@ -2271,6 +2272,49 @@ pub async fn end_user_grants_are_a_part_of_the_list(s: Arc<dyn Store>) {
         s.list_end_user_grants(&env(), "owner-1").await.unwrap(),
         Vec::new()
     );
+}
+
+/// `get_grants` gives the full row of each id in the environment, as
+/// `get_grant` does, and no row for an id of another environment or an
+/// unknown id.
+pub async fn grants_by_id(s: Arc<dyn Store>) {
+    let (e, other) = (env(), env());
+    let root = grant(&e, None, 2, None);
+    let mut child = grant(&e, Some(root.id), 3, Some(5));
+    child.revoked_at = Some(t(9));
+    child.actor = Some(GrantActor {
+        issuer: "https://idp.example.com".to_owned(),
+        subject: "agent-1".to_owned(),
+    });
+    let mut expired = grant(&e, None, 1, None);
+    expired.expires_at = t(2);
+    let left_out = grant(&e, None, 4, None);
+    let elsewhere = grant(&other, None, 1, None);
+    for g in [&root, &child, &expired, &left_out, &elsewhere] {
+        s.insert_grant(g.clone()).await.unwrap();
+    }
+    let sorted = |mut rows: Vec<GrantRow>| {
+        rows.sort_by_key(|r| r.id);
+        rows
+    };
+    // Each row is the row of `get_grant`, also for a revoked and an expired
+    // grant. The other grants of the environment are not in the reply.
+    let ids = [expired.id, child.id, root.id];
+    let got = sorted(s.get_grants(&e, &ids).await.unwrap());
+    assert_eq!(got, sorted(vec![root.clone(), child.clone(), expired]));
+    for g in got {
+        assert_eq!(s.get_grant(&e, g.id).await.unwrap(), Some(g));
+    }
+    // Another environment, an unknown id: no row. A repeated id: one row.
+    let ids = [root.id, elsewhere.id, Uuid::new_v4(), root.id];
+    assert_eq!(s.get_grants(&e, &ids).await.unwrap(), vec![root.clone()]);
+    assert_eq!(
+        s.get_grants(&other, &ids).await.unwrap(),
+        vec![elsewhere.clone()]
+    );
+    assert!(s.get_grants(&env(), &ids).await.unwrap().is_empty());
+    // No ids: no rows.
+    assert!(s.get_grants(&e, &[]).await.unwrap().is_empty());
 }
 
 pub async fn grants(s: Arc<dyn Store>) {
