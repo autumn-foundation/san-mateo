@@ -181,7 +181,7 @@ flowchart LR
 1. Backend: `POST /connect/sessions` gives `{token, connect_link, expires_at}`.
 2. Browser: `GET /oauth/connect/{integration}?connect_session_token=...`.
 3. San Mateo stores an OAuth session (state hash, sealed PKCE verifier, connection config). It replies 302 to the provider.
-4. Provider: redirect to `GET /oauth/callback?code&state`.
+4. Provider: redirect to `GET /oauth/callback?code&state`, or to `GET /oauth/callback/{integration}` with `custom.own_callback` (ADR 0058).
 5. San Mateo takes the session (single use) and posts the token request.
 6. San Mateo parses the reply, seals the credentials and stores the connection.
 7. San Mateo sends the `auth` webhook and shows a result page.
@@ -232,7 +232,7 @@ flowchart LR
 
 San Mateo uses the same paths and JSON shapes as the Nango public API for:
 `/connect/sessions`, `/connect/sessions/reconnect`, `/connect/session`,
-`/oauth/connect/:key`, `/oauth/callback`, `/oauth2/auth/:key`,
+`/oauth/connect/:key`, `/oauth/callback`, `/oauth/callback/:key`, `/oauth2/auth/:key`,
 `/api-auth/api-key/:key`, `/api-auth/basic/:key`,
 `/auth/unauthenticated/:key`, `/connections`, `/connections/:id`,
 `/connections/metadata`, `/connection`, `/connection/:id`,

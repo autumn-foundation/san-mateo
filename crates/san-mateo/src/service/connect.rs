@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     CONNECT_TOKEN_PREFIX, ConnectOptions, ConnectSession, ConnectSessionCreated,
-    ConnectSessionInput, Connection, ImportConnection, SanMateo, invalid,
+    ConnectSessionInput, Connection, ImportConnection, OWN_CALLBACK, SanMateo, invalid,
 };
 use crate::credentials::{ClientCredentials, Credentials, OAuth2Credentials};
 use crate::error::{Error, Result};
@@ -594,12 +594,54 @@ impl SanMateo {
         )
     }
 
-    pub(super) fn redirect_uri(&self, env: &str) -> Result<String> {
+    fn shared_redirect_uri(&self, env: &str) -> Result<String> {
         Ok(self
             .environment(env)?
             .callback_url
             .clone()
             .unwrap_or_else(|| self.server_callback_url()))
+    }
+
+    /// The redirect URI of an integration with [`OWN_CALLBACK`]: the
+    /// callback URL of the environment with the integration key as one more
+    /// path segment.
+    fn own_redirect_uri(&self, env: &str, key: &str) -> Result<String> {
+        let mut url = url::Url::parse(&self.shared_redirect_uri(env)?)
+            .map_err(|_| invalid("the callback URL of the environment is not valid"))?;
+        url.path_segments_mut()
+            .map_err(|()| invalid("the callback URL of the environment has no path"))?
+            .pop_if_empty()
+            .push(key);
+        Ok(url.into())
+    }
+
+    /// The redirect URI that a flow of `integration` sends to the provider.
+    pub(super) fn redirect_uri(&self, integration: &IntegrationRow) -> Result<String> {
+        if integration
+            .custom
+            .get(OWN_CALLBACK)
+            .is_some_and(|v| v == "true")
+        {
+            self.own_redirect_uri(&integration.environment, &integration.unique_key)
+        } else {
+            self.shared_redirect_uri(&integration.environment)
+        }
+    }
+
+    /// True when a callback at `callback` can end the flow `row`.
+    /// `callback` is the integration key in the callback path, `None` for
+    /// the shared callback.
+    ///
+    /// The provider sends the code to the redirect URI of the flow that it
+    /// saw. So a code that arrives at another callback than the one of `row`
+    /// is a code of another flow, and the token endpoint of `row` must not
+    /// get it (mix-up, RFC 9700, section 4.4).
+    fn callback_fits(&self, row: &OAuthSessionRow, callback: Option<&str>) -> bool {
+        let key = &row.provider_config_key;
+        let own = self
+            .own_redirect_uri(&row.environment, key)
+            .is_ok_and(|uri| uri == row.redirect_uri);
+        callback.map_or(!own, |c| own && c == key)
     }
 
     /// True when an environment has a callback URL on another origin or
@@ -650,7 +692,6 @@ impl SanMateo {
                 "the authorization parameter {k} is reserved"
             )));
         }
-        let env = t.session.environment.clone();
         let mut cfg = self.connection_config(
             &t.provider,
             options.connection_config,
@@ -692,7 +733,7 @@ impl SanMateo {
             .clone()
             .ok_or_else(|| Error::MissingField("client_id".to_owned()))?;
         let scopes = Self::requested_scopes(&t.integration, &t.provider);
-        let redirect_uri = self.redirect_uri(&env)?;
+        let redirect_uri = self.redirect_uri(&t.integration)?;
         let state = self.random_token(32);
         let state_hash = self.inner.keys.lookup_hash(&state);
         let verifier = t.provider.uses_pkce().then(|| self.random_token(32));
@@ -800,13 +841,39 @@ impl SanMateo {
         })
     }
 
-    /// Ends an `OAuth2` flow with the callback query.
+    /// Ends an `OAuth2` flow with the query of the shared callback
+    /// (`/oauth/callback`).
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidOAuthState`], [`Error::Provider`] when the provider
-    /// gives an error or the code exchange fails.
+    /// [`Error::InvalidOAuthState`], also for a flow of an integration with
+    /// [`OWN_CALLBACK`]. [`Error::Provider`] when the provider gives an error
+    /// or the code exchange fails.
     pub async fn oauth_callback(&self, query: &BTreeMap<String, String>) -> Result<Connection> {
+        self.end_flow(None, query).await
+    }
+
+    /// Ends an `OAuth2` flow with the query of the callback of one
+    /// integration (`/oauth/callback/{key}`, see [`OWN_CALLBACK`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidOAuthState`], also for a flow of another integration
+    /// or of the shared callback. [`Error::Provider`] when the provider
+    /// gives an error or the code exchange fails.
+    pub async fn oauth_callback_of(
+        &self,
+        integration: &str,
+        query: &BTreeMap<String, String>,
+    ) -> Result<Connection> {
+        self.end_flow(Some(integration), query).await
+    }
+
+    async fn end_flow(
+        &self,
+        callback: Option<&str>,
+        query: &BTreeMap<String, String>,
+    ) -> Result<Connection> {
         let state = flow_state(query).ok_or(Error::InvalidOAuthState)?;
         let state_hash = self.inner.keys.lookup_hash(&state);
         let row = self
@@ -816,6 +883,13 @@ impl SanMateo {
             .await?
             .ok_or(Error::InvalidOAuthState)?;
         if !session_live(self.now_ms(), crate::clock::to_ms(row.expires_at)) {
+            return Err(Error::InvalidOAuthState);
+        }
+        if !self.callback_fits(&row, callback) {
+            tracing::warn!(
+                integration = %row.provider_config_key,
+                "an OAuth callback came to the callback URL of another flow"
+            );
             return Err(Error::InvalidOAuthState);
         }
         // The state is now used. Finish in a tracked task: a dropped request

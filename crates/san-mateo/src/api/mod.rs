@@ -120,6 +120,7 @@ pub const ROUTES: &[RouteSpec] = &[
     open("GET", "/connect"),
     open("GET", "/oauth/connect/{key}"),
     open("GET", "/oauth/callback"),
+    open("GET", "/oauth/callback/{key}"),
     open("POST", "/oauth2/auth/{key}"),
     open("POST", "/api-auth/api-key/{key}"),
     open("POST", "/api-auth/basic/{key}"),
@@ -312,6 +313,7 @@ pub fn router(san: SanMateo) -> Router {
         .route("/connect", get(html::connect_page))
         .route("/oauth/connect/{key}", get(oauth_connect))
         .route("/oauth/callback", get(html::oauth_callback))
+        .route("/oauth/callback/{key}", get(html::oauth_callback_of))
         .route("/oauth2/auth/{key}", post(connect_client_credentials))
         .route("/api-auth/api-key/{key}", post(connect_api_key))
         .route("/api-auth/basic/{key}", post(connect_basic))

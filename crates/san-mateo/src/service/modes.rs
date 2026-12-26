@@ -26,6 +26,26 @@ const RESERVED_FIELDS: &[&str] = &["type", "token", "expires_at", "raw"];
 /// example `https://github.com/apps/my-app`.
 pub const APP_LINK: &str = "app_link";
 
+/// The integration `custom` key that gives the integration its own callback
+/// URL, `<callback URL>/<integration key>`. The values are `true` and
+/// `false` (the default: the shared callback URL).
+///
+/// With one callback URL for all integrations, a malicious provider can get
+/// a code of another integration (mix-up, RFC 9700, section 4.4). Register
+/// only the new URL at the provider, and remove the shared one.
+pub const OWN_CALLBACK: &str = "own_callback";
+
+/// Refuses a value of [`OWN_CALLBACK`] that is not `true` or `false`, so a
+/// wrong value does not look like the option is on.
+pub(super) fn check_own_callback(custom: &BTreeMap<String, String>) -> Result<()> {
+    match custom.get(OWN_CALLBACK).map(String::as_str) {
+        None | Some("true" | "false") => Ok(()),
+        Some(_) => Err(invalid(format!(
+            "custom {OWN_CALLBACK} must be \"true\" or \"false\""
+        ))),
+    }
+}
+
 /// Returns the flow state of an `OAuth1` temporary token. A random state
 /// never has the `oauth1:` prefix.
 pub(super) fn oauth1_state(oauth_token: &str) -> String {
@@ -285,7 +305,7 @@ impl SanMateo {
         let state = self.random_token(32);
         url.query_pairs_mut().append_pair("state", &state);
         let state_hash = self.inner.keys.lookup_hash(&state);
-        let redirect_uri = self.redirect_uri(&t.session.environment)?;
+        let redirect_uri = self.redirect_uri(&t.integration)?;
         self.insert_flow(t, state_hash, None, cfg, redirect_uri)
             .await?;
         Ok(url.into())
@@ -430,7 +450,7 @@ impl SanMateo {
                 .into_iter()
                 .collect::<Vec<_>>(),
         )?;
-        let redirect_uri = self.redirect_uri(&t.session.environment)?;
+        let redirect_uri = self.redirect_uri(&t.integration)?;
         let nonce = self.random_token(16);
         let signer = self.oauth1_signer(
             &t.provider,
