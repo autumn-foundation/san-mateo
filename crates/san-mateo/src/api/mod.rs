@@ -1920,16 +1920,6 @@ fn list_reply(key: &str, items: Vec<Value>) -> Value {
     object([(key, Value::Array(items))])
 }
 
-/// Makes the reply `{key: [items], "next_cursor": cursor}` of a page. It
-/// moves the items into the reply, as [`list_reply`] does.
-fn page_reply(key: &str, items: Vec<Value>, next_cursor: Option<String>) -> Value {
-    let mut body = list_reply(key, items);
-    if let Value::Object(m) = &mut body {
-        m.insert("next_cursor".to_owned(), next_cursor.into());
-    }
-    body
-}
-
 /// Turns the reply of the provider into the response of a proxy route.
 fn proxy_response(reply: crate::proxy::ProxyResponse) -> Response {
     let mut res = Response::new(Body::from(reply.body));
@@ -1986,7 +1976,7 @@ async fn list_records(
 }
 
 /// Writes the reply of `GET /records`: the bytes of
-/// `page_reply("records", ..)` for the same page. The records text goes
+/// `{"next_cursor": cursor, "records": [records]}`. The records text goes
 /// into the reply as it is.
 fn records_reply(page: &crate::service::RecordsText) -> ApiResult<Response> {
     let mut body = Vec::with_capacity(page.records.len() + 64);
@@ -2276,18 +2266,5 @@ mod reply_tests {
         let got = list_reply("data", items());
         assert_eq!(got.to_string(), want.to_string());
         assert_eq!(list_reply("data", Vec::new()).to_string(), r#"{"data":[]}"#);
-    }
-
-    #[test]
-    fn page_reply_writes_the_bytes_of_json() {
-        for cursor in [Some("next-1".to_owned()), None] {
-            let want = json!({"records": items(), "next_cursor": cursor.clone()});
-            let got = page_reply("records", items(), cursor);
-            assert_eq!(got.to_string(), want.to_string());
-        }
-        assert_eq!(
-            page_reply("data", Vec::new(), None).to_string(),
-            r#"{"data":[],"next_cursor":null}"#
-        );
     }
 }

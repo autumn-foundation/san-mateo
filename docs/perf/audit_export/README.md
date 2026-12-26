@@ -30,3 +30,25 @@ One event is a tree of about 20 maps. `ocsf_event_in_chain` copies each
 field name, each fixed text and each text of the call into the tree. The
 route writes the tree one time and drops it. DHAT gives 147,400 of the
 155,035 heap blocks to the trees.
+
+## After: each event borrows its call and its grant
+
+`service::ocsf::OcsfEvent` holds references to the call, the grant and the
+chain. `axum::Json` writes each event directly from the rows of the page,
+with no list of the events in memory. The fields are in the order of their
+names, as in a `Value`, so the bytes of the reply do not change. The tests
+in `crates/san-mateo/tests/audit_bytes.rs` are from before the change and
+pass with no change. `SanMateo::audit_ocsf`, `ocsf_event` and
+`ocsf_event_in_chain` still give a `Value`. They make it from the same
+`OcsfEvent`.
+
+| Counter | Before | After | Change |
+|---|---|---|---|
+| Instructions | 128,583,342 | 43,245,606 | -66.4 % |
+| Heap blocks | 155,035 | 7,631 | -95.1 % |
+| Heap bytes | 22,807,283 | 4,821,711 | -78.9 % |
+
+The write of the reply is now 91 % of the call: about 1,300 bytes of JSON
+for each event. The copy of the rows in the `MemoryStore` is 7,017 of the
+7,631 heap blocks. A database store has other costs: `cargo xtask ledger`
+measures them.
