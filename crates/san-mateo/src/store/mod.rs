@@ -95,6 +95,10 @@ pub struct ConnectionRow {
     pub refresh_exhausted: bool,
     /// The row version for compare-and-set writes.
     pub version: i64,
+    /// `false` when no refresh can renew the credentials, such as an `OAuth2`
+    /// token with no refresh token. The refresh sweep does not read such a
+    /// row. A row from before this field has `true` until the sweep reads it.
+    pub refreshable: bool,
 }
 
 impl ConnectionRow {
@@ -979,8 +983,8 @@ pub trait Store: Send + Sync + 'static {
         key: &str,
         connection_id: &str,
     ) -> Result<Option<ConnectionRow>>;
-    /// Lists connections, in all environments, that are not exhausted and
-    /// expire before `before`. Sorted by `(credentials_expires_at, id)`. With
+    /// Lists connections, in all environments, that are refreshable, not
+    /// exhausted and expire before `before`. Sorted by `(credentials_expires_at, id)`. With
     /// `after`, only rows after that `(expiry, id)` come back, for paging.
     async fn connections_expiring_before(
         &self,

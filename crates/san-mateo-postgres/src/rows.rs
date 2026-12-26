@@ -107,6 +107,7 @@ pub struct ConnectionDb {
     pub refresh_attempts: i32,
     pub refresh_exhausted: bool,
     pub version: i64,
+    pub refreshable: bool,
 }
 
 /// The columns that a write changes. `id`, `created_at`, `last_fetched_at` and
@@ -132,6 +133,7 @@ pub struct ConnectionChange {
     pub last_refresh_failure: Option<DateTime<Utc>>,
     pub refresh_attempts: i32,
     pub refresh_exhausted: bool,
+    pub refreshable: bool,
 }
 
 impl ConnectionDb {
@@ -158,6 +160,7 @@ impl ConnectionDb {
             refresh_attempts: i32::try_from(r.refresh_attempts).unwrap_or(i32::MAX),
             refresh_exhausted: r.refresh_exhausted,
             version: r.version,
+            refreshable: r.refreshable,
         })
     }
 
@@ -180,6 +183,7 @@ impl ConnectionDb {
             last_refresh_failure: self.last_refresh_failure,
             refresh_attempts: self.refresh_attempts,
             refresh_exhausted: self.refresh_exhausted,
+            refreshable: self.refreshable,
         }
     }
 
@@ -204,6 +208,7 @@ impl ConnectionDb {
             last_refresh_failure: self.last_refresh_failure,
             refresh_attempts: u32::try_from(self.refresh_attempts).unwrap_or(0),
             refresh_exhausted: self.refresh_exhausted,
+            refreshable: self.refreshable,
             version: self.version,
         })
     }
