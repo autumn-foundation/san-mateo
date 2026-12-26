@@ -14,10 +14,11 @@ use std::collections::hash_map::Entry;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
-use serde_json::{Value, json};
+use serde::ser::{Serialize, SerializeStruct as _, Serializer};
+use serde_json::Value;
 use uuid::Uuid;
 
-use super::txn_token::grant_actor;
+use super::ocsf::OcsfEvent;
 use super::{SanMateo, invalid};
 use crate::error::Result;
 use crate::policy::{
@@ -25,7 +26,7 @@ use crate::policy::{
     GRANT_INVALID_REQUEST, GRANT_METHOD, GRANT_NO_INTEGRATION, GRANT_NO_PURPOSE,
     GRANT_OTHER_END_USER, GRANT_PATH, GRANT_POLICY_DENIED, GRANT_POLICY_UNAVAILABLE,
     GRANT_RATE_LIMITED, GRANT_READ_ONLY, GRANT_REVOKED, GRANT_TOOL, OCSF_INFORMATIONAL, OCSF_LOW,
-    OCSF_MEDIUM, OCSF_SUCCESS, ocsf_outcome,
+    OCSF_MEDIUM,
 };
 use crate::store::{GrantCallRow, GrantRow};
 
@@ -70,18 +71,7 @@ pub const fn verdict_name(verdict: u8) -> &'static str {
     }
 }
 
-/// The OCSF `activity_id` and its name for an HTTP method.
-fn activity(method: &str) -> (u32, &'static str) {
-    match method.to_ascii_uppercase().as_str() {
-        "GET" | "HEAD" | "OPTIONS" => (2, "Read"),
-        "POST" => (1, "Create"),
-        "PUT" | "PATCH" => (3, "Update"),
-        "DELETE" => (4, "Delete"),
-        _ => (99, "Other"),
-    }
-}
-
-const fn severity_name(id: u8) -> &'static str {
+pub(super) const fn severity_name(id: u8) -> &'static str {
     match id {
         OCSF_INFORMATIONAL => "Informational",
         OCSF_LOW => "Low",
@@ -141,95 +131,62 @@ pub fn ocsf_event_in_chain(
     grant: Option<&GrantRow>,
     chain: &ActChain,
 ) -> Value {
-    let (activity_id, activity_name) = activity(&call.method);
-    let (status_id, severity_id) = ocsf_outcome(
-        call.verdict,
-        call.status.is_some(),
-        call.status.unwrap_or(0),
-    );
-    let mut actor = json!({"session": {"uid": call.grant_id.to_string()}});
-    if let Some(g) = grant {
-        actor["user"] = json!({"uid": g.end_user_id, "type_id": 1, "type": "User"});
-        actor["app_name"] = json!(g.display_name);
+    // Each key is a text and no field has a fallible serializer, so the
+    // conversion does not fail.
+    serde_json::to_value(OcsfEvent::new(call, grant, chain)).unwrap_or_default()
+}
+
+/// The rows of one page of the export, and the grants that they name.
+///
+/// As JSON, it is the reply of `GET /audit/ocsf`:
+/// `{"data": [events], "next_cursor": cursor}`.
+pub(crate) struct AuditRows {
+    rows: Vec<GrantCallRow>,
+    /// Each grant of the page and each grant above it. `None`: the grant is
+    /// no longer in the store.
+    grants: HashMap<Uuid, Option<GrantRow>>,
+    /// The chain of each grant in `rows`.
+    chains: HashMap<Uuid, ActChain>,
+    next_cursor: Option<String>,
+}
+
+impl AuditRows {
+    /// The row, the grant and the chain of each event, in order.
+    fn parts(&self) -> impl Iterator<Item = (&GrantCallRow, Option<&GrantRow>, &ActChain)> {
+        const NO_CHAIN: &ActChain = &ActChain {
+            above: Vec::new(),
+            truncated: false,
+        };
+        self.rows.iter().map(|r| {
+            (
+                r,
+                self.grants.get(&r.grant_id).and_then(Option::as_ref),
+                self.chains.get(&r.grant_id).unwrap_or(NO_CHAIN),
+            )
+        })
     }
-    let mut event = json!({
-        "activity_id": activity_id,
-        "activity_name": activity_name,
-        "category_uid": 6,
-        "category_name": "Application Activity",
-        "class_uid": OCSF_API_ACTIVITY,
-        "class_name": "API Activity",
-        "type_uid": OCSF_API_ACTIVITY * 100 + activity_id,
-        "type_name": format!("API Activity: {activity_name}"),
-        "severity_id": severity_id,
-        "severity": severity_name(severity_id),
-        "status_id": status_id,
-        "status": if status_id == OCSF_SUCCESS { "Success" } else { "Failure" },
-        "status_detail": verdict_name(call.verdict),
-        "time": call.at.timestamp_millis(),
-        "metadata": {
-            "version": OCSF_VERSION,
-            "uid": call.id.to_string(),
-            "log_name": "grant_calls",
-            "product": {
-                "name": "San Mateo",
-                "vendor_name": "San Mateo",
-                "version": env!("CARGO_PKG_VERSION"),
-            },
-        },
-        "actor": actor,
-        "api": {
-            "operation": call.method,
-            "service": {"name": call.integration},
-            "request": {"uid": call.id.to_string()},
-        },
-        "http_request": {
-            "http_method": call.method,
-            "url": {"path": call.path},
-        },
-        "cloud": {"provider": "self-hosted"},
-        "src_endpoint": {},
-        "osint": [],
-        "unmapped": {
-            "san_mateo": {
-                "environment": call.environment,
-                "verdict": call.verdict,
-                "act": {"sub": grant_actor(call.grant_id)},
-                "actchain": chain
-                    .above
-                    .iter()
-                    .map(|id| json!({"sub": grant_actor(*id)}))
-                    .collect::<Vec<_>>(),
-            },
-        },
-    });
-    if chain.truncated {
-        event["unmapped"]["san_mateo"]["actchain_truncated"] = json!(true);
+}
+
+impl Serialize for AuditRows {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        /// Writes each event with no list of the events in memory.
+        struct Events<'a>(&'a AuditRows);
+
+        impl Serialize for Events<'_> {
+            fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+                s.collect_seq(
+                    self.0
+                        .parts()
+                        .map(|(call, grant, chain)| OcsfEvent::new(call, grant, chain)),
+                )
+            }
+        }
+
+        let mut reply = s.serialize_struct("AuditRows", 2)?;
+        reply.serialize_field("data", &Events(self))?;
+        reply.serialize_field("next_cursor", &self.next_cursor)?;
+        reply.end()
     }
-    if let Some(code) = call.status {
-        event["http_response"] = json!({"code": code});
-        event["status_code"] = json!(code.to_string());
-    }
-    // The texts are untrusted. They go in `data`, never in a field that a
-    // SIEM rule reads as a fact, such as `message` or `status_detail`.
-    let mut data = serde_json::Map::new();
-    if let Some(goal) = &call.goal {
-        data.insert("goal".to_owned(), json!(goal));
-    }
-    if let Some(intent) = &call.intent {
-        data.insert("intent".to_owned(), json!(intent));
-    }
-    if !data.is_empty() {
-        event["api"]["request"]["data"] = Value::Object(data);
-    }
-    if let Some(conn) = &call.connection_id {
-        event["resources"] = json!([{
-            "type": "connection",
-            "uid": conn,
-            "name": call.integration,
-        }]);
-    }
-    event
 }
 
 impl SanMateo {
@@ -252,6 +209,24 @@ impl SanMateo {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<AuditPage> {
+        let page = self.audit_rows(env, cursor, limit).await?;
+        Ok(AuditPage {
+            events: page
+                .parts()
+                .map(|(call, grant, chain)| ocsf_event_in_chain(call, grant, chain))
+                .collect(),
+            next_cursor: page.next_cursor,
+        })
+    }
+
+    /// Reads the rows of [`SanMateo::audit_ocsf`]. The route writes them
+    /// as JSON with no [`Value`] for each event.
+    pub(crate) async fn audit_rows(
+        &self,
+        env: &str,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<AuditRows> {
         self.environment(env)?;
         if limit == 0 || limit > MAX_AUDIT_PAGE {
             return Err(invalid("limit must be 1 to 1000"));
@@ -271,23 +246,14 @@ impl SanMateo {
                 slot.insert(self.act_chain(env, row.grant_id, &mut grants).await?);
             }
         }
-        let no_chain = ActChain::default();
-        let events = rows
-            .iter()
-            .map(|r| {
-                ocsf_event_in_chain(
-                    r,
-                    grants.get(&r.grant_id).and_then(Option::as_ref),
-                    chains.get(&r.grant_id).unwrap_or(&no_chain),
-                )
-            })
-            .collect();
         let next_cursor = rows
             .last()
             .filter(|_| more)
             .map(|r| encode_cursor(r.at, r.id));
-        Ok(AuditPage {
-            events,
+        Ok(AuditRows {
+            rows,
+            grants,
+            chains,
             next_cursor,
         })
     }
@@ -337,7 +303,9 @@ impl SanMateo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::txn_token::grant_actor;
     use chrono::TimeZone as _;
+    use serde_json::json;
 
     fn call(method: &str, verdict: u8, status: Option<u16>) -> GrantCallRow {
         GrantCallRow {

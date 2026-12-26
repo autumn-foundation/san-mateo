@@ -509,6 +509,12 @@ version change can break the API.
 
 ### Changed
 
+- **The OCSF export writes each event from the row of its call.** `GET
+  /audit/ocsf` made a JSON value for each event, about 20 maps, and
+  dropped it after the write. Now it writes the text directly. The reply
+  keeps its bytes. `cargo xtask bench audit_export` (a page of 1,000
+  events): instructions -66.4 %, heap blocks -95.1 %, heap bytes -78.9 %
+  (`docs/perf/audit_export/README.md`).
 - **`paginate` makes no copy of the records of a page.** Each page was
   copied two times: one time to count the records and one time to return
   them. Now `SanMateo::paginate`, and `paginate` of a sync or an action,

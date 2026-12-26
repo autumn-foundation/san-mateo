@@ -32,6 +32,8 @@ use crate::webhook::{WebhookEvent, WebhookSender, WebhookSettings};
 
 mod api_keys;
 mod audit;
+mod ocsf;
+pub(crate) use audit::AuditRows;
 pub use audit::{
     ActChain, AuditPage, MAX_AUDIT_PAGE, OCSF_API_ACTIVITY, OCSF_VERSION, ocsf_event,
     ocsf_event_in_chain, verdict_name,
