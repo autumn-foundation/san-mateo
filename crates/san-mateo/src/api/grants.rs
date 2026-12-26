@@ -24,8 +24,8 @@ use crate::error::Error;
 use crate::purpose::{CallPurpose, GOAL_HEADER, INTENT_HEADER};
 use crate::service::{
     AuthorizationDetail, DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCall, GrantCreated, GrantRunway,
-    GrantSpec, GrantTree, NarrowSpec, SanMateo, TokenPresentation, from_authorization_details,
-    to_authorization_details, verdict_name,
+    GrantSpec, GrantTree, NarrowSpec, RehearsalSpec, SanMateo, TokenPresentation,
+    from_authorization_details, to_authorization_details, verdict_name,
 };
 use crate::store::{ApprovalMode, GrantCallRow, GrantIntegration};
 
@@ -337,6 +337,71 @@ pub(super) async fn grant_path_fit(
         "since": p.fit.since.map(rfc3339),
         "integrations": integrations,
         "narrow": { "integrations": p.narrow() },
+    }})))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RehearseBody {
+    #[serde(default)]
+    integrations: Option<Vec<GrantIntegration>>,
+    #[serde(default)]
+    authorization_details: Option<Vec<AuthorizationDetail>>,
+    #[serde(default)]
+    max_uses: Option<u64>,
+    #[serde(default)]
+    require_purpose: bool,
+    #[serde(default)]
+    approval: ApprovalMode,
+}
+
+/// `POST /grants/{id}/rehearse`: what a narrower grant would do with the
+/// past calls of the grant and of its children (ADR 0057). It makes no
+/// grant and sends nothing.
+pub(super) async fn rehearse_grant(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let id = grant_id(&id)?;
+    let b: Option<RehearseBody> = body_json(&body)?;
+    let b = b.unwrap_or_default();
+    let spec = RehearsalSpec {
+        integrations: asked_integrations(b.integrations, b.authorization_details)?,
+        max_uses: b.max_uses,
+        require_purpose: b.require_purpose,
+        approval: b.approval,
+    };
+    let r = san.grant_rehearsal(&env, id, spec).await?;
+    let refused_calls: Vec<Value> = r
+        .refused_calls
+        .iter()
+        .map(|g| {
+            json!({
+                "integration": g.integration,
+                "method": g.method,
+                "path": g.path,
+                "reason": verdict_name(g.verdict),
+                "calls": g.calls,
+                "first_at": rfc3339(g.first_at),
+                "last_at": rfc3339(g.last_at),
+            })
+        })
+        .collect();
+    Ok(axum::Json(json!({ "data": {
+        "grant_id": r.grant_id,
+        "grants": r.grants,
+        "calls_read": r.calls_read,
+        "complete": r.complete,
+        "since": r.since.map(rfc3339),
+        "integrations": r.integrations,
+        "calls": r.calls,
+        "allowed": r.allowed,
+        "held": r.held,
+        "refused": r.refused,
+        "refused_groups": r.refused_groups,
+        "refused_calls": refused_calls,
     }})))
 }
 
