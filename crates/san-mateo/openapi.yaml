@@ -315,6 +315,67 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /integrations/{key}/delete-impact:
+    parameters:
+      - $ref: "#/components/parameters/IntegrationKey"
+    get:
+      tags: [Integrations]
+      operationId: getIntegrationDeleteImpact
+      x-scope: "environment:integrations:delete"
+      summary: Tells what a delete of the integration ends. It deletes nothing.
+      description: >-
+        Lists what `DELETE /integrations/{key}` ends: the connections of
+        the integration (with their records and sync states), their end
+        users, the registered syncs and actions of the integration, and
+        each live grant that loses the integration. A `dead` grant lists
+        no other integration and refuses each call after the delete. A
+        `narrowed` grant keeps the integrations in `keeps`. The preview
+        needs the scope of the delete. The reply holds no credential
+        value and no grant token. ADR 0051.
+      responses:
+        "200":
+          description: The delete impact.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [integration, provider, verdict, connections, end_users, syncs, actions, grants, grants_total]
+                    properties:
+                      integration: { type: string }
+                      provider: { type: string }
+                      verdict:
+                        type: string
+                        enum: [none, ends_connections, breaks_grants]
+                        description: >-
+                          `breaks_grants` when a live grant loses the
+                          integration, else `ends_connections` when the
+                          integration has a connection, else `none`.
+                      connections: { type: integer, description: The connections that the delete removes. }
+                      end_users: { type: integer, description: The end users with one or more of these connections. }
+                      syncs: { type: array, items: { type: string }, description: The registered syncs of the integration. }
+                      actions: { type: array, items: { type: string }, description: The registered actions of the integration. }
+                      grants:
+                        type: array
+                        description: The live grants that lose the integration, dead grants first, at most 100.
+                        items:
+                          type: object
+                          required: [id, parent_id, display_name, end_user_id, expires_at, loss, keeps, connected]
+                          properties:
+                            id: { type: string, format: uuid }
+                            parent_id: { type: [string, "null"], format: uuid }
+                            display_name: { type: string }
+                            end_user_id: { type: string }
+                            expires_at: { type: string, format: date-time }
+                            loss: { type: string, enum: [narrowed, dead] }
+                            keeps: { type: array, items: { type: string }, description: The other integrations of the grant. }
+                            connected: { type: boolean, description: The end user of the grant has a connection of the integration now. }
+                      grants_total: { type: integer, description: The number of live grants that lose the integration. }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /connect/sessions:
     post:
       tags: [Connect]
