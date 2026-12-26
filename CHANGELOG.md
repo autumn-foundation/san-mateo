@@ -90,6 +90,12 @@ version change can break the API.
   before it got 202 and revoked nothing. Now a SET revokes when any of its
   events revokes. The receiver is not in a release yet. (#146)
 
+- **The audit export reads the grants of a page together.** `GET
+  /audit/ocsf` read each grant of a page, and each grant above it, with
+  its own statement: up to some hundred for one page. Now it sends one
+  statement for each level of the longest grant chain. The events do not
+  change. New `Store::get_grants`, with a default for a store of your own.
+
 ### Security
 
 - **A remote grant call stays on the route of its integration.**

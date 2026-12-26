@@ -1883,6 +1883,24 @@ impl Store for DoStore {
         .await
     }
 
+    async fn get_grants(&self, env: &str, ids: &[Uuid]) -> Result<Vec<GrantRow>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let env = env.to_owned();
+        // A repeated id gives one row, as in `get_connections`.
+        let mut ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let ids = rows::json(&ids)?;
+        self.read(move |c| {
+            c.prepare(&grants_by_id_sql())?
+                .query_map(params![env, ids], read_grant)?
+                .collect()
+        })
+        .await
+    }
+
     async fn get_grant_by_hash(&self, token_hash: &str) -> Result<Option<GrantRow>> {
         let hash = token_hash.to_owned();
         self.read(move |c| {
@@ -2521,6 +2539,17 @@ enum GrantInsert {
 /// A count as SQLite stores it. A count past `i64::MAX` saturates.
 fn count(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// The grants of an environment with the ids of a JSON array. `CROSS JOIN`
+/// makes SQLite read the array first, then each id with the primary key.
+fn grants_by_id_sql() -> String {
+    format!(
+        "SELECT {GRANT_COLUMNS} FROM \
+         (SELECT value AS want FROM json_each(?2)) AS j \
+         CROSS JOIN sm_grants ON sm_grants.id = j.want \
+         WHERE environment = ?1"
+    )
 }
 
 /// The SQL of the grants of an end user. `sm_grants_end_user` gives the rows

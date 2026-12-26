@@ -10,12 +10,16 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::*;
 use san_mateo::MemoryTransport;
+use san_mateo::clock::Clock as _;
 use san_mateo::functions::Registry;
-use san_mateo::store::Store;
+use san_mateo::policy::GRANT_ALLOW;
+use san_mateo::service::{MAX_GRANT_DEPTH, grant_actor};
+use san_mateo::store::{ApprovalMode, GrantCallRow, GrantIntegration, GrantRow, Store};
 use san_mateo::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tower::ServiceExt as _;
+use uuid::Uuid;
 
 const AUTH: &str = "Bearer sk_test_dev_0123456789";
 const NOTES: &str = "https://api.crm.example.com/v3/notes";
@@ -149,6 +153,134 @@ async fn the_export_pages_each_call_once_in_order() {
     let (_, all) = call(&h, "GET", "/audit/ocsf", AUTH, None).await;
     assert_eq!(all["data"].as_array().unwrap().len(), 3);
     assert!(all["next_cursor"].is_null());
+}
+
+/// A grant below `parent`, in the store of `h`.
+async fn stored_grant(h: &Harness, name: &str, parent: Option<Uuid>) -> Uuid {
+    let id = Uuid::new_v4();
+    let row = GrantRow {
+        id,
+        environment: "dev".to_owned(),
+        parent_id: parent,
+        display_name: name.to_owned(),
+        end_user_id: format!("user of {name}"),
+        token_hash: id.to_string(),
+        integrations: vec![GrantIntegration::new("crm", false)],
+        expires_at: h.clock.now() + chrono::Duration::days(1),
+        max_uses: None,
+        uses: 0,
+        created_at: h.clock.now(),
+        revoked_at: None,
+        last_used_at: None,
+        require_purpose: false,
+        approval: ApprovalMode::None,
+        require_dpop: false,
+        dpop_jkt: None,
+        actor: None,
+    };
+    h.store.insert_grant(row).await.unwrap();
+    id
+}
+
+/// One page has calls of grants at each depth, of grants that share the
+/// grants above them, of a chain longer than the limit and of a grant that
+/// is not in the store. Each event has its own chain, as a walk of the
+/// store from its grant to the root gives it.
+#[tokio::test]
+async fn each_event_of_a_page_has_the_chain_of_its_grant() {
+    let h = ready().await;
+    let mut ids = Vec::new();
+    let mut parent = None;
+    // The last grant is below two more grants than the walk reads.
+    for n in 0..MAX_GRANT_DEPTH + 3 {
+        let id = stored_grant(&h, &format!("deep {n}"), parent).await;
+        parent = Some(id);
+        ids.push(id);
+    }
+    let branch = stored_grant(&h, "branch", Some(ids[3])).await;
+    ids.push(stored_grant(&h, "leaf", Some(branch)).await);
+    ids.push(stored_grant(&h, "lone", None).await);
+    let gone = Uuid::new_v4();
+    ids.push(gone);
+    // The deep grants come first and last, and each grant has two calls.
+    let order: Vec<Uuid> = ids.iter().rev().chain(&ids).copied().collect();
+    for (n, grant_id) in order.iter().enumerate() {
+        h.store
+            .insert_grant_call(GrantCallRow {
+                id: Uuid::from_u128(n as u128 + 1),
+                environment: "dev".to_owned(),
+                grant_id: *grant_id,
+                integration: "crm".to_owned(),
+                connection_id: None,
+                method: "GET".to_owned(),
+                path: "/v3/notes".to_owned(),
+                status: Some(200),
+                verdict: GRANT_ALLOW,
+                at: h.clock.now(),
+                goal: None,
+                intent: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let (status, page) = call(&h, "GET", "/audit/ocsf", AUTH, None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let events = page["data"].as_array().unwrap();
+    assert_eq!(events.len(), order.len());
+    let mut cut = 0;
+    for (event, id) in events.iter().zip(&order) {
+        let row = h.store.get_grant("dev", *id).await.unwrap();
+        let mut above = Vec::new();
+        let mut truncated = row.is_none();
+        let mut next = row.as_ref().and_then(|g| g.parent_id);
+        while let Some(at) = next {
+            above.insert(0, json!({"sub": grant_actor(at)}));
+            if above.len() == MAX_GRANT_DEPTH {
+                truncated = true;
+                break;
+            }
+            next = h
+                .store
+                .get_grant("dev", at)
+                .await
+                .unwrap()
+                .unwrap()
+                .parent_id;
+        }
+        let sm = &event["unmapped"]["san_mateo"];
+        assert_eq!(sm["act"]["sub"], grant_actor(*id));
+        assert_eq!(sm["actchain"], json!(above), "{id}");
+        assert_eq!(
+            sm.get("actchain_truncated"),
+            truncated.then_some(&json!(true)),
+            "{id}"
+        );
+        assert_eq!(
+            event["actor"].get("app_name"),
+            row.map(|g| json!(g.display_name)).as_ref()
+        );
+        cut += usize::from(truncated);
+    }
+    // The two deepest grants are below more grants than the walk reads, one
+    // is below exactly that many, and one is gone. Two calls each.
+    assert_eq!(cut, 8);
+
+    // A page with one event reads the full chain too: no other event of
+    // the page brings a grant of it.
+    let mut single = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let uri = format!("/audit/ocsf?limit=1{cursor}");
+        let (status, page) = call(&h, "GET", &uri, AUTH, None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        single.extend(page["data"].as_array().unwrap().clone());
+        let Some(next) = page["next_cursor"].as_str() else {
+            break;
+        };
+        cursor = format!("&cursor={next}");
+    }
+    assert_eq!(&single, events);
 }
 
 #[tokio::test]
