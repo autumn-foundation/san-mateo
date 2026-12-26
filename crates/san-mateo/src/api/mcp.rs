@@ -152,6 +152,17 @@ pub const TOOLS: &[Tool] = &[
         },
     },
     Tool {
+        name: "integrations_delete_impact",
+        description: "Tells what a delete of an integration ends: its connections, its syncs and actions, and the live grants that lose it. It deletes nothing.",
+        route: Some(("GET", "/integrations/{key}/delete-impact")),
+        schema: || {
+            obj(
+                &json!({"integration_id": {"type": "string"}}),
+                &["integration_id"],
+            )
+        },
+    },
+    Tool {
         name: "connections_list",
         description: "Lists connections. Filters: integration, connection id, end user.",
         route: Some(("GET", "/connections")),
@@ -456,6 +467,13 @@ fn plan(name: &str, args: &Map<String, Value>) -> Result<Call, RpcError> {
         "integrations_delete" => Call::new(
             "DELETE",
             format!("/integrations/{}", seg(str_arg(args, "integration_id")?)),
+        ),
+        "integrations_delete_impact" => Call::new(
+            "GET",
+            format!(
+                "/integrations/{}/delete-impact",
+                seg(str_arg(args, "integration_id")?)
+            ),
         ),
         "connections_list" => Call {
             query: [

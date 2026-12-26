@@ -3312,6 +3312,172 @@ proof fn lemma_a_held_call_is_never_a_success(has_status: bool, status: int)
 {
 }
 
+// ------------------------------------------------------------ delete impact
+
+/// Delete impact: the grant does not list the integration. It loses
+/// nothing.
+pub const LOSS_NONE: u8 = 0;
+/// Delete impact: the grant lists the integration and other integrations.
+/// It loses the integration and keeps the others.
+pub const LOSS_NARROWED: u8 = 1;
+/// Delete impact: the grant lists only the integration. After the delete,
+/// the grant refuses each call.
+pub const LOSS_DEAD: u8 = 2;
+
+/// Spec: what one grant loses when an integration is deleted.
+pub open spec fn spec_integration_loss(lists_key: bool, other_keys: int) -> u8 {
+    if !lists_key {
+        LOSS_NONE
+    } else if other_keys > 0 {
+        LOSS_NARROWED
+    } else {
+        LOSS_DEAD
+    }
+}
+
+/// Returns what one grant loses when an integration is deleted (ADR 0051).
+pub fn integration_loss(lists_key: bool, other_keys: u64) -> (r: u8)
+    ensures
+        r == spec_integration_loss(lists_key, other_keys as int),
+        (r == LOSS_NONE) == !lists_key,
+        r <= LOSS_DEAD,
+{
+    if !lists_key {
+        LOSS_NONE
+    } else if other_keys > 0 {
+        LOSS_NARROWED
+    } else {
+        LOSS_DEAD
+    }
+}
+
+/// A dead grant refuses each call after the delete. A call that the grant
+/// still lists after the delete is for one of its other integrations, so
+/// `has_after` needs `other_keys > 0`.
+proof fn lemma_dead_grant_refuses_each_call(
+    lists_key: bool,
+    other_keys: int,
+    revoked: bool,
+    now: int,
+    expires_at: int,
+    uses: int,
+    max_uses: int,
+    same_end_user: bool,
+    has_after: bool,
+    may_write: bool,
+    needs_write: bool,
+)
+    requires
+        spec_integration_loss(lists_key, other_keys) == LOSS_DEAD,
+        other_keys >= 0,
+        has_after ==> other_keys > 0,
+    ensures
+        !spec_grant_allows(
+            revoked,
+            now,
+            expires_at,
+            uses,
+            max_uses,
+            same_end_user,
+            has_after,
+            may_write,
+            needs_write,
+        ),
+{
+}
+
+/// A grant that does not list the integration allows the same calls after
+/// the delete. The delete removes the integration only: a call to another
+/// integration keeps the answer of `has_before`.
+proof fn lemma_untouched_grant_keeps_each_call(
+    lists_key: bool,
+    other_keys: int,
+    call_is_deleted_key: bool,
+    revoked: bool,
+    now: int,
+    expires_at: int,
+    uses: int,
+    max_uses: int,
+    same_end_user: bool,
+    has_before: bool,
+    may_write: bool,
+    needs_write: bool,
+)
+    requires
+        spec_integration_loss(lists_key, other_keys) == LOSS_NONE,
+        call_is_deleted_key ==> (has_before == lists_key),
+    ensures
+        spec_grant_allows(
+            revoked,
+            now,
+            expires_at,
+            uses,
+            max_uses,
+            same_end_user,
+            has_before && !call_is_deleted_key,
+            may_write,
+            needs_write,
+        ) == spec_grant_allows(
+            revoked,
+            now,
+            expires_at,
+            uses,
+            max_uses,
+            same_end_user,
+            has_before,
+            may_write,
+            needs_write,
+        ),
+{
+}
+
+/// Delete impact: no connection and no live grant uses the integration.
+pub const IMPACT_NONE: u8 = 0;
+/// Delete impact: the delete ends connections, and no live grant loses.
+pub const IMPACT_ENDS: u8 = 1;
+/// Delete impact: a live grant loses the integration.
+pub const IMPACT_BREAKS: u8 = 2;
+
+/// Spec: the verdict of an integration delete.
+pub open spec fn spec_delete_impact(connections: int, grants: int) -> u8 {
+    if grants > 0 {
+        IMPACT_BREAKS
+    } else if connections > 0 {
+        IMPACT_ENDS
+    } else {
+        IMPACT_NONE
+    }
+}
+
+/// Returns the verdict of an integration delete (ADR 0051). The verdict
+/// is `IMPACT_NONE` only when nothing uses the integration, and
+/// `IMPACT_BREAKS` when a live grant loses it.
+pub fn delete_impact(connections: u64, grants: u64) -> (r: u8)
+    ensures
+        r == spec_delete_impact(connections as int, grants as int),
+        (r == IMPACT_NONE) == (connections == 0 && grants == 0),
+        (r == IMPACT_BREAKS) == (grants > 0),
+        r <= IMPACT_BREAKS,
+{
+    if grants > 0 {
+        IMPACT_BREAKS
+    } else if connections > 0 {
+        IMPACT_ENDS
+    } else {
+        IMPACT_NONE
+    }
+}
+
+/// More connections or more losing grants never give a milder verdict.
+proof fn lemma_delete_impact_is_monotonic(c1: int, g1: int, c2: int, g2: int)
+    requires
+        0 <= c1 <= c2,
+        0 <= g1 <= g2,
+    ensures
+        spec_delete_impact(c1, g1) <= spec_delete_impact(c2, g2),
+{
+}
+
 /// A call that San Mateo refused before the grant check is never an OCSF
 /// Success.
 proof fn lemma_an_invalid_request_is_never_a_success(has_status: bool, status: int)

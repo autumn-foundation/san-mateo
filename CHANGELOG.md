@@ -8,6 +8,15 @@ version change can break the API.
 
 ### Added
 
+- **Integration delete impact.** `GET /integrations/{key}/delete-impact`
+  (scope `environment:integrations:delete`, MCP tool
+  `integrations_delete_impact`, `SanMateo::integration_delete_impact`)
+  tells what `DELETE /integrations/{key}` ends, with no write: the
+  connections and their end users, the registered syncs and actions,
+  and each live grant that loses the integration (`dead` when it keeps
+  no other integration, else `narrowed`). The verdict is `none`,
+  `ends_connections` or `breaks_grants`. New `policy::integration_loss`
+  and `policy::delete_impact`, proved with Verus. ADR 0051.
 - **End an encryption key rotation.** `san-mateo keys`
   (`SanMateo::encryption_keys`) shows how many stored values each
   encryption key still seals, and which key you can remove.
