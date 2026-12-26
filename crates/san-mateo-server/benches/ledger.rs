@@ -1682,6 +1682,8 @@ struct Counts {
     hook_cost: u64,
     record_pages: cursor_reads::Reads,
     audit_pages: cursor_reads::Reads,
+    /// The grant reads of the audit export.
+    audit_grants: cursor_reads::Reads,
     /// The webhook signing key reads of all workloads.
     key_reads: u64,
     /// The reads of all grants of the environment.
@@ -1933,6 +1935,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         hook_cost,
         record_pages: cursor.records,
         audit_pages: cursor.audit,
+        audit_grants: cursor.audit_grants,
         key_reads,
         grant_lists,
         grant_cost: grant_reads_m.profile.values().map(|s| s.cost).sum(),
@@ -2017,6 +2020,7 @@ async fn main() {
                 hook_cost,
                 record_pages,
                 audit_pages,
+                audit_grants,
                 key_reads,
                 grant_lists,
                 grant_cost,
@@ -2088,6 +2092,17 @@ async fn main() {
                 probe.name(),
                 record_pages.calls,
                 record_pages.cost
+            );
+            // A page of the audit export reads its grants, then the grants
+            // above them, with one statement for each level of a chain: not
+            // one statement for each grant.
+            let levels = san_mateo::MAX_GRANT_DEPTH as u64 + 1;
+            assert!(
+                audit_grants.calls <= audit_pages.calls * levels,
+                "{}: {} grant reads for {} audit pages",
+                probe.name(),
+                audit_grants.calls,
+                audit_pages.calls
             );
             // A page of the refresh sweep costs its own rows (up to 100),
             // not the rows before its cursor.

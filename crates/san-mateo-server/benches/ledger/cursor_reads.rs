@@ -10,8 +10,10 @@
 //!   record of each connection, 500 records a call, until `has_more` is
 //!   `false`.
 //! - `audit_export`: a log collector reads `GET /audit/ocsf`: one full
-//!   export of a year of grant calls (four for each `prod` connection) in
-//!   pages of 1,000, then 20 polls near the end.
+//!   export of a year of grant calls (four for each `prod` connection, and
+//!   the call logs of the `grant reads` fixture) in pages of 1,000, then 20
+//!   polls near the end. Each event names its grant and the grants above
+//!   it, so a page also reads grants.
 
 use std::fmt::Write as _;
 
@@ -67,6 +69,22 @@ fn is_cursor_read(sql: &str, table: &str) -> bool {
     let t = sql.replace('"', "").to_lowercase();
     t.contains(table)
         && (t.starts_with("select exists") || (t.contains("order by") && t.contains("limit")))
+}
+
+/// The reads of grants by id in `profile`: one for each grant, or one for
+/// each level of the grant chains of a page.
+fn grant_reads(profile: &Profile) -> Reads {
+    let mut out = Reads::default();
+    for (_, s) in profile.iter().filter(|(sql, _)| is_grant_read(sql)) {
+        out.calls += s.calls;
+        out.cost += s.cost;
+    }
+    out
+}
+
+fn is_grant_read(sql: &str) -> bool {
+    let t = sql.replace('"', "").to_lowercase();
+    t.starts_with("select") && t.contains("sm_grants")
 }
 
 /// A cursor (base64url) or an RFC 3339 time as a query value.
@@ -323,6 +341,8 @@ pub struct Outcome {
     pub records: Reads,
     /// The pages of `audit_export`.
     pub audit: Reads,
+    /// The grant reads of `audit_export`.
+    pub audit_grants: Reads,
 }
 
 /// Runs the workloads on a filled store. They come last: their rows are
@@ -383,11 +403,26 @@ pub async fn run(
         }
         tables.push(r);
     }
+    let audit_grants = grant_reads(&audit.profile);
+    writeln!(
+        report,
+        "\naudit export grant reads: {} statements, {} {unit}, for {} pages",
+        audit_grants.calls, audit_grants.cost, tables[2].calls
+    )
+    .unwrap();
+    for sql in audit.profile.keys().filter(|s| is_grant_read(s)) {
+        writeln!(plans, "-- {sql}\n{}", probe.plan_of(sql).await).unwrap();
+    }
     writeln!(report, "\nfeed state digest after the prunes: {state}").unwrap();
-    writeln!(report, "\n## plans of the cursor reads\n{plans}").unwrap();
+    writeln!(
+        report,
+        "\n## plans of the cursor reads and of the audit grant reads\n{plans}"
+    )
+    .unwrap();
     Outcome {
         report,
         records: tables[0],
         audit: tables[2],
+        audit_grants,
     }
 }
