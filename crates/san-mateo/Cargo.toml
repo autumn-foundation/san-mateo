@@ -106,6 +106,16 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 [lints]
 workspace = true
 
+# A workload for a profiler, not a clock benchmark. `cargo xtask bench connections_list`.
+[[bench]]
+name = "connections_list"
+harness = false
+
+# A workload for a profiler, not a clock benchmark. `cargo xtask bench providers_list`.
+[[bench]]
+name = "providers_list"
+harness = false
+
 # A workload for a profiler, not a clock benchmark. `cargo xtask bench`.
 [[bench]]
 name = "proxy_load"
@@ -126,5 +136,14 @@ name = "webhook_receive"
 harness = false
 
 [[bench]]
+name = "grant_proxy"
+harness = false
+
+[[bench]]
 name = "grant_mcp"
+harness = false
+
+# A workload for a profiler, not a clock benchmark. `cargo xtask bench sync_run`.
+[[bench]]
+name = "sync_run"
 harness = false

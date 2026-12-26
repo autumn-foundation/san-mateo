@@ -734,6 +734,23 @@ pub const fn path_glob_covers(parent: &[u128], child: &[u128]) -> bool {
     i == child.len()
 }
 
+/// The join of two segments of path patterns (ADR 0055).
+///
+/// Two equal segments stay. A `**` wins over each other segment. Two
+/// different segments become [`SEG_ONE`]. The Verus spec proves that the
+/// join of two patterns of the same length, segment by segment, matches
+/// each path that one of the two matches.
+#[must_use]
+pub const fn path_seg_join(a: u128, b: u128) -> u128 {
+    if a == b {
+        a
+    } else if a == SEG_REST || b == SEG_REST {
+        SEG_REST
+    } else {
+        SEG_ONE
+    }
+}
+
 /// Checks a tool call against one integration of a grant (ADR 0047).
 ///
 /// `listed` is true when the integration names the tool. A grant with no
@@ -1085,6 +1102,17 @@ pub const APPROVAL_APPROVED: u8 = 1;
 /// The state of an approval request: a person denied the call.
 pub const APPROVAL_DENIED: u8 = 2;
 
+/// The precedent of an approval request: no person decided a like call.
+pub const PRECEDENT_NEW: u8 = 0;
+/// The precedent of an approval request: each decision on a like call was
+/// an approval.
+pub const PRECEDENT_APPROVED: u8 = 1;
+/// The precedent of an approval request: a person denied a like call.
+pub const PRECEDENT_DENIED: u8 = 2;
+/// The precedent of an approval request: San Mateo did not read each
+/// decision, and those that it read do not settle it.
+pub const PRECEDENT_UNKNOWN: u8 = 3;
+
 /// The verdict of a grant check: the call waits until a person approves it
 /// (ADR 0050).
 pub const GRANT_APPROVAL_PENDING: u8 = 14;
@@ -1154,6 +1182,34 @@ pub const fn approval_check(needed: bool, live: bool, state: u8) -> u8 {
 #[must_use]
 pub const fn approval_decidable(state: u8, now_ms: u64, expires_at_ms: u64) -> bool {
     state == APPROVAL_PENDING && now_ms < expires_at_ms
+}
+
+/// Returns the `PRECEDENT_*` verdict of an approval request: what the
+/// earlier decisions on like calls say (ADR 0056).
+///
+/// `approved` and `denied` count the decisions that San Mateo read.
+/// `all_approved` and `all_denied` tell that it read each decision of that
+/// kind. The Verus spec proves that no number of approvals hides a denial,
+/// and that a part of the history never gives [`PRECEDENT_APPROVED`] or
+/// [`PRECEDENT_NEW`] when the full history has a denial.
+#[must_use]
+pub const fn approval_precedent(
+    approved: u64,
+    denied: u64,
+    all_approved: bool,
+    all_denied: bool,
+) -> u8 {
+    if denied > 0 {
+        PRECEDENT_DENIED
+    } else if !all_denied {
+        PRECEDENT_UNKNOWN
+    } else if approved > 0 {
+        PRECEDENT_APPROVED
+    } else if !all_approved {
+        PRECEDENT_UNKNOWN
+    } else {
+        PRECEDENT_NEW
+    }
 }
 
 // ------------------------------------------------------------ delete impact
@@ -1455,6 +1511,36 @@ pub const fn sender_check(
 #[must_use]
 pub const fn grant_narrow_dpop(parent: bool, asked: bool) -> bool {
     parent || asked
+}
+
+/// The state of an encryption key: it seals each new value.
+pub const KEY_ACTIVE: u8 = 0;
+/// The key is in the ring, is not active, and stored values need it.
+pub const KEY_IN_USE: u8 = 1;
+/// No stored value needs the key, but the lookup hashes do.
+pub const KEY_LOOKUP: u8 = 2;
+/// Nothing needs the key: the ring can drop it.
+pub const KEY_UNUSED: u8 = 3;
+/// Stored values name the key, and the ring does not hold it: they do not
+/// open.
+pub const KEY_MISSING: u8 = 4;
+
+/// Returns the `KEY_*` state of one encryption key (ADR 0052).
+///
+/// `sealed` is the number of stored values that name the key.
+#[must_use]
+pub const fn key_state(in_ring: bool, active: bool, lookup: bool, sealed: u64) -> u8 {
+    if !in_ring {
+        KEY_MISSING
+    } else if active {
+        KEY_ACTIVE
+    } else if sealed > 0 {
+        KEY_IN_USE
+    } else if lookup {
+        KEY_LOOKUP
+    } else {
+        KEY_UNUSED
+    }
 }
 
 // ------------------------------------------------------------ catalog diff
@@ -1999,6 +2085,18 @@ mod tests {
     }
 
     #[test]
+    fn precedent_rules() {
+        assert_eq!(approval_precedent(0, 0, true, true), PRECEDENT_NEW);
+        assert_eq!(approval_precedent(3, 0, true, true), PRECEDENT_APPROVED);
+        assert_eq!(approval_precedent(3, 0, false, true), PRECEDENT_APPROVED);
+        // A denial counts, also beside many approvals.
+        assert_eq!(approval_precedent(900, 1, false, false), PRECEDENT_DENIED);
+        // A denial can be in the part that nobody read.
+        assert_eq!(approval_precedent(3, 0, true, false), PRECEDENT_UNKNOWN);
+        assert_eq!(approval_precedent(0, 0, false, true), PRECEDENT_UNKNOWN);
+    }
+
+    #[test]
     fn approval_rules() {
         // The mode decides which calls wait.
         assert!(!approval_needed(APPROVAL_NONE, true));
@@ -2182,6 +2280,20 @@ mod tests {
         }
 
         #[test]
+        fn a_joined_pattern_matches_each_path_of_both(
+            pairs in prop::collection::vec((0u128..5, 0u128..5), 0..5),
+            path in prop::collection::vec(2u128..5, 0..6),
+        ) {
+            let a: Vec<u128> = pairs.iter().map(|(a, _)| *a).collect();
+            let b: Vec<u128> = pairs.iter().map(|(_, b)| *b).collect();
+            let join: Vec<u128> = pairs.iter().map(|(a, b)| path_seg_join(*a, *b)).collect();
+            prop_assert!(path_glob_covers(&join, &a) && path_glob_covers(&join, &b));
+            if path_glob_matches(&a, &path) || path_glob_matches(&b, &path) {
+                prop_assert!(path_glob_matches(&join, &path));
+            }
+        }
+
+        #[test]
         fn a_narrowed_grant_allows_only_what_its_parent_allows(
             now: u64, p_exp: u64, p_w: bool, p_left: u64,
             a_exp: u64, a_w: bool, a_uses: u64, nw: bool, used: u64,
@@ -2242,6 +2354,7 @@ mod tests {
             "grant_narrow_methods",
             "path_glob_matches",
             "path_glob_covers",
+            "path_seg_join",
             "tool_check",
             "rate_window_charge",
             "grant_fit_methods",
@@ -2250,6 +2363,7 @@ mod tests {
             "approval_live",
             "approval_check",
             "approval_decidable",
+            "approval_precedent",
             "exchange_access",
             "txn_token_expiry_ms",
             "txn_token_live",
@@ -2259,6 +2373,7 @@ mod tests {
             "grant_narrow_dpop",
             "integration_loss",
             "delete_impact",
+            "key_state",
             "catalog_change",
             "catalog_blocks",
         ] {
@@ -2930,6 +3045,29 @@ mod tests {
         assert!(grant_narrow_dpop(true, false));
         assert!(grant_narrow_dpop(false, true));
         assert!(!grant_narrow_dpop(false, false));
+    }
+
+    #[test]
+    fn key_state_cases() {
+        assert_eq!(key_state(true, true, true, 0), KEY_ACTIVE);
+        assert_eq!(key_state(true, true, false, 9), KEY_ACTIVE);
+        assert_eq!(key_state(true, false, false, 1), KEY_IN_USE);
+        assert_eq!(key_state(true, false, true, 1), KEY_IN_USE);
+        assert_eq!(key_state(true, false, true, 0), KEY_LOOKUP);
+        assert_eq!(key_state(true, false, false, 0), KEY_UNUSED);
+        assert_eq!(key_state(false, false, false, 1), KEY_MISSING);
+    }
+
+    proptest! {
+        #[test]
+        fn only_a_key_that_nothing_needs_is_unused(
+            ring: bool, active: bool, lookup: bool, sealed: u64
+        ) {
+            prop_assert_eq!(
+                key_state(ring, active, lookup, sealed) == KEY_UNUSED,
+                ring && !active && !lookup && sealed == 0
+            );
+        }
     }
 
     proptest! {

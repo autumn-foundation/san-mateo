@@ -625,6 +625,147 @@ async fn last_query(url: &str, pid: i32) -> String {
         .query
 }
 
+/// The plan of a statement text with open parameters, when the planner must
+/// use an index that has the order of the statement.
+async fn ordered_plan(url: &str, sql: &str) -> String {
+    use diesel::sql_types::Text;
+    use diesel_async::{
+        AsyncConnection as _, AsyncPgConnection, RunQueryDsl as _, SimpleAsyncConnection as _,
+    };
+    #[derive(diesel::QueryableByName)]
+    struct Line {
+        #[diesel(sql_type = Text)]
+        line: String,
+    }
+    let mut c = AsyncPgConnection::establish(url).await.unwrap();
+    // The test tables are small: with no `SET`, a scan and a sort is cheap.
+    c.batch_execute(
+        "SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off; \
+         CREATE FUNCTION pg_temp.plan_of(q text) RETURNS SETOF text LANGUAGE plpgsql AS \
+         $f$ BEGIN RETURN QUERY EXECUTE 'EXPLAIN (GENERIC_PLAN, COSTS OFF) ' || q; END $f$",
+    )
+    .await
+    .unwrap();
+    let lines: Vec<Line> = diesel::sql_query("SELECT l AS line FROM pg_temp.plan_of($1) AS l")
+        .bind::<Text, _>(sql)
+        .load(&mut c)
+        .await
+        .unwrap();
+    let lines: Vec<String> = lines.into_iter().map(|l| l.line).collect();
+    lines.join("\n")
+}
+
+/// A page of records and a page of the audit export start at their cursor
+/// in the index. A cursor in a `Filter` line reads all rows before the
+/// cursor again for each page.
+#[tokio::test]
+async fn a_page_starts_at_its_cursor_in_the_index() {
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+        return;
+    };
+    let s =
+        PgStore::connect_with_idle_check(&url, 1, std::time::Duration::from_secs(3_600)).unwrap();
+    s.migrate().await.unwrap();
+    let pid = pool_pid(&s).await;
+    let at = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+    let query = RecordQuery {
+        model: "m".to_owned(),
+        limit: 100,
+        cursor: Some(san_mateo::records::Cursor {
+            updated_at_us: at.timestamp_micros(),
+            id: Uuid::nil(),
+        }),
+        ..RecordQuery::default()
+    };
+    s.list_records(Uuid::new_v4(), &query).await.unwrap();
+    let records = last_query(&url, pid).await;
+    let env = format!("env-{}", Uuid::new_v4());
+    let call = grant_call(&env, 0);
+    s.insert_grant_call(call.clone()).await.unwrap();
+    s.list_environment_grant_calls(&env, Some(call.id), 100)
+        .await
+        .unwrap();
+    let calls = last_query(&url, pid).await;
+    for (sql, index, bound) in [
+        (
+            records,
+            "sm_records_cursor",
+            "ROW(updated_at, id) > ROW($3, $4)",
+        ),
+        (calls, "sm_grant_calls_env_seq", "seq > $2"),
+    ] {
+        let plan = ordered_plan(&url, &sql).await;
+        assert!(plan.contains(&format!("using {index} on")), "{sql}\n{plan}");
+        assert!(plan.contains(bound), "{sql}\n{plan}");
+        assert!(!plan.contains("Filter:"), "{sql}\n{plan}");
+    }
+}
+
+/// A page of the refresh sweep starts at its cursor in the partial index
+/// `sm_connections_expiry`. A cursor in a `Filter` line reads all rows
+/// before the cursor again for each page.
+#[tokio::test]
+async fn a_sweep_page_starts_at_its_cursor_in_the_index() {
+    use diesel::sql_types::Text;
+    use diesel_async::{RunQueryDsl as _, SimpleAsyncConnection as _};
+    #[derive(diesel::QueryableByName)]
+    struct Prepared {
+        #[diesel(sql_type = Text)]
+        name: String,
+    }
+    #[derive(diesel::QueryableByName)]
+    struct Line {
+        #[diesel(sql_type = Text, column_name = "QUERY PLAN")]
+        line: String,
+    }
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+        return;
+    };
+    // A pool of one connection keeps the prepared statement of the store. A
+    // query with an SQL literal is not kept: then this test finds none.
+    let s = PgStore::connect(&url, 1).unwrap();
+    s.migrate().await.unwrap();
+    let at = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+    let before = at + chrono::Duration::hours(1);
+    s.connections_expiring_before(before, Some((at, Uuid::nil())), 100)
+        .await
+        .unwrap();
+    let mut c = s.pool().get().await.unwrap();
+    let page: Prepared = diesel::sql_query(
+        "SELECT name FROM pg_prepared_statements \
+         WHERE statement LIKE 'SELECT \"sm_connections\"%LIMIT%'",
+    )
+    .get_result(&mut c)
+    .await
+    .unwrap();
+    // The test tables are small: with no `SET`, a scan and a sort is cheap.
+    // A plan for open parameters cannot use the partial index.
+    c.batch_execute(
+        "SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off; \
+         SET plan_cache_mode = force_custom_plan",
+    )
+    .await
+    .unwrap();
+    let lines: Vec<Line> = diesel::sql_query(format!(
+        "EXPLAIN (COSTS OFF) EXECUTE \"{}\"(false, '{before}', '{at}', '{}', 100)",
+        page.name,
+        Uuid::nil()
+    ))
+    .load(&mut c)
+    .await
+    .unwrap();
+    let plan: Vec<String> = lines.into_iter().map(|l| l.line).collect();
+    let plan = plan.join("\n");
+    assert!(plan.contains("using sm_connections_expiry on"), "{plan}");
+    assert!(
+        plan.contains("ROW(credentials_expires_at, id) > ROW("),
+        "{plan}"
+    );
+    assert!(!plan.contains("Filter:"), "{plan}");
+}
+
 /// A busy connection goes out with no check query, and an idle one gets
 /// the check (issue 91). `pg_stat_activity` shows the last statement of
 /// the pool connection after a checkout.
@@ -767,6 +908,90 @@ async fn a_sync_state_write_is_one_statement_and_does_not_lock_the_connection() 
         s.put_sync_state(missing).await,
         Err(san_mateo::Error::UnknownConnection(_))
     ));
+}
+
+/// `GET /records?filter=added,updated` with the key of one environment
+/// gives no record of another environment.
+#[tokio::test]
+async fn a_record_filter_reads_only_its_connection() {
+    let Some(s) = store().await else { return };
+    let tag = Uuid::new_v4().simple().to_string();
+    let envs = [format!("fa-{tag}"), format!("fb-{tag}")];
+    let mut builder = SanMateo::builder()
+        .server_url("https://sm.example.com")
+        .catalog(
+            Catalog::from_yaml_str(
+                "keyed:\n  display_name: Keyed\n  auth_mode: API_KEY\n  proxy:\n    base_url: https://api.keyed.example.com\n",
+            )
+            .unwrap(),
+        )
+        .store(Arc::new(s))
+        .key_ring(KeyRing::new("k1", [7; 32]).unwrap())
+        .transport(Arc::new(MemoryTransport::new()));
+    for env in &envs {
+        builder = builder.environment(EnvironmentConfig::new(env, format!("sk_{env}")));
+    }
+    let san = builder.build().unwrap();
+    let key = san_mateo::ConnectionKey::new("keyed", "c1");
+    let read = |filter: Option<&str>| san_mateo::RecordsRequest {
+        model: "M".to_owned(),
+        filter: filter.map(str::to_owned),
+        ..Default::default()
+    };
+    // The second environment saves first, so its records are older. It
+    // prunes them: a pruned record has no sealed data to open.
+    for (env, id) in [(&envs[1], "secret-id-of-b"), (&envs[0], "own-id-of-a")] {
+        san.create_integration(
+            env,
+            NewIntegration {
+                unique_key: "keyed".into(),
+                provider: "keyed".into(),
+                ..NewIntegration::default()
+            },
+        )
+        .await
+        .unwrap();
+        san.import_connection(
+            env,
+            san_mateo::ImportConnection {
+                connection_id: Some("c1".to_owned()),
+                provider_config_key: "keyed".to_owned(),
+                credentials: san_mateo::Credentials::ApiKey {
+                    api_key: Secret::new("k"),
+                },
+                connection_config: serde_json::Map::new(),
+                metadata: serde_json::Map::new(),
+                tags: BTreeMap::new(),
+                end_user: None,
+                webhook_url_override: None,
+            },
+        )
+        .await
+        .unwrap();
+        for v in [1, 2] {
+            san.save_records(env, &key, "M", vec![json!({"id": id, "v": v})])
+                .await
+                .unwrap();
+        }
+        let page = san.list_records(env, &key, read(None)).await.unwrap();
+        let cursor = page.records[0]["_nango_metadata"]["cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        san.prune_records(env, &key, "M", &cursor, None)
+            .await
+            .unwrap();
+    }
+    let page = san
+        .list_records(&envs[0], &key, read(Some("added,updated")))
+        .await
+        .unwrap();
+    let ids: Vec<&str> = page
+        .records
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["own-id-of-a"]);
 }
 
 /// A grant call log entry of `env` that started at second `at`.

@@ -23,11 +23,15 @@ const SIZE_VARIABLE: &str = "SAN_MATEO_BENCH_SIZE";
 
 /// The workloads, with the package that holds each one.
 const WORKLOADS: &[(&str, &str)] = &[
+    ("connections_list", "san-mateo"),
+    ("providers_list", "san-mateo"),
     ("proxy_load", "san-mateo"),
     ("records_page", "san-mateo"),
     ("records_save", "san-mateo"),
     ("webhook_receive", "san-mateo"),
+    ("grant_proxy", "san-mateo"),
     ("grant_mcp", "san-mateo"),
+    ("sync_run", "san-mateo"),
 ];
 
 /// Arguments of `cargo xtask bench`.

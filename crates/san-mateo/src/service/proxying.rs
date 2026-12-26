@@ -123,7 +123,8 @@ impl SanMateo {
         key: &ConnectionKey,
         request: ProxyRequest,
     ) -> Result<ProxyResponse> {
-        self.proxy_charged(env, key, request, &[], None).await
+        let conn = self.get_connection(env, key, GetOptions::default()).await?;
+        self.proxy_charged(env, key, conn, request, &[], None).await
     }
 
     /// Does [`Self::proxy`], and charges one call to each grant of
@@ -134,7 +135,9 @@ impl SanMateo {
     /// A retry counts against the rate window of each charge too (ADR
     /// 0047).
     /// The send after a token refresh is not charged: the provider refused
-    /// the first send with a 401.
+    /// the first send with a 401. `conn` is the connection of `key`, which
+    /// the caller has read with [`Self::get_connection`] or
+    /// [`Self::connection_from_row`].
     ///
     /// With `txn`, each send carries a transaction token that is live at
     /// the time of the send (ADR 0045). When the grant chain ends before a
@@ -144,11 +147,11 @@ impl SanMateo {
         &self,
         env: &str,
         key: &ConnectionKey,
+        mut conn: Connection,
         request: ProxyRequest,
         grants: &[crate::store::GrantCharge],
         mut txn: Option<TxnTokens<'_>>,
     ) -> Result<ProxyResponse> {
-        let mut conn = self.get_connection(env, key, GetOptions::default()).await?;
         let provider = self.catalog().require(&conn.provider)?;
         let retry = provider.proxy.as_ref().and_then(|p| p.retry.as_ref());
         let (client_id, client_secret) = self.proxy_client(env, key, &conn, &provider).await?;
@@ -327,9 +330,11 @@ impl SanMateo {
                     reply.status
                 )));
             }
-            let body: Value = reply.json()?;
-            records.extend(paginator.records(&body));
-            let Some(next) = paginator.advance(&reply.headers, &body) else {
+            let mut body: Value = reply.json()?;
+            // `advance` counts the records in the body, so take them after it.
+            let next = paginator.advance(&reply.headers, &body);
+            records.extend(paginator.take_records(&mut body));
+            let Some(next) = next else {
                 break;
             };
             match next.link {

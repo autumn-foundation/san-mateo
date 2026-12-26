@@ -16,8 +16,8 @@ use san_mateo::store::{
     ApiKeyRow, ApprovalMode, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
     EnvironmentStateRow, GrantActor, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow,
     GrantWindowRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow,
-    McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted,
-    charge_window, unknown_grant_call,
+    McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, SealedChange, SealedColumn,
+    SealedValue, Store, SyncStateRow, Upserted, charge_window, unknown_grant_call,
 };
 use san_mateo::{Error, Result};
 use uuid::Uuid;
@@ -387,6 +387,60 @@ fn connection_list_sql(env: &str, filter: &ConnectionFilter) -> (String, Vec<Str
         args.push(value.clone());
     }
     sql.push_str(" ORDER BY created_at, id");
+    (sql, args)
+}
+
+/// The SQL and the parameters of `list_records`.
+fn record_list_sql(connection: Uuid, query: &RecordQuery) -> (String, Vec<Box<dyn ToSql + Send>>) {
+    let mut sql =
+        format!("SELECT {RECORD_COLUMNS} FROM sm_records WHERE connection = ? AND model = ?");
+    let mut args: Vec<Box<dyn ToSql + Send>> = vec![
+        Box::new(connection.to_string()),
+        Box::new(query.model.clone()),
+    ];
+    // One start bound, so that `sm_records_cursor` starts at the page: the
+    // later of the two starts includes the other one. With both in the SQL,
+    // SQLite uses one of them, possibly the earlier. The row value is a bound
+    // of the index; `updated_at > ? OR (updated_at = ? AND id > ?)` is not.
+    let cursor = query.cursor.filter(|cur| {
+        query
+            .modified_after_us
+            .is_none_or(|t| cur.updated_at_us >= t)
+    });
+    if let Some(cur) = cursor {
+        sql.push_str(" AND (updated_at, id) > (?, ?)");
+        args.push(Box::new(cur.updated_at_us));
+        args.push(Box::new(cur.id.to_string()));
+    } else if let Some(t) = query.modified_after_us {
+        sql.push_str(" AND updated_at >= ?");
+        args.push(Box::new(t));
+    }
+    if !query.external_ids.is_empty() {
+        let marks = vec!["?"; query.external_ids.len()].join(", ");
+        sql.push_str(" AND external_id IN (");
+        sql.push_str(&marks);
+        sql.push(')');
+        for e in &query.external_ids {
+            args.push(Box::new(e.clone()));
+        }
+    }
+    if !query.filter.is_empty() {
+        // The parts are fixed text, so this SQL has no caller input.
+        let parts: Vec<&str> = query
+            .filter
+            .iter()
+            .map(|a| match a {
+                LastAction::Deleted => "(deleted_at IS NOT NULL)",
+                LastAction::Added => "(deleted_at IS NULL AND created_at = updated_at)",
+                LastAction::Updated => "(deleted_at IS NULL AND created_at <> updated_at)",
+            })
+            .collect();
+        sql.push_str(" AND (");
+        sql.push_str(&parts.join(" OR "));
+        sql.push(')');
+    }
+    sql.push_str(" ORDER BY updated_at, id LIMIT ?");
+    args.push(Box::new(i64::from(query.limit) + 1));
     (sql, args)
 }
 
@@ -1547,48 +1601,7 @@ impl Store for DoStore {
     }
 
     async fn list_records(&self, connection: Uuid, query: &RecordQuery) -> Result<Vec<RecordRow>> {
-        let mut sql =
-            format!("SELECT {RECORD_COLUMNS} FROM sm_records WHERE connection = ? AND model = ?");
-        let mut args: Vec<Box<dyn ToSql + Send>> = vec![
-            Box::new(connection.to_string()),
-            Box::new(query.model.clone()),
-        ];
-        if let Some(cur) = query.cursor {
-            sql.push_str(" AND (updated_at > ? OR (updated_at = ? AND id > ?))");
-            args.push(Box::new(cur.updated_at_us));
-            args.push(Box::new(cur.updated_at_us));
-            args.push(Box::new(cur.id.to_string()));
-        }
-        if let Some(t) = query.modified_after_us {
-            sql.push_str(" AND updated_at >= ?");
-            args.push(Box::new(t));
-        }
-        if !query.external_ids.is_empty() {
-            let marks = vec!["?"; query.external_ids.len()].join(", ");
-            sql.push_str(" AND external_id IN (");
-            sql.push_str(&marks);
-            sql.push(')');
-            for e in &query.external_ids {
-                args.push(Box::new(e.clone()));
-            }
-        }
-        if !query.filter.is_empty() {
-            // The parts are fixed text, so this SQL has no caller input.
-            let parts: Vec<&str> = query
-                .filter
-                .iter()
-                .map(|a| match a {
-                    LastAction::Deleted => "(deleted_at IS NOT NULL)",
-                    LastAction::Added => "(deleted_at IS NULL AND created_at = updated_at)",
-                    LastAction::Updated => "(deleted_at IS NULL AND created_at <> updated_at)",
-                })
-                .collect();
-            sql.push_str(" AND (");
-            sql.push_str(&parts.join(" OR "));
-            sql.push(')');
-        }
-        sql.push_str(" ORDER BY updated_at, id LIMIT ?");
-        args.push(Box::new(i64::from(query.limit) + 1));
+        let (sql, args) = record_list_sql(connection, query);
         self.read(move |c| {
             c.prepare(&sql)?
                 .query_map(
@@ -1899,12 +1912,9 @@ impl Store for DoStore {
     async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
         let (env, end_user) = (env.to_owned(), end_user_id.to_owned());
         self.read(move |c| {
-            c.prepare(&format!(
-                "SELECT {GRANT_COLUMNS} FROM sm_grants WHERE environment = ?1 \
-                 AND end_user_id = ?2 ORDER BY created_at, id"
-            ))?
-            .query_map(params![env, end_user], read_grant)?
-            .collect()
+            c.prepare(&end_user_grants_sql())?
+                .query_map(params![env, end_user], read_grant)?
+                .collect()
         })
         .await
     }
@@ -2296,6 +2306,156 @@ impl Store for DoStore {
         .await?;
         Ok(())
     }
+
+    async fn count_sealed(&self, column: SealedColumn) -> Result<Vec<(String, u64)>> {
+        let SealedSql { table, value, .. } = sealed_sql(column);
+        // `sm1.` has 4 characters, and a key id has at most 32.
+        let sql = format!(
+            "SELECT CASE WHEN substr({value}, 1, 4) = 'sm1.' \
+             THEN substr({value}, 5, instr(substr({value}, 5, 33), '.') - 1) \
+             ELSE '' END AS key_id, COUNT(*) FROM {table} \
+             WHERE {value} <> '' GROUP BY key_id"
+        );
+        self.read(move |c| {
+            c.prepare(&sql)?
+                .query_map(params![], |r| {
+                    Ok((r.get(0)?, u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0)))
+                })?
+                .collect()
+        })
+        .await
+    }
+
+    async fn list_sealed(
+        &self,
+        column: SealedColumn,
+        skip: &str,
+        after: Option<&[String]>,
+        limit: u32,
+    ) -> Result<Vec<SealedValue>> {
+        let SealedSql {
+            table, key, value, ..
+        } = sealed_sql(column);
+        let columns = key.join(", ");
+        let mut args: Vec<Box<dyn ToSql + Send>> =
+            vec![Box::new(skip.to_owned()), Box::new(skip.to_owned())];
+        let mut page = String::new();
+        if let Some(after) = after {
+            let marks = vec!["?"; key.len()].join(", ");
+            page = format!("AND ({columns}) > ({marks})");
+            for part in after {
+                args.push(Box::new(part.clone()));
+            }
+        }
+        let sql = format!(
+            "SELECT {value}, {columns} FROM {table} \
+             WHERE {value} <> '' AND substr({value}, 1, length(?)) <> ? {page} \
+             ORDER BY {columns} LIMIT ?"
+        );
+        args.push(Box::new(i64::from(limit)));
+        self.read(move |c| {
+            c.prepare(&sql)?
+                .query_map(
+                    sql::params_from_iter(args.iter().map(|a| a.as_ref() as &dyn ToSql)),
+                    |r| {
+                        Ok(SealedValue {
+                            sealed: r.get(0)?,
+                            row: (1..=key.len())
+                                .map(|i| r.get(i))
+                                .collect::<Result<_, _>>()?,
+                        })
+                    },
+                )?
+                .collect()
+        })
+        .await
+    }
+
+    async fn replace_sealed(
+        &self,
+        column: SealedColumn,
+        changes: Vec<SealedChange>,
+    ) -> Result<u64> {
+        let SealedSql {
+            table,
+            key,
+            value,
+            set,
+        } = sealed_sql(column);
+        let columns = key.join(", ");
+        let marks = vec!["?"; key.len()].join(", ");
+        let sql =
+            format!("UPDATE {table} SET {set} WHERE {value} = ?2 AND ({columns}) = ({marks})");
+        self.write(move |c| {
+            let tx = write_tx(c)?;
+            let mut n = 0;
+            for change in &changes {
+                let args = [&change.to, &change.from].into_iter().chain(&change.row);
+                n += tx.execute(&sql, sql::params_from_iter(args))?;
+            }
+            tx.commit()?;
+            Ok(u64::try_from(n).unwrap_or(u64::MAX))
+        })
+        .await
+    }
+}
+
+/// Where the values of a sealed column are.
+struct SealedSql {
+    table: &'static str,
+    /// The columns of the row key, in the order of the parts.
+    key: &'static [&'static str],
+    /// Reads the value.
+    value: &'static str,
+    /// Writes the value `?1`.
+    set: &'static str,
+}
+
+const fn sealed_sql(column: SealedColumn) -> SealedSql {
+    match column {
+        SealedColumn::ClientSecret => SealedSql {
+            table: "sm_integrations",
+            key: &["environment", "unique_key"],
+            value: "client_secret",
+            set: "client_secret = ?1",
+        },
+        SealedColumn::InboundWebhookSecret => SealedSql {
+            table: "sm_integrations",
+            key: &["environment", "unique_key"],
+            value: "webhook_secret",
+            set: "webhook_secret = ?1",
+        },
+        SealedColumn::WebhookSigningKey => SealedSql {
+            table: "sm_environment_states",
+            key: &["environment"],
+            value: "webhook_signing_key",
+            set: "webhook_signing_key = ?1",
+        },
+        SealedColumn::Credentials => SealedSql {
+            table: "sm_connections",
+            key: &["environment", "provider_config_key", "connection_id"],
+            value: "credentials",
+            set: "credentials = ?1",
+        },
+        SealedColumn::Checkpoint => SealedSql {
+            table: "sm_sync_states",
+            key: &["connection", "sync_name"],
+            value: "json_extract(data, '$.checkpoint')",
+            set: "data = json_set(data, '$.checkpoint', ?1)",
+        },
+        SealedColumn::Record => SealedSql {
+            table: "sm_records",
+            key: &["connection", "model", "id"],
+            value: "data",
+            set: "data = ?1",
+        },
+        SealedColumn::PkceVerifier => SealedSql {
+            table: "sm_oauth_sessions",
+            key: &["state_hash"],
+            value: "code_verifier",
+            set: "code_verifier = ?1",
+        },
+    }
 }
 
 const GRANT_COLUMNS: &str = "id, environment, parent_id, display_name, end_user_id, token_hash, \
@@ -2361,6 +2521,15 @@ enum GrantInsert {
 /// A count as SQLite stores it. A count past `i64::MAX` saturates.
 fn count(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// The SQL of the grants of an end user. `sm_grants_end_user` gives the rows
+/// in this order.
+fn end_user_grants_sql() -> String {
+    format!(
+        "SELECT {GRANT_COLUMNS} FROM sm_grants WHERE environment = ?1 \
+         AND end_user_id = ?2 ORDER BY created_at, id"
+    )
 }
 
 fn read_grant(r: &Row<'_>) -> sql::Result<GrantRow> {

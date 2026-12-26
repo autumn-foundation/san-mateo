@@ -17,6 +17,13 @@ version change can break the API.
   no other integration, else `narrowed`). The verdict is `none`,
   `ends_connections` or `breaks_grants`. New `policy::integration_loss`
   and `policy::delete_impact`, proved with Verus. ADR 0051.
+- **End an encryption key rotation.** `san-mateo keys`
+  (`SanMateo::encryption_keys`) shows how many stored values each
+  encryption key still seals, and which key you can remove.
+  `san-mateo reseal` (`SanMateo::reseal`) seals the values of the old keys
+  again with the active key, while the servers run. `policy::key_state`
+  decides when a key is unused, and the Verus spec proves that its removal
+  loses nothing. ADR 0052.
 - **Error shape for a wrong path or method.** A wrong method on a known
   path gives 405 with the error code `method_not_allowed` in the API error
   shape; the `Allow` header stays. New `api::unknown_route`: the fallback
@@ -42,6 +49,22 @@ version change can break the API.
   pushes each SET to its streams, with retries. The key set is at
   `GET /ssf/{env}/jwks.json`, the metadata at
   `GET /.well-known/ssf-configuration/ssf/{env}`. New `sig::rs256_public`.
+- **Learn the path rules of a grant from its calls.** `GET
+  /grants/{id}/fit/paths` (scope `environment:grants:read`) and
+  `SanMateo::grant_path_fit` read the call log of a grant and give at most
+  16 path patterns for each integration, for example
+  `/repos/acme/web/issues/*`. `narrow` is a body for `POST
+  /grants/narrow`: it allows each past call, and no path that the grant
+  refuses. `verus/policy.rs` proves that a joined pattern loses no path.
+  `IntegrationFit` has the new fields `paths` and `used_paths`. ADR 0055.
+- **The history of an approval request.** `GET
+  /grant-approvals/{id}/history` (scope
+  `environment:grant_approvals:read`) and
+  `SanMateo::grant_approval_history` show how a person decided the
+  earlier calls of the same end user that are like the held call: the same
+  call, the same path, and the same path with each id as `*`. `precedent`
+  is `new`, `approved`, `denied` or `unknown`. `verus/policy.rs` proves
+  that no number of approvals hides a denial. ADR 0056.
 - **A GitHub App in the `[san_mateo]` table.** `integration.app_link` is
   the public link of the app. `apply_integrations` puts it in
   `custom.app_link` and keeps the other custom keys. A file with no
@@ -93,6 +116,12 @@ version change can break the API.
   and ended the grant of the caller and each grant below it. Now a `null`
   `grant_id` or a `null` body gives 400 `invalid_body` and ends nothing.
   To end your own grant, send no body or `{}`.
+- **A record filter with more than one action stays in its connection on
+  Postgres.** `GET /records?filter=added,updated` matched the later actions
+  in all connections, models and environments of the database. A sealed
+  record of another connection made the read fail. A pruned record has no
+  sealed data, so the reply gave its external id and times. `SqliteStore`,
+  `DoStore` and `MemoryStore` did not have the error.
 - **A revoked grant ends its MCP sign-in.** A grant sign-in refreshed to a
   new grant after the owner revoked the current one, or after the holder
   released it. Now that refresh revokes the sign-in and gives
@@ -162,12 +191,25 @@ version change can break the API.
   bound only the child, so another key could still take the subject grant.
   Now it binds the subject grant too. DPoP grants are not in a release
   yet. (#159)
+- **A method override does not pass the rules of a grant.** Some providers
+  run the method that a header or a query parameter names. Thus an agent
+  with a read grant could send a `GET` with `_method=DELETE` to a WordPress
+  API, and an agent with only `POST` in its `methods` could delete with
+  `X-HTTP-Method-Override: DELETE` on a Google API. The approval request and
+  the call log showed the method of the request. Now a grant call that asks
+  for another method with `X-HTTP-Method-Override`, `X-HTTP-Method`,
+  `X-Method-Override`, `_method` or `_HttpMethod` gets 403 `grant_method`.
+  Read grants are in 0.3. Method lists and approvals are not in a release
+  yet.
 
 ### Upgrade
 
 - An app that gives an agent `GrantTool` with a `RemoteClient` must update.
   `RemoteClient` still takes an endpoint with `..` that stays below its
   integration: it sends the resolved path.
+- A grant call with a method override that differs from its method now gets
+  403 `grant_method`. Send the call with the method that the provider must
+  run. `SanMateo::proxy` and `/proxy` do not change.
 - A grant call with a dot segment, a `\` or a `#` in its path now gets 403
   `grant_path`. Send the resolved path. In Rust, the endpoint of
   `SanMateo::grant_proxy` must be a path, not a full URL.
@@ -184,6 +226,8 @@ version change can break the API.
   `rules`, `GrantCheck` has `window_calls_left`, `IntegrationFit` has
   the method and tool fields, and `McpToken` has
   `authorization_details`.
+- A `Store` of your own needs three new methods: `count_sealed`,
+  `list_sealed` and `replace_sealed`. No migration.
 - `GrantSpec`, `NarrowSpec`, `Grant`, `GrantRow`, `GrantCheck`,
   `TrustedIssuer`, `TrustedWorkload` and `McpApproval::Grant` have a new `approval` (or
   `needs_approval`) field. A struct literal must set it:
@@ -374,7 +418,11 @@ version change can break the API.
   grant fit, a grant release and a security event read all grants of the
   environment to find those of one end user. Now they read only the grants
   of that end user. The method has a default that filters `list_grants`,
-  so a store of your own still compiles. No migration.
+  so a store of your own still compiles. The migration
+  `20261224080000_grant_end_user_index` (all stores) adds the index
+  `sm_grants_end_user` on (environment, end_user_id, created_at, id), so
+  the cost does not grow with the grants of the environment. On Postgres,
+  writes to the grants wait while the migration makes the index.
 - **`Store::list_connection_keys` and `Store::get_connections`.** The sync
   scheduler and `GET /sync/status` read only the id and the connection id
   of each connection of an integration, not the full rows. The scheduler
@@ -470,6 +518,21 @@ version change can break the API.
 
 ### Changed
 
+- **`paginate` makes no copy of the records of a page.** Each page was
+  copied two times: one time to count the records and one time to return
+  them. Now `SanMateo::paginate`, and `paginate` of a sync or an action,
+  move the records out of the parsed reply. The results do not change.
+  `cargo xtask bench sync_run` (a sync that reads and saves 1,000
+  contacts): instructions -25.2 %, heap blocks -58.3 %, heap bytes
+  -39.5 % for each run (`docs/perf/sync_run/README.md`).
+- **A grant proxy call reads its connection one time.** `grant_proxy`
+  picks the connection of the end user, then the proxy read the same row
+  from the store again. Now the proxy uses the row that the grant picked:
+  one `SELECT` less for each grant call on Postgres and SQLite. With no
+  call policy hook, the call makes no `PolicyCall`. The `grant_proxy`
+  workload (`cargo xtask bench grant_proxy`) goes from 163,271 to 154,735
+  instructions (-5.2 %) and from 213 to 187 heap blocks (-12.2 %) for each
+  call (`docs/perf/grant_proxy/README.md`).
 - **The core uses the 0.11 generation of the RustCrypto hashes and AEAD.**
   `hmac` 0.13, `sha1` 0.11, `sha2` 0.11 and `aes-gcm` 0.11, with no
   default features that the core does not use. These crates are not in
@@ -484,6 +547,12 @@ version change can break the API.
   its tool calls. The first tool call makes it. A `proxy` tool call with a
   4 KiB reply uses 48.2 % fewer instructions and 50.9 % fewer heap blocks.
   The replies do not change. See `docs/perf/grant_mcp/`.
+- **An MCP tool call makes no copy of the reply body.** The tools of
+  `POST /mcp` and `POST /grant/mcp` copied the parsed reply two or three
+  times on its way to the client. Now the body moves into the reply. A
+  `proxy` tool call with a 4 KiB reply uses 37.1 % fewer instructions and
+  52.0 % fewer heap blocks. The replies do not change. See
+  `docs/perf/grant_mcp/`.
 - **The connect pages tell the person what to do next.** Each error page
   and each form error has a next step, such as "Go back to the app to get
   a new link". A provider error shows no developer text, and the code has
@@ -543,6 +612,32 @@ version change can break the API.
   the uses before that one. `cargo xtask bench webhook_receive` (a GitHub
   `push` of 5 KiB): instructions -21.7 %, heap blocks -43.4 % for each
   call (`docs/perf/webhook_receive/README.md`).
+- **A page of records starts at its cursor.** The stores asked for the
+  records after a cursor with `updated_at > ? OR (updated_at = ? AND id >
+  ?)`. The index had no start bound, so each page of `GET /records` read
+  all rows before its cursor again. Now `PgStore`, `SqliteStore` and
+  `DoStore` compare `(updated_at, id) > (?, ?)`. In the ledger profile at
+  8,000 connections (307 record pages), they go from 3,120,451 to 485,584
+  VM steps on SQLite (-84 %) and from 37,926 to 7,032 buffers on Postgres
+  (-81 %), with the same results. No schema change. See
+  `docs/perf/ledger/cursor-reads-*`.
+- **A page of the refresh sweep starts at its cursor on Postgres.** Tokens
+  that expired and have no refresh token stay in the range of the sweep, so
+  each tick reads all of them in pages. `PgStore` asked for the rows after
+  the cursor with an `OR` that is no start bound of the index, so each page
+  read all rows before its cursor again. Now it compares
+  `(credentials_expires_at, id)` as one row. In the ledger profile at 8,000
+  connections (one hour of ticks), the pages go from 502,084 to 94,790
+  buffers (-81 %), with the same results. No schema change. See
+  `docs/perf/ledger/refresh-sweep-*`.
+- **The connection list and the provider list make no copy of the rows for
+  the reply.** `GET /connections` and `GET /providers` write each item from
+  its row, not from a `serde_json::Value` tree. The bytes do not change.
+  `cargo xtask bench connections_list` (500 connections): instructions
+  -54.7 %, heap blocks -74.3 % for each call. `cargo xtask bench
+  providers_list` (1000 providers): instructions -63.3 %, heap blocks
+  -99.6 % (`docs/perf/connections_list/README.md`,
+  `docs/perf/providers_list/README.md`).
 
 ### Fixed
 

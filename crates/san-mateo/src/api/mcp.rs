@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 
 use super::tool_router::ToolRouter;
-use super::{ApiResult, Caller, Env, mcp_protocol, route_scope};
+use super::{ApiResult, Caller, Env, list_reply, mcp_protocol, object, route_scope};
 use crate::error::Error;
 use crate::service::{Principal, SanMateo};
 
@@ -736,7 +736,7 @@ fn functions_list(san: &SanMateo, args: &Map<String, Value>) -> Value {
             .filter(|a| keep(&a.integration))
             .map(|a| json!({"type": "action", "name": a.name, "integration_id": a.integration})),
     );
-    json!({ "functions": out })
+    list_reply("functions", out)
 }
 
 async fn call_tool(
@@ -763,31 +763,33 @@ async fn call_tool(
     if principal.scopes.require(tool_scope(tool)).is_err() {
         return Ok(tool_result(
             403,
-            &json!({"error": {"code": "forbidden", "message": format!("the key has no {} scope", tool_scope(tool))}}),
+            json!({"error": {"code": "forbidden", "message": format!("the key has no {} scope", tool_scope(tool))}}),
         ));
     }
     if tool.route.is_none() {
-        return Ok(tool_result(200, &functions_list(san, &args)));
+        return Ok(tool_result(200, functions_list(san, &args)));
     }
     let (status, body) = run(tools, principal, plan(name, &args)?).await?;
     let value = serde_json::from_slice::<Value>(&body)
         .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
-    Ok(tool_result(status, &value))
+    Ok(tool_result(status, value))
 }
 
 /// An MCP tool result. A REST error is a tool error (`isError`), not a
-/// protocol error, so that the model can read it.
-pub(super) fn tool_result(status: u16, value: &Value) -> Value {
-    let text = match value {
-        Value::String(s) => s.clone(),
-        v => v.to_string(),
+/// protocol error, so that the model can read it. The value moves into the
+/// result: it can be a large provider reply.
+pub(super) fn tool_result(status: u16, value: Value) -> Value {
+    let (text, structured) = match value {
+        Value::String(s) => (s, None),
+        v => (v.to_string(), v.is_object().then_some(v)),
     };
-    let mut r = json!({
-        "content": [{"type": "text", "text": text}],
-        "isError": !(200..300).contains(&status),
-    });
-    if value.is_object() {
-        r["structuredContent"] = value.clone();
+    let text = object([("type", "text".into()), ("text", text.into())]);
+    let mut r = object([
+        ("content", Value::Array(vec![text])),
+        ("isError", (!(200..300).contains(&status)).into()),
+    ]);
+    if let Some(v) = structured {
+        r["structuredContent"] = v;
     }
     r
 }
@@ -813,7 +815,7 @@ fn list_tools(principal: &Principal) -> Value {
         .filter(|t| principal.scopes.require(tool_scope(t)).is_ok())
         .map(|t| json!({"name": t.name, "description": t.description, "inputSchema": (t.schema)()}))
         .collect();
-    json!({ "tools": tools })
+    list_reply("tools", tools)
 }
 
 /// Checks the `Origin` header, as the MCP spec tells. A browser request from
@@ -961,11 +963,11 @@ mod tests {
             initialize(&json!({"protocolVersion": "1999-01-01"}))["protocolVersion"],
             PROTOCOL_VERSIONS[0]
         );
-        let r = tool_result(404, &json!({"error": {}}));
+        let r = tool_result(404, json!({"error": {}}));
         assert_eq!(r["isError"], true);
         assert!(r["structuredContent"].is_object());
         assert!(
-            tool_result(200, &json!("x"))
+            tool_result(200, json!("x"))
                 .get("structuredContent")
                 .is_none()
         );

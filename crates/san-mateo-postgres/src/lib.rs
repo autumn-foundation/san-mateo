@@ -27,7 +27,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use deadpool::managed::{Hook, HookError};
 use diesel::prelude::*;
-use diesel::sql_types::{Bool, Text, Timestamptz};
+use diesel::sql_types::{Bool, Nullable, Record, Text, Timestamptz, Uuid as SqlUuid};
 use diesel_async::pooled_connection::{
     AsyncDieselConnectionManager, ManagerConfig, PoolError, PoolableConnection as _,
     RecyclingMethod,
@@ -41,8 +41,8 @@ use san_mateo::store::{
     ApiKeyRow, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
     EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow, GrantWindowRow,
     IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation,
-    OAuthSessionRow, RecordRow, RecordWrite, Store, SyncStateRow, Upserted, charge_window,
-    unknown_grant_call,
+    OAuthSessionRow, RecordRow, RecordWrite, SealedChange, SealedColumn, SealedValue, Store,
+    SyncStateRow, Upserted, charge_window, unknown_grant_call,
 };
 use san_mateo::{Error, Result};
 use serde_json::Value;
@@ -137,6 +137,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "20261224013728_grant_call_seq",
         include_str!("../migrations/20261224013728_grant_call_seq/up.sql"),
     ),
+    (
+        "20261224080000_grant_end_user_index",
+        include_str!("../migrations/20261224080000_grant_end_user_index/up.sql"),
+    ),
 ];
 
 /// Returns all migrations as one SQL text. Tests and tools can run it.
@@ -171,6 +175,10 @@ fn from_micros(us: i64) -> Result<DateTime<Utc>> {
     DateTime::<Utc>::from_timestamp_micros(us)
         .ok_or_else(|| Error::Invalid("a time is out of range".to_owned()))
 }
+
+// `ROW(a, b) > ROW($1, $2)`. A typed operator, not an SQL literal: diesel
+// prepares a query with an SQL literal again on each call.
+diesel::infix_operator!(RowAfter, " > ", backend: diesel::pg::Pg);
 
 /// The advisory lock key of the migration runner.
 const MIGRATION_LOCK: i64 = 0x5341_4e4d_4154_454f;
@@ -990,11 +998,15 @@ impl Store for PgStore {
             .filter(cn::credentials_expires_at.lt(before))
             .into_boxed();
         if let Some((t, id)) = after {
-            q = q.filter(
-                cn::credentials_expires_at
-                    .gt(t)
-                    .or(cn::credentials_expires_at.eq(t).and(cn::id.gt(id))),
-            );
+            // A row comparison is a bound of `sm_connections_expiry`: the
+            // page starts at the cursor. With `expiry > $1 OR (expiry = $1
+            // AND id > $2)`, Postgres reads each row before the cursor and
+            // filters it.
+            type Key = Record<(Nullable<Timestamptz>, SqlUuid)>;
+            q = q.filter(RowAfter::new(
+                (cn::credentials_expires_at, cn::id).into_sql::<Key>(),
+                (t, id).into_sql::<Key>(),
+            ));
         }
         let rows: Vec<rows::ConnectionDb> = q
             .order((cn::credentials_expires_at.asc(), cn::id.asc()))
@@ -1610,17 +1622,21 @@ impl Store for PgStore {
 
     async fn list_records(&self, connection: Uuid, query: &RecordQuery) -> Result<Vec<RecordRow>> {
         use schema::sm_records::dsl as r;
+        type Key = Record<(Timestamptz, SqlUuid)>;
         let mut q = r::sm_records
             .filter(r::connection.eq(connection))
             .filter(r::model.eq(&query.model))
             .into_boxed();
         if let Some(cur) = query.cursor {
             let ts = from_micros(cur.updated_at_us)?;
-            q = q.filter(
-                r::updated_at
-                    .gt(ts)
-                    .or(r::updated_at.eq(ts).and(r::id.gt(cur.id))),
-            );
+            // A row comparison is a bound of `sm_records_cursor`: the page
+            // starts at the cursor. With `updated_at > $1 OR (updated_at =
+            // $1 AND id > $2)`, Postgres reads each row before the cursor
+            // and filters it.
+            q = q.filter(RowAfter::new(
+                (r::updated_at, r::id).into_sql::<Key>(),
+                (ts, cur.id).into_sql::<Key>(),
+            ));
         }
         if let Some(us) = query.modified_after_us {
             q = q.filter(r::updated_at.ge(from_micros(us)?));
@@ -1639,7 +1655,12 @@ impl Store for PgStore {
                     LastAction::Updated => "(deleted_at IS NULL AND created_at <> updated_at)",
                 })
                 .collect();
-            q = q.filter(diesel::dsl::sql::<Bool>(&parts.join(" OR ")));
+            // The parentheses keep the `OR` inside the filter. Without them,
+            // `AND` binds first and the query leaves the connection.
+            q = q.filter(diesel::dsl::sql::<Bool>(&format!(
+                "({})",
+                parts.join(" OR ")
+            )));
         }
         let mut c = self.conn().await?;
         let rows: Vec<rows::RecordDb> = q
@@ -2296,6 +2317,192 @@ impl Store for PgStore {
             .map_err(db)?;
         Ok(())
     }
+
+    async fn count_sealed(&self, column: SealedColumn) -> Result<Vec<(String, u64)>> {
+        let SealedSql { table, value, .. } = sealed_sql(column);
+        let mut c = self.conn().await?;
+        let rows: Vec<SealedCount> = diesel::sql_query(format!(
+            "SELECT CASE WHEN left({value}, 4) = 'sm1.' THEN split_part({value}, '.', 2) \
+             ELSE '' END AS key_id, COUNT(*) AS n FROM {table} WHERE {value} <> '' GROUP BY 1"
+        ))
+        .load(&mut c)
+        .await
+        .map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.key_id, u64::try_from(r.n).unwrap_or(0)))
+            .collect())
+    }
+
+    async fn list_sealed(
+        &self,
+        column: SealedColumn,
+        skip: &str,
+        after: Option<&[String]>,
+        limit: u32,
+    ) -> Result<Vec<SealedValue>> {
+        let source = sealed_sql(column);
+        let (table, value, columns) = (source.table, source.value, source.columns());
+        let texts: Vec<String> = source
+            .key
+            .iter()
+            .map(|k| format!("{}::text", k.0))
+            .collect();
+        let texts = texts.join(", ");
+        // `$3` is an empty array on the first page, and no part reads it.
+        let page = after.map_or_else(
+            || "cardinality($3) = 0".to_owned(),
+            |_| format!("({columns}) > ({})", source.parts(3)),
+        );
+        let mut c = self.conn().await?;
+        let rows: Vec<SealedDb> = diesel::sql_query(format!(
+            "SELECT ARRAY[{texts}] AS parts, {value} AS sealed FROM {table} \
+             WHERE {value} <> '' AND left({value}, length($1)) <> $1 AND {page} \
+             ORDER BY {columns} LIMIT $2"
+        ))
+        .bind::<Text, _>(skip)
+        .bind::<diesel::sql_types::BigInt, _>(i64::from(limit))
+        .bind::<TextArray, _>(after.unwrap_or_default())
+        .load(&mut c)
+        .await
+        .map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| SealedValue {
+                row: r.parts,
+                sealed: r.sealed,
+            })
+            .collect())
+    }
+
+    async fn replace_sealed(
+        &self,
+        column: SealedColumn,
+        changes: Vec<SealedChange>,
+    ) -> Result<u64> {
+        let source = sealed_sql(column);
+        let sql = format!(
+            "UPDATE {} SET {} WHERE {} = $2 AND ({}) = ({})",
+            source.table,
+            source.set,
+            source.value,
+            source.columns(),
+            source.parts(3)
+        );
+        let mut c = self.conn().await?;
+        let mut n = 0;
+        // One transaction for each change: it holds one row lock at a time,
+        // so it cannot deadlock with a record batch.
+        for change in &changes {
+            n += diesel::sql_query(&sql)
+                .bind::<Text, _>(&change.to)
+                .bind::<Text, _>(&change.from)
+                .bind::<TextArray, _>(&change.row)
+                .execute(&mut c)
+                .await
+                .map_err(db)?;
+        }
+        Ok(u64::try_from(n).unwrap_or(u64::MAX))
+    }
+}
+
+/// Where the values of a sealed column are.
+struct SealedSql {
+    table: &'static str,
+    /// The columns of the row key, in the order of the parts, with their
+    /// types.
+    key: &'static [(&'static str, &'static str)],
+    /// Reads the value.
+    value: &'static str,
+    /// Writes the value `$1`.
+    set: &'static str,
+}
+
+const fn sealed_sql(column: SealedColumn) -> SealedSql {
+    match column {
+        SealedColumn::ClientSecret => SealedSql {
+            table: "sm_integrations",
+            key: &[("environment", "text"), ("unique_key", "text")],
+            value: "client_secret",
+            set: "client_secret = $1",
+        },
+        SealedColumn::InboundWebhookSecret => SealedSql {
+            table: "sm_integrations",
+            key: &[("environment", "text"), ("unique_key", "text")],
+            value: "webhook_secret",
+            set: "webhook_secret = $1",
+        },
+        SealedColumn::WebhookSigningKey => SealedSql {
+            table: "sm_environment_states",
+            key: &[("environment", "text")],
+            value: "webhook_signing_key",
+            set: "webhook_signing_key = $1",
+        },
+        SealedColumn::Credentials => SealedSql {
+            table: "sm_connections",
+            key: &[
+                ("environment", "text"),
+                ("provider_config_key", "text"),
+                ("connection_id", "text"),
+            ],
+            value: "credentials",
+            set: "credentials = $1",
+        },
+        SealedColumn::Checkpoint => SealedSql {
+            table: "sm_sync_states",
+            key: &[("connection", "uuid"), ("sync_name", "text")],
+            value: "(data ->> 'checkpoint')",
+            set: "data = jsonb_set(data, '{checkpoint}', to_jsonb($1))",
+        },
+        SealedColumn::Record => SealedSql {
+            table: "sm_records",
+            key: &[("connection", "uuid"), ("model", "text"), ("id", "uuid")],
+            value: "data",
+            set: "data = $1",
+        },
+        SealedColumn::PkceVerifier => SealedSql {
+            table: "sm_oauth_sessions",
+            key: &[("state_hash", "text")],
+            value: "code_verifier",
+            set: "code_verifier = $1",
+        },
+    }
+}
+
+impl SealedSql {
+    /// The columns of the row key as an SQL list.
+    fn columns(&self) -> String {
+        self.key.iter().map(|k| k.0).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The parts of a row key in the text array parameter `$n`, as an SQL
+    /// list with the types of the columns. So the index of the key works.
+    fn parts(&self, n: u8) -> String {
+        self.key
+            .iter()
+            .enumerate()
+            .map(|(i, (_, ty))| format!("(${n}[{}])::{ty}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// The number of sealed values with one key id.
+#[derive(QueryableByName)]
+struct SealedCount {
+    #[diesel(sql_type = Text)]
+    key_id: String,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    n: i64,
+}
+
+/// One sealed value and its row key.
+#[derive(QueryableByName)]
+struct SealedDb {
+    #[diesel(sql_type = TextArray)]
+    parts: Vec<String>,
+    #[diesel(sql_type = Text)]
+    sealed: String,
 }
 
 /// The connections of `env` that `filter` selects, in the order

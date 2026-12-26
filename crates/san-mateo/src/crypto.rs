@@ -140,6 +140,17 @@ impl KeyRing {
         &self.active
     }
 
+    /// Returns the id of the key for lookup hashes.
+    #[must_use]
+    pub fn lookup_key_id(&self) -> &str {
+        &self.lookup_id
+    }
+
+    /// Returns the ids of the keys in the ring, sorted.
+    pub fn key_ids(&self) -> impl Iterator<Item = &str> {
+        self.keys.keys().map(String::as_str)
+    }
+
     /// Encrypts `plaintext`. `aad` binds the value to its row.
     ///
     /// # Errors
@@ -354,6 +365,23 @@ fn decode_key(key_b64: &str) -> Result<[u8; 32]> {
     <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| invalid("the key must be 32 bytes"))
 }
 
+/// Returns the key id in a sealed value. `None` when the value does not
+/// start with `sm1.<key id>.`.
+#[must_use]
+pub fn sealed_key_id(sealed: &str) -> Option<&str> {
+    let (id, _) = sealed
+        .strip_prefix(SEALED_PREFIX)?
+        .strip_prefix('.')?
+        .split_once('.')?;
+    check_id(id).is_ok().then_some(id)
+}
+
+/// Returns the start of each value that the key `id` seals.
+#[must_use]
+pub fn sealed_start(id: &str) -> String {
+    format!("{SEALED_PREFIX}.{id}.")
+}
+
 /// Returns `true` when `a` and `b` are equal. The time does not depend on the
 /// position of the first difference.
 #[must_use]
@@ -477,6 +505,28 @@ mod tests {
         assert_eq!(rotated.open(&sealed_new, b"r").unwrap(), b"new");
         // The lookup key stays on k1 after the rotation.
         assert_eq!(rotated.lookup_hash("t"), ring().lookup_hash("t"));
+    }
+
+    #[test]
+    fn a_sealed_value_names_its_key() {
+        let r = ring();
+        let s = r.seal(b"x", b"").unwrap();
+        assert_eq!(sealed_key_id(&s), Some("k1"));
+        assert!(s.starts_with(&sealed_start("k1")));
+        for bad in [
+            "",
+            "sm1",
+            "sm1.",
+            "sm1.k1",
+            "sm1..x",
+            "sm2.k1.x",
+            "sm1.a b.x",
+        ] {
+            assert_eq!(sealed_key_id(bad), None, "{bad}");
+        }
+        let r = r.with_key("a", [1; 32]).unwrap().activate("a").unwrap();
+        assert_eq!(r.key_ids().collect::<Vec<_>>(), ["a", "k1"]);
+        assert_eq!((r.active_key_id(), r.lookup_key_id()), ("a", "k1"));
     }
 
     #[test]

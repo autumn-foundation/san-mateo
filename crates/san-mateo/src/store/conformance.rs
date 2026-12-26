@@ -24,8 +24,8 @@ use super::{
     ApiKeyRow, ApprovalMode, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
     EnvironmentStateRow, GrantActor, GrantApprovalRow, GrantCallRow, GrantCharge, GrantIntegration,
     GrantRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow,
-    McpRefreshRotation, OAuthSessionRow, RateCharge, RateWindow, RecordWrite, Store, SyncCounts,
-    SyncStateRow, SyncStatus,
+    McpRefreshRotation, OAuthSessionRow, RateCharge, RateWindow, RecordWrite, SealedChange,
+    SealedColumn, SealedValue, Store, SyncCounts, SyncStateRow, SyncStatus,
 };
 use crate::error::Error;
 use crate::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization};
@@ -54,6 +54,7 @@ where
     integration_delete_cascades(make().await).await;
     expiring_connections(make().await).await;
     expiring_connections_page_with_a_cursor(make().await).await;
+    expiring_connections_match_a_check_of_each_row(make().await).await;
     leases(make().await).await;
     connect_sessions(make().await).await;
     oauth_sessions_are_single_use(make().await).await;
@@ -63,6 +64,8 @@ where
     record_batch_mixes_all_classes(make().await).await;
     record_batch_repeats_an_id(make().await).await;
     record_listing(make().await).await;
+    record_pages_start_after_the_cursor(make().await).await;
+    record_filters_stay_in_the_connection(make().await).await;
     record_times_only_go_up(make().await).await;
     writes_for_an_unknown_connection_fail(make().await).await;
     sync_states(make().await).await;
@@ -97,6 +100,7 @@ where
     environment_state(make().await).await;
     record_purge_removes_one_model(make().await).await;
     environments_are_isolated(make().await).await;
+    sealed_values(make().await).await;
 }
 
 fn env() -> String {
@@ -912,6 +916,72 @@ pub async fn expiring_connections_page_with_a_cursor(s: Arc<dyn Store>) {
     assert_eq!(ids, all.iter().map(|r| r.id).collect::<Vec<_>>());
 }
 
+/// Each start of a page gives the same rows as a check of each row: with
+/// the cursor on a row, at both id edges of a time and between two times,
+/// and with `before` below, at and above a time.
+pub async fn expiring_connections_match_a_check_of_each_row(s: Arc<dyn Store>) {
+    let e = env();
+    // A far-future window of this run only, so rows of other tests and of
+    // earlier runs do not interfere. The rows of the two tests above are in
+    // the first 10,000 s of a window.
+    let base = far_window() + Duration::seconds(50_000);
+    let at = |secs| base + Duration::seconds(secs);
+    let mut all = Vec::new();
+    for (i, (secs, exhausted)) in [
+        (Some(5), false),
+        (Some(5), false),
+        (Some(5), true),
+        (Some(5), false),
+        (Some(7), true),
+        (Some(8), false),
+        (None, false),
+        (None, true),
+        (Some(9), false),
+        (Some(9), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r = connection(&e, "gh", &format!("c{i}"));
+        r.credentials_expires_at = secs.map(at);
+        r.refresh_exhausted = exhausted;
+        all.push(s.upsert_connection(r).await.unwrap().row);
+    }
+    all.sort_by_key(|r| (r.credentials_expires_at, r.id));
+    let mut cursors = Vec::new();
+    for secs in 4..=10 {
+        cursors.extend([Uuid::nil(), Uuid::max()].map(|id| (at(secs), id)));
+    }
+    cursors.extend(
+        all.iter()
+            .filter_map(|r| r.credentials_expires_at.map(|t| (t, r.id))),
+    );
+    for before in (4..=10).map(at) {
+        for after in &cursors {
+            for limit in [1, 2, 100] {
+                let want: Vec<Uuid> = all
+                    .iter()
+                    .filter(|r| {
+                        !r.refresh_exhausted
+                            && r.credentials_expires_at
+                                .is_some_and(|t| t < before && (t, r.id) > *after)
+                    })
+                    .map(|r| r.id)
+                    .take(limit)
+                    .collect();
+                let got: Vec<Uuid> = s
+                    .connections_expiring_before(before, Some(*after), limit)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.id)
+                    .collect();
+                assert_eq!(got, want, "before {before}, after {after:?}, limit {limit}");
+            }
+        }
+    }
+}
+
 pub async fn leases(s: Arc<dyn Store>) {
     let name = format!("lease-{}", Uuid::new_v4());
     assert!(s.try_lease(&name, "a", t(0), 10_000).await.unwrap());
@@ -1515,6 +1585,123 @@ pub async fn record_listing(s: Arc<dyn Store>) {
         .await
         .unwrap();
     assert!(other_model.is_empty());
+}
+
+/// Each start of a page gives the same rows as a check of each record.
+///
+/// The cursors are on a record, between two records and at the edges of a
+/// time that more than one record has, each with each `modified_after`.
+pub async fn record_pages_start_after_the_cursor(s: Arc<dyn Store>) {
+    let conn = new_connection(&s).await;
+    // Batches of 1 to 4 records: the records of a batch have one time.
+    for (at, names) in [
+        (1, &["a", "b", "c", "d"][..]),
+        (2, &["e"]),
+        (4, &["f", "g", "h"]),
+    ] {
+        let batch = names.iter().map(|n| write(conn, n, "h1")).collect();
+        s.upsert_records(conn, "m", batch, t(at)).await.unwrap();
+    }
+    s.upsert_records(conn, "m", vec![write(conn, "b", "h2")], t(5))
+        .await
+        .unwrap();
+    let gone = vec![(crate::records::record_id(conn, "m", "g"), "g".to_owned())];
+    s.delete_records(conn, "m", gone, t(6)).await.unwrap();
+    // Another model and another connection have rows at the same times.
+    s.upsert_records(conn, "n", vec![write(conn, "a", "h1")], t(4))
+        .await
+        .unwrap();
+    let other = new_connection(&s).await;
+    s.upsert_records(other, "m", vec![write(other, "a", "h1")], t(4))
+        .await
+        .unwrap();
+
+    let base = RecordQuery {
+        model: "m".to_owned(),
+        limit: 100,
+        ..RecordQuery::default()
+    };
+    let all = s.list_records(conn, &base).await.unwrap();
+    assert_eq!(all.len(), 8);
+    let mut cursors = vec![None];
+    let mut times = vec![None];
+    for r in &all {
+        let us = r.updated_at.timestamp_micros();
+        for id in [r.id, Uuid::nil(), Uuid::max()] {
+            cursors.push(Some(Cursor {
+                updated_at_us: us,
+                id,
+            }));
+        }
+        times.extend([us - 1, us, us + 1].map(Some));
+    }
+    times.sort_unstable();
+    times.dedup();
+    let filters = [vec![], vec![LastAction::Deleted], vec![LastAction::Added]];
+    for cursor in &cursors {
+        for modified_after_us in &times {
+            for filter in &filters {
+                let query = RecordQuery {
+                    cursor: *cursor,
+                    modified_after_us: *modified_after_us,
+                    filter: filter.clone(),
+                    limit: 2,
+                    ..base.clone()
+                };
+                let want: Vec<Uuid> = all
+                    .iter()
+                    .filter(|r| {
+                        let at = (r.updated_at.timestamp_micros(), r.id);
+                        cursor.is_none_or(|c| at > (c.updated_at_us, c.id))
+                            && modified_after_us.is_none_or(|m| at.0 >= m)
+                            && (filter.is_empty() || filter.contains(&r.last_action()))
+                    })
+                    .map(|r| r.id)
+                    .take(3)
+                    .collect();
+                let got: Vec<Uuid> = s
+                    .list_records(conn, &query)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.id)
+                    .collect();
+                assert_eq!(got, want, "{query:?}");
+            }
+        }
+    }
+}
+
+/// A filter with more than one action reads only the records of the
+/// connection and the model of the call.
+pub async fn record_filters_stay_in_the_connection(s: Arc<dyn Store>) {
+    let conn = new_connection(&s).await;
+    let other = new_connection(&s).await;
+    for (c, model) in [(conn, "m"), (conn, "n"), (other, "m")] {
+        let batch = ["a", "b"].iter().map(|n| write(c, n, "h1")).collect();
+        s.upsert_records(c, model, batch, t(1)).await.unwrap();
+        s.upsert_records(c, model, vec![write(c, "b", "h2")], t(2))
+            .await
+            .unwrap();
+    }
+    for filter in [
+        vec![LastAction::Added, LastAction::Updated],
+        vec![LastAction::Added, LastAction::Updated, LastAction::Deleted],
+    ] {
+        let query = RecordQuery {
+            model: "m".to_owned(),
+            limit: 100,
+            filter,
+            ..RecordQuery::default()
+        };
+        let rows = s.list_records(conn, &query).await.unwrap();
+        let got: Vec<(Uuid, &str)> = rows
+            .iter()
+            .map(|r| (r.id, r.external_id.as_str()))
+            .collect();
+        let want = ["a", "b"].map(|n| (crate::records::record_id(conn, "m", n), n));
+        assert_eq!(got, want, "{:?}", query.filter);
+    }
 }
 
 pub async fn record_times_only_go_up(s: Arc<dyn Store>) {
@@ -3374,4 +3561,196 @@ pub async fn environment_state(s: Arc<dyn Store>) {
     s.put_environment_state(row.clone()).await.unwrap();
     assert_eq!(s.get_environment_state(&e).await.unwrap(), Some(row));
     assert_eq!(s.get_environment_state(&env()).await.unwrap(), None);
+}
+
+/// Lists all values of `column` with pages of `limit` values.
+async fn all_sealed(
+    s: &Arc<dyn Store>,
+    column: SealedColumn,
+    skip: &str,
+    limit: u32,
+) -> Vec<SealedValue> {
+    let mut out: Vec<SealedValue> = Vec::new();
+    loop {
+        let after = out.last().map(|v| v.row.clone());
+        let page = s
+            .list_sealed(column, skip, after.as_deref(), limit)
+            .await
+            .unwrap();
+        assert!(page.len() <= limit as usize);
+        if page.is_empty() {
+            return out;
+        }
+        out.extend(page);
+    }
+}
+
+/// The key ids are unique: other tests can share the database.
+pub async fn sealed_values(s: Arc<dyn Store>) {
+    let e = env();
+    let id = format!("k_{}", &Uuid::new_v4().simple().to_string()[..20]);
+    let old = |n: &str| format!("sm1.{id}.{n}.x");
+    let start = format!("sm1.{id}.");
+    // `_` in a key id is not a pattern character.
+    let near = format!("sm1.{}.n.x", id.replace('_', "-"));
+
+    let mut row = integration(&e, "a");
+    row.client_secret = Some(old("cs-a"));
+    row.webhook_secret = Some(old("wh-a"));
+    s.insert_integration(row.clone()).await.unwrap();
+    let mut other = integration(&e, "b");
+    other.client_secret = Some(near.clone());
+    other.webhook_secret = None;
+    s.insert_integration(other).await.unwrap();
+    s.put_environment_state(EnvironmentStateRow {
+        environment: e.clone(),
+        webhook_signing_key: Some(old("env")),
+        updated_at: t(1),
+    })
+    .await
+    .unwrap();
+    let mut conns = Vec::new();
+    for name in ["c1", "c2", "c3"] {
+        let mut c = connection(&e, "a", name);
+        c.credentials = old(name);
+        conns.push(s.upsert_connection(c).await.unwrap().row);
+    }
+    let conn = conns[0].id;
+    let mut state = sync_state(conn, "sync");
+    state.checkpoint = Some(old("cp"));
+    s.put_sync_state(state.clone()).await.unwrap();
+    let mut empty = sync_state(conn, "no-checkpoint");
+    empty.checkpoint = None;
+    s.put_sync_state(empty).await.unwrap();
+    let mut records = Vec::new();
+    for n in ["r1", "r2", "r3", "r4", "r5"] {
+        let mut w = write(conn, n, n);
+        w.data = old(n);
+        records.push(w);
+    }
+    s.upsert_records(conn, "m", records, t(1)).await.unwrap();
+    // A pruned record has no sealed value.
+    let first = list_model(&s, conn, "m").await[0].clone();
+    let until = Cursor {
+        updated_at_us: first.updated_at.timestamp_micros(),
+        id: first.id,
+    };
+    s.prune_records(conn, "m", until, 1, t(2)).await.unwrap();
+    let hash = format!("state-{id}");
+    let mut oauth = oauth_session(&e, &hash, t(4_000_000_000));
+    oauth.code_verifier = Some(old("pkce"));
+    s.insert_oauth_session(oauth).await.unwrap();
+
+    let c = conn.to_string();
+    let want: [(SealedColumn, usize, Vec<String>); 7] = [
+        (SealedColumn::ClientSecret, 1, vec![e.clone(), "a".into()]),
+        (
+            SealedColumn::InboundWebhookSecret,
+            1,
+            vec![e.clone(), "a".into()],
+        ),
+        (SealedColumn::WebhookSigningKey, 1, vec![e.clone()]),
+        (
+            SealedColumn::Credentials,
+            3,
+            vec![e.clone(), "a".into(), "c1".into()],
+        ),
+        (SealedColumn::Checkpoint, 1, vec![c.clone(), "sync".into()]),
+        (SealedColumn::Record, 4, vec![c, "m".into()]),
+        (SealedColumn::PkceVerifier, 1, vec![hash.clone()]),
+    ];
+    for (column, n, row) in want {
+        let count = |counts: Vec<(String, u64)>, id: &str| {
+            counts
+                .into_iter()
+                .find_map(|(k, n)| (k == id).then_some(n))
+                .unwrap_or(0)
+        };
+        let counts = s.count_sealed(column).await.unwrap();
+        assert_eq!(count(counts, &id), n as u64, "{column:?}");
+
+        // Each page size gives the same values, one time each.
+        let mine = |v: &SealedValue| v.sealed.starts_with(&start);
+        let mut found = all_sealed(&s, column, "sm1.no-key.", 2).await;
+        found.retain(mine);
+        assert_eq!(found.len(), n, "{column:?}");
+        assert!(found[0].row.starts_with(&row), "{:?}", found[0].row);
+        let mut large = all_sealed(&s, column, "sm1.no-key.", 1000).await;
+        large.retain(mine);
+        assert_eq!(large, found, "{column:?}");
+        // `skip` leaves out the values of the key.
+        let skipped = all_sealed(&s, column, &start, 1000).await;
+        assert!(!skipped.iter().any(mine), "{column:?}");
+        if column == SealedColumn::ClientSecret {
+            assert!(skipped.iter().any(|v| v.sealed == near));
+        }
+
+        // A change with a stale value or an unknown row writes nothing.
+        let to = |v: &SealedValue| v.sealed.replace(&id, &format!("new-{}", &id[2..]));
+        let old_value = SealedChange {
+            row: found[0].row.clone(),
+            from: "sm1.k.stale.x".to_owned(),
+            to: "sm1.k.lost.x".to_owned(),
+        };
+        let mut gone = found[0].row.clone();
+        // The last part of a record row is a UUID.
+        *gone.last_mut().unwrap() = Uuid::nil().to_string();
+        let gone = SealedChange {
+            row: gone,
+            from: found[0].sealed.clone(),
+            to: "sm1.k.lost.x".to_owned(),
+        };
+        let none = s
+            .replace_sealed(column, vec![old_value, gone])
+            .await
+            .unwrap();
+        assert_eq!(none, 0, "{column:?}");
+        let changes = found
+            .iter()
+            .map(|v| SealedChange {
+                row: v.row.clone(),
+                from: v.sealed.clone(),
+                to: to(v),
+            })
+            .collect();
+        let written = s.replace_sealed(column, changes).await.unwrap();
+        assert_eq!(written, n as u64, "{column:?}");
+        let counts = s.count_sealed(column).await.unwrap();
+        assert_eq!(count(counts, &id), 0, "{column:?}");
+        assert_eq!(s.replace_sealed(column, vec![]).await.unwrap(), 0);
+    }
+
+    // The writes changed the sealed values only.
+    let new = |n: &str| format!("sm1.new-{}.{n}.x", &id[2..]);
+    row.client_secret = Some(new("cs-a"));
+    row.webhook_secret = Some(new("wh-a"));
+    assert_eq!(s.get_integration(&e, "a").await.unwrap(), Some(row));
+    let env_state = s.get_environment_state(&e).await.unwrap().unwrap();
+    assert_eq!(env_state.webhook_signing_key, Some(new("env")));
+    assert_eq!(env_state.updated_at, t(1));
+    for (name, before) in ["c1", "c2", "c3"].into_iter().zip(conns) {
+        let after = s.get_connection(&e, "a", name).await.unwrap().unwrap();
+        let want = ConnectionRow {
+            credentials: new(name),
+            ..before
+        };
+        assert_eq!(after, want);
+    }
+    state.checkpoint = Some(new("cp"));
+    assert_eq!(s.get_sync_state(conn, "sync").await.unwrap(), Some(state));
+    let after = list_model(&s, conn, "m").await;
+    assert_eq!(after.len(), 5);
+    for r in after {
+        if r.id == first.id {
+            assert_eq!(r.data, "");
+        } else {
+            assert_eq!(r.data, new(&r.external_id));
+            assert_eq!(
+                (r.updated_at, r.data_hash),
+                (first.updated_at, r.external_id)
+            );
+        }
+    }
+    let oauth = s.take_oauth_session(&hash).await.unwrap().unwrap();
+    assert_eq!(oauth.code_verifier, Some(new("pkce")));
 }

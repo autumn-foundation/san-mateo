@@ -33,18 +33,21 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::grant_rules::{GrantCall, call_path, checked_rules, narrow_rules, rules_verdict};
+use super::grant_rules::{
+    GrantCall, call_path, checked_rules, narrow_rules, overrides_method, rules_verdict,
+};
 use super::transmitter::GrantEnd;
 use super::txn_token::{SignedTxnToken, TXN_TOKEN_HEADER, TxnCall, TxnTokens};
-use super::{Principal, SanMateo, invalid};
+use super::{GetOptions, Principal, SanMateo, invalid};
 use crate::call_policy::{PolicyCall, PolicyDecision};
 use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
 use crate::policy::{
     GRANT_ALLOW, GRANT_APPROVAL_DENIED, GRANT_APPROVAL_PENDING, GRANT_EXHAUSTED, GRANT_EXPIRED,
-    GRANT_INVALID_REQUEST, GRANT_OTHER_END_USER, GRANT_RATE_LIMITED, PDP_DENY, PDP_ERROR,
-    PDP_PERMIT, approval_check, approval_live, approval_needed, grant_check, grant_narrow_approval,
-    grant_narrow_purpose, policy_hook_verdict, purpose_check, rate_window_charge,
+    GRANT_INVALID_REQUEST, GRANT_METHOD, GRANT_OTHER_END_USER, GRANT_RATE_LIMITED, PDP_DENY,
+    PDP_ERROR, PDP_PERMIT, approval_check, approval_live, approval_needed, grant_check,
+    grant_narrow_approval, grant_narrow_purpose, policy_hook_verdict, purpose_check,
+    rate_window_charge,
 };
 use crate::proxy::{ProxyRequest, ProxyResponse};
 use crate::purpose::CallPurpose;
@@ -686,8 +689,14 @@ impl SanMateo {
 
     /// The chain of `grant`, root first, `grant` last.
     pub(super) async fn grant_chain(&self, grant: &GrantRow) -> Result<Vec<GrantRow>> {
-        let mut chain = vec![grant.clone()];
+        self.grant_chain_of(grant.clone()).await
+    }
+
+    /// Does [`Self::grant_chain`], and moves `grant` into the chain: it is
+    /// the last item.
+    async fn grant_chain_of(&self, grant: GrantRow) -> Result<Vec<GrantRow>> {
         let mut next = grant.parent_id;
+        let mut chain = vec![grant];
         while let Some(id) = next {
             if chain.len() > MAX_GRANT_DEPTH {
                 return Err(Error::Internal("the grant chain is too deep".to_owned()));
@@ -695,7 +704,7 @@ impl SanMateo {
             let row = self
                 .inner
                 .store
-                .get_grant(&grant.environment, id)
+                .get_grant(&chain[0].environment, id)
                 .await?
                 .ok_or_else(|| Error::Internal(format!("grant {id} has no parent row")))?;
             next = row.parent_id;
@@ -721,7 +730,10 @@ impl SanMateo {
     /// and each send counts against their rate windows (ADR 0047). A path
     /// that the URL parser changes, for example one with a dot segment, is
     /// refused with [`crate::policy::GRANT_PATH`], so the hook, the call
-    /// log and the provider get the same path (ADR 0049).
+    /// log and the provider get the same path (ADR 0049). A header or a
+    /// query parameter that asks the provider for another method, for
+    /// example `X-HTTP-Method-Override` or `_method`, is refused with
+    /// [`crate::policy::GRANT_METHOD`] (ADR 0047).
     ///
     /// For an integration that the environment lists in
     /// [`super::TxnTokenConfig`], the call carries a signed transaction
@@ -765,22 +777,26 @@ impl SanMateo {
             txn,
         } = self
             .admit_grant_call(
-                &grant,
+                grant,
                 integration,
                 &call,
                 purpose,
                 (Some(&mut request), None),
             )
             .await?;
-        request.base_url_override = None;
-        let key = ConnectionKey::new(integration, &connection.connection_id);
         let txn = txn.map(|current| TxnTokens {
             chain: &chain,
             call: txn_call(&log, call.needs_write()),
             current,
         });
         let result = self
-            .proxy_charged(&grant.environment, &key, request, &charges, txn)
+            .send_picked(
+                &log.environment,
+                integration,
+                connection,
+                request,
+                (&charges, txn),
+            )
             .await;
         if let Err(Error::GrantRefused(verdict)) = &result {
             log.verdict = *verdict;
@@ -826,10 +842,10 @@ impl SanMateo {
             mut log,
             ..
         } = self
-            .admit_grant_call(&grant, integration, &call, purpose, (None, Some(&input)))
+            .admit_grant_call(grant, integration, &call, purpose, (None, Some(&input)))
             .await?;
         let key = ConnectionKey::new(integration, &connection.connection_id);
-        let result = self.run_action(&grant.environment, &key, tool, input).await;
+        let result = self.run_action(&log.environment, &key, tool, input).await;
         log.status = Some(if result.is_ok() { 200 } else { 500 });
         self.log_grant_call(log).await;
         result
@@ -928,14 +944,15 @@ impl SanMateo {
     /// the agent (ADR 0045).
     async fn admit_grant_call(
         &self,
-        grant: &GrantRow,
+        grant: GrantRow,
         integration: &str,
         call: &GrantCall<'_>,
         purpose: CallPurpose,
         (mut request, tool_input): (Option<&mut ProxyRequest>, Option<&Value>),
     ) -> Result<Admitted> {
         let env = grant.environment.clone();
-        let chain = self.grant_chain(grant).await?;
+        let chain = self.grant_chain_of(grant).await?;
+        let grant = chain.last().ok_or_else(empty_chain)?;
         let connection = self.grant_connection(grant, integration).await?;
         let mut log = self.call_entry(grant, integration, call, purpose);
         log.connection_id = connection.as_ref().map(|c| c.connection_id.clone());
@@ -958,6 +975,11 @@ impl SanMateo {
         if verdict != GRANT_ALLOW {
             return refuse(log, verdict).await;
         }
+        // The grant allows the method of the request. A provider that obeys
+        // a method override runs another one (ADR 0047).
+        if request.as_deref().is_some_and(overrides_method) {
+            return refuse(log, GRANT_METHOD).await;
+        }
         let Some(connection) = connection else {
             return refuse(log, GRANT_OTHER_END_USER).await;
         };
@@ -979,13 +1001,7 @@ impl SanMateo {
         // before the approval step, so a person never decides a call that
         // the hook refuses, and the hook never wastes an approval.
         let verdict = self
-            .policy_verdict(policy_call(
-                grant,
-                &ids,
-                &connection,
-                &log,
-                call.needs_write(),
-            ))
+            .policy_verdict(|| policy_call(grant, &ids, &connection, &log, call.needs_write()))
             .await;
         if verdict != GRANT_ALLOW {
             return refuse(log, verdict).await;
@@ -1075,6 +1091,26 @@ impl SanMateo {
         Ok(rows)
     }
 
+    /// Sends the `request` that `charges` paid for with `connection`,
+    /// the row that the grant picked. The proxy does not read the row again.
+    /// The path never picks the host: any base URL override is dropped.
+    async fn send_picked(
+        &self,
+        env: &str,
+        integration: &str,
+        connection: ConnectionRow,
+        mut request: ProxyRequest,
+        (charges, txn): (&[GrantCharge], Option<TxnTokens<'_>>),
+    ) -> Result<ProxyResponse> {
+        request.base_url_override = None;
+        let key = ConnectionKey::new(integration, &connection.connection_id);
+        let conn = self
+            .connection_from_row(env, &key, connection, GetOptions::default())
+            .await?;
+        self.proxy_charged(env, &key, conn, request, charges, txn)
+            .await
+    }
+
     /// Tells the holder of `token` whether a `method` call to `integration`
     /// with `purpose` would go through now. This is the preflight of
     /// [`SanMateo::grant_proxy`]: it gives the same verdict, but it sends
@@ -1149,7 +1185,7 @@ impl SanMateo {
             && let Some(c) = &connection
         {
             verdict = self
-                .policy_verdict(PolicyCall {
+                .policy_verdict(|| PolicyCall {
                     id: self.inner.entropy.uuid(),
                     environment: grant.environment.clone(),
                     grant_id: grant.id,
@@ -1266,13 +1302,15 @@ impl SanMateo {
         }
     }
 
-    /// The verdict of the call policy hook for `call`: [`GRANT_ALLOW`]
-    /// with no hook. The hook fails closed: an error and a time out refuse
-    /// the call (ADR 0049).
-    async fn policy_verdict(&self, call: PolicyCall) -> u8 {
+    /// The verdict of the call policy hook for the call that `call` makes:
+    /// [`GRANT_ALLOW`] with no hook. With no hook, `call` does not run. The
+    /// hook fails closed: an error and a time out refuse the call
+    /// (ADR 0049).
+    async fn policy_verdict(&self, call: impl FnOnce() -> PolicyCall) -> u8 {
         let Some(hook) = &self.inner.policy else {
             return GRANT_ALLOW;
         };
+        let call = call();
         let decided = crate::runtime::timeout(
             &*self.inner.runtime,
             hook.timeout,
@@ -1299,6 +1337,12 @@ impl SanMateo {
             tracing::warn!(code = e.code(), "a grant call log entry was not written");
         }
     }
+}
+
+/// The error for a grant chain with no grant. [`SanMateo::grant_chain_of`]
+/// always gives the grant itself, so this does not occur.
+fn empty_chain() -> Error {
+    Error::Internal("the grant chain is empty".to_owned())
 }
 
 /// The request that stands for a tool call in its approval hash: the

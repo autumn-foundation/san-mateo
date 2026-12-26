@@ -103,8 +103,10 @@ fn as_map(v: &Value) -> Map<String, Value> {
 /// send webhooks that San Mateo accepts as verified. The key is removed,
 /// not masked: when a client writes the listed metadata back, the secret
 /// goes away and the webhooks fail closed. They do not get a known value.
-fn list_metadata(v: &Value) -> Map<String, Value> {
-    let mut m = as_map(v);
+fn list_metadata(v: Value) -> Map<String, Value> {
+    let Value::Object(mut m) = v else {
+        return Map::new();
+    };
     m.remove(crate::inbound::SHARED_SECRET_METADATA);
     m
 }
@@ -119,6 +121,14 @@ fn refreshable(c: &Credentials) -> bool {
         | Credentials::App(_) => true,
         _ => false,
     }
+}
+
+/// The name of the flight and of the lease of a refresh.
+fn refresh_name(env: &str, key: &ConnectionKey) -> String {
+    format!(
+        "refresh:{env}:{}:{}",
+        key.provider_config_key, key.connection_id
+    )
 }
 
 impl SanMateo {
@@ -214,7 +224,7 @@ impl SanMateo {
             .into_iter()
             .map(|r| ConnectionSummary {
                 id: r.id,
-                metadata: list_metadata(&r.metadata),
+                metadata: list_metadata(r.metadata),
                 provider_config_key: r.provider_config_key,
                 connection_id: r.connection_id,
                 provider: r.provider,
@@ -242,6 +252,19 @@ impl SanMateo {
         options: GetOptions,
     ) -> Result<Connection> {
         let row = self.connection_row(env, key).await?;
+        self.connection_from_row(env, key, row, options).await
+    }
+
+    /// Does [`Self::get_connection`] for `row`, the stored row of `key`
+    /// that the caller has already read. It opens the credentials,
+    /// refreshes them as `options` tells, and records the read time.
+    pub(crate) async fn connection_from_row(
+        &self,
+        env: &str,
+        key: &ConnectionKey,
+        row: ConnectionRow,
+        options: GetOptions,
+    ) -> Result<Connection> {
         let creds = self.open_credentials(&row)?;
         let mode = if options.force_refresh {
             Some(RefreshMode::Force)
@@ -393,10 +416,7 @@ impl SanMateo {
         mode: RefreshMode,
         started: DateTime<Utc>,
     ) -> Result<(ConnectionRow, Credentials)> {
-        let name = format!(
-            "refresh:{env}:{}:{}",
-            key.provider_config_key, key.connection_id
-        );
+        let name = refresh_name(env, key);
         let flight = self.flight(&name);
         let _local = flight.lock().await;
         // Another task can have refreshed while this task waited.
@@ -427,6 +447,32 @@ impl SanMateo {
             tracing::warn!(code = e.code(), "the refresh lease was not given back");
         }
         result
+    }
+
+    /// Runs `work` while no refresh of the connection can run, in this
+    /// process or in another one. Returns `None`, and does not run `work`,
+    /// when another process refreshes the connection.
+    pub(super) async fn without_refresh<T>(
+        &self,
+        env: &str,
+        key: &ConnectionKey,
+        work: impl Future<Output = Result<T>> + Send,
+    ) -> Result<Option<T>> {
+        let name = refresh_name(env, key);
+        let flight = self.flight(&name);
+        let _local = flight.lock().await;
+        let (store, owner) = (&self.inner.store, &self.inner.owner);
+        if !store
+            .try_lease(&name, owner, self.now(), self.lease_ttl_ms())
+            .await?
+        {
+            return Ok(None);
+        }
+        let result = work.await;
+        if let Err(e) = store.release_lease(&name, owner).await {
+            tracing::warn!(code = e.code(), "the refresh lease was not given back");
+        }
+        result.map(Some)
     }
 
     /// Waits while another process refreshes. Returns its result.

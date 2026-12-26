@@ -1,0 +1,398 @@
+# Ledger profile: sqlite store, 2000 prod connections
+fixture: prod connections by integration {"app-00": 644, "app-01": 322, "app-02": 215, "app-03": 161, "app-04": 129, "app-05": 107, "app-06": 92, "app-07": 81, "app-08": 72, "app-09": 64, "app-10": 59, "app-11": 54}; dev env 10% of prod; prod sync states 3410 (paused 174, due 20); prod end_user NULL 815; prod API key connections with an installation_id 717
+
+## plans
+-- get_sync_state
+SEARCH sm_sync_states USING INDEX sqlite_autoindex_sm_sync_states_1 (connection=? AND sync_name=?)
+-- list_connections by integration
+SEARCH sm_connections USING COVERING INDEX sm_connections_list (environment=? AND provider_config_key=?)
+-- list_connections by environment
+SEARCH sm_connections USING COVERING INDEX sm_connections_env_list (environment=?)
+-- list_connection_keys
+SEARCH sm_connections USING INDEX sm_connections_list (environment=? AND provider_config_key=?)
+-- list_connections by integration and end user (grant calls)
+SEARCH sm_connections USING INDEX sm_connections_end_user (environment=? AND end_user_id=?)
+USE TEMP B-TREE FOR ORDER BY
+-- list_connections by end user (GET /connections?endUserId)
+SEARCH sm_connections USING INDEX sm_connections_end_user (environment=? AND end_user_id=?)
+USE TEMP B-TREE FOR ORDER BY
+-- get_connections (due rows of the tick)
+SCAN json_each VIRTUAL TABLE INDEX 1:
+SEARCH sm_connections USING INDEX sqlite_autoindex_sm_connections_1 (id=?)
+-- list_integration_sync_states
+SEARCH c USING COVERING INDEX sm_connections_list (environment=? AND provider_config_key=?)
+SEARCH s USING INDEX sqlite_autoindex_sm_sync_states_1 (connection=? AND sync_name=?)
+-- list_connections by connection config (webhooks)
+SEARCH r USING INDEX sm_connection_routes_lookup (key=? AND value=?)
+SEARCH sm_connections USING INDEX sqlite_autoindex_sm_connections_1 (id=?)
+SCAN j EXISTS VIRTUAL TABLE INDEX 1:
+USE TEMP B-TREE FOR ORDER BY
+
+## workload tick
+result digest: cad5ec3d77c56c4c  (syncs run: 21; refreshed: 0; purged: 0)
+statements: 315  vm_steps: 42384  distinct texts: 19  wal bytes: 0
+
+top 10 by vm_steps:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+      12   3.8%      28712  67.7%        0     0      0  SELECT s.connection, s.data FROM sm_connections AS c JOIN sm_sync_states AS s ON s.connection = c.id AND s.sync_name = ?3 WHERE c.environment = ?1 AND ...
+       6   1.9%       7866  18.6%        0     0      0  SELECT id, connection_id FROM sm_connections WHERE environment = ?1 AND provider_config_key = ?2 ORDER BY created_at, id
+      42  13.3%       2646   6.2%        0     0      0  INSERT INTO sm_sync_states (connection, sync_name, data) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM sm_connections WHERE id = ?1) ON CONFLICT (conn ...
+     154  48.9%        770   1.8%        0     0      0  PRAGMA foreign_keys=1
+       2   0.6%        633   1.5%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      21   6.7%        630   1.5%        0     0      0  INSERT INTO sm_leases (name, owner, until) VALUES (?1, ?2, ?3) ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, until = excluded.until WHERE s ...
+      21   6.7%        399   0.9%        0     0      0  DELETE FROM sm_leases WHERE name = ?1 AND owner = ?2
+      21   6.7%        294   0.7%        0     0      0  SELECT data FROM sm_sync_states WHERE connection = ?1 AND sync_name = ?2
+      21   6.7%        210   0.5%        0     0      0  SELECT environment, webhook_signing_key, updated_at FROM sm_environment_states WHERE environment = ?1
+       6   1.9%        150   0.4%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+
+top 10 by calls:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+     154  48.9%        770   1.8%        0     0      0  PRAGMA foreign_keys=1
+      42  13.3%       2646   6.2%        0     0      0  INSERT INTO sm_sync_states (connection, sync_name, data) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM sm_connections WHERE id = ?1) ON CONFLICT (conn ...
+      21   6.7%        399   0.9%        0     0      0  DELETE FROM sm_leases WHERE name = ?1 AND owner = ?2
+      21   6.7%        630   1.5%        0     0      0  INSERT INTO sm_leases (name, owner, until) VALUES (?1, ?2, ?3) ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, until = excluded.until WHERE s ...
+      21   6.7%        294   0.7%        0     0      0  SELECT data FROM sm_sync_states WHERE connection = ?1 AND sync_name = ?2
+      21   6.7%        210   0.5%        0     0      0  SELECT environment, webhook_signing_key, updated_at FROM sm_environment_states WHERE environment = ?1
+      12   3.8%      28712  67.7%        0     0      0  SELECT s.connection, s.data FROM sm_connections AS c JOIN sm_sync_states AS s ON s.connection = c.id AND s.sync_name = ?3 WHERE c.environment = ?1 AND ...
+       6   1.9%        150   0.4%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+       6   1.9%       7866  18.6%        0     0      0  SELECT id, connection_id FROM sm_connections WHERE environment = ?1 AND provider_config_key = ?2 ORDER BY created_at, id
+       2   0.6%        633   1.5%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+scheduler reads: connection lists 6 (full rows 0), integration reads 6
+tick statements (no PRAGMA): 161; connection checks: 0; transactions: 1 (for 21 sync runs)
+
+## workload GET /sync/status?provider_config_key=app-00
+result digest: 0b2cd308e4ee5eab  (entries: 1932)
+statements: 10  vm_steps: 24966  distinct texts: 4  wal bytes: 0
+
+top 10 by vm_steps:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+       3  30.0%      21039  84.3%        0     0      0  SELECT s.connection, s.data FROM sm_connections AS c JOIN sm_sync_states AS s ON s.connection = c.id AND s.sync_name = ?3 WHERE c.environment = ?1 AND ...
+       1  10.0%       3877  15.5%        0     0      0  SELECT id, connection_id FROM sm_connections WHERE environment = ?1 AND provider_config_key = ?2 ORDER BY created_at, id
+       5  50.0%         25   0.1%        0     0      0  PRAGMA foreign_keys=1
+       1  10.0%         25   0.1%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+
+top 10 by calls:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+       5  50.0%         25   0.1%        0     0      0  PRAGMA foreign_keys=1
+       3  30.0%      21039  84.3%        0     0      0  SELECT s.connection, s.data FROM sm_connections AS c JOIN sm_sync_states AS s ON s.connection = c.id AND s.sync_name = ?3 WHERE c.environment = ?1 AND ...
+       1  10.0%         25   0.1%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+       1  10.0%       3877  15.5%        0     0      0  SELECT id, connection_id FROM sm_connections WHERE environment = ?1 AND provider_config_key = ?2 ORDER BY created_at, id
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+## workload GET /proxy/contacts: 5 pages x 20 connections (4 integrations)
+result digest: f7999a2f636cffed  (requests: 100)
+statements: 240  vm_steps: 4980  distinct texts: 3  wal bytes: 0
+
+top 10 by vm_steps:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+     100  41.7%       3600  72.3%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      20   8.3%        780  15.7%        0     0      0  UPDATE sm_connections SET last_fetched_at = ?2 WHERE id = ?1
+     120  50.0%        600  12.0%        0     0      0  PRAGMA foreign_keys=1
+
+top 10 by calls:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+     120  50.0%        600  12.0%        0     0      0  PRAGMA foreign_keys=1
+     100  41.7%       3600  72.3%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      20   8.3%        780  15.7%        0     0      0  UPDATE sm_connections SET last_fetched_at = ?2 WHERE id = ?1
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+proxy connection writes: 20 for 100 calls
+
+## workload GET /connections + GET /connection/{id} x20
+result digest: 7c5d56984825f42d  (listed: 2000; reads: 20)
+statements: 82  vm_steps: 51715  distinct texts: 4  wal bytes: 0
+
+top 10 by vm_steps:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+       1   1.2%      50010  96.7%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      20  24.4%        780   1.5%        0     0      0  UPDATE sm_connections SET last_fetched_at = ?2 WHERE id = ?1
+      20  24.4%        720   1.4%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      41  50.0%        205   0.4%        0     0      0  PRAGMA foreign_keys=1
+
+top 10 by calls:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+      41  50.0%        205   0.4%        0     0      0  PRAGMA foreign_keys=1
+      20  24.4%        720   1.4%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      20  24.4%        780   1.5%        0     0      0  UPDATE sm_connections SET last_fetched_at = ?2 WHERE id = ?1
+       1   1.2%      50010  96.7%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+## workload records: save 100 + delete 20, for 20 connections
+result digest: e310022bd40b81ee  (save batches: 20 x 100; delete batches: 20 x 20)
+statements: 1426  vm_steps: 97794  distinct texts: 12  wal bytes: 0
+
+top 10 by vm_steps:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+      40   2.8%      41698  42.6%        0     0      0  SELECT r.id, r.data_hash, r.deleted_at, r.data = '' FROM json_each(?3) AS j CROSS JOIN sm_records AS r WHERE r.connection = ?1 AND r.model = ?2 AND r. ...
+     500  35.1%      24500  25.1%        0     0      0  UPDATE sm_records SET data = ?4, data_hash = ?5, updated_at = ?6, pruned_at = NULL WHERE connection = ?1 AND model = ?2 AND id = ?3
+     200  14.0%      10200  10.4%        0     0      0  UPDATE sm_records SET external_id = ?4, data = ?5, data_hash = ?6, created_at = ?7, updated_at = ?7, deleted_at = NULL, pruned_at = NULL WHERE connect ...
+     200  14.0%       9400   9.6%        0     0      0  UPDATE sm_records SET deleted_at = ?4, updated_at = ?4 WHERE connection = ?1 AND model = ?2 AND id = ?3
+     100   7.0%       4900   5.0%        0     0      0  INSERT INTO sm_records (connection, model, id, external_id, data, data_hash, created_at, updated_at, deleted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ? ...
+     106   7.4%       3816   3.9%        0     0      0  UPDATE sm_records SET data = ?4, pruned_at = NULL WHERE connection = ?1 AND model = ?2 AND id = ?3 AND data = ''
+      40   2.8%       1440   1.5%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      40   2.8%        720   0.7%        0     0      0  SELECT max(updated_at) FROM sm_records WHERE connection = ?1 AND model = ?2
+      80   5.6%        400   0.4%        0     0      0  PRAGMA foreign_keys=1
+      40   2.8%        400   0.4%        0     0      0  SELECT 1 FROM sm_connections WHERE id = ?1
+
+top 10 by calls:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+     500  35.1%      24500  25.1%        0     0      0  UPDATE sm_records SET data = ?4, data_hash = ?5, updated_at = ?6, pruned_at = NULL WHERE connection = ?1 AND model = ?2 AND id = ?3
+     200  14.0%       9400   9.6%        0     0      0  UPDATE sm_records SET deleted_at = ?4, updated_at = ?4 WHERE connection = ?1 AND model = ?2 AND id = ?3
+     200  14.0%      10200  10.4%        0     0      0  UPDATE sm_records SET external_id = ?4, data = ?5, data_hash = ?6, created_at = ?7, updated_at = ?7, deleted_at = NULL, pruned_at = NULL WHERE connect ...
+     106   7.4%       3816   3.9%        0     0      0  UPDATE sm_records SET data = ?4, pruned_at = NULL WHERE connection = ?1 AND model = ?2 AND id = ?3 AND data = ''
+     100   7.0%       4900   5.0%        0     0      0  INSERT INTO sm_records (connection, model, id, external_id, data, data_hash, created_at, updated_at, deleted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ? ...
+      80   5.6%        400   0.4%        0     0      0  PRAGMA foreign_keys=1
+      40   2.8%        200   0.2%        0     0      0  BEGIN IMMEDIATE
+      40   2.8%        120   0.1%        0     0      0  COMMIT
+      40   2.8%        400   0.4%        0     0      0  SELECT 1 FROM sm_connections WHERE id = ?1
+      40   2.8%       1440   1.5%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+record state digest after the workload: e863cb557ee103c7
+record statements: 1426 for 40 batches
+
+## workload webhooks: 3 API key integrations x (20 known + 4 unknown installations)
+result digest: d49f300530cca0fd  (webhooks: 72; connections found: 60)
+statements: 432  vm_steps: 10416  distinct texts: 4  wal bytes: 0
+
+top 10 by vm_steps:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+      72  16.7%       6816  65.4%        0    72      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      72  16.7%       1800  17.3%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+     216  50.0%       1080  10.4%        0     0      0  PRAGMA foreign_keys=1
+      72  16.7%        720   6.9%        0     0      0  SELECT environment, webhook_signing_key, updated_at FROM sm_environment_states WHERE environment = ?1
+
+top 10 by calls:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+     216  50.0%       1080  10.4%        0     0      0  PRAGMA foreign_keys=1
+      72  16.7%       1800  17.3%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+      72  16.7%        720   6.9%        0     0      0  SELECT environment, webhook_signing_key, updated_at FROM sm_environment_states WHERE environment = ?1
+      72  16.7%       6816  65.4%        0    72      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+
+statements with full scans, sorts or automatic indexes:
+fullscan=0 sort=72 autoindex=0 calls=72  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user
+
+## workload imports: 40 new + up to 40 replaced API key connections
+result digest: b702ec141d1b2676  (imports: 40 new, 40 replaced)
+statements: 880  vm_steps: 34893  distinct texts: 8  wal bytes: 0
+
+top 10 by vm_steps:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+      80   9.1%      17800  51.0%        0     0      0  INSERT INTO sm_connections (id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, met ...
+       1   0.1%       8063  23.1%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+     160  18.2%       4000  11.5%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      80   9.1%       2000   5.7%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+     320  36.4%       1600   4.6%        0     0      0  PRAGMA foreign_keys=1
+      79   9.0%        790   2.3%        0     0      0  SELECT environment, webhook_signing_key, updated_at FROM sm_environment_states WHERE environment = ?1
+      80   9.1%        400   1.1%        0     0      0  BEGIN IMMEDIATE
+      80   9.1%        240   0.7%        0     0      0  COMMIT
+
+top 10 by calls:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+     320  36.4%       1600   4.6%        0     0      0  PRAGMA foreign_keys=1
+     160  18.2%       4000  11.5%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      80   9.1%        400   1.1%        0     0      0  BEGIN IMMEDIATE
+      80   9.1%        240   0.7%        0     0      0  COMMIT
+      80   9.1%      17800  51.0%        0     0      0  INSERT INTO sm_connections (id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, met ...
+      80   9.1%       2000   5.7%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+      79   9.0%        790   2.3%        0     0      0  SELECT environment, webhook_signing_key, updated_at FROM sm_environment_states WHERE environment = ?1
+       1   0.1%       8063  23.1%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+## workload grants: 20 grants x (GET /grant + POST /grant/check + 3 grant proxy calls) + GET /connections?endUserId x20
+result digest: 15ee0570ce0f0851  (grants: 20; grant calls: 60; end-user lists: 20)
+statements: 1160  vm_steps: 25925  distinct texts: 10  wal bytes: 0
+
+top 10 by vm_steps:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+     100   8.6%       6875  26.5%        0   100      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+     200  17.2%       6000  23.1%        0     0      0  SELECT id, environment, parent_id, display_name, end_user_id, token_hash, integrations, expires_at, max_uses, uses, created_at, revoked_at, last_used_ ...
+      60   5.2%       3000  11.6%        0     0      0  INSERT INTO sm_grant_calls (id, environment, grant_id, integration, connection_id, method, path, status, verdict, at, goal, intent) VALUES (?1, ?2, ?3 ...
+     520  44.8%       2600  10.0%        0     0      0  PRAGMA foreign_keys=1
+      60   5.2%       2580  10.0%        0     0      0  UPDATE sm_grants SET uses = uses + 1, last_used_at = ?2 WHERE id = ?1 AND revoked_at IS NULL AND (max_uses IS NULL OR uses < max_uses)
+      60   5.2%       2160   8.3%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      20   1.7%       1450   5.6%        0    20      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      20   1.7%        780   3.0%        0     0      0  UPDATE sm_connections SET last_fetched_at = ?2 WHERE id = ?1
+      60   5.2%        300   1.2%        0     0      0  BEGIN IMMEDIATE
+      60   5.2%        180   0.7%        0     0      0  COMMIT
+
+top 10 by calls:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+     520  44.8%       2600  10.0%        0     0      0  PRAGMA foreign_keys=1
+     200  17.2%       6000  23.1%        0     0      0  SELECT id, environment, parent_id, display_name, end_user_id, token_hash, integrations, expires_at, max_uses, uses, created_at, revoked_at, last_used_ ...
+     100   8.6%       6875  26.5%        0   100      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      60   5.2%        300   1.2%        0     0      0  BEGIN IMMEDIATE
+      60   5.2%        180   0.7%        0     0      0  COMMIT
+      60   5.2%       3000  11.6%        0     0      0  INSERT INTO sm_grant_calls (id, environment, grant_id, integration, connection_id, method, path, status, verdict, at, goal, intent) VALUES (?1, ?2, ?3 ...
+      60   5.2%       2160   8.3%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      60   5.2%       2580  10.0%        0     0      0  UPDATE sm_grants SET uses = uses + 1, last_used_at = ?2 WHERE id = ?1 AND revoked_at IS NULL AND (max_uses IS NULL OR uses < max_uses)
+      20   1.7%       1450   5.6%        0    20      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      20   1.7%        780   3.0%        0     0      0  UPDATE sm_connections SET last_fetched_at = ?2 WHERE id = ?1
+
+statements with full scans, sorts or automatic indexes:
+fullscan=0 sort=20 autoindex=0 calls=20  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user
+fullscan=0 sort=100 autoindex=0 calls=100  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user
+
+end-user connection lists: 120 statements, 8325 vm_steps
+
+cursor fixture: feed-model records by connection [1366, 683, 455, 341, 273, 228, 195, 171, 152, 137]; grant calls 8000
+
+## workload record reads: GET /records, first load + 5 polls + modified_after load, 10 connections
+result digest: 76c20c80bc7c2cb6  (first load pages: 44; polls: 50; modified_after pages: 34)
+statements: 512  vm_steps: 422050  distinct texts: 6  wal bytes: 0
+
+top 10 by vm_steps:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+      84  16.4%     311140  73.7%        0     0      0  SELECT id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at FROM sm_records WHERE connection = ? AND model = ? AND (updated ...
+      24   4.7%      78492  18.6%        0     0      0  SELECT id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at FROM sm_records WHERE connection = ? AND model = ? AND (updated ...
+      10   2.0%      13280   3.1%        0     0      0  SELECT id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at FROM sm_records WHERE connection = ? AND model = ? AND updated_ ...
+      10   2.0%      13250   3.1%        0     0      0  SELECT id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at FROM sm_records WHERE connection = ? AND model = ? ORDER BY upd ...
+     128  25.0%       4608   1.1%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+     256  50.0%       1280   0.3%        0     0      0  PRAGMA foreign_keys=1
+
+top 10 by calls:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+     256  50.0%       1280   0.3%        0     0      0  PRAGMA foreign_keys=1
+     128  25.0%       4608   1.1%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      84  16.4%     311140  73.7%        0     0      0  SELECT id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at FROM sm_records WHERE connection = ? AND model = ? AND (updated ...
+      24   4.7%      78492  18.6%        0     0      0  SELECT id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at FROM sm_records WHERE connection = ? AND model = ? AND (updated ...
+      10   2.0%      13280   3.1%        0     0      0  SELECT id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at FROM sm_records WHERE connection = ? AND model = ? AND updated_ ...
+      10   2.0%      13250   3.1%        0     0      0  SELECT id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at FROM sm_records WHERE connection = ? AND model = ? ORDER BY upd ...
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+cursor reads of sm_records: 128 statements, 416162 vm_steps
+
+## workload record prunes: PATCH /records/prune to the middle, 10 connections
+result digest: 1723eed72549babc  (prune calls: 11)
+statements: 88  vm_steps: 114303  distinct texts: 7  wal bytes: 0
+
+top 10 by vm_steps:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+      11  12.5%      83928  73.4%        0     0      0  UPDATE sm_records SET data = '', pruned_at = ?6 WHERE rowid IN (SELECT rowid FROM sm_records WHERE connection = ?1 AND model = ?2 AND data <> '' AND ( ...
+      11  12.5%      29671  26.0%        0     0      0  SELECT EXISTS (SELECT 1 FROM sm_records WHERE connection = ?1 AND model = ?2 AND data <> '' AND (updated_at < ?3 OR (updated_at = ?3 AND id <= ?4)))
+      11  12.5%        396   0.3%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      22  25.0%        110   0.1%        0     0      0  PRAGMA foreign_keys=1
+      11  12.5%        110   0.1%        0     0      0  SELECT 1 FROM sm_connections WHERE id = ?1
+      11  12.5%         55   0.0%        0     0      0  BEGIN IMMEDIATE
+      11  12.5%         33   0.0%        0     0      0  COMMIT
+
+top 10 by calls:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+      22  25.0%        110   0.1%        0     0      0  PRAGMA foreign_keys=1
+      11  12.5%         55   0.0%        0     0      0  BEGIN IMMEDIATE
+      11  12.5%         33   0.0%        0     0      0  COMMIT
+      11  12.5%        110   0.1%        0     0      0  SELECT 1 FROM sm_connections WHERE id = ?1
+      11  12.5%      29671  26.0%        0     0      0  SELECT EXISTS (SELECT 1 FROM sm_records WHERE connection = ?1 AND model = ?2 AND data <> '' AND (updated_at < ?3 OR (updated_at = ?3 AND id <= ?4)))
+      11  12.5%        396   0.3%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+      11  12.5%      83928  73.4%        0     0      0  UPDATE sm_records SET data = '', pruned_at = ?6 WHERE rowid IN (SELECT rowid FROM sm_records WHERE connection = ?1 AND model = ?2 AND data <> '' AND ( ...
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+cursor reads of sm_records: 22 statements, 113599 vm_steps
+
+## workload audit export: GET /audit/ocsf, full export + 20 polls
+result digest: c07bff97bcb42e9f  (export pages: 9; polls: 20)
+statements: 1216  vm_steps: 198969  distinct texts: 3  wal bytes: 0
+
+top 10 by vm_steps:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+      29   2.4%     176822  88.9%        0     0      0  SELECT id, environment, grant_id, integration, connection_id, method, path, status, verdict, at, goal, intent FROM sm_grant_calls WHERE environment =  ...
+     579  47.6%      19107   9.6%        0     0      0  SELECT id, environment, parent_id, display_name, end_user_id, token_hash, integrations, expires_at, max_uses, uses, created_at, revoked_at, last_used_ ...
+     608  50.0%       3040   1.5%        0     0      0  PRAGMA foreign_keys=1
+
+top 10 by calls:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+     608  50.0%       3040   1.5%        0     0      0  PRAGMA foreign_keys=1
+     579  47.6%      19107   9.6%        0     0      0  SELECT id, environment, parent_id, display_name, end_user_id, token_hash, integrations, expires_at, max_uses, uses, created_at, revoked_at, last_used_ ...
+      29   2.4%     176822  88.9%        0     0      0  SELECT id, environment, grant_id, integration, connection_id, method, path, status, verdict, at, goal, intent FROM sm_grant_calls WHERE environment =  ...
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+cursor reads of sm_grant_calls: 29 statements, 176822 vm_steps
+
+## workload refresh sweep: 20 ticks in an outage of the token endpoint
+result digest: eedea900ebd6edcd  (ticks: 20; failed refreshes: 2000)
+statements: 32044  vm_steps: 935099  distinct texts: 9  wal bytes: 0
+
+top 10 by vm_steps:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+    2000   6.2%     404000  43.2%        0     0      0  UPDATE sm_connections SET environment = ?2, provider_config_key = ?3, connection_id = ?4, provider = ?5, credentials = ?6, credentials_expires_at = ?7 ...
+    6000  18.7%     216000  23.1%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+   16022  50.0%      80110   8.6%        0     0      0  PRAGMA foreign_keys=1
+      20   0.1%      61565   6.6%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+    2000   6.2%      60000   6.4%        0     0      0  INSERT INTO sm_leases (name, owner, until) VALUES (?1, ?2, ?3) ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, until = excluded.until WHERE s ...
+    2000   6.2%      50000   5.3%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+    2000   6.2%      38000   4.1%        0     0      0  DELETE FROM sm_leases WHERE name = ?1 AND owner = ?2
+    2000   6.2%      20000   2.1%        0     0      0  SELECT environment, webhook_signing_key, updated_at FROM sm_environment_states WHERE environment = ?1
+       2   0.0%       5424   0.6%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+
+top 10 by calls:
+   calls calls%   vm_steps  cost% fullscan  sort autoix  statement
+   16022  50.0%      80110   8.6%        0     0      0  PRAGMA foreign_keys=1
+    6000  18.7%     216000  23.1%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+    2000   6.2%      38000   4.1%        0     0      0  DELETE FROM sm_leases WHERE name = ?1 AND owner = ?2
+    2000   6.2%      60000   6.4%        0     0      0  INSERT INTO sm_leases (name, owner, until) VALUES (?1, ?2, ?3) ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, until = excluded.until WHERE s ...
+    2000   6.2%      50000   5.3%        0     0      0  SELECT environment, unique_key, provider, display_name, client_id, client_secret, scopes, custom, created_at, updated_at, webhook_secret, allow_unveri ...
+    2000   6.2%      20000   2.1%        0     0      0  SELECT environment, webhook_signing_key, updated_at FROM sm_environment_states WHERE environment = ?1
+    2000   6.2%     404000  43.2%        0     0      0  UPDATE sm_connections SET environment = ?2, provider_config_key = ?3, connection_id = ?4, provider = ?5, credentials = ?6, credentials_expires_at = ?7 ...
+      20   0.1%      61565   6.6%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+       2   0.0%       5424   0.6%        0     0      0  SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user ...
+
+statements with full scans, sorts or automatic indexes:
+(none)
+
+cursor reads of sm_connections: 22 statements, 66989 vm_steps
+
+feed state digest after the prunes: 11fe792d23b8ab01
+
+## plans of the cursor reads
+-- SELECT id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at FROM sm_records WHERE connection = ? AND model = ? AND (updated_at > ? OR (updated_at = ? AND id > ?)) AND updated_at >= ? ORDER BY updated_at, id LIMIT ?
+SEARCH sm_records USING INDEX sm_records_cursor (connection=? AND model=? AND updated_at>?)
+
+-- SELECT id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at FROM sm_records WHERE connection = ? AND model = ? AND (updated_at > ? OR (updated_at = ? AND id > ?)) ORDER BY updated_at, id LIMIT ?
+SEARCH sm_records USING INDEX sm_records_cursor (connection=? AND model=?)
+
+-- SELECT id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at FROM sm_records WHERE connection = ? AND model = ? AND updated_at >= ? ORDER BY updated_at, id LIMIT ?
+SEARCH sm_records USING INDEX sm_records_cursor (connection=? AND model=? AND updated_at>?)
+
+-- SELECT id, external_id, data, data_hash, created_at, updated_at, deleted_at, pruned_at FROM sm_records WHERE connection = ? AND model = ? ORDER BY updated_at, id LIMIT ?
+SEARCH sm_records USING INDEX sm_records_cursor (connection=? AND model=?)
+
+-- SELECT EXISTS (SELECT 1 FROM sm_records WHERE connection = ?1 AND model = ?2 AND data <> '' AND (updated_at < ?3 OR (updated_at = ?3 AND id <= ?4)))
+SCAN CONSTANT ROW
+SCALAR SUBQUERY 1
+SEARCH sm_records USING INDEX sm_records_cursor (connection=? AND model=? AND updated_at<?)
+
+-- UPDATE sm_records SET data = '', pruned_at = ?6 WHERE rowid IN (SELECT rowid FROM sm_records WHERE connection = ?1 AND model = ?2 AND data <> '' AND (updated_at < ?3 OR (updated_at = ?3 AND id <= ?4)) ORDER BY updated_at, id LIMIT ?5)
+SEARCH sm_records USING INTEGER PRIMARY KEY (rowid=?)
+LIST SUBQUERY 1
+SEARCH sm_records USING INDEX sm_records_cursor (connection=? AND model=? AND updated_at<?)
+
+-- SELECT id, environment, grant_id, integration, connection_id, method, path, status, verdict, at, goal, intent FROM sm_grant_calls WHERE environment = ?1 AND (at > ?2 OR (at = ?2 AND id > ?3)) ORDER BY at, id LIMIT ?4
+SEARCH sm_grant_calls USING INDEX sm_grant_calls_env_at (environment=? AND at>?)
+
+-- SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user, end_user_id, webhook_url_override, created_at, updated_at, last_fetched_at, last_refresh_success, last_refresh_failure, refresh_attempts, refresh_exhausted, version FROM sm_connections WHERE refresh_exhausted = 0 AND credentials_expires_at < ?1 AND (credentials_expires_at > ?3 OR (credentials_expires_at = ?3 AND id > ?4)) ORDER BY credentials_expires_at, id LIMIT ?2
+SEARCH sm_connections USING INDEX sm_connections_expiry (credentials_expires_at>? AND credentials_expires_at<?)
+
+-- SELECT id, environment, provider_config_key, connection_id, provider, credentials, credentials_expires_at, connection_config, metadata, tags, end_user, end_user_id, webhook_url_override, created_at, updated_at, last_fetched_at, last_refresh_success, last_refresh_failure, refresh_attempts, refresh_exhausted, version FROM sm_connections WHERE refresh_exhausted = 0 AND credentials_expires_at < ?1 ORDER BY credentials_expires_at, id LIMIT ?2
+SEARCH sm_connections USING INDEX sm_connections_expiry (credentials_expires_at<?)
+
+

@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use san_mateo::{KeyExchange, Secret};
-use san_mateo_server::{ServerConfig, StoreUrl, app, build, parse_store_url, serve};
+use san_mateo_server::{KeyCommand, ServerConfig, StoreUrl, app, build, parse_store_url, serve};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tower::ServiceExt as _;
 
@@ -1043,5 +1043,95 @@ async fn plan_reads_the_store_that_build_wrote_and_writes_nothing() {
     let (code, text) = run_plan(&e).await;
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("0 to update, 1 unchanged"), "{text}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Runs `san-mateo keys` or `san-mateo reseal`.
+async fn run_keys(command: KeyCommand, pairs: &[(&str, &str)]) -> (u8, String) {
+    let mut out = Vec::new();
+    let code = san_mateo_server::key_command_exit_code(command, env(pairs), &mut out).await;
+    (code, String::from_utf8(out).unwrap())
+}
+
+#[tokio::test]
+async fn key_commands_need_a_stored_database() {
+    for command in [KeyCommand::Keys, KeyCommand::Reseal] {
+        assert_eq!(run_keys(command, &[]).await, (2, String::new()));
+        // A store in memory is empty: "each value uses the active key" would
+        // be a false answer.
+        assert_eq!(run_keys(command, &base()).await, (2, String::new()));
+        for url in ["sqlite::memory:", "sqlite:///no/such/sm.db"] {
+            let mut e = base();
+            e.push(("SAN_MATEO_DATABASE_URL", url));
+            assert_eq!(run_keys(command, &e).await, (2, String::new()), "{url}");
+        }
+        let mut e = base();
+        let url = "postgres://sm:sm@127.0.0.1:1/none";
+        e.push(("SAN_MATEO_DATABASE_URL", url));
+        assert_eq!(run_keys(command, &e).await, (1, String::new()));
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn a_key_rotation_ends_with_a_reseal() {
+    let path = temp_file("rotation", CONFIG_FILE);
+    let dir = std::path::Path::new(&path).parent().unwrap().to_owned();
+    let file = dir.join("rotation.db");
+    let url = format!("sqlite://{}", file.display());
+    let mut e = base();
+    e.extend([
+        ("SAN_MATEO_CONFIG", path.as_str()),
+        ("GH_CLIENT_SECRET", "gh-secret-value"),
+        ("SAN_MATEO_DATABASE_URL", url.as_str()),
+    ]);
+    assert_eq!(run_keys(KeyCommand::Keys, &e).await.0, 2);
+    assert!(!file.exists(), "a key command makes no database");
+    // A file with no tables gives no answer: "each value uses the active
+    // key" would be false after a wrong path.
+    std::fs::write(&file, "").unwrap();
+    for command in [KeyCommand::Keys, KeyCommand::Reseal] {
+        assert_eq!(run_keys(command, &e).await, (2, String::new()));
+    }
+    build(&ServerConfig::from_env(env(&e)).unwrap())
+        .await
+        .unwrap();
+    let (code, text) = run_keys(KeyCommand::Keys, &e).await;
+    assert_eq!(
+        (code, text.as_str()),
+        (0, "k1: active; 1 values (1 client secrets)\n")
+    );
+
+    // `k1` becomes the old key, and `k2` is active.
+    let old = format!("k1:{KEY}");
+    let new = OLD_K0.strip_prefix("k0:").unwrap();
+    e.retain(|(k, _)| *k != "SAN_MATEO_ENCRYPTION_KEY");
+    e.extend([
+        ("SAN_MATEO_ENCRYPTION_KEY", new),
+        ("SAN_MATEO_ENCRYPTION_KEY_ID", "k2"),
+        ("SAN_MATEO_OLD_ENCRYPTION_KEYS", old.as_str()),
+        ("SAN_MATEO_LOOKUP_KEY_ID", "k1"),
+    ]);
+    let (code, text) = run_keys(KeyCommand::Keys, &e).await;
+    assert_eq!(code, 3, "{text}");
+    assert!(
+        text.contains("k1: in use; 1 values (1 client secrets); re-seal them"),
+        "{text}"
+    );
+    let (code, text) = run_keys(KeyCommand::Reseal, &e).await;
+    assert_eq!(code, 0, "{text}");
+    assert!(text.starts_with("1 re-sealed, 0 changed"), "{text}");
+    assert!(text.contains("k1: lookup; 0 values; keep"), "{text}");
+    assert!(
+        text.contains("k2: active; 1 values (1 client secrets)"),
+        "{text}"
+    );
+    assert_eq!(run_keys(KeyCommand::Keys, &e).await.0, 0);
+    // The secret is the same.
+    let (_, text) = run_plan(&e).await;
+    assert!(
+        text.contains("= gh (github): unchanged; secret same"),
+        "{text}"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }

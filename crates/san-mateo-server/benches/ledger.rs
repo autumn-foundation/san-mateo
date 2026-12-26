@@ -28,8 +28,12 @@
 //!   connections and 40 known ones (new credentials), as a migration from
 //!   another system does it. It shows the write cost of the
 //!   `sm_connections` indexes.
+//! - The reads with a `(time, id)` cursor: record pages, record prunes and
+//!   the audit export. See `ledger/cursor_reads.rs`.
 //! - `grant reads` and `security events`: the reads of the grants of an end
 //!   user (`ledger/grant_reads.rs`).
+//! - `refresh sweep`: one hour of refresh ticks, with expired tokens that
+//!   have no refresh token (`ledger/refresh_sweep.rs`).
 //!
 //! The counters do not use the clock:
 //!
@@ -87,8 +91,12 @@ use san_mateo_sqlite::rusqlite::{self, Connection, StatementStatus};
 use serde_json::{Map, json};
 use tower::ServiceExt as _;
 
+#[path = "ledger/cursor_reads.rs"]
+mod cursor_reads;
 #[path = "ledger/grant_reads.rs"]
 mod grant_reads;
+#[path = "ledger/refresh_sweep.rs"]
+mod refresh_sweep;
 
 const PROD: &str = "prod";
 const DEV: &str = "dev";
@@ -215,7 +223,10 @@ struct Upstream;
 
 #[async_trait]
 impl HttpTransport for Upstream {
-    async fn send(&self, _request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        if let Some(token) = refresh_sweep::token_reply(request.url.as_str()) {
+            return Ok(HttpResponse::json(200, &token));
+        }
         Ok(HttpResponse::json(
             200,
             &json!({"results": [{"id": "c-1"}], "next": null}),
@@ -752,6 +763,45 @@ impl Probe {
             }
         }
         out
+    }
+
+    /// The plan of one statement text of a profile, with its parameters
+    /// open: `EXPLAIN QUERY PLAN`, or `EXPLAIN (GENERIC_PLAN)`.
+    async fn plan_of(&self, sql: &str) -> String {
+        match self {
+            Self::Sqlite { path } => {
+                let c = Connection::open(path).unwrap();
+                let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                let mut rows = q.raw_query();
+                let mut out = String::new();
+                while let Some(r) = rows.next().unwrap() {
+                    writeln!(out, "{}", r.get::<_, String>(3).unwrap()).unwrap();
+                }
+                out
+            }
+            Self::Postgres { url } => {
+                let mut c = AsyncPgConnection::establish(url).await.unwrap();
+                // `EXPLAIN` of a text with open parameters does not go
+                // through the extended protocol, so a function sends it.
+                c.batch_execute(
+                    "CREATE FUNCTION pg_temp.plan_of(q text) RETURNS SETOF text \
+                     LANGUAGE plpgsql AS $f$ BEGIN RETURN QUERY EXECUTE \
+                     'EXPLAIN (GENERIC_PLAN, COSTS OFF) ' || q; END $f$",
+                )
+                .await
+                .unwrap();
+                let lines: Vec<PlanLine> =
+                    diesel::sql_query("SELECT l AS \"QUERY PLAN\" FROM pg_temp.plan_of($1) AS l")
+                        .bind::<Text, _>(sql)
+                        .load(&mut c)
+                        .await
+                        .unwrap();
+                lines.into_iter().fold(String::new(), |mut out, l| {
+                    writeln!(out, "{}", l.line).unwrap();
+                    out
+                })
+            }
+        }
     }
 }
 
@@ -1630,10 +1680,16 @@ struct Counts {
     record_reads: u64,
     restores: u64,
     hook_cost: u64,
+    record_pages: cursor_reads::Reads,
+    audit_pages: cursor_reads::Reads,
     /// The webhook signing key reads of all workloads.
     key_reads: u64,
     /// The reads of all grants of the environment.
     grant_lists: u64,
+    /// The VM steps or the buffers of the `grant reads` workload.
+    grant_cost: u64,
+    /// The pages of the refresh sweep: statements and cost.
+    sweep_pages: (u64, u64),
 }
 
 async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
@@ -1685,7 +1741,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     let grant_targets = grant_targets(&san).await;
     let grants_m = measure(probe, &san, || grants(&san, &clock, &grant_targets)).await;
     let (end_user_calls, end_user_cost) = end_user_lists(&grants_m.profile);
-    // The grants come last, so that they change no other workload.
+    // The grants come late, so that they change no workload before them.
     let grants = grant_reads::seed(&san, &clock, total).await;
     probe.analyze().await;
     let grant_reads_m = measure(probe, &san, || grant_reads::reads(&san, &grants)).await;
@@ -1697,6 +1753,13 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     let grant_lists = grant_reads::environment_lists(&grant_reads_m.profile)
         + grant_reads::environment_lists(&events_m.profile);
     let grant_plans = probe.grant_plans().await;
+    let sweep_note = refresh_sweep::seed(&san, total).await;
+    probe.analyze().await;
+    let sweep_m = measure(probe, &san, || refresh_sweep::sweep(&san, &clock)).await;
+    let sweep_state = refresh_sweep::state(&san).await;
+    let sweep_pages = refresh_sweep::pages(&sweep_m.profile);
+    let sweep_plan = refresh_sweep::plan(probe, &sweep_m.profile).await;
+    let cursor = cursor_reads::run(probe, &san, &clock, total, unit).await;
     let all = [
         ("tick", &tick_m),
         ("sync status", &status_m),
@@ -1708,6 +1771,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         ("grants", &grants_m),
         ("grant reads", &grant_reads_m),
         ("security events", &events_m),
+        ("refresh sweep", &sweep_m),
     ];
     let key_reads: u64 = all.iter().map(|(_, m)| self::key_reads(&m.profile)).sum();
     let key_line = all
@@ -1838,6 +1902,22 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         grant_reads::EVENTS
     )
     .unwrap();
+    out.push('\n');
+    out.push_str(&render(
+        "workload refresh sweep: 120 ticks of 30 s",
+        &sweep_m,
+        unit,
+    ));
+    writeln!(
+        out,
+        "\nsweep fixture: {sweep_note}\n\
+         connection state digest after the workload: {sweep_state}\n\
+         sweep pages: {} statements, {} {unit}\n\n\
+         ## plan of a sweep page with a cursor\n{sweep_plan}",
+        sweep_pages.0, sweep_pages.1
+    )
+    .unwrap();
+    out.push_str(&cursor.report);
     writeln!(
         out,
         "\n## webhook signing key reads (no webhook URL set)\n{key_line}; all workloads {key_reads}"
@@ -1851,8 +1931,12 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         record_reads,
         restores,
         hook_cost,
+        record_pages: cursor.records,
+        audit_pages: cursor.audit,
         key_reads,
         grant_lists,
+        grant_cost: grant_reads_m.profile.values().map(|s| s.cost).sum(),
+        sweep_pages,
     };
     (out, counts)
 }
@@ -1931,8 +2015,12 @@ async fn main() {
                 record_reads,
                 restores,
                 hook_cost,
+                record_pages,
+                audit_pages,
                 key_reads,
                 grant_lists,
+                grant_cost,
+                sweep_pages,
             } = counts;
             // Write the profile before the checks: a failed check also shows
             // the profile.
@@ -1947,6 +2035,18 @@ async fn main() {
                 0,
                 "{} read all grants of the environment {grant_lists} times",
                 probe.name()
+            );
+            // The index gives the grants of the end user, so the cost of a
+            // request does not grow with the grants of the environment.
+            let limit = match probe {
+                Probe::Sqlite { .. } => 2_500,
+                Probe::Postgres { .. } => 100,
+            } * grant_reads::REQUESTS as u64;
+            assert!(
+                grant_cost <= limit,
+                "{} used {grant_cost} for {} grant reads, the limit is {limit}",
+                probe.name(),
+                grant_reads::REQUESTS
             );
             // In both stores, a sync state write is one upsert: no
             // transaction, no check of the connection and no read before
@@ -1976,7 +2076,39 @@ async fn main() {
                 "{} sent {record_reads} record state reads for {RECORD_BATCHES} record batches",
                 probe.name()
             );
+            // A page costs the rows of the page, at each place of the
+            // cursor: not the rows before the cursor.
+            let limit = match probe {
+                Probe::Sqlite { .. } => 2_000,
+                Probe::Postgres { .. } => 130,
+            };
+            assert!(
+                record_pages.cost <= record_pages.calls * limit,
+                "{}: {} record pages cost {}",
+                probe.name(),
+                record_pages.calls,
+                record_pages.cost
+            );
+            // A page of the refresh sweep costs its own rows (up to 100),
+            // not the rows before its cursor.
+            let page_limit = match probe {
+                Probe::Sqlite { .. } => 4_000,
+                Probe::Postgres { .. } => 150,
+            };
+            assert!(
+                sweep_pages.1 <= sweep_pages.0 * page_limit,
+                "{}: {} pages of the refresh sweep cost {}",
+                probe.name(),
+                sweep_pages.0,
+                sweep_pages.1
+            );
             if matches!(probe, Probe::Postgres { .. }) {
+                assert!(
+                    audit_pages.cost <= audit_pages.calls * 1_200,
+                    "Postgres read {} buffers for {} audit pages",
+                    audit_pages.cost,
+                    audit_pages.calls
+                );
                 // The webhook routing reads the route table: a few buffers
                 // for each webhook at each size, not all connections of the
                 // integration.

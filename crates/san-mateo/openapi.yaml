@@ -1992,6 +1992,32 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /grant-approvals/{id}/history:
+    get:
+      tags: [Grants]
+      operationId: getGrantApprovalHistory
+      x-scope: "environment:grant_approvals:read"
+      summary: Shows how a person decided the earlier calls that are like the held call.
+      description: |
+        Counts the decisions on the requests of the same end user, through
+        each of its grants. The decision on the request itself does not
+        count. Each part holds the decisions of the part before it:
+        `same_call`, `same_path`, `similar`. The history is advice for the
+        person who decides. It writes nothing (ADR 0056).
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The history.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/GrantApprovalHistory" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /grant-approvals/{id}/approve:
     post:
       tags: [Grants]
@@ -2273,6 +2299,79 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /grants/{id}/fit/paths:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Grants]
+      operationId: getGrantPathFit
+      x-scope: "environment:grants:read"
+      summary: Finds the path patterns that the past calls of the grant show.
+      description: |
+        Reads the call log entries that `GET /grants/{id}/fit` reads, and
+        adds path patterns (ADR 0047) for the allowed proxy calls. A
+        segment that looks like an id becomes `*`. While there are more
+        than 16 patterns, the patterns that differ in one segment become
+        one. `narrow` is a body for `POST /grants/narrow`: the child grant
+        allows each counted call, and no path that the grant refuses.
+        `fit_paths` is `null` when the fit keeps the paths of the grant,
+        and `kept_because` says why: `not_plain` (a past path that no
+        pattern matches), `too_long`, or `too_varied` (more than 16
+        patterns). The paths are caller text. The reply holds no token and
+        no body. The result is advice: a `*` allows more than the past
+        calls, so read the list first. See ADR 0055.
+      responses:
+        "200":
+          description: The path fit.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [grant_id, change, grants, calls_read, complete, since, integrations, narrow]
+                    properties:
+                      grant_id: { type: string, format: uuid }
+                      change: { type: string, enum: [none, narrow, unused] }
+                      grants: { type: integer, description: The grant and each grant that was narrowed from it. }
+                      calls_read: { type: integer }
+                      complete: { type: boolean, description: "false when a call log has more entries than the fit reads." }
+                      since: { type: [string, "null"], format: date-time }
+                      integrations:
+                        type: array
+                        items:
+                          type: object
+                          required: [key, calls, distinct_paths, paths, fit_paths, kept_because]
+                          properties:
+                            key: { type: string }
+                            calls: { type: integer, description: The allowed proxy calls. }
+                            distinct_paths: { type: integer }
+                            paths: { type: [array, "null"], items: { type: string }, description: The path patterns of the grant. }
+                            fit_paths:
+                              type: [array, "null"]
+                              maxItems: 16
+                              items:
+                                type: object
+                                required: [path, calls, distinct_paths]
+                                properties:
+                                  path: { type: string }
+                                  calls: { type: integer }
+                                  distinct_paths: { type: integer }
+                            kept_because: { type: [string, "null"], enum: [not_plain, too_long, too_varied, null] }
+                      narrow:
+                        type: object
+                        properties:
+                          integrations:
+                            type: array
+                            items: { $ref: "#/components/schemas/GrantIntegration" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /grants/{id}/tree:
     parameters:
       - name: id
@@ -2463,6 +2562,9 @@ paths:
         learn which connections exist.
         A grant with an approval mode holds a call until a person approves
         it: 403 `approval_pending` with `error.approval` (ADR 0050).
+        A header or a query parameter that asks the provider for another
+        method, for example `X-HTTP-Method-Override` or `_method`, gives 403
+        `grant_method` (ADR 0047).
       responses:
         default:
           description: The upstream reply, with the hop-by-hop headers removed.
@@ -2485,6 +2587,9 @@ paths:
         learn which connections exist.
         A grant with an approval mode holds a call until a person approves
         it: 403 `approval_pending` with `error.approval` (ADR 0050).
+        A header or a query parameter that asks the provider for another
+        method, for example `X-HTTP-Method-Override` or `_method`, gives 403
+        `grant_method` (ADR 0047).
       responses:
         default:
           description: The upstream reply, with the hop-by-hop headers removed.
@@ -2507,6 +2612,9 @@ paths:
         learn which connections exist.
         A grant with an approval mode holds a call until a person approves
         it: 403 `approval_pending` with `error.approval` (ADR 0050).
+        A header or a query parameter that asks the provider for another
+        method, for example `X-HTTP-Method-Override` or `_method`, gives 403
+        `grant_method` (ADR 0047).
       responses:
         default:
           description: The upstream reply, with the hop-by-hop headers removed.
@@ -2529,6 +2637,9 @@ paths:
         learn which connections exist.
         A grant with an approval mode holds a call until a person approves
         it: 403 `approval_pending` with `error.approval` (ADR 0050).
+        A header or a query parameter that asks the provider for another
+        method, for example `X-HTTP-Method-Override` or `_method`, gives 403
+        `grant_method` (ADR 0047).
       responses:
         default:
           description: The upstream reply, with the hop-by-hop headers removed.
@@ -2551,6 +2662,9 @@ paths:
         learn which connections exist.
         A grant with an approval mode holds a call until a person approves
         it: 403 `approval_pending` with `error.approval` (ADR 0050).
+        A header or a query parameter that asks the provider for another
+        method, for example `X-HTTP-Method-Override` or `_method`, gives 403
+        `grant_method` (ADR 0047).
       responses:
         default:
           description: The upstream reply, with the hop-by-hop headers removed.
@@ -3434,6 +3548,31 @@ components:
         expires_at: { type: string, format: date-time, description: The end of the decision time, or of the use time after a decision. }
         decided_at: { type: [string, "null"], format: date-time }
         used_at: { type: [string, "null"], format: date-time }
+    GrantApprovalHistory:
+      type: object
+      properties:
+        approval_id: { type: string, format: uuid }
+        precedent:
+          type: string
+          enum: [new, approved, denied, unknown]
+          description: "What the decisions of `similar` say. `new`: no person decided a like call. `approved`: each decision was an approval. `denied`: a person denied a like call, also when others were approved. `unknown`: San Mateo did not read each decision."
+        same_call: { $ref: "#/components/schemas/ApprovalDecisions" }
+        same_path: { $ref: "#/components/schemas/ApprovalDecisions" }
+        similar: { $ref: "#/components/schemas/ApprovalDecisions" }
+        similar_path: { type: string, description: "The path of the request, with `*` for each segment that looks like an id. The text comes from the agent." }
+        complete: { type: boolean, description: "`false` when the environment has 1000 or more approvals or denials. San Mateo reads the newest 1000 of each." }
+    ApprovalDecisions:
+      type: object
+      properties:
+        approved: { type: integer, minimum: 0 }
+        denied: { type: integer, minimum: 0 }
+        last:
+          type: [object, "null"]
+          description: The newest decision.
+          properties:
+            id: { type: string, format: uuid, description: The id of the approval request. }
+            decision: { type: string, enum: [approved, denied] }
+            decided_at: { type: string, format: date-time }
     GrantWithToken:
       allOf:
         - $ref: "#/components/schemas/Grant"

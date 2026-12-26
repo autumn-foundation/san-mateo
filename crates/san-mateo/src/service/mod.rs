@@ -108,17 +108,23 @@ mod scope_gaps;
 pub use scope_gaps::IntegrationScopeGaps;
 mod delete_impact;
 pub use delete_impact::{DeleteImpact, GrantLoss, MAX_IMPACT_GRANTS};
+mod key_rotation;
+pub use key_rotation::{KeyReport, KeyState, KeyUse, ResealReport};
 mod grant_dpop;
 pub use grant_dpop::TokenPresentation;
 mod grant_fit;
 pub use grant_fit::{FitChange, GrantFit, IntegrationFit, MAX_NOT_GRANTED};
+mod grant_path_fit;
+pub use grant_path_fit::{FitPath, GrantPathFit, MAX_FIT_PATHS, MAX_FIT_SEGMENTS, PathsKept};
 mod grant_tree;
 pub use grant_tree::{GrantTree, GrantTreeNode};
 mod grant_release;
 pub use grant_release::GrantRelease;
 mod catalog_diff;
 pub use catalog_diff::{CatalogDiff, CatalogVerdict, HostChange, ProviderDiff};
+mod approval_history;
 mod grant_approval;
+pub use approval_history::{ApprovalHistory, DecisionCounts, PastDecision, Precedent};
 mod grant_runway;
 pub use grant_approval::{
     APPROVAL_USE_MS, APPROVAL_WAIT_MS, ApprovalStatus, ApprovalTicket, GrantApproval,

@@ -28,9 +28,9 @@ use crate::proxy::ProxyRequest;
 use crate::secret::Secret;
 use crate::service::{
     APP_LINK, ApiKey, CONNECT_TOKEN_PREFIX, ConnectOptions, ConnectSession, ConnectSessionCreated,
-    ConnectSessionInput, Connection, ConnectionPatch, ConnectionSummary, GetOptions, HealthQuery,
-    ImportConnection, InboundReply, Integration, IntegrationPatch, NewIntegration, Principal,
-    RecordsRequest, SanMateo, SyncStatusEntry, TriggerOptions,
+    ConnectSessionInput, Connection, ConnectionPatch, GetOptions, HealthQuery, ImportConnection,
+    InboundReply, Integration, IntegrationPatch, NewIntegration, Principal, RecordsRequest,
+    SanMateo, SyncStatusEntry, TriggerOptions,
 };
 use crate::store::ConnectionFilter;
 
@@ -39,6 +39,7 @@ mod grant_approvals;
 mod grant_mcp;
 mod grants;
 mod html;
+mod list_items;
 pub mod mcp;
 mod mcp_oauth;
 mod mcp_protocol;
@@ -176,6 +177,7 @@ pub const ROUTES: &[RouteSpec] = &[
     r("DELETE", "/grants/{id}", "environment:grants:delete"),
     r("GET", "/grants/{id}/calls", "environment:grants:read"),
     r("GET", "/grants/{id}/fit", "environment:grants:read"),
+    r("GET", "/grants/{id}/fit/paths", "environment:grants:read"),
     r("GET", "/grants/{id}/tree", "environment:grants:read"),
     r("GET", "/grants/{id}/runway", "environment:grants:read"),
     r("GET", "/audit/ocsf", "environment:audit:read"),
@@ -187,6 +189,11 @@ pub const ROUTES: &[RouteSpec] = &[
     r(
         "GET",
         "/grant-approvals/{id}",
+        "environment:grant_approvals:read",
+    ),
+    r(
+        "GET",
+        "/grant-approvals/{id}/history",
         "environment:grant_approvals:read",
     ),
     r(
@@ -385,6 +392,7 @@ pub fn router(san: SanMateo) -> Router {
         )
         .route("/grants/{id}/calls", get(grants::grant_calls))
         .route("/grants/{id}/fit", get(grants::grant_fit))
+        .route("/grants/{id}/fit/paths", get(grants::grant_path_fit))
         .route("/grants/{id}/tree", get(grants::grant_tree))
         .route("/grants/{id}/runway", get(grants::grant_runway))
         .route("/audit/ocsf", get(grants::audit_ocsf))
@@ -690,20 +698,6 @@ fn integration_json(i: &Integration, provider_mode: Option<&str>, credentials: b
     v
 }
 
-fn summary_json(c: &ConnectionSummary) -> Value {
-    json!({
-        "id": c.id,
-        "connection_id": c.connection_id,
-        "provider_config_key": c.provider_config_key,
-        "provider": c.provider,
-        "created": rfc3339(c.created_at),
-        "metadata": c.metadata,
-        "end_user": end_user_json(c.end_user.as_ref(), None),
-        "tags": c.tags,
-        "errors": if c.refresh_exhausted { json!([{"type": "auth", "log_id": ""}]) } else { json!([]) },
-    })
-}
-
 fn connection_json(c: &Connection) -> Value {
     json!({
         "id": c.id,
@@ -957,22 +951,9 @@ async fn health() -> axum::Json<Value> {
     axum::Json(json!({"status": "ok"}))
 }
 
-async fn list_providers(_env: Env, State(san): State<SanMateo>) -> axum::Json<Value> {
-    let list: Vec<Value> = san
-        .catalog()
-        .iter()
-        .map(|p| {
-            json!({
-                "name": p.name,
-                "display_name": p.display_name,
-                "auth_mode": p.auth_mode,
-                "categories": p.categories,
-                "docs": p.docs,
-                "supported": p.auth_mode.is_supported(),
-            })
-        })
-        .collect();
-    axum::Json(list_reply("data", list))
+async fn list_providers(_env: Env, State(san): State<SanMateo>) -> Response {
+    let data = san.catalog().iter().map(|p| (&**p).into()).collect();
+    axum::Json(list_items::ProviderList { data }).into_response()
 }
 
 async fn get_provider(
@@ -1647,7 +1628,7 @@ async fn list_connections(
     Env(env): Env,
     State(san): State<SanMateo>,
     RawQuery(q): RawQuery,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<Response> {
     let pairs = query_pairs(q.as_deref());
     let get = |names: &[&str]| {
         names
@@ -1661,13 +1642,9 @@ async fn list_connections(
         end_user_id: get(&["endUserId", "end_user_id"]),
         connection_config: None,
     };
-    let list: Vec<Value> = san
-        .list_connections(&env, &filter)
-        .await?
-        .iter()
-        .map(summary_json)
-        .collect();
-    Ok(axum::Json(list_reply("connections", list)))
+    let list = san.list_connections(&env, &filter).await?;
+    let connections = list.iter().map(Into::into).collect();
+    Ok(axum::Json(list_items::ConnectionList { connections }).into_response())
 }
 
 fn key_from_query(
@@ -1976,14 +1953,22 @@ fn proxy_request(
     })
 }
 
-/// Makes the reply `{key: [items]}`. It moves the items into the reply.
+/// Makes a JSON object. It moves the values into the object.
 ///
-/// Do not use `json!` for a list of values: it serializes each value again
-/// into a new `Value`, a deep copy. See `docs/perf/records_page/README.md`.
-fn list_reply(key: &str, items: Vec<Value>) -> Value {
+/// Do not use `json!` around a `Value` that the code owns: it serializes
+/// the value again into a new `Value`, a deep copy. See
+/// `docs/perf/records_page/README.md` and `docs/perf/grant_mcp/README.md`.
+fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     let mut body = Map::new();
-    body.insert(key.to_owned(), Value::Array(items));
+    for (key, value) in fields {
+        body.insert(key.to_owned(), value);
+    }
     Value::Object(body)
+}
+
+/// Makes the reply `{key: [items]}`. It moves the items into the reply.
+fn list_reply(key: &str, items: Vec<Value>) -> Value {
+    object([(key, Value::Array(items))])
 }
 
 /// Makes the reply `{key: [items], "next_cursor": cursor}` of a page. It
