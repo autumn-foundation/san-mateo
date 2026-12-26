@@ -1892,6 +1892,25 @@ impl Store for PgStore {
             .transpose()
     }
 
+    async fn get_grants(&self, env: &str, ids: &[Uuid]) -> Result<Vec<GrantRow>> {
+        use schema::sm_grants::dsl as g;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut c = self.conn().await?;
+        // The primary key finds each id.
+        g::sm_grants
+            .filter(g::environment.eq(env))
+            .filter(g::id.eq_any(ids))
+            .select(rows::GrantDb::as_select())
+            .load(&mut c)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(rows::GrantDb::into_row)
+            .collect()
+    }
+
     async fn get_grant_by_hash(&self, token_hash: &str) -> Result<Option<GrantRow>> {
         use schema::sm_grants::dsl as g;
         let mut c = self.conn().await?;
