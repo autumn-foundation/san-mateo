@@ -52,3 +52,16 @@ The write of the reply is now 91 % of the call: about 1,300 bytes of JSON
 for each event. The copy of the rows in the `MemoryStore` is 7,017 of the
 7,631 heap blocks. A database store has other costs: `cargo xtask ledger`
 measures them.
+
+## Measured again on a newer main
+
+Main then got the read of the grants of a page in batches
+(`docs/perf/ledger/README.md`, `audit-grants-after/`). The two changes work
+together. Same machine and session, before (main @ 10a18ac with this bench)
+and after (this change on top of it):
+
+| Counter | Before | After | Change |
+|---|---|---|---|
+| Instructions | 126,562,019 | 43,523,932 | -65.6 % |
+| Heap blocks | 154,807 | 7,403 | -95.2 % |
+| Heap bytes | 22,839,286 | 4,853,716 | -78.7 % |

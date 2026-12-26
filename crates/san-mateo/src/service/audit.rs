@@ -8,8 +8,7 @@
 //! The export adds no body, no query string and no token: it reads only the
 //! log, which holds none of them.
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -142,9 +141,9 @@ pub fn ocsf_event_in_chain(
 /// `{"data": [events], "next_cursor": cursor}`.
 pub(crate) struct AuditRows {
     rows: Vec<GrantCallRow>,
-    /// Each grant of the page and each grant above it. `None`: the grant is
-    /// no longer in the store.
-    grants: HashMap<Uuid, Option<GrantRow>>,
+    /// Each grant of the page and each grant above it that is still in the
+    /// store.
+    grants: HashMap<Uuid, GrantRow>,
     /// The chain of each grant in `rows`.
     chains: HashMap<Uuid, ActChain>,
     next_cursor: Option<String>,
@@ -160,7 +159,7 @@ impl AuditRows {
         self.rows.iter().map(|r| {
             (
                 r,
-                self.grants.get(&r.grant_id).and_then(Option::as_ref),
+                self.grants.get(&r.grant_id),
                 self.chains.get(&r.grant_id).unwrap_or(NO_CHAIN),
             )
         })
@@ -239,12 +238,12 @@ impl SanMateo {
             .await?;
         let more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
         rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-        let mut grants: HashMap<Uuid, Option<GrantRow>> = HashMap::new();
+        let grants = self.grants_and_above(env, &rows).await?;
         let mut chains: HashMap<Uuid, ActChain> = HashMap::new();
         for row in &rows {
-            if let Entry::Vacant(slot) = chains.entry(row.grant_id) {
-                slot.insert(self.act_chain(env, row.grant_id, &mut grants).await?);
-            }
+            chains
+                .entry(row.grant_id)
+                .or_insert_with(|| act_chain(row.grant_id, &grants));
         }
         let next_cursor = rows
             .last()
@@ -260,44 +259,59 @@ impl SanMateo {
 }
 
 impl SanMateo {
-    /// The grants above the grant `id`, root first. `cache` keeps each
-    /// grant that a page reads, so a page reads each grant one time only.
-    async fn act_chain(
+    /// The grants of `calls` and each grant above them that [`act_chain`]
+    /// reads. A grant that is not in the store has no entry.
+    ///
+    /// It reads the grants of the calls, then the grants above those, one
+    /// level at a time. So a page needs one store call for each level of
+    /// its longest chain, and not one for each grant.
+    async fn grants_and_above(
         &self,
         env: &str,
-        id: Uuid,
-        cache: &mut HashMap<Uuid, Option<GrantRow>>,
-    ) -> Result<ActChain> {
-        let mut above = Vec::new();
-        let mut truncated = false;
-        let mut next = Some(id);
-        while let Some(at) = next {
-            let row = match cache.entry(at) {
-                Entry::Occupied(slot) => slot.get().clone(),
-                Entry::Vacant(slot) => slot
-                    .insert(self.inner.store.get_grant(env, at).await?)
-                    .clone(),
-            };
-            let Some(row) = row else {
-                // The grant of the call itself can be gone. Then the chain
-                // is not known at all.
-                truncated = true;
-                break;
-            };
-            if at != id {
-                above.push(at);
-            }
-            // A chain is at most MAX_GRANT_DEPTH long. A longer walk is a
-            // loop in the store, so the walk stops.
-            if above.len() >= super::MAX_GRANT_DEPTH {
-                truncated = true;
+        calls: &[GrantCallRow],
+    ) -> Result<HashMap<Uuid, GrantRow>> {
+        let mut found: HashMap<Uuid, GrantRow> = HashMap::new();
+        let mut want: HashSet<Uuid> = calls.iter().map(|c| c.grant_id).collect();
+        // The grant itself, then at most MAX_GRANT_DEPTH grants above it.
+        for _ in 0..=super::MAX_GRANT_DEPTH {
+            if want.is_empty() {
                 break;
             }
-            next = row.parent_id;
+            let ids: Vec<Uuid> = want.drain().collect();
+            let rows = self.inner.store.get_grants(env, &ids).await?;
+            want.extend(rows.iter().filter_map(|g| g.parent_id));
+            found.extend(rows.into_iter().map(|g| (g.id, g)));
+            want.retain(|id| !found.contains_key(id));
         }
-        above.reverse();
-        Ok(ActChain { above, truncated })
+        Ok(found)
     }
+}
+
+/// The grants above the grant `id`, root first.
+fn act_chain(id: Uuid, grants: &HashMap<Uuid, GrantRow>) -> ActChain {
+    let mut above = Vec::new();
+    let mut truncated = false;
+    let mut next = Some(id);
+    while let Some(at) = next {
+        let Some(row) = grants.get(&at) else {
+            // The grant of the call itself can be gone. Then the chain is
+            // not known at all.
+            truncated = true;
+            break;
+        };
+        if at != id {
+            above.push(at);
+        }
+        // A chain is at most MAX_GRANT_DEPTH long. A longer walk is a loop
+        // in the store, so the walk stops.
+        if above.len() >= super::MAX_GRANT_DEPTH {
+            truncated = true;
+            break;
+        }
+        next = row.parent_id;
+    }
+    above.reverse();
+    ActChain { above, truncated }
 }
 
 #[cfg(test)]

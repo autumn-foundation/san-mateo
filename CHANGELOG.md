@@ -8,6 +8,15 @@ version change can break the API.
 
 ### Added
 
+- **Integration delete impact.** `GET /integrations/{key}/delete-impact`
+  (scope `environment:integrations:delete`, MCP tool
+  `integrations_delete_impact`, `SanMateo::integration_delete_impact`)
+  tells what `DELETE /integrations/{key}` ends, with no write: the
+  connections and their end users, the registered syncs and actions,
+  and each live grant that loses the integration (`dead` when it keeps
+  no other integration, else `narrowed`). The verdict is `none`,
+  `ends_connections` or `breaks_grants`. New `policy::integration_loss`
+  and `policy::delete_impact`, proved with Verus. ADR 0051.
 - **End an encryption key rotation.** `san-mateo keys`
   (`SanMateo::encryption_keys`) shows how many stored values each
   encryption key still seals, and which key you can remove.
@@ -89,6 +98,12 @@ version change can break the API.
   URIs. Thus a CAEP `session-revoked` next to an event whose URI sorts
   before it got 202 and revoked nothing. Now a SET revokes when any of its
   events revokes. The receiver is not in a release yet. (#146)
+
+- **The audit export reads the grants of a page together.** `GET
+  /audit/ocsf` read each grant of a page, and each grant above it, with
+  its own statement: up to some hundred for one page. Now it sends one
+  statement for each level of the longest grant chain. The events do not
+  change. New `Store::get_grants`, with a default for a store of your own.
 
 ### Security
 
@@ -513,7 +528,7 @@ version change can break the API.
   /audit/ocsf` made a JSON value for each event, about 20 maps, and
   dropped it after the write. Now it writes the text directly. The reply
   keeps its bytes. `cargo xtask bench audit_export` (a page of 1,000
-  events): instructions -66.4 %, heap blocks -95.1 %, heap bytes -78.9 %
+  events): instructions -65.6 %, heap blocks -95.2 %, heap bytes -78.7 %
   (`docs/perf/audit_export/README.md`).
 - **`paginate` makes no copy of the records of a page.** Each page was
   copied two times: one time to count the records and one time to return
