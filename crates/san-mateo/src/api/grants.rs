@@ -23,8 +23,8 @@ use super::{
 use crate::error::Error;
 use crate::purpose::{CallPurpose, GOAL_HEADER, INTENT_HEADER};
 use crate::service::{
-    AuthorizationDetail, DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCall, GrantCreated, GrantRunway,
-    GrantSpec, GrantTree, NarrowSpec, RehearsalSpec, SanMateo, TokenPresentation,
+    AuditRows, AuthorizationDetail, DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCall, GrantCreated,
+    GrantRunway, GrantSpec, GrantTree, NarrowSpec, RehearsalSpec, SanMateo, TokenPresentation,
     from_authorization_details, to_authorization_details, verdict_name,
 };
 use crate::store::{ApprovalMode, GrantCallRow, GrantIntegration};
@@ -565,7 +565,7 @@ pub(super) async fn audit_ocsf(
     Env(env): Env,
     State(san): State<SanMateo>,
     RawQuery(q): RawQuery,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<axum::Json<AuditRows>> {
     let pairs = query_pairs(q.as_deref());
     let limit = match query_get(&pairs, "limit") {
         Some(v) => v
@@ -574,13 +574,9 @@ pub(super) async fn audit_ocsf(
         None => DEFAULT_AUDIT_PAGE,
     };
     let page = san
-        .audit_ocsf(&env, query_get(&pairs, "cursor"), limit)
+        .audit_rows(&env, query_get(&pairs, "cursor"), limit)
         .await?;
-    Ok(axum::Json(super::page_reply(
-        "data",
-        page.events,
-        page.next_cursor,
-    )))
+    Ok(axum::Json(page))
 }
 
 /// `GET /grant`: the holder of a grant token reads its grant, which

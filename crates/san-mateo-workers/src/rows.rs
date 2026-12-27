@@ -19,7 +19,7 @@ pub fn json<T: Serialize>(v: &T) -> Result<String> {
 /// numbers in [`ConnectionDb::params`]. A write keeps `id` (`?1`),
 /// `created_at` (`?14`), `last_fetched_at` (`?16`) and `version` (`?21`).
 /// Only `touch_connection` changes the read time of a stored row.
-pub const CHANGE_COLUMNS: [(&str, u8); 17] = [
+pub const CHANGE_COLUMNS: [(&str, u8); 18] = [
     ("environment", 2),
     ("provider_config_key", 3),
     ("connection_id", 4),
@@ -36,6 +36,7 @@ pub const CHANGE_COLUMNS: [(&str, u8); 17] = [
     ("last_refresh_success", 17),
     ("last_refresh_failure", 18),
     ("refresh_attempts", 19),
+    ("refreshable", 22),
     ("refresh_exhausted", 20),
 ];
 
@@ -79,6 +80,7 @@ pub struct ConnectionDb {
     pub refresh_attempts: u32,
     pub refresh_exhausted: bool,
     pub version: i64,
+    pub refreshable: bool,
 }
 
 fn micros(t: Option<DateTime<Utc>>) -> Option<i64> {
@@ -109,10 +111,11 @@ impl ConnectionDb {
             refresh_attempts: r.refresh_attempts,
             refresh_exhausted: r.refresh_exhausted,
             version: r.version,
+            refreshable: r.refreshable,
         })
     }
 
-    /// Returns the values `?1` to `?21`, in the column order of
+    /// Returns the values `?1` to `?22`, in the column order of
     /// `CONNECTION_COLUMNS` in `lib.rs`.
     pub fn params(&self) -> Vec<&dyn ToSql> {
         vec![
@@ -137,6 +140,7 @@ impl ConnectionDb {
             &self.refresh_attempts,
             &self.refresh_exhausted,
             &self.version,
+            &self.refreshable,
         ]
     }
 }
@@ -258,7 +262,7 @@ mod tests {
         // `id`, `created_at`, `last_fetched_at` and `version` are not in the
         // list.
         assert!([1, 14, 16, 21].iter().all(|n| !seen.contains(n)));
-        assert!(seen.iter().all(|n| (2..=20).contains(n)));
+        assert!(seen.iter().all(|n| (2..=20).contains(n) || *n == 22));
     }
 
     #[test]

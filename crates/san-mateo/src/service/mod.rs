@@ -32,6 +32,8 @@ use crate::webhook::{WebhookEvent, WebhookSender, WebhookSettings};
 
 mod api_keys;
 mod audit;
+mod ocsf;
+pub(crate) use audit::AuditRows;
 pub use audit::{
     ActChain, AuditPage, MAX_AUDIT_PAGE, OCSF_API_ACTIVITY, OCSF_VERSION, ocsf_event,
     ocsf_event_in_chain, verdict_name,
@@ -570,8 +572,11 @@ pub struct RefreshReport {
     pub refreshed: usize,
     /// Connections with a failed refresh.
     pub failed: usize,
-    /// Connections with no refresh now: no refresh token, a token in the
-    /// first half of its life, a cooldown or an exhausted refresh.
+    /// Connections with no refresh now: a token in the first half of its
+    /// life, a cooldown or an exhausted refresh. The sweep does not read a
+    /// connection that no refresh can renew (no refresh token), so it is not
+    /// in the count. A connection from before version 20261226220000 of the
+    /// schema counts until the sweep marks it.
     pub skipped: usize,
 }
 
