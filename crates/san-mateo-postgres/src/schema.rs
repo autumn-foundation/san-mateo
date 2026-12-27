@@ -46,6 +46,7 @@ diesel::table! {
         refresh_attempts -> Int4,
         refresh_exhausted -> Bool,
         version -> Int8,
+        refreshable -> Bool,
     }
 }
 

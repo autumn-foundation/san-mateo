@@ -650,6 +650,20 @@ version change can break the API.
   providers_list` (1000 providers): instructions -63.3 %, heap blocks
   -99.6 % (`docs/perf/connections_list/README.md`,
   `docs/perf/providers_list/README.md`).
+- **The refresh sweep reads only tokens that a refresh can renew.** An
+  expired token with no refresh token stayed in the range of the sweep, so
+  each tick read all of them again. Connections have a new column
+  `refreshable`, in all stores, and the index of the sweep holds only the
+  refreshable rows. In the ledger profile at 8,000 connections (one hour of
+  ticks), the page reads go from 2,715,877 to 24,277 VM steps on SQLite and
+  from 94,906 to 2,315 buffers on Postgres. **Breaking:** `ConnectionRow`
+  has the field `refreshable`, which a struct literal must set, and a
+  `Store` of your own must leave out the rows with `false` in
+  `connections_expiring_before`. `RefreshReport::skipped` does not count
+  these rows. **Upgrade:** migration `20261226220000` adds the column and
+  builds the index again, with a short lock on `sm_connections`. Stored
+  rows start as refreshable, and the sweep corrects at most 100 a tick.
+  ADR 0059.
 
 ### Fixed
 

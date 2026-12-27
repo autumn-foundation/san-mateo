@@ -356,7 +356,8 @@ impl Store for MemoryStore {
             .connections
             .values()
             .filter(|c| {
-                !c.refresh_exhausted
+                c.refreshable
+                    && !c.refresh_exhausted
                     && c.credentials_expires_at
                         .is_some_and(|t| t < before && after.is_none_or(|a| (t, c.id) > a))
             })
