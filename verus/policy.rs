@@ -3124,6 +3124,25 @@ pub fn approval_live(used: bool, now_ms: u64, expires_at_ms: u64) -> (r: bool)
     !used && now_ms < expires_at_ms
 }
 
+/// Returns the earliest creation time of an approval request that can still
+/// be live at `now_ms`.
+pub fn approval_live_since(now_ms: u64, life_ms: u64) -> (r: u64)
+    ensures
+        r <= now_ms,
+        now_ms >= life_ms ==> r == now_ms - life_ms,
+        now_ms < life_ms ==> r == 0,
+        // No live request is older: the list that starts at `r` has each
+        // request that lives at most `life_ms`.
+        forall|used: bool, created: int, expires_at: int|
+            0 <= created && expires_at <= created + life_ms && #[trigger] spec_approval_live(
+                used,
+                now_ms as int,
+                expires_at,
+            ) ==> #[trigger] (created + 0) >= r,
+{
+    now_ms.saturating_sub(life_ms)
+}
+
 /// Spec: the approval step lets the call through.
 pub open spec fn spec_approval_allows(needed: bool, live: bool, state: u8) -> bool {
     !needed || (live && state == APPROVAL_APPROVED)

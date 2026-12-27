@@ -148,7 +148,7 @@ impl SanMateo {
         // Two lists, so that many approvals never push out a denial.
         let read = async |state| -> Result<(Vec<GrantApprovalRow>, bool)> {
             let rows = store
-                .list_grant_approvals(env, Some(state), MAX_GRANT_APPROVALS)
+                .list_grant_approvals(env, Some(state), None, MAX_GRANT_APPROVALS)
                 .await?;
             let all = rows.len() < MAX_GRANT_APPROVALS as usize;
             Ok((rows, all))

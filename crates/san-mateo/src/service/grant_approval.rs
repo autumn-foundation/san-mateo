@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use super::SanMateo;
 use crate::error::{Error, Result};
-use crate::policy::{approval_decidable, approval_live};
+use crate::policy::{approval_decidable, approval_live, approval_live_since};
 use crate::proxy::ProxyRequest;
 use crate::store::{ApprovalState, GrantApprovalRow, GrantRow};
 
@@ -254,6 +254,22 @@ pub(super) fn status_of(row: &GrantApprovalRow, now: DateTime<Utc>) -> ApprovalS
     }
 }
 
+/// The earliest creation time of a request that can have `status` at `now`.
+/// `None`: at any time.
+///
+/// A store keeps each request, and a request with no decision stays
+/// `pending` in it. Only a request of the last minutes can still be live.
+fn live_since(status: Option<ApprovalStatus>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let life = match status? {
+        ApprovalStatus::Pending => APPROVAL_WAIT_MS,
+        // The decision comes before the end of the wait.
+        ApprovalStatus::Approved => APPROVAL_WAIT_MS + APPROVAL_USE_MS,
+        ApprovalStatus::Denied | ApprovalStatus::Used | ApprovalStatus::Expired => return None,
+    };
+    let since = approval_live_since(ms(now), life);
+    DateTime::from_timestamp_millis(i64::try_from(since).ok()?)
+}
+
 fn to_approval(row: GrantApprovalRow, now: DateTime<Utc>) -> GrantApproval {
     GrantApproval {
         status: status_of(&row, now),
@@ -402,7 +418,7 @@ impl SanMateo {
         let rows = self
             .inner
             .store
-            .list_grant_approvals(env, state, MAX_GRANT_APPROVALS)
+            .list_grant_approvals(env, state, live_since(status, now), MAX_GRANT_APPROVALS)
             .await?;
         Ok(rows
             .into_iter()
