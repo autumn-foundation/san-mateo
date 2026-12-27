@@ -580,7 +580,7 @@ async fn principal(parts: &mut Parts, san: &SanMateo) -> ApiResult<Principal> {
     let (dpop_scheme, key) = dpop::presented_token(&parts.headers)
         .ok_or_else(|| ApiError(Error::Unauthorized("a secret key is required".to_owned())))?;
     let proof = dpop::one_proof(&parts.headers)?;
-    let urls = dpop::request_urls(san, parts);
+    let urls = dpop::request_urls(san, parts, proof.filter(|_| dpop_scheme));
     let p = san
         .authorize_sender(&crate::service::TokenPresentation {
             token: key,

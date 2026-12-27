@@ -246,6 +246,8 @@ pub(super) async fn token(
     }
     let pairs: Vec<(String, String)> = url::form_urlencoded::parse(&body).into_owned().collect();
     let get = |name: &str| query_get(&pairs, name).map(str::to_owned);
+    // Two proofs give an empty proof, which no check accepts.
+    let dpop_proof = super::dpop::one_proof(&parts.headers).unwrap_or(Some(""));
     let request = McpTokenRequest {
         grant_type: get("grant_type"),
         code: get("code"),
@@ -257,10 +259,8 @@ pub(super) async fn token(
         assertion: get("assertion"),
         client_assertion: get("client_assertion"),
         client_assertion_type: get("client_assertion_type"),
-        // Two proofs give an empty proof, which no check accepts.
-        dpop_proof: super::dpop::one_proof(&parts.headers)
-            .map_or_else(|_| Some(String::new()), |p| p.map(str::to_owned)),
-        dpop_urls: super::dpop::request_urls(&san, &parts),
+        dpop_proof: dpop_proof.map(str::to_owned),
+        dpop_urls: super::dpop::request_urls(&san, &parts, dpop_proof),
         scope: get("scope"),
         subject_token: get("subject_token"),
         subject_token_type: get("subject_token_type"),

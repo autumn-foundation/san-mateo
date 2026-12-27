@@ -34,7 +34,8 @@ pub struct TokenPresentation<'a> {
     /// The HTTP method, in upper case.
     pub method: &'a str,
     /// The URLs of the request that a proof can name, each normalized with
-    /// [`crate::dpop::normalize_htu`].
+    /// [`crate::dpop::normalize_htu`]. Read only for a DPoP request with a
+    /// proof, so it can be empty for any other request.
     pub urls: &'a [String],
 }
 
