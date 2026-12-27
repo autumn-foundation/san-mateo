@@ -562,6 +562,14 @@ version change can break the API.
 
 ### Changed
 
+- **A call makes no value for DPoP or for an approval that it does not
+  use.** Each call with a secret key or a grant token made the URLs of a
+  DPoP proof, also with no proof. Each grant call hashed its full body for
+  the approval step, also when no grant of the chain asks for an approval.
+  The checks and the hashes do not change. `cargo xtask bench proxy_load`:
+  instructions -12.8 %, heap blocks -10.3 %. `cargo xtask bench
+  grant_proxy`: instructions -21.4 %, heap blocks -14.0 %, and more with a
+  request body (`docs/perf/grant_proxy/README.md`).
 - **The OCSF export writes each event from the row of its call.** `GET
   /audit/ocsf` made a JSON value for each event, about 20 maps, and
   dropped it after the write. Now it writes the text directly. The reply

@@ -107,7 +107,7 @@ impl FromRequestParts<SanMateo> for GrantHolder {
             return Ok(Self(token.to_owned()));
         }
         let proof = one_proof(&parts.headers)?;
-        let urls = request_urls(san, parts);
+        let urls = request_urls(san, parts, proof.filter(|_| dpop_scheme));
         san.grant_sender(&TokenPresentation {
             token,
             dpop_scheme,

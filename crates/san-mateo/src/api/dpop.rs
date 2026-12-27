@@ -48,7 +48,14 @@ pub(super) fn one_proof(headers: &HeaderMap) -> ApiResult<Option<&str>> {
 /// The URLs of a request that a DPoP proof can name: the path under the
 /// configured server URL, and the path that the client sent on the origin
 /// of the server URL, for a router that an app nests under a prefix.
-pub(super) fn request_urls(san: &SanMateo, parts: &Parts) -> Vec<String> {
+///
+/// `proof` is the proof that the service compares with the URLs. With
+/// `None` the list is empty: nothing reads the URLs, and almost every
+/// request is a bearer request.
+pub(super) fn request_urls(san: &SanMateo, parts: &Parts, proof: Option<&str>) -> Vec<String> {
+    if proof.is_none() {
+        return Vec::new();
+    }
     let base = san.config().server_url.trim_end_matches('/');
     let mut urls: Vec<String> = Vec::with_capacity(2);
     urls.extend(normalize_htu(&format!("{base}{}", parts.uri.path())));
@@ -60,4 +67,38 @@ pub(super) fn request_urls(san: &SanMateo, parts: &Parts) -> Vec<String> {
     }
     urls.dedup();
     urls
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::EnvironmentConfig;
+
+    #[test]
+    fn only_a_request_with_a_proof_gets_urls() {
+        let san = SanMateo::builder()
+            .server_url("https://sm.example.com/base/")
+            .environment(EnvironmentConfig::new("dev", "sk_test"))
+            .key_ring(crate::KeyRing::new("k1", rand::random()).unwrap())
+            .transport(Arc::new(crate::MemoryTransport::new()))
+            .build()
+            .unwrap();
+        let (mut parts, ()) = axum::http::Request::get("/proxy/x?q=1")
+            .body(())
+            .unwrap()
+            .into_parts();
+        parts
+            .extensions
+            .insert(OriginalUri("/sm/proxy/x?q=1".parse().unwrap()));
+        assert_eq!(request_urls(&san, &parts, None), Vec::<String>::new());
+        assert_eq!(
+            request_urls(&san, &parts, Some("a proof")),
+            [
+                "https://sm.example.com/base/proxy/x",
+                "https://sm.example.com/sm/proxy/x"
+            ]
+        );
+    }
 }
