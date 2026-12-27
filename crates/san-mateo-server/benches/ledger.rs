@@ -1684,6 +1684,8 @@ struct Counts {
     audit_pages: cursor_reads::Reads,
     /// The grant reads of the audit export.
     audit_grants: cursor_reads::Reads,
+    /// The reads that tell whether a prune left more records.
+    prune_more: cursor_reads::Reads,
     /// The webhook signing key reads of all workloads.
     key_reads: u64,
     /// The reads of all grants of the environment.
@@ -1936,6 +1938,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         record_pages: cursor.records,
         audit_pages: cursor.audit,
         audit_grants: cursor.audit_grants,
+        prune_more: cursor.prune_more,
         key_reads,
         grant_lists,
         grant_cost: grant_reads_m.profile.values().map(|s| s.cost).sum(),
@@ -2021,6 +2024,7 @@ async fn main() {
                 record_pages,
                 audit_pages,
                 audit_grants,
+                prune_more,
                 key_reads,
                 grant_lists,
                 grant_cost,
@@ -2092,6 +2096,16 @@ async fn main() {
                 probe.name(),
                 record_pages.calls,
                 record_pages.cost
+            );
+            // A prune that finds fewer records than its limit left none, and
+            // the other calls look only after the last pruned record. So
+            // the cost does not grow with the pruned records.
+            assert!(
+                prune_more.cost <= prune_more.calls * 40,
+                "{}: {} reads for more records to prune cost {}",
+                probe.name(),
+                prune_more.calls,
+                prune_more.cost
             );
             // A page of the audit export reads its grants, then the grants
             // above them, with one statement for each level of a chain: not
