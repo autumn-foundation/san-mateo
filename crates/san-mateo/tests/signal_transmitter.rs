@@ -216,6 +216,29 @@ async fn an_owner_revocation_sends_a_set_for_the_grant_and_each_live_child() {
     );
 }
 
+/// One stop (ADR 0060) sends one SET for each live grant of the person, as
+/// the owner, and names the person.
+#[tokio::test]
+async fn a_stop_of_all_agents_sends_a_set_for_each_live_grant() {
+    let h = ready_harness().await;
+    let a = h.san.create_grant("dev", spec("u1", None)).await.unwrap();
+    let b = h.san.create_grant("dev", spec("u1", None)).await.unwrap();
+    h.san.create_grant("dev", spec("u2", None)).await.unwrap();
+    assert_eq!(h.san.revoke_agent_access("dev", "u1").await.unwrap(), 2);
+    assert_eq!(h.san.revoke_agent_access("dev", "u1").await.unwrap(), 0);
+    let all = sets(&h, RP).await;
+    let mut ids: Vec<String> = all.iter().map(session_of).collect();
+    ids.sort();
+    let mut want = vec![a.grant.id.to_string(), b.grant.id.to_string()];
+    want.sort();
+    assert_eq!(ids, want);
+    for set in &all {
+        let event = &set["events"][CAEP_SESSION_REVOKED];
+        assert_eq!(event["initiating_entity"], "admin");
+        assert_eq!(set["sub_id"]["user"]["id"], "u1");
+    }
+}
+
 #[tokio::test]
 async fn a_release_sends_one_set_and_a_second_release_none() {
     let h = ready_harness().await;

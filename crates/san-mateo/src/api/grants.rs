@@ -236,6 +236,72 @@ pub(super) async fn revoke_grant(
     Ok(axum::Json(json!({ "success": true })))
 }
 
+/// `GET /grants/access?end_user_id=`: what the agents of one person can
+/// reach now (ADR 0060).
+pub(super) async fn agent_access(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    RawQuery(q): RawQuery,
+) -> ApiResult<axum::Json<Value>> {
+    let pairs = query_pairs(q.as_deref());
+    let [(name, end_user_id)] = pairs.as_slice() else {
+        return Err(invalid("give one query parameter: end_user_id"));
+    };
+    if name != "end_user_id" {
+        return Err(invalid(format!("unknown query parameter {name}")));
+    }
+    let a = san.agent_access(&env, end_user_id).await?;
+    let integrations: Vec<Value> = a
+        .integrations
+        .iter()
+        .map(|i| {
+            json!({
+                "integration": i.integration,
+                "access": fit_name(i.access),
+                "grant_ids": i.grants,
+            })
+        })
+        .collect();
+    let grants: Vec<Value> = a
+        .grants
+        .iter()
+        .map(|g| {
+            let mut v = grant_json(&g.grant);
+            v["calls_left"] = json!(g.calls_left);
+            v
+        })
+        .collect();
+    Ok(axum::Json(json!({ "data": {
+        "end_user_id": a.end_user_id,
+        "integrations": integrations,
+        "grants": grants,
+    }})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeAccessBody {
+    end_user_id: String,
+}
+
+/// `POST /grants/revoke`: stops each agent of one person (ADR 0060).
+pub(super) async fn revoke_agent_access(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    // A stop cannot be undone. Take only an object: serde reads a JSON
+    // array as a struct too.
+    let fields: serde_json::Map<String, Value> = body_json(&body)?;
+    let b: RevokeAccessBody = serde_json::from_value(Value::Object(fields))
+        .map_err(|e| invalid(format!("the body is not valid: {e}")))?;
+    let ended = san.revoke_agent_access(&env, &b.end_user_id).await?;
+    Ok(axum::Json(json!({ "data": {
+        "end_user_id": b.end_user_id,
+        "ended": ended,
+    }})))
+}
+
 pub(super) async fn grant_calls(
     Env(env): Env,
     State(san): State<SanMateo>,

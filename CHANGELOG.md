@@ -72,6 +72,14 @@ version change can break the API.
   refuses, and lists the refused calls with the reason. The rules, the
   rate window and `max_uses` give the verdicts of the grant proxy, because
   the rehearsal calls the same function. ADR 0057.
+- **See and stop the agents of one person.** `GET
+  /grants/access?end_user_id=...` (scope `environment:grants:list`) and
+  `SanMateo::agent_access` show each live grant of an end user, and `read`
+  or `write` for each integration. `POST /grants/revoke` (scope
+  `environment:grants:delete`) and `SanMateo::revoke_agent_access` revoke
+  each grant of the end user and end each sign-in to `/grant/mcp`, also one
+  whose access token is expired. New `policy::agent_access`: `verus/policy.rs`
+  proves that the access never hides what a grant can do. ADR 0060.
 - **A GitHub App in the `[san_mateo]` table.** `integration.app_link` is
   the public link of the app. `apply_integrations` puts it in
   `custom.app_link` and keeps the other custom keys. A file with no

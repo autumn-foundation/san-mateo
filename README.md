@@ -1062,6 +1062,13 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   calls with the reason. Use it after you edit the body of a fit, and to
   pick a rate window or a call limit. It makes no grant and sends
   nothing. See [ADR 0057](docs/adr/0057-grant-rehearsal.md).
+- **Agents of one person.** `GET /grants/access?end_user_id=...` shows what
+  the agents of a person can reach now: each live grant, and `read` or
+  `write` for each integration. `POST /grants/revoke` with
+  `{"end_user_id": "..."}` stops all of them. It also ends a sign-in to
+  `/grant/mcp` whose access token is expired and whose refresh token still
+  works: a loop over the live grants misses that one. The connections stay.
+  See [ADR 0060](docs/adr/0060-agent-access.md).
 - **Tree.** `GET /grants/{id}/tree` shows the grant and each grant that
   was narrowed from it, depth first. Each node has the fields of
   `GET /grants/{id}`, for example `require_purpose` and `revoked_at`. It

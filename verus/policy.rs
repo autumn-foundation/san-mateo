@@ -3559,6 +3559,106 @@ proof fn lemma_exchange_access_is_the_model(
 {
 }
 
+// ------------------------------------------------------------ agent access
+
+/// Spec: the access class of the agents after one more grant.
+pub open spec fn spec_agent_access(so_far: u8, standing: u8, may_write: bool) -> u8 {
+    if standing != GRANT_ALLOW || so_far >= FIT_WRITE {
+        so_far
+    } else if may_write {
+        FIT_WRITE
+    } else {
+        FIT_READ
+    }
+}
+
+/// Returns the access class that the agents of a person have to one
+/// integration, after one more grant that lists it (ADR 0060).
+pub fn agent_access(so_far: u8, standing: u8, may_write: bool) -> (r: u8)
+    ensures
+        r == spec_agent_access(so_far, standing, may_write),
+        r >= so_far,
+        so_far <= FIT_WRITE ==> r <= FIT_WRITE,
+{
+    if standing != GRANT_ALLOW || so_far >= FIT_WRITE {
+        so_far
+    } else if may_write {
+        FIT_WRITE
+    } else {
+        FIT_READ
+    }
+}
+
+/// Spec: the class over a list of grants, each with its standing and its
+/// write access.
+pub open spec fn spec_agents_access(grants: Seq<(u8, bool)>) -> u8
+    decreases grants.len(),
+{
+    if grants.len() == 0 {
+        FIT_DROP
+    } else {
+        spec_agent_access(
+            spec_agents_access(grants.drop_last()),
+            grants.last().0,
+            grants.last().1,
+        )
+    }
+}
+
+/// The class never hides a grant: it is at least the class of each grant
+/// of the list that stands.
+proof fn lemma_agents_access_covers_each_grant(grants: Seq<(u8, bool)>, i: int)
+    requires
+        0 <= i < grants.len(),
+        grants[i].0 == GRANT_ALLOW,
+    ensures
+        spec_agents_access(grants) >= FIT_READ,
+        grants[i].1 ==> spec_agents_access(grants) >= FIT_WRITE,
+    decreases grants.len(),
+{
+    if i < grants.len() - 1 {
+        assert(grants.drop_last()[i] == grants[i]);
+        lemma_agents_access_covers_each_grant(grants.drop_last(), i);
+    }
+}
+
+/// When the class is `FIT_DROP`, each grant of the list refuses each call.
+/// When it is `FIT_READ`, each grant refuses each write.
+proof fn lemma_no_agent_does_more_than_the_access_says(
+    grants: Seq<(u8, bool)>,
+    i: int,
+    revoked: bool,
+    now: int,
+    expires_at: int,
+    uses: int,
+    max_uses: int,
+    same_end_user: bool,
+    has_integration: bool,
+    needs_write: bool,
+)
+    requires
+        0 <= i < grants.len(),
+        grants[i].0 == spec_grant_standing(revoked, now, expires_at, uses, max_uses),
+        spec_agents_access(grants) == FIT_DROP || (spec_agents_access(grants) == FIT_READ
+            && needs_write),
+    ensures
+        !spec_grant_allows(
+            revoked,
+            now,
+            expires_at,
+            uses,
+            max_uses,
+            same_end_user,
+            has_integration,
+            grants[i].1,
+            needs_write,
+        ),
+{
+    if grants[i].0 == GRANT_ALLOW {
+        lemma_agents_access_covers_each_grant(grants, i);
+    }
+}
+
 // -------------------------------------------------------- transaction token
 
 /// The longest life of a transaction token: 5 minutes (ADR 0045).

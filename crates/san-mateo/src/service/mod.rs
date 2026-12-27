@@ -108,6 +108,8 @@ pub use webhook_explain::{
 };
 mod scope_gaps;
 pub use scope_gaps::IntegrationScopeGaps;
+mod agent_access;
+pub use agent_access::{AgentAccess, AgentGrant, IntegrationAccess};
 mod delete_impact;
 pub use delete_impact::{DeleteImpact, GrantLoss, MAX_IMPACT_GRANTS};
 mod key_rotation;
