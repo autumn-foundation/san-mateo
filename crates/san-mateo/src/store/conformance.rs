@@ -73,6 +73,7 @@ where
     sync_pause_is_its_own_write(make().await).await;
     sync_frequency_and_checkpoint_are_their_own_writes(make().await).await;
     record_prune_keeps_metadata_and_a_save_restores_data(make().await).await;
+    record_prune_tells_if_more_remain(make().await).await;
     api_keys(make().await).await;
     api_key_expiry(make().await).await;
     mcp_auth_requests(make().await).await;
@@ -2165,6 +2166,59 @@ pub async fn record_prune_keeps_metadata_and_a_save_restores_data(s: Arc<dyn Sto
     // An unknown connection fails.
     let r = s.prune_records(Uuid::new_v4(), "m", until, 10, t(20)).await;
     assert!(matches!(r, Err(Error::UnknownConnection(_))), "{r:?}");
+}
+
+/// A prune empties the first `limit` records with data, and tells if more
+/// are left.
+///
+/// It checks each `until`, with a limit below, at and above the count. Some
+/// records have the same time. Some before `until` have no data, and one of
+/// those has its data back.
+pub async fn record_prune_tells_if_more_remain(s: Arc<dyn Store>) {
+    let conn = new_connection(&s).await;
+    for last in 0..6_usize {
+        for limit in 0..=7_u32 {
+            let model = format!("m-{last}-{limit}");
+            let m = model.as_str();
+            for (at, names) in [(0, ["a", "b", "c"]), (1, ["d", "e", "f"])] {
+                let rows = names.iter().map(|n| write(conn, n, "h")).collect();
+                s.upsert_records(conn, m, rows, t(at)).await.unwrap();
+            }
+            let start = list_model(&s, conn, m).await;
+            assert_eq!(start.len(), 6);
+            // The second and the third record have no data, and a save puts
+            // back the data of the first one.
+            let out = s.prune_records(conn, m, cursor_of(&start[2]), 10, t(5));
+            assert_eq!(out.await.unwrap(), (3, false));
+            let first = vec![write(conn, &start[0].external_id, "h")];
+            s.upsert_records(conn, m, first, t(6)).await.unwrap();
+
+            let before = list_model(&s, conn, m).await;
+            let due: Vec<Uuid> = before[..=last]
+                .iter()
+                .filter(|r| !r.data.is_empty())
+                .map(|r| r.id)
+                .collect();
+            let n = due.len().min(limit as usize);
+            let out = s
+                .prune_records(conn, m, cursor_of(&before[last]), limit, t(7))
+                .await
+                .unwrap();
+            assert_eq!(
+                out,
+                (n as u64, due.len() > n),
+                "until {last}, limit {limit}"
+            );
+            for (b, a) in before.iter().zip(list_model(&s, conn, m).await) {
+                let data = if due[..n].contains(&b.id) {
+                    ""
+                } else {
+                    &b.data
+                };
+                assert_eq!(a.data, data, "until {last}, limit {limit}");
+            }
+        }
+    }
 }
 
 pub async fn record_purge_removes_one_model(s: Arc<dyn Store>) {

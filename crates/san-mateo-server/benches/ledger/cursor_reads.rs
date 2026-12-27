@@ -9,6 +9,9 @@
 //! - `record_prunes`: `PATCH /records/prune` with the cursor of the middle
 //!   record of each connection, 500 records a call, until `has_more` is
 //!   `false`.
+//! - `record_prune_polls`: the same call as an app sends it after each sync:
+//!   it read a few more records, so it prunes up to the last one. Five calls
+//!   for each connection, 20 records apart. Each record before is pruned.
 //! - `audit_export`: a log collector reads `GET /audit/ocsf`: one full
 //!   export of a year of grant calls (four for each `prod` connection, and
 //!   the call logs of the `grant reads` fixture) in pages of 1,000, then 20
@@ -35,6 +38,10 @@ const BATCH: usize = 250;
 const POLL_TAILS: [usize; 5] = [0, 3, 10, 25, 60];
 /// The polls of the audit export.
 const AUDIT_POLLS: usize = 20;
+/// The prune calls of each connection in `record_prune_polls`.
+const PRUNE_POLLS: usize = 5;
+/// The most records between two of these calls.
+const PRUNE_STEP: usize = 20;
 
 /// One connection and what its app keeps.
 struct Reader {
@@ -44,6 +51,8 @@ struct Reader {
     polls: Vec<String>,
     /// The time and the cursor of the middle record.
     middle: (String, String),
+    /// The cursors of `record_prune_polls`, after the middle record.
+    prunes: Vec<String>,
 }
 
 /// The cost of the statements that this file is about.
@@ -188,6 +197,12 @@ async fn seed_feed(san: &SanMateo, clock: &ManualClock, total: usize) -> (Vec<Re
                 meta(count / 2, "last_modified_at"),
                 meta(count / 2, "cursor"),
             ),
+            prunes: (1..=PRUNE_POLLS)
+                .map(|p| {
+                    let step = (count / 2 / (PRUNE_POLLS + 1)).min(PRUNE_STEP);
+                    meta(count / 2 + p * step, "cursor")
+                })
+                .collect(),
         });
         sizes.push(count);
     }
@@ -227,23 +242,28 @@ async fn record_reads(san: &SanMateo, readers: &[Reader]) -> (String, String) {
     )
 }
 
+/// Sends one prune call. Returns the reply.
+async fn prune(san: &SanMateo, r: &Reader, until: &str, limit: usize) -> Value {
+    let body = json!({"model": FEED, "until_cursor": until, "limit": limit}).to_string();
+    let req = http::Request::patch("/records/prune")
+        .header("authorization", format!("Bearer {PROD_SECRET}"))
+        .header("connection-id", &r.connection)
+        .header("provider-config-key", &r.key)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    let (status, body) = call(san, req).await;
+    assert_eq!(status, 200, "PATCH /records/prune failed");
+    serde_json::from_slice(&body).unwrap()
+}
+
 async fn record_prunes(san: &SanMateo, readers: &[Reader]) -> (String, String) {
     let mut text = String::new();
     let mut calls = 0;
     for r in readers {
         loop {
-            let body = json!({"model": FEED, "until_cursor": r.middle.1, "limit": 500}).to_string();
-            let req = http::Request::patch("/records/prune")
-                .header("authorization", format!("Bearer {PROD_SECRET}"))
-                .header("connection-id", &r.connection)
-                .header("provider-config-key", &r.key)
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(body))
-                .unwrap();
-            let (status, body) = call(san, req).await;
-            assert_eq!(status, 200, "PATCH /records/prune failed");
+            let v = prune(san, r, &r.middle.1, 500).await;
             calls += 1;
-            let v: Value = serde_json::from_slice(&body).unwrap();
             writeln!(text, "{}/{} {v}", r.key, r.connection).unwrap();
             if v["has_more"] != json!(true) {
                 break;
@@ -253,6 +273,33 @@ async fn record_prunes(san: &SanMateo, readers: &[Reader]) -> (String, String) {
     // The records after the prune are part of the result, but the caller
     // reads them after the measure: see `feed_state`.
     (digest(text.as_bytes()), format!("prune calls: {calls}"))
+}
+
+async fn record_prune_polls(san: &SanMateo, readers: &[Reader]) -> (String, String) {
+    let mut text = String::new();
+    let mut calls = 0;
+    for r in readers {
+        for until in &r.prunes {
+            let v = prune(san, r, until, 1_000).await;
+            calls += 1;
+            writeln!(text, "{}/{} {v}", r.key, r.connection).unwrap();
+        }
+    }
+    (digest(text.as_bytes()), format!("prune calls: {calls}"))
+}
+
+/// The reads that tell whether a prune left more records, in `profile`.
+fn more_reads(profile: &Profile) -> Reads {
+    let mut out = Reads::default();
+    for (sql, s) in profile {
+        let t = sql.replace('"', "").to_lowercase();
+        let more = t.starts_with("select exists") || t.contains(" as more ");
+        if t.starts_with("select") && more && t.contains("sm_records") {
+            out.calls += s.calls;
+            out.cost += s.cost;
+        }
+    }
+    out
 }
 
 /// A digest of all records of [`FEED`], in cursor order.
@@ -343,6 +390,8 @@ pub struct Outcome {
     pub audit: Reads,
     /// The grant reads of `audit_export`.
     pub audit_grants: Reads,
+    /// The "has more" reads of `record_prunes` and `record_prune_polls`.
+    pub prune_more: Reads,
 }
 
 /// Runs the workloads on a filled store. They come last: their rows are
@@ -361,6 +410,9 @@ pub async fn run(
     let reads = measure(probe, san, || record_reads(san, &readers)).await;
     let prunes = measure(probe, san, || record_prunes(san, &readers)).await;
     let state = feed_state(san, &readers).await;
+    probe.analyze().await;
+    let prune_polls = measure(probe, san, || record_prune_polls(san, &readers)).await;
+    let polls_state = feed_state(san, &readers).await;
     let audit = measure(probe, san, || audit_export(san)).await;
     let mut report = String::new();
     writeln!(
@@ -381,6 +433,12 @@ pub async fn run(
         (
             "workload record prunes: PATCH /records/prune to the middle, 10 connections",
             &prunes,
+            "sm_records",
+        ),
+        (
+            "workload record prune polls: PATCH /records/prune after each sync, \
+             10 connections x 5",
+            &prune_polls,
             "sm_records",
         ),
         (
@@ -407,13 +465,24 @@ pub async fn run(
     writeln!(
         report,
         "\naudit export grant reads: {} statements, {} {unit}, for {} pages",
-        audit_grants.calls, audit_grants.cost, tables[2].calls
+        audit_grants.calls, audit_grants.cost, tables[3].calls
     )
     .unwrap();
     for sql in audit.profile.keys().filter(|s| is_grant_read(s)) {
         writeln!(plans, "-- {sql}\n{}", probe.plan_of(sql).await).unwrap();
     }
-    writeln!(report, "\nfeed state digest after the prunes: {state}").unwrap();
+    let (backlog, polls) = (
+        more_reads(&prunes.profile),
+        more_reads(&prune_polls.profile),
+    );
+    writeln!(
+        report,
+        "\nprune \"has more\" reads: backlog {} statements, {} {unit}; \
+         polls {} statements, {} {unit}\n\
+         feed state digest after the prunes: {state}; after the prune polls: {polls_state}",
+        backlog.calls, backlog.cost, polls.calls, polls.cost
+    )
+    .unwrap();
     writeln!(
         report,
         "\n## plans of the cursor reads and of the audit grant reads\n{plans}"
@@ -422,7 +491,11 @@ pub async fn run(
     Outcome {
         report,
         records: tables[0],
-        audit: tables[2],
+        audit: tables[3],
         audit_grants,
+        prune_more: Reads {
+            calls: backlog.calls + polls.calls,
+            cost: backlog.cost + polls.cost,
+        },
     }
 }
