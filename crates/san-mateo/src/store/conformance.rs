@@ -2168,10 +2168,12 @@ pub async fn record_prune_keeps_metadata_and_a_save_restores_data(s: Arc<dyn Sto
     assert!(matches!(r, Err(Error::UnknownConnection(_))), "{r:?}");
 }
 
-/// A prune empties the first `limit` records with data at or before `until`,
-/// and tells whether one is left: for each `until`, and for a limit below,
-/// at and above the count. Some records have the same time, some before
-/// `until` have no data, and one of those has its data back.
+/// A prune empties the first `limit` records with data, and tells if more
+/// are left.
+///
+/// It checks each `until`, with a limit below, at and above the count. Some
+/// records have the same time. Some before `until` have no data, and one of
+/// those has its data back.
 pub async fn record_prune_tells_if_more_remain(s: Arc<dyn Store>) {
     let conn = new_connection(&s).await;
     for last in 0..6_usize {

@@ -702,6 +702,14 @@ version change can break the API.
   builds the index again, with a short lock on `sm_connections`. Stored
   rows start as refreshable, and the sweep corrects at most 100 a tick.
   ADR 0059.
+- **A record prune no longer reads the pruned records twice.** After its
+  update, `PATCH /records/prune` asked if a record at or before the cursor
+  still has data, and that read passed each record that was already
+  pruned. The stores now know it from the prune itself, or look only after
+  the last pruned record. In the ledger profile at 8,000 connections, the
+  prune after each sync goes from 160,711 to 75,023 buffers on Postgres
+  and from 778,986 to 408,243 VM steps on SQLite. The reply does not
+  change (`docs/perf/ledger/prune-more-after/plans.md`).
 
 ### Fixed
 

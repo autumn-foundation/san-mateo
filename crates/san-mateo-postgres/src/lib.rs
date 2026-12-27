@@ -572,6 +572,25 @@ struct WrittenId {
     id: Uuid,
 }
 
+/// The count of the records that a prune emptied, and the last of them in
+/// `(updated_at, id)` order. No row: the prune emptied none.
+#[derive(QueryableByName, Default)]
+struct LastPruned {
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    n: i64,
+    #[diesel(sql_type = Timestamptz)]
+    updated_at: DateTime<Utc>,
+    #[diesel(sql_type = diesel::sql_types::Uuid)]
+    id: Uuid,
+}
+
+/// Whether a prune left more records.
+#[derive(QueryableByName)]
+struct More {
+    #[diesel(sql_type = Bool)]
+    more: bool,
+}
+
 type UuidArray = diesel::sql_types::Array<diesel::sql_types::Uuid>;
 type TextArray = diesel::sql_types::Array<Text>;
 
@@ -1561,7 +1580,7 @@ impl Store for PgStore {
         limit: u32,
         now: DateTime<Utc>,
     ) -> Result<(u64, bool)> {
-        use schema::sm_records::dsl as r;
+        use diesel::sql_types::{BigInt, Uuid as SqlUuid};
         let ts = from_micros(until.updated_at_us)?;
         let mut c = self.conn().await?;
         let model = model.to_owned();
@@ -1570,35 +1589,49 @@ impl Store for PgStore {
                 return Ok(None);
             }
             // The same `(updated_at, id)` order as `list_records`.
-            let n = diesel::sql_query(
-                "UPDATE sm_records SET data = '', pruned_at = $6 WHERE (connection, model, id) IN \
+            let last: Option<LastPruned> = diesel::sql_query(
+                "WITH pruned AS ( \
+                 UPDATE sm_records SET data = '', pruned_at = $6 WHERE (connection, model, id) IN \
                  (SELECT connection, model, id FROM sm_records \
                   WHERE connection = $1 AND model = $2 AND data <> '' \
                   AND (updated_at < $3 OR (updated_at = $3 AND id <= $4)) \
-                  ORDER BY updated_at, id LIMIT $5 FOR UPDATE)",
+                  ORDER BY updated_at, id LIMIT $5 FOR UPDATE) \
+                 RETURNING updated_at, id) \
+                 SELECT count(*) OVER () AS n, updated_at, id FROM pruned \
+                 ORDER BY updated_at DESC, id DESC LIMIT 1",
             )
-            .bind::<diesel::sql_types::Uuid, _>(connection)
+            .bind::<SqlUuid, _>(connection)
             .bind::<Text, _>(&model)
             .bind::<Timestamptz, _>(ts)
-            .bind::<diesel::sql_types::Uuid, _>(until.id)
-            .bind::<diesel::sql_types::BigInt, _>(i64::from(limit))
+            .bind::<SqlUuid, _>(until.id)
+            .bind::<BigInt, _>(i64::from(limit))
             .bind::<Timestamptz, _>(now)
-            .execute(c)
-            .await?;
-            let more: bool = diesel::select(diesel::dsl::exists(
-                r::sm_records
-                    .filter(r::connection.eq(connection))
-                    .filter(r::model.eq(&model))
-                    .filter(r::data.ne(""))
-                    .filter(
-                        r::updated_at
-                            .lt(ts)
-                            .or(r::updated_at.eq(ts).and(r::id.le(until.id))),
-                    ),
-            ))
             .get_result(c)
-            .await?;
-            Ok::<_, diesel::result::Error>(Some((u64::try_from(n).unwrap_or(u64::MAX), more)))
+            .await
+            .optional()?;
+            let last = last.unwrap_or_default();
+            // Fewer records than `limit`: none is left. Otherwise look only
+            // after the last pruned one. No record before it has data. The
+            // `ORDER BY` keeps Postgres on the index: for an `EXISTS` it can
+            // scan the table.
+            let more = last.n >= i64::from(limit)
+                && diesel::sql_query(
+                    "SELECT true AS more FROM sm_records \
+                     WHERE connection = $1 AND model = $2 AND data <> '' \
+                     AND (updated_at, id) > ($3, $4) AND (updated_at, id) <= ($5, $6) \
+                     ORDER BY updated_at, id LIMIT 1",
+                )
+                .bind::<SqlUuid, _>(connection)
+                .bind::<Text, _>(&model)
+                .bind::<Timestamptz, _>(last.updated_at)
+                .bind::<SqlUuid, _>(last.id)
+                .bind::<Timestamptz, _>(ts)
+                .bind::<SqlUuid, _>(until.id)
+                .get_result::<More>(c)
+                .await
+                .optional()?
+                .is_some_and(|r| r.more);
+            Ok::<_, diesel::result::Error>(Some((u64::try_from(last.n).unwrap_or(0), more)))
         })
         .await
         .map_err(db)?

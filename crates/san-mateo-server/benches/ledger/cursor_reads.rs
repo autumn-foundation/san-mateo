@@ -293,7 +293,8 @@ fn more_reads(profile: &Profile) -> Reads {
     let mut out = Reads::default();
     for (sql, s) in profile {
         let t = sql.replace('"', "").to_lowercase();
-        if t.starts_with("select exists") && t.contains("sm_records") {
+        let more = t.starts_with("select exists") || t.contains(" as more ");
+        if t.starts_with("select") && more && t.contains("sm_records") {
             out.calls += s.calls;
             out.cost += s.cost;
         }

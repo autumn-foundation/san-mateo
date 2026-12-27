@@ -1556,30 +1556,31 @@ impl Store for DoStore {
             }
             let conn = connection.to_string();
             let id = until.id.to_string();
-            // The same `(updated_at, id)` order as `list_records`.
-            let due = "connection = ?1 AND model = ?2 AND data <> '' \
-                       AND (updated_at < ?3 OR (updated_at = ?3 AND id <= ?4))";
-            let n = tx.execute(
-                &format!(
-                    "UPDATE sm_records SET data = '', pruned_at = ?6 WHERE rowid IN \
-                     (SELECT rowid FROM sm_records WHERE {due} ORDER BY updated_at, id LIMIT ?5)"
-                ),
-                params![
-                    conn,
-                    model,
-                    until.updated_at_us,
-                    id,
-                    i64::from(limit),
-                    us(now)
-                ],
-            )?;
-            let more: bool = tx.query_row(
-                &format!("SELECT EXISTS (SELECT 1 FROM sm_records WHERE {due})"),
-                params![conn, model, until.updated_at_us, id],
-                |r| r.get(0),
-            )?;
+            // The same `(updated_at, id)` order as `list_records`. One record
+            // more than `limit` tells that some are left.
+            let mut due = tx
+                .prepare(
+                    "SELECT rowid FROM sm_records \
+                     WHERE connection = ?1 AND model = ?2 AND data <> '' \
+                     AND (updated_at < ?3 OR (updated_at = ?3 AND id <= ?4)) \
+                     ORDER BY updated_at, id LIMIT ?5",
+                )?
+                .query_map(
+                    params![conn, model, until.updated_at_us, id, i64::from(limit) + 1],
+                    |r| r.get::<_, i64>(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            let more = due.len() > limit as usize;
+            due.truncate(limit as usize);
+            if !due.is_empty() {
+                tx.execute(
+                    "UPDATE sm_records SET data = '', pruned_at = ?2 \
+                     WHERE rowid IN (SELECT value FROM json_each(?1))",
+                    params![serde_json::json!(due).to_string(), us(now)],
+                )?;
+            }
             tx.commit()?;
-            Ok(Some((u64::try_from(n).unwrap_or(u64::MAX), more)))
+            Ok(Some((u64::try_from(due.len()).unwrap_or(u64::MAX), more)))
         })
         .await?
         .ok_or_else(|| unknown_connection(connection))
