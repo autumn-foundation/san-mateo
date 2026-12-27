@@ -337,6 +337,22 @@ pub(super) fn narrow_integrations(
         .collect()
 }
 
+/// The integrations of a child of `parent` that asks for `asked`. `None`:
+/// those of the parent.
+pub(super) fn child_integrations(
+    parent: &GrantRow,
+    asked: Option<Vec<GrantIntegration>>,
+) -> Result<Vec<GrantIntegration>> {
+    let integrations = match asked {
+        Some(asked) => narrow_integrations(&parent.integrations, &check_integrations(asked)?),
+        None => parent.integrations.clone(),
+    };
+    if integrations.is_empty() {
+        return Err(invalid("the parent grant lists none of these integrations"));
+    }
+    Ok(integrations)
+}
+
 impl SanMateo {
     /// Adds a root grant as `principal`, as `POST /grants`. A caller key
     /// with an expiry cuts the life of the grant to that expiry, so a
@@ -457,13 +473,7 @@ impl SanMateo {
             spec.display_name
         };
         check_name(&name)?;
-        let integrations = match spec.integrations {
-            Some(asked) => narrow_integrations(&parent.integrations, &check_integrations(asked)?),
-            None => parent.integrations.clone(),
-        };
-        if integrations.is_empty() {
-            return Err(invalid("the parent grant lists none of these integrations"));
-        }
+        let integrations = child_integrations(&parent, spec.integrations)?;
         if let Some(jkt) = &spec.dpop_jkt {
             check_jkt(jkt)?;
         }
@@ -1392,7 +1402,7 @@ fn same_end_user(grant: &GrantRow, connection: Option<&ConnectionRow>) -> bool {
 }
 
 /// Whether a grant of the chain holds the call until a person approves it.
-fn chain_needs_approval(chain: &[GrantRow], needs_write: bool) -> bool {
+pub(super) fn chain_needs_approval(chain: &[GrantRow], needs_write: bool) -> bool {
     chain
         .iter()
         .any(|g| approval_needed(g.approval.policy(), needs_write))
@@ -1403,7 +1413,7 @@ fn chain_needs_approval(chain: &[GrantRow], needs_write: bool) -> bool {
 ///
 /// For each grant: [`grant_check`], then the finer rules of its entry for
 /// the integration, then [`purpose_check`], then its rate window.
-fn chain_verdict(
+pub(super) fn chain_verdict(
     chain: &[GrantRow],
     now: DateTime<Utc>,
     integration: &str,
