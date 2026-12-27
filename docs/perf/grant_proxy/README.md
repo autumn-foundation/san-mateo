@@ -75,3 +75,34 @@ main with this change taken out, then main with this change.
 
 The heap bytes go up because the boxed handler future is larger. The blocks
 go down by the same 26 as before.
+
+## Baseline: DPoP URLs and the approval hash for each call (main @ 59ae727)
+
+`--size N` now sends each call as a `POST` with a body of `N` bytes. With no
+`--size`, the call is the same `GET` as before.
+
+Two steps of the call make a value that this call does not read:
+
+- `api::dpop::request_urls` makes the URLs that a DPoP proof can name
+  (ADR 0046). A bearer call has no proof.
+- `SanMateo::approval_call_hash` makes the lookup hash of the call for the
+  approval step (ADR 0050). It reads the headers, the query and the full
+  body. A grant with no approval mode does not read the hash. The cost
+  grows with the body.
+
+| Counter | `GET` | 4 KiB body | 64 KiB body | 1 MiB body |
+|---|---|---|---|---|
+| Instructions | 199,016 | 417,361 | 3,816,069 | 55,165,127 |
+| Heap blocks | 221 | 225 | 225 | 225 |
+| Heap bytes | 25,512 | 37,813 | 222,368 | 3,172,032 |
+
+For the `GET` (callgrind, inclusive):
+
+| Function | Instructions | Share of the call |
+|---|---|---|
+| `SanMateo::sign_and_hash` (all of it is the approval hash here) | 26,607 | 13.4 % |
+| `api::dpop::request_urls` | 16,397 | 8.2 % |
+
+Valgrind hides the SHA instructions of the CPU, so `sha2` runs its portable
+code. On a CPU with SHA instructions, the hash of a body costs much less
+than these counts show. The hash still reads each byte of the body.

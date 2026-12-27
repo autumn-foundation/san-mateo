@@ -137,3 +137,21 @@ check.
 | Heap bytes | 16,538 | 14,532 | -12.1 % |
 
 A second run gave 90,728 instructions, 134 heap blocks and 14,532 heap bytes.
+
+## Baseline: each call makes the URLs of a DPoP proof (main @ 59ae727)
+
+ADR 0046 added a sender check to each route that takes a secret key. A DPoP
+proof names the URL of its request, so the check needs the normalized URLs
+of the request. `api::dpop::request_urls` makes them for each call: it
+parses the server URL one time and a request URL two times. A bearer call
+has no proof, so nothing reads them.
+
+| Counter | Value for each call |
+|---|---|
+| Instructions | 106,640 |
+| Heap blocks | 146 |
+| Heap bytes | 16,045 |
+
+`api::dpop::request_urls` is 14,299 instructions for each call, 13.3 % of
+the call (callgrind, inclusive). It is the largest cost that a bearer call
+does not use.
