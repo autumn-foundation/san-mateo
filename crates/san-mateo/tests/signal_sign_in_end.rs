@@ -294,3 +294,28 @@ async fn a_security_event_counts_only_the_live_grants() {
     };
     assert_eq!(grants, 1);
 }
+
+/// The owner stops the agents of a person (ADR 0060). A sleeping agent has
+/// no live grant, so the access does not show it, but the stop must end its
+/// sign-in too.
+#[tokio::test]
+async fn an_owner_stop_ends_a_sign_in_whose_access_token_is_expired() {
+    let (h, _) = fixture().await;
+    let person = end_user().id;
+    let agent = sign_in(&h, &person).await;
+    let other = sign_in(&h, "user-2").await;
+    h.clock.advance(Duration::hours(2));
+    let access = h.san.agent_access("dev", &person).await.unwrap();
+    assert!(access.grants.is_empty(), "the grant is expired");
+
+    let body = json!({"end_user_id": person}).to_string();
+    let content = ("application/json", body);
+    let r = send(&h, "POST", "/grants/revoke", Some(SECRET), content).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["data"]["ended"], 0, "no grant was live");
+
+    let status = refresh_and_read(&h, &agent.refresh).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the sign-in is ended");
+    assert_eq!(h.http.requests_to(NOTES).len(), 0);
+    assert_eq!(refresh(&h, &other.refresh).await.status, StatusCode::OK);
+}
