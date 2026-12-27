@@ -1138,6 +1138,7 @@ impl SanMateo {
             provider: provider.name.clone(),
             credentials: sealed,
             credentials_expires_at: credentials.expires_at(),
+            refreshable: super::connections::refreshable(&credentials),
             connection_config: Value::Object(connection_config),
             metadata,
             tags,

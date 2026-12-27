@@ -103,7 +103,8 @@ pub async fn sweep(san: &SanMateo, clock: &ManualClock) -> (String, String) {
         assert_eq!(r.failed, 0, "a refresh of the sweep failed");
         refreshed += r.refreshed;
         skipped += r.skipped;
-        writeln!(text, "{} {}", r.refreshed, r.skipped).unwrap();
+        // The skipped rows are a cost, not a result: the note has them.
+        writeln!(text, "{}", r.refreshed).unwrap();
     }
     TOKENS_UP.store(false, Ordering::Relaxed);
     (

@@ -48,6 +48,9 @@ const WRITE_BACKOFF: Duration = Duration::from_millis(50);
 const WRITE_BACKOFF_MAX: Duration = Duration::from_secs(1);
 /// The largest page of the refresh sweep.
 const SWEEP_PAGE: usize = 100;
+/// The most rows that one sweep takes out of the range of the next sweeps.
+/// After an upgrade there can be many: a limit keeps each tick short.
+const SWEEP_MARKS: usize = 100;
 
 /// Why a refresh starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +115,7 @@ fn list_metadata(v: Value) -> Map<String, Value> {
 }
 
 /// Returns `true` when the credentials can get a new token.
-fn refreshable(c: &Credentials) -> bool {
+pub(super) fn refreshable(c: &Credentials) -> bool {
     match c {
         Credentials::OAuth2(o) => o.refresh_token.as_ref().is_some_and(|t| !t.is_empty()),
         Credentials::OAuth2ClientCredentials(_)
@@ -584,6 +587,7 @@ impl SanMateo {
                     .write_refresh(env, key, &row.credentials, |r| {
                         r.credentials.clone_from(&sealed);
                         r.credentials_expires_at = expires_at;
+                        r.refreshable = refreshable(&fresh);
                         // Calls that started before this time share this result.
                         r.last_refresh_success = Some(now);
                         r.last_refresh_failure = None;
@@ -899,6 +903,7 @@ impl SanMateo {
         // At the end of the rows, go on from the first row, up to `start`.
         let mut wrapped = start.is_none();
         let mut tries = 0;
+        let mut marks = 0;
         loop {
             let rows = self
                 .inner
@@ -922,6 +927,11 @@ impl SanMateo {
                     return Ok(report);
                 }
                 after = Some(at);
+                if marks < SWEEP_MARKS && self.mark_not_refreshable(&row).await {
+                    marks += 1;
+                    report.skipped += 1;
+                    continue;
+                }
                 if self.sweep_one(&row, before, &mut report).await {
                     tries += 1;
                     if tries >= limit {
@@ -940,6 +950,28 @@ impl SanMateo {
             .sweep_after
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Takes a row that no refresh can renew out of the range of the sweep.
+    /// Returns `true` when it tried the write.
+    ///
+    /// Only a row from before the `refreshable` column comes here: each
+    /// write of credentials sets the column. The write compares the version,
+    /// so a reconnect at the same time wins. After a store error, the next
+    /// sweep tries again.
+    async fn mark_not_refreshable(&self, row: &ConnectionRow) -> bool {
+        // Credentials that do not open can open later, with an old key.
+        if self.open_credentials(row).map_or(true, |c| refreshable(&c)) {
+            return false;
+        }
+        let marked = ConnectionRow {
+            refreshable: false,
+            ..row.clone()
+        };
+        if let Err(e) = self.inner.store.update_connection(&marked).await {
+            tracing::warn!(code = e.code(), "the sweep did not mark a connection");
+        }
+        true
     }
 
     /// Refreshes one row of the sweep. Returns `true` when it tried a refresh.

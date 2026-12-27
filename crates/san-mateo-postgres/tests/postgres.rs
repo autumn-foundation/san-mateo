@@ -77,6 +77,7 @@ fn row(env: &str, cid: &str) -> ConnectionRow {
         refresh_attempts: 0,
         refresh_exhausted: false,
         version: 0,
+        refreshable: true,
     }
 }
 
@@ -535,6 +536,14 @@ async fn the_route_migration_fills_the_table_for_old_connections() {
             .map(|r| r.connection_id)
             .collect::<Vec<_>>()
     };
+    // The refresh sweep reads each old row until it finds that no refresh
+    // can renew it: the migration cannot open the sealed credentials.
+    let old = s
+        .list_connections("prod", &san_mateo::store::ConnectionFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(old.len(), 4);
+    assert!(old.iter().all(|r| r.refreshable));
     assert_eq!(find("installation_id", "42").await, vec!["c0", "c1"]);
     assert_eq!(find("team.id", "T1").await, vec!["c0"]);
     assert_eq!(find("installation_id", "43").await, vec!["c2"]);

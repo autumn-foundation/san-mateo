@@ -119,6 +119,7 @@ pub fn row(env: &str, cid: &str) -> ConnectionRow {
         refresh_attempts: 0,
         refresh_exhausted: false,
         version: 0,
+        refreshable: true,
     }
 }
 
