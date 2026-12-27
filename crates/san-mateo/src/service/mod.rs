@@ -93,7 +93,7 @@ pub use plan::{
     ShortConnection,
 };
 
-pub use modes::APP_LINK;
+pub use modes::{APP_LINK, OWN_CALLBACK};
 mod health;
 pub use health::{
     ConnectionHealth, ConnectionHealthItem, DEFAULT_IDLE_DAYS, HealthCounts, HealthQuery,

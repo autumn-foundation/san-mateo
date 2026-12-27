@@ -199,7 +199,15 @@ paths:
                 provider: { type: string }
                 display_name: { type: string }
                 credentials: { $ref: "#/components/schemas/IntegrationCredentials" }
-                custom: { type: object, additionalProperties: { type: string } }
+                custom:
+                  type: object
+                  description: >-
+                    Settings of the integration. `app_link`: the public link
+                    of a GitHub App. `own_callback`: `"true"` gives the
+                    integration its own OAuth callback URL,
+                    `/oauth/callback/{key}`. Another value than `"true"` or
+                    `"false"` gives 400.
+                  additionalProperties: { type: string }
                 allow_unverified_webhooks: { type: boolean, description: Forward provider webhooks that San Mateo cannot check. }
       responses:
         "200":
@@ -252,7 +260,15 @@ paths:
               properties:
                 display_name: { type: string }
                 credentials: { $ref: "#/components/schemas/IntegrationCredentials" }
-                custom: { type: object, additionalProperties: { type: string } }
+                custom:
+                  type: object
+                  description: >-
+                    Settings of the integration. `app_link`: the public link
+                    of a GitHub App. `own_callback`: `"true"` gives the
+                    integration its own OAuth callback URL,
+                    `/oauth/callback/{key}`. Another value than `"true"` or
+                    `"false"` gives 400.
+                  additionalProperties: { type: string }
                 allow_unverified_webhooks: { type: boolean, description: Forward provider webhooks that San Mateo cannot check. }
       responses:
         "200":
@@ -503,8 +519,48 @@ paths:
         The cookie is on the host of the server URL. When an environment has
         a callback URL on another host or path, a callback with no cookie
         gets one redirect to `/oauth/callback` of the server URL.
+        A flow of an integration with `custom.own_callback` does not end
+        here, but at `/oauth/callback/{key}`.
       security: []
       parameters:
+        - { name: code, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+        - { name: error, in: query, schema: { type: string } }
+        - { name: oauth_token, in: query, schema: { type: string } }
+        - { name: oauth_verifier, in: query, schema: { type: string } }
+        - { name: denied, in: query, schema: { type: string } }
+        - name: sm_returned
+          in: query
+          description: Set by the redirect to the server URL. It stops a second redirect.
+          schema: { type: string }
+      responses:
+        "200":
+          description: The result page.
+          content:
+            text/html:
+              schema: { type: string }
+        "302":
+          description: >-
+            Redirect to the callback of the server URL, with the same query
+            and `sm_returned=1`.
+        "400": { $ref: "#/components/responses/ResultPageError" }
+        "401": { $ref: "#/components/responses/ResultPageError" }
+        "403": { $ref: "#/components/responses/ResultPageError" }
+        "404": { $ref: "#/components/responses/ResultPageError" }
+        "502": { $ref: "#/components/responses/ResultPageError" }
+  /oauth/callback/{key}:
+    get:
+      tags: [Connect]
+      operationId: oauthCallbackOfIntegration
+      summary: The OAuth redirect of one integration with `custom.own_callback`.
+      description: >-
+        The same as `GET /oauth/callback`, for one integration. It ends only
+        a flow of that integration. A flow of another integration, or of the
+        shared callback, gets `invalid_oauth_state`, and its token endpoint
+        does not get the code (mix-up, RFC 9700, section 4.4).
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/IntegrationKey"
         - { name: code, in: query, schema: { type: string } }
         - { name: state, in: query, schema: { type: string } }
         - { name: error, in: query, schema: { type: string } }

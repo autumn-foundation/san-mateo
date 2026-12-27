@@ -114,6 +114,16 @@ version change can break the API.
 
 ### Security
 
+- **An integration can have its own OAuth callback URL.** All integrations
+  share `/oauth/callback`. Thus a malicious provider in the integration
+  list could send the browser of a person to the consent page of another
+  provider, and San Mateo then posted the code of that provider to the
+  token endpoint of the malicious one. With that code, another end user
+  could connect the account of the person as their own (mix-up, RFC 9700
+  section 4.4). Now `custom.own_callback` = `"true"` gives an integration
+  the callback URL `/oauth/callback/<integration key>`, and that URL ends
+  only a flow of that integration. The default does not change: see
+  Upgrade. New `SanMateo::oauth_callback_of` and `OWN_CALLBACK`. ADR 0058.
 - **A remote grant call stays on the route of its integration.**
   `RemoteClient` put the endpoint of a call after
   `/grant/proxy/<integration>`, and the HTTP client then resolved the `..`
@@ -227,6 +237,13 @@ version change can break the API.
 
 ### Upgrade
 
+- If a provider in your integration list is not one that you trust, give
+  each other `OAUTH2` integration its own callback URL. Register
+  `<callback URL>/<integration key>` at the provider, set
+  `custom.own_callback` to `"true"`, then remove the shared callback URL at
+  the provider. While the shared URL stays registered there, the attack
+  still works. `PATCH /integrations/{key}` replaces all of `custom`: send
+  the other keys too.
 - A URL host that comes from a path with dots now needs what each other
   host value needs: an `allowed` list or a pattern that fixes the domain in
   the catalog, a value in the session defaults, or a host in the allowed
