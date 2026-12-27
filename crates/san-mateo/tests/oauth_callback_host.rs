@@ -292,6 +292,34 @@ async fn a_callback_on_the_server_url_never_redirects() {
     }
 }
 
+/// The callback of one integration (`custom.own_callback`) keeps its key on
+/// the way back to `server_url`.
+#[tokio::test]
+async fn an_own_callback_on_another_host_connects() {
+    for callback in [OTHER_HOST, "https://auth.example.com/oauth/callback?t=1"] {
+        let app = app(SERVER, Some(callback)).await;
+        let patch = san_mateo::IntegrationPatch {
+            custom: Some(BTreeMap::from([(
+                "own_callback".to_owned(),
+                "true".to_owned(),
+            )])),
+            ..san_mateo::IntegrationPatch::default()
+        };
+        app.san
+            .update_integration("eu", "hub", patch)
+            .await
+            .unwrap();
+        let mut browser = Browser::default();
+        let consent = browser.start(&app, "hub").await;
+        let url = hub_callback(&consent);
+        assert_eq!(url.path(), "/oauth/callback/hub");
+        let (page, hops) = browser.open(&app, &url).await;
+        assert_eq!(page.status, StatusCode::OK, "{callback}: {}", page.body);
+        assert_eq!(hops, 1, "{callback}");
+        assert_eq!(connections(&app).await, 1, "{callback}");
+    }
+}
+
 /// A request with no state is no callback of a flow.
 #[tokio::test]
 async fn a_callback_with_no_state_does_not_redirect() {

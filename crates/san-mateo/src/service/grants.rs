@@ -337,6 +337,22 @@ pub(super) fn narrow_integrations(
         .collect()
 }
 
+/// The integrations of a child of `parent` that asks for `asked`. `None`:
+/// those of the parent.
+pub(super) fn child_integrations(
+    parent: &GrantRow,
+    asked: Option<Vec<GrantIntegration>>,
+) -> Result<Vec<GrantIntegration>> {
+    let integrations = match asked {
+        Some(asked) => narrow_integrations(&parent.integrations, &check_integrations(asked)?),
+        None => parent.integrations.clone(),
+    };
+    if integrations.is_empty() {
+        return Err(invalid("the parent grant lists none of these integrations"));
+    }
+    Ok(integrations)
+}
+
 impl SanMateo {
     /// Adds a root grant as `principal`, as `POST /grants`. A caller key
     /// with an expiry cuts the life of the grant to that expiry, so a
@@ -457,13 +473,7 @@ impl SanMateo {
             spec.display_name
         };
         check_name(&name)?;
-        let integrations = match spec.integrations {
-            Some(asked) => narrow_integrations(&parent.integrations, &check_integrations(asked)?),
-            None => parent.integrations.clone(),
-        };
-        if integrations.is_empty() {
-            return Err(invalid("the parent grant lists none of these integrations"));
-        }
+        let integrations = child_integrations(&parent, spec.integrations)?;
         if let Some(jkt) = &spec.dpop_jkt {
             check_jkt(jkt)?;
         }
@@ -1006,7 +1016,7 @@ impl SanMateo {
         if verdict != GRANT_ALLOW {
             return refuse(log, verdict).await;
         }
-        if chain_needs_approval(&chain, call.needs_write()) {
+        if let Some(hash) = hash {
             if let Err(e) = self.pass_approval(grant, integration, hash, &log).await {
                 let mut log = log;
                 if let Error::GrantRefused(v) = &e {
@@ -1048,23 +1058,27 @@ impl SanMateo {
 
     /// The transaction token of a proxy call and the approval hash of the
     /// call. A proxy call loses the `Txn-Token` header of the agent first.
-    /// A tool call has no token.
+    /// A tool call has no token. The hash is `Some` exactly when a grant of
+    /// the chain holds the call for an approval ([`chain_needs_approval`]):
+    /// it reads the full body, and nothing else uses it.
     fn sign_and_hash(
         &self,
         chain: &[GrantRow],
         log: &GrantCallRow,
         call: &GrantCall<'_>,
         (request, tool_input): (Option<&mut ProxyRequest>, Option<&Value>),
-    ) -> Result<(Option<SignedTxnToken>, String)> {
+    ) -> Result<(Option<SignedTxnToken>, Option<String>)> {
+        let held = chain_needs_approval(chain, call.needs_write());
+        let hash = |r: &ProxyRequest| self.approval_call_hash(&log.integration, r);
         let Some(request) = request else {
-            let tool = tool_call_request(&log.path, tool_input);
-            return Ok((None, self.approval_call_hash(&log.integration, &tool)));
+            let hash = held.then(|| hash(&tool_call_request(&log.path, tool_input)));
+            return Ok((None, hash));
         };
         request
             .headers
             .retain(|(name, _)| !name.eq_ignore_ascii_case(TXN_TOKEN_HEADER));
         let txn = self.txn_token(&log.environment, chain, &txn_call(log, call.needs_write()))?;
-        Ok((txn, self.approval_call_hash(&log.integration, request)))
+        Ok((txn, held.then(|| hash(request))))
     }
 
     /// The rate windows of the chain for `integration`. No store read when
@@ -1392,7 +1406,7 @@ fn same_end_user(grant: &GrantRow, connection: Option<&ConnectionRow>) -> bool {
 }
 
 /// Whether a grant of the chain holds the call until a person approves it.
-fn chain_needs_approval(chain: &[GrantRow], needs_write: bool) -> bool {
+pub(super) fn chain_needs_approval(chain: &[GrantRow], needs_write: bool) -> bool {
     chain
         .iter()
         .any(|g| approval_needed(g.approval.policy(), needs_write))
@@ -1403,7 +1417,7 @@ fn chain_needs_approval(chain: &[GrantRow], needs_write: bool) -> bool {
 ///
 /// For each grant: [`grant_check`], then the finer rules of its entry for
 /// the integration, then [`purpose_check`], then its rate window.
-fn chain_verdict(
+pub(super) fn chain_verdict(
     chain: &[GrantRow],
     now: DateTime<Utc>,
     integration: &str,
@@ -1573,5 +1587,70 @@ mod tests {
             vec![gi("linear", true), gi("github", false)]
         );
         assert!(narrow_integrations(&parent, &[gi("slack", true)]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_a_call_that_a_grant_holds_gets_an_approval_hash() {
+        let san = SanMateo::builder()
+            .server_url("https://sm.example.com")
+            .environment(crate::EnvironmentConfig::new("dev", "sk_test"))
+            .key_ring(crate::KeyRing::new("k1", rand::random()).unwrap())
+            .transport(std::sync::Arc::new(crate::MemoryTransport::new()))
+            .build()
+            .unwrap();
+        san.create_integration(
+            "dev",
+            crate::NewIntegration {
+                unique_key: "github".to_owned(),
+                provider: "github".to_owned(),
+                client_id: Some("id".to_owned()),
+                client_secret: Some(Secret::new("secret")),
+                ..crate::NewIntegration::default()
+            },
+        )
+        .await
+        .unwrap();
+        for (approval, held_read, held_write) in [
+            (ApprovalMode::None, false, false),
+            (ApprovalMode::Writes, false, true),
+            (ApprovalMode::All, true, true),
+        ] {
+            let spec = GrantSpec {
+                display_name: "agent".to_owned(),
+                end_user_id: "user-1".to_owned(),
+                integrations: vec![GrantIntegration::new("github", true)],
+                expires_in_ms: 60_000,
+                max_uses: None,
+                require_purpose: false,
+                approval,
+                require_dpop: false,
+                dpop_jkt: None,
+            };
+            let id = san.create_grant("dev", spec).await.unwrap().grant.id;
+            let row = san.inner.store.get_grant("dev", id).await.unwrap().unwrap();
+            let hash = |call: &GrantCall<'_>, request: Option<&mut ProxyRequest>| {
+                let log = san.call_entry(&row, "github", call, CallPurpose::default());
+                let chain = std::slice::from_ref(&row);
+                san.sign_and_hash(chain, &log, call, (request, None))
+                    .unwrap()
+                    .1
+            };
+            for (method, held) in [("GET", held_read), ("POST", held_write)] {
+                let mut request = ProxyRequest::new(method, "/issues");
+                let want = held.then(|| san.approval_call_hash("github", &request));
+                let call = GrantCall::Proxy {
+                    method,
+                    path: Some("/issues"),
+                };
+                assert_eq!(
+                    hash(&call, Some(&mut request)),
+                    want,
+                    "{approval:?} {method}"
+                );
+            }
+            // A tool call counts as a write.
+            let tool = GrantCall::Tool { name: "note" };
+            assert_eq!(hash(&tool, None).is_some(), held_write, "{approval:?}");
+        }
     }
 }

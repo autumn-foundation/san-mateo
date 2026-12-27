@@ -125,6 +125,7 @@ pub const ROUTES: &[RouteSpec] = &[
     open("GET", "/connect"),
     open("GET", "/oauth/connect/{key}"),
     open("GET", "/oauth/callback"),
+    open("GET", "/oauth/callback/{key}"),
     open("POST", "/oauth2/auth/{key}"),
     open("POST", "/api-auth/api-key/{key}"),
     open("POST", "/api-auth/basic/{key}"),
@@ -173,11 +174,14 @@ pub const ROUTES: &[RouteSpec] = &[
     r("GET", "/environments/{env}/api-keys/{id}/reach", FULL),
     r("GET", "/grants", "environment:grants:list"),
     r("POST", "/grants", "environment:grants:create"),
+    r("GET", "/grants/access", "environment:grants:list"),
+    r("POST", "/grants/revoke", "environment:grants:delete"),
     r("GET", "/grants/{id}", "environment:grants:read"),
     r("DELETE", "/grants/{id}", "environment:grants:delete"),
     r("GET", "/grants/{id}/calls", "environment:grants:read"),
     r("GET", "/grants/{id}/fit", "environment:grants:read"),
     r("GET", "/grants/{id}/fit/paths", "environment:grants:read"),
+    r("POST", "/grants/{id}/rehearse", "environment:grants:read"),
     r("GET", "/grants/{id}/tree", "environment:grants:read"),
     r("GET", "/grants/{id}/runway", "environment:grants:read"),
     r("GET", "/audit/ocsf", "environment:audit:read"),
@@ -291,6 +295,29 @@ fn proxy_routes() -> Router<SanMateo> {
         .route("/explain/proxy/{*path}", any(explain_proxy))
 }
 
+/// The routes of the owner of the grants. The caller holds a secret key.
+/// `/grants/narrow` is with them: it takes a grant token.
+fn grant_owner_routes() -> Router<SanMateo> {
+    Router::new()
+        .route(
+            "/grants",
+            get(grants::list_grants).post(grants::create_grant),
+        )
+        .route("/grants/narrow", post(grants::narrow_grant))
+        .route("/grants/access", get(grants::agent_access))
+        .route("/grants/revoke", post(grants::revoke_agent_access))
+        .route(
+            "/grants/{id}",
+            get(grants::get_grant).delete(grants::revoke_grant),
+        )
+        .route("/grants/{id}/calls", get(grants::grant_calls))
+        .route("/grants/{id}/fit", get(grants::grant_fit))
+        .route("/grants/{id}/fit/paths", get(grants::grant_path_fit))
+        .route("/grants/{id}/rehearse", post(grants::rehearse_grant))
+        .route("/grants/{id}/tree", get(grants::grant_tree))
+        .route("/grants/{id}/runway", get(grants::grant_runway))
+}
+
 /// The routes of a grant holder: calls with the grant token (ADR 0047 for
 /// the tool route).
 fn grant_holder_routes() -> Router<SanMateo> {
@@ -321,6 +348,7 @@ pub fn router(san: SanMateo) -> Router {
         .route("/connect", get(html::connect_page))
         .route("/oauth/connect/{key}", get(oauth_connect))
         .route("/oauth/callback", get(html::oauth_callback))
+        .route("/oauth/callback/{key}", get(html::oauth_callback_of))
         .route("/oauth2/auth/{key}", post(connect_client_credentials))
         .route("/api-auth/api-key/{key}", post(connect_api_key))
         .route("/api-auth/basic/{key}", post(connect_basic))
@@ -381,20 +409,7 @@ pub fn router(san: SanMateo) -> Router {
             "/environments/{env}/api-keys/{id}/reach",
             get(reach::api_key_reach),
         )
-        .route(
-            "/grants",
-            get(grants::list_grants).post(grants::create_grant),
-        )
-        .route("/grants/narrow", post(grants::narrow_grant))
-        .route(
-            "/grants/{id}",
-            get(grants::get_grant).delete(grants::revoke_grant),
-        )
-        .route("/grants/{id}/calls", get(grants::grant_calls))
-        .route("/grants/{id}/fit", get(grants::grant_fit))
-        .route("/grants/{id}/fit/paths", get(grants::grant_path_fit))
-        .route("/grants/{id}/tree", get(grants::grant_tree))
-        .route("/grants/{id}/runway", get(grants::grant_runway))
+        .merge(grant_owner_routes())
         .route("/audit/ocsf", get(grants::audit_ocsf))
         .merge(grant_holder_routes())
         .merge(grant_approvals::routes())
@@ -576,7 +591,7 @@ async fn principal(parts: &mut Parts, san: &SanMateo) -> ApiResult<Principal> {
     let (dpop_scheme, key) = dpop::presented_token(&parts.headers)
         .ok_or_else(|| ApiError(Error::Unauthorized("a secret key is required".to_owned())))?;
     let proof = dpop::one_proof(&parts.headers)?;
-    let urls = dpop::request_urls(san, parts);
+    let urls = dpop::request_urls(san, parts, proof.filter(|_| dpop_scheme));
     let p = san
         .authorize_sender(&crate::service::TokenPresentation {
             token: key,

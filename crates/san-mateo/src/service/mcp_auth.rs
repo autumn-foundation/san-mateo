@@ -338,7 +338,8 @@ pub struct McpTokenRequest {
     /// A good proof binds the new tokens to the key.
     pub dpop_proof: Option<String>,
     /// The URLs of the token endpoint that a proof can name, each
-    /// normalized with [`crate::dpop::normalize_htu`].
+    /// normalized with [`crate::dpop::normalize_htu`]. Read only with a
+    /// `dpop_proof`.
     pub dpop_urls: Vec<String>,
     /// `scope`: for token exchange and the workload JWT bearer grant, the
     /// integrations or scopes to keep (ADR 0048).

@@ -1293,6 +1293,30 @@ pub const fn exchange_access(parent: u8, actor: u8, asked: u8) -> u8 {
     if r > FIT_WRITE { FIT_WRITE } else { r }
 }
 
+// ------------------------------------------------------------- agent access
+
+/// Returns the access class that the agents of a person have to one
+/// integration, after one more grant that lists it (ADR 0060).
+///
+/// `so_far` is the `FIT_*` class of the grants before: start with
+/// `FIT_DROP`. `standing` is the standing of the grant in its full chain
+/// ([`grant_chain_standing`]). `may_write` tells if the grant can send a
+/// call that changes something.
+///
+/// The Verus spec proves that the class over a list of grants never hides
+/// one: with `FIT_DROP` each grant of the list refuses each call, and with
+/// `FIT_READ` each grant refuses each write.
+#[must_use]
+pub const fn agent_access(so_far: u8, standing: u8, may_write: bool) -> u8 {
+    if standing != GRANT_ALLOW || so_far >= FIT_WRITE {
+        so_far
+    } else if may_write {
+        FIT_WRITE
+    } else {
+        FIT_READ
+    }
+}
+
 // -------------------------------------------------------- transaction token
 
 /// The longest life of a transaction token: 5 minutes (ADR 0045).
@@ -2389,6 +2413,7 @@ mod tests {
             "grant_narrow_dpop",
             "integration_loss",
             "delete_impact",
+            "agent_access",
             "key_state",
             "catalog_change",
             "catalog_blocks",
@@ -2427,6 +2452,15 @@ mod tests {
         assert_eq!(integration_loss(false, 3), LOSS_NONE);
         assert_eq!(integration_loss(true, 2), LOSS_NARROWED);
         assert_eq!(integration_loss(true, 0), LOSS_DEAD);
+    }
+
+    #[test]
+    fn the_agent_access_keeps_the_widest_live_grant() {
+        assert_eq!(agent_access(FIT_DROP, GRANT_REVOKED, true), FIT_DROP);
+        assert_eq!(agent_access(FIT_DROP, GRANT_ALLOW, false), FIT_READ);
+        assert_eq!(agent_access(FIT_READ, GRANT_ALLOW, true), FIT_WRITE);
+        assert_eq!(agent_access(FIT_READ, GRANT_EXPIRED, true), FIT_READ);
+        assert_eq!(agent_access(FIT_WRITE, GRANT_ALLOW, false), FIT_WRITE);
     }
 
     #[test]

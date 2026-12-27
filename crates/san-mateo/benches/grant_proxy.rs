@@ -10,6 +10,10 @@
 //! transport and the call log. The transport is a fake that gives a 4 KiB
 //! JSON reply with no I/O.
 //!
+//! With `SAN_MATEO_BENCH_SIZE` more than 0, each call is a `POST` with a
+//! body of that many bytes, for example an upload, and the grant can write.
+//! With no size, each call is a `GET` with no body.
+//!
 //! The binary runs `SAN_MATEO_BENCH_CALLS` calls (default 200). Run it under
 //! a profiler that counts instructions, not under a clock:
 //!
@@ -84,8 +88,9 @@ const END_USERS: usize = 50;
 /// The most calls of each grant: more than any run makes.
 const MAX_USES: u64 = 1_000_000;
 
-/// Makes the service and the grant of the agent. Gives the grant token.
-async fn service() -> (SanMateo, String) {
+/// Makes the service and the grant of the agent, which can write when `write`
+/// is `true`. Gives the grant token.
+async fn service(write: bool) -> (SanMateo, String) {
     let san = SanMateo::builder()
         .server_url("https://sm.example.com")
         .environment(EnvironmentConfig::new("dev", SECRET))
@@ -156,7 +161,7 @@ async fn service() -> (SanMateo, String) {
             root.token.expose(),
             NarrowSpec {
                 display_name: "Contact lookup".to_owned(),
-                integrations: Some(vec![GrantIntegration::new("crm".to_owned(), false)]),
+                integrations: Some(vec![GrantIntegration::new("crm".to_owned(), write)]),
                 max_uses: Some(MAX_USES),
                 require_purpose: true,
                 ..NarrowSpec::default()
@@ -167,15 +172,15 @@ async fn service() -> (SanMateo, String) {
     (san, child.token.expose().to_owned())
 }
 
-async fn call(app: axum::Router, token: &str) -> usize {
+async fn call(app: axum::Router, token: &str, body: &[u8]) -> usize {
     let req = Request::builder()
-        .method("GET")
+        .method(if body.is_empty() { "GET" } else { "POST" })
         .uri("/grant/proxy/crm/v3/contacts?limit=20&archived=false")
         .header("authorization", format!("Bearer {token}"))
         .header("san-mateo-goal", "Answer the ticket of the customer")
         .header("san-mateo-intent", "Find the contact of the customer")
         .header("accept", "application/json")
-        .body(Body::empty())
+        .body(Body::from(body.to_vec()))
         .unwrap();
     let res = app.oneshot(req).await.unwrap();
     assert_eq!(res.status(), 200, "the grant proxy call must succeed");
@@ -185,21 +190,27 @@ async fn call(app: axum::Router, token: &str) -> usize {
         .len()
 }
 
-fn main() {
-    let calls: usize = std::env::var("SAN_MATEO_BENCH_CALLS")
+/// The number in the environment variable `name`, or `default`.
+fn number(name: &str, default: usize) -> usize {
+    std::env::var(name)
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(200);
+        .unwrap_or(default)
+}
+
+fn main() {
+    let calls = number("SAN_MATEO_BENCH_CALLS", 200);
+    let body = vec![b'a'; number("SAN_MATEO_BENCH_SIZE", 0)];
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let (san, token) = service().await;
+        let (san, token) = service(!body.is_empty()).await;
         let app = san_mateo::api::router(san);
         let mut bytes = 0;
         for _ in 0..calls {
-            bytes += call(app.clone(), &token).await;
+            bytes += call(app.clone(), &token, &body).await;
         }
         println!("grant_proxy: {calls} calls, {bytes} body bytes");
     });

@@ -24,7 +24,7 @@ use crate::error::Error;
 use crate::purpose::{CallPurpose, GOAL_HEADER, INTENT_HEADER};
 use crate::service::{
     AuditRows, AuthorizationDetail, DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCall, GrantCreated,
-    GrantRunway, GrantSpec, GrantTree, NarrowSpec, SanMateo, TokenPresentation,
+    GrantRunway, GrantSpec, GrantTree, NarrowSpec, RehearsalSpec, SanMateo, TokenPresentation,
     from_authorization_details, to_authorization_details, verdict_name,
 };
 use crate::store::{ApprovalMode, GrantCallRow, GrantIntegration};
@@ -107,7 +107,7 @@ impl FromRequestParts<SanMateo> for GrantHolder {
             return Ok(Self(token.to_owned()));
         }
         let proof = one_proof(&parts.headers)?;
-        let urls = request_urls(san, parts);
+        let urls = request_urls(san, parts, proof.filter(|_| dpop_scheme));
         san.grant_sender(&TokenPresentation {
             token,
             dpop_scheme,
@@ -236,6 +236,72 @@ pub(super) async fn revoke_grant(
     Ok(axum::Json(json!({ "success": true })))
 }
 
+/// `GET /grants/access?end_user_id=`: what the agents of one person can
+/// reach now (ADR 0060).
+pub(super) async fn agent_access(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    RawQuery(q): RawQuery,
+) -> ApiResult<axum::Json<Value>> {
+    let pairs = query_pairs(q.as_deref());
+    let [(name, end_user_id)] = pairs.as_slice() else {
+        return Err(invalid("give one query parameter: end_user_id"));
+    };
+    if name != "end_user_id" {
+        return Err(invalid(format!("unknown query parameter {name}")));
+    }
+    let a = san.agent_access(&env, end_user_id).await?;
+    let integrations: Vec<Value> = a
+        .integrations
+        .iter()
+        .map(|i| {
+            json!({
+                "integration": i.integration,
+                "access": fit_name(i.access),
+                "grant_ids": i.grants,
+            })
+        })
+        .collect();
+    let grants: Vec<Value> = a
+        .grants
+        .iter()
+        .map(|g| {
+            let mut v = grant_json(&g.grant);
+            v["calls_left"] = json!(g.calls_left);
+            v
+        })
+        .collect();
+    Ok(axum::Json(json!({ "data": {
+        "end_user_id": a.end_user_id,
+        "integrations": integrations,
+        "grants": grants,
+    }})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeAccessBody {
+    end_user_id: String,
+}
+
+/// `POST /grants/revoke`: stops each agent of one person (ADR 0060).
+pub(super) async fn revoke_agent_access(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    // A stop cannot be undone. Take only an object: serde reads a JSON
+    // array as a struct too.
+    let fields: serde_json::Map<String, Value> = body_json(&body)?;
+    let b: RevokeAccessBody = serde_json::from_value(Value::Object(fields))
+        .map_err(|e| invalid(format!("the body is not valid: {e}")))?;
+    let ended = san.revoke_agent_access(&env, &b.end_user_id).await?;
+    Ok(axum::Json(json!({ "data": {
+        "end_user_id": b.end_user_id,
+        "ended": ended,
+    }})))
+}
+
 pub(super) async fn grant_calls(
     Env(env): Env,
     State(san): State<SanMateo>,
@@ -337,6 +403,71 @@ pub(super) async fn grant_path_fit(
         "since": p.fit.since.map(rfc3339),
         "integrations": integrations,
         "narrow": { "integrations": p.narrow() },
+    }})))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RehearseBody {
+    #[serde(default)]
+    integrations: Option<Vec<GrantIntegration>>,
+    #[serde(default)]
+    authorization_details: Option<Vec<AuthorizationDetail>>,
+    #[serde(default)]
+    max_uses: Option<u64>,
+    #[serde(default)]
+    require_purpose: bool,
+    #[serde(default)]
+    approval: ApprovalMode,
+}
+
+/// `POST /grants/{id}/rehearse`: what a narrower grant would do with the
+/// past calls of the grant and of its children (ADR 0057). It makes no
+/// grant and sends nothing.
+pub(super) async fn rehearse_grant(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let id = grant_id(&id)?;
+    let b: Option<RehearseBody> = body_json(&body)?;
+    let b = b.unwrap_or_default();
+    let spec = RehearsalSpec {
+        integrations: asked_integrations(b.integrations, b.authorization_details)?,
+        max_uses: b.max_uses,
+        require_purpose: b.require_purpose,
+        approval: b.approval,
+    };
+    let r = san.grant_rehearsal(&env, id, spec).await?;
+    let refused_calls: Vec<Value> = r
+        .refused_calls
+        .iter()
+        .map(|g| {
+            json!({
+                "integration": g.integration,
+                "method": g.method,
+                "path": g.path,
+                "reason": verdict_name(g.verdict),
+                "calls": g.calls,
+                "first_at": rfc3339(g.first_at),
+                "last_at": rfc3339(g.last_at),
+            })
+        })
+        .collect();
+    Ok(axum::Json(json!({ "data": {
+        "grant_id": r.grant_id,
+        "grants": r.grants,
+        "calls_read": r.calls_read,
+        "complete": r.complete,
+        "since": r.since.map(rfc3339),
+        "integrations": r.integrations,
+        "calls": r.calls,
+        "allowed": r.allowed,
+        "held": r.held,
+        "refused": r.refused,
+        "refused_groups": r.refused_groups,
+        "refused_calls": refused_calls,
     }})))
 }
 

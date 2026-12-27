@@ -65,6 +65,21 @@ version change can break the API.
   call, the same path, and the same path with each id as `*`. `precedent`
   is `new`, `approved`, `denied` or `unknown`. `verus/policy.rs` proves
   that no number of approvals hides a denial. ADR 0056.
+- **Rehearse a narrower grant.** `POST /grants/{id}/rehearse` (scope
+  `environment:grants:read`) and `SanMateo::grant_rehearsal` run the past
+  calls of a grant through a child grant that nobody made yet. The reply
+  counts the calls that the child allows, holds for an approval and
+  refuses, and lists the refused calls with the reason. The rules, the
+  rate window and `max_uses` give the verdicts of the grant proxy, because
+  the rehearsal calls the same function. ADR 0057.
+- **See and stop the agents of one person.** `GET
+  /grants/access?end_user_id=...` (scope `environment:grants:list`) and
+  `SanMateo::agent_access` show each live grant of an end user, and `read`
+  or `write` for each integration. `POST /grants/revoke` (scope
+  `environment:grants:delete`) and `SanMateo::revoke_agent_access` revoke
+  each grant of the end user and end each sign-in to `/grant/mcp`, also one
+  whose access token is expired. New `policy::agent_access`: `verus/policy.rs`
+  proves that the access never hides what a grant can do. ADR 0060.
 - **A GitHub App in the `[san_mateo]` table.** `integration.app_link` is
   the public link of the app. `apply_integrations` puts it in
   `custom.app_link` and keeps the other custom keys. A file with no
@@ -107,6 +122,16 @@ version change can break the API.
 
 ### Security
 
+- **An integration can have its own OAuth callback URL.** All integrations
+  share `/oauth/callback`. Thus a malicious provider in the integration
+  list could send the browser of a person to the consent page of another
+  provider, and San Mateo then posted the code of that provider to the
+  token endpoint of the malicious one. With that code, another end user
+  could connect the account of the person as their own (mix-up, RFC 9700
+  section 4.4). Now `custom.own_callback` = `"true"` gives an integration
+  the callback URL `/oauth/callback/<integration key>`, and that URL ends
+  only a flow of that integration. The default does not change: see
+  Upgrade. New `SanMateo::oauth_callback_of` and `OWN_CALLBACK`. ADR 0058.
 - **A remote grant call stays on the route of its integration.**
   `RemoteClient` put the endpoint of a call after
   `/grant/proxy/<integration>`, and the HTTP client then resolved the `..`
@@ -207,9 +232,30 @@ version change can break the API.
   `X-Method-Override`, `_method` or `_HttpMethod` gets 403 `grant_method`.
   Read grants are in 0.3. Method lists and approvals are not in a release
   yet.
+- **A nested config value cannot set the host of a token URL.** A URL
+  template can read a path with dots, such as
+  `https://${connectionConfig.tenant.host}/oauth/token`. The end-user host
+  check did not see a value with the key `tenant.host`, and with a `||` in
+  the template it did not see an object `tenant`. Thus an end user in a
+  connect session, or an import (`environment:connections:create`), could
+  send the client secret of the integration to its own host. Now the check
+  finds the value where the template reads it. This needs a custom catalog
+  entry: the built-in catalog has no such URL, and the Nango catalog has one
+  only as a proxy base URL (`teamwork`).
 
 ### Upgrade
 
+- If a provider in your integration list is not one that you trust, give
+  each other `OAUTH2` integration its own callback URL. Register
+  `<callback URL>/<integration key>` at the provider, set
+  `custom.own_callback` to `"true"`, then remove the shared callback URL at
+  the provider. While the shared URL stays registered there, the attack
+  still works. `PATCH /integrations/{key}` replaces all of `custom`: send
+  the other keys too.
+- A URL host that comes from a path with dots now needs what each other
+  host value needs: an `allowed` list or a pattern that fixes the domain in
+  the catalog, a value in the session defaults, or a host in the allowed
+  hosts of the proxy.
 - An app that gives an agent `GrantTool` with a `RemoteClient` must update.
   `RemoteClient` still takes an endpoint with `..` that stays below its
   integration: it sends the resolved path.
@@ -535,6 +581,14 @@ version change can break the API.
   Postgres (`docs/perf/ledger/README.md`). `Store::list_grant_approvals`
   has the new parameter `since`. Approval-gated grants are not in a
   release yet.
+- **A call makes no value for DPoP or for an approval that it does not
+  use.** Each call with a secret key or a grant token made the URLs of a
+  DPoP proof, also with no proof. Each grant call hashed its full body for
+  the approval step, also when no grant of the chain asks for an approval.
+  The checks and the hashes do not change. `cargo xtask bench proxy_load`:
+  instructions -12.8 %, heap blocks -10.3 %. `cargo xtask bench
+  grant_proxy`: instructions -21.4 %, heap blocks -14.0 %, and more with a
+  request body (`docs/perf/grant_proxy/README.md`).
 - **The OCSF export writes each event from the row of its call.** `GET
   /audit/ocsf` made a JSON value for each event, about 20 maps, and
   dropped it after the write. Now it writes the text directly. The reply

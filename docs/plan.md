@@ -181,7 +181,7 @@ flowchart LR
 1. Backend: `POST /connect/sessions` gives `{token, connect_link, expires_at}`.
 2. Browser: `GET /oauth/connect/{integration}?connect_session_token=...`.
 3. San Mateo stores an OAuth session (state hash, sealed PKCE verifier, connection config). It replies 302 to the provider.
-4. Provider: redirect to `GET /oauth/callback?code&state`.
+4. Provider: redirect to `GET /oauth/callback?code&state`, or to `GET /oauth/callback/{integration}` with `custom.own_callback` (ADR 0058).
 5. San Mateo takes the session (single use) and posts the token request.
 6. San Mateo parses the reply, seals the credentials and stores the connection.
 7. San Mateo sends the `auth` webhook and shows a result page.
@@ -232,7 +232,7 @@ flowchart LR
 
 San Mateo uses the same paths and JSON shapes as the Nango public API for:
 `/connect/sessions`, `/connect/sessions/reconnect`, `/connect/session`,
-`/oauth/connect/:key`, `/oauth/callback`, `/oauth2/auth/:key`,
+`/oauth/connect/:key`, `/oauth/callback`, `/oauth/callback/:key`, `/oauth2/auth/:key`,
 `/api-auth/api-key/:key`, `/api-auth/basic/:key`,
 `/auth/unauthenticated/:key`, `/connections`, `/connections/:id`,
 `/connections/metadata`, `/connection`, `/connection/:id`,
@@ -254,8 +254,11 @@ that need a reconnect, a refresh or a review, ADR 0033),
 webhook, with no forward, ADR 0035), `/grants/:id/fit` (the
 narrowest grant that allows each past call, ADR 0038),
 `/grants/:id/fit/paths` (that grant with the path patterns of the past
-calls, ADR 0055), `/grant-approvals/:id/history` (how a person decided
+calls, ADR 0055), `/grants/:id/rehearse` (what a narrower grant would do
+with the past calls, ADR 0057), `/grant-approvals/:id/history` (how a person decided
 the earlier calls that are like a held call, ADR 0056), and
+`/grants/access` (what the agents of one person can reach now) and
+`/grants/revoke` (one call that stops all of them, ADR 0060), and
 `/grants/:id/tree` (the delegation tree of a grant, with the standing
 and the shared calls of each grant in its chain, ADR 0039), and
 `/grant/release` (the holder of a grant token ends its grant or a grant

@@ -76,11 +76,19 @@ pub fn render_url(template: &str, vars: &Value) -> Result<String> {
 /// `path`. A value at the start of a URL, or a value that is all of the
 /// host, changes the site. A value before a fixed domain, as in
 /// `https://${sub}.example.com`, does not.
+///
+/// The probe goes where [`lookup`] finds the value, so a key with dots
+/// (`tenant.host`) gets the probe and not an object `tenant`. In an object,
+/// each value gets the probe, so the template uses the same `||` part as
+/// with the real value.
 #[must_use]
 pub fn value_sets_host(template: &str, vars: &Value, path: &str) -> bool {
     let site = |probe: &str| -> Option<String> {
         let mut v = vars.clone();
-        set_path(&mut v, path, Value::String(probe.to_owned()));
+        match lookup_mut(&mut v, path) {
+            Some(value) => fill(value, probe),
+            None => set_path(&mut v, path, Value::String(probe.to_owned())),
+        }
         let url = url::Url::parse(&render_url(template, &v).ok()?).ok()?;
         let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
         let labels: Vec<&str> = host.rsplitn(3, '.').take(2).collect();
@@ -89,6 +97,17 @@ pub fn value_sets_host(template: &str, vars: &Value, path: &str) -> bool {
     let (a, b) = (site("smprobea"), site("smprobeb"));
     // A probe that makes no URL can be a full URL in the real value.
     a.is_none() || b.is_none() || a != b
+}
+
+/// Replaces `value` with `probe`. An object keeps its keys, and each value
+/// in it gets the probe.
+fn fill(value: &mut Value, probe: &str) {
+    match value {
+        Value::Object(map) if !map.is_empty() => {
+            map.values_mut().for_each(|v| fill(v, probe));
+        }
+        _ => *value = Value::String(probe.to_owned()),
+    }
 }
 
 /// Sets `value` at a dotted `path` in `vars`. It makes objects on the way.
@@ -638,6 +657,41 @@ mod tests {
             p
         ));
         assert!(value_sets_host("https://${connectionConfig.d.e}/x", &v, p));
+    }
+
+    #[test]
+    fn the_host_probe_goes_where_the_template_reads() {
+        let one = "https://${connectionConfig.d.e}/x";
+        let two = "https://${connectionConfig.d.e}/x || https://fixed.example.com/x";
+        // A key with dots, also beside an object with the same path.
+        for v in [
+            json!({"connectionConfig": {"d.e": "a.example.com"}}),
+            json!({"connectionConfig": {"d.e": "a.example.com", "d": {"e": "b"}}}),
+        ] {
+            for t in [one, two] {
+                assert!(value_sets_host(t, &v, "connectionConfig.d.e"), "{t}");
+            }
+        }
+        // An object, one or more levels down.
+        for (t, v) in [
+            (
+                two,
+                json!({"connectionConfig": {"d": {"e": "a.example.com"}}}),
+            ),
+            (
+                "https://${connectionConfig.d.e.f}/x || https://fixed.example.com/x",
+                json!({"connectionConfig": {"d": {"e.f": "a.example.com", "n": 1}}}),
+            ),
+        ] {
+            assert!(value_sets_host(t, &v, "connectionConfig.d"), "{t}");
+        }
+        // The key with dots hides the object, so the object sets no host.
+        let v = json!({"connectionConfig": {"d.e": "a.example.com", "d": {"e": "b"}}});
+        assert!(!value_sets_host(one, &v, "connectionConfig.d"));
+        // Values that the template does not read.
+        let v = json!({"connectionConfig": {"d": {"name": "acme"}, "d.n": "acme"}});
+        assert!(!value_sets_host(two, &v, "connectionConfig.d"));
+        assert!(!value_sets_host(two, &v, "connectionConfig.d.n"));
     }
 
     #[test]

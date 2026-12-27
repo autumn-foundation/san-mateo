@@ -21,6 +21,7 @@ use serde_json::{Map, Value};
 
 use super::SanMateo;
 use super::id_jag::key_source_fault;
+use super::transmitter::GrantEnd;
 use crate::error::{Error, Result};
 use crate::jwt::Jwt;
 use crate::policy::{
@@ -503,7 +504,9 @@ impl SanMateo {
         {
             return Ok(Ok(SignalOutcome::Replayed));
         }
-        let grants = self.revoke_end_user_grants(env, &end_user_id, now).await?;
+        let grants = self
+            .revoke_end_user_grants(env, &end_user_id, GrantEnd::Signal, now)
+            .await?;
         tracing::info!(
             env,
             issuer = %issuer.issuer,
@@ -520,17 +523,18 @@ impl SanMateo {
 
     /// Revokes each grant of an end user that is not revoked. Returns the
     /// number of them that were live: not expired. Only those give an
-    /// outgoing event.
+    /// outgoing event, with the reason `why`.
     ///
     /// An expired root grant is revoked too. It can be the current grant of
     /// an MCP sign-in, whose refresh token lives longer. The refresh gives
     /// no new grant only when the current one is revoked (ADR 0044). A
     /// narrowed grant has no refresh token, so an expired one stays as it
     /// is. The live grants are first.
-    async fn revoke_end_user_grants(
+    pub(super) async fn revoke_end_user_grants(
         &self,
         env: &str,
         end_user_id: &str,
+        why: GrantEnd,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<u64> {
         let mut revoked = 0;
@@ -549,7 +553,7 @@ impl SanMateo {
                 events.push(super::transmitter::OutEvent::grant_ended(
                     g.id,
                     &g.end_user_id,
-                    super::transmitter::GrantEnd::Signal,
+                    why,
                     now,
                 ));
             }

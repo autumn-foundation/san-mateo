@@ -175,7 +175,7 @@ The server reads these variables:
 | `SAN_MATEO_LOOKUP_KEY_ID` | Key id for lookup hashes. Default: the active key. Required with old keys. |
 | `SAN_MATEO_ENVIRONMENTS` | Environment ids, comma separated. Default `dev`. |
 | `SAN_MATEO_<ENV>_SECRET_KEY` | Secret key of each environment. Required. |
-| `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. Default: `<server URL>/oauth/callback`. Another host or path must get to that route, through a proxy or a redirect. The browser then goes to the default URL to end the flow. |
+| `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. Default: `<server URL>/oauth/callback`. Another host or path must get to that route, through a proxy or a redirect. The browser then goes to the default URL to end the flow. An integration with `custom.own_callback` adds `/<integration key>` to the path: send that path to `/oauth/callback/<integration key>`. |
 | `SAN_MATEO_<ENV>_WEBHOOK_URL`, `..._WEBHOOK_URL_SECONDARY` | Webhook URLs. |
 | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. See [Grants for agents](#grants-for-agents). |
 | `SAN_MATEO_<ENV>_GRANT_APPROVAL_URL` | The page of the app where a person approves a held grant call. See [Approval-gated grants](#approval-gated-grants). |
@@ -946,6 +946,14 @@ items are different:
   `app_id`, `private_key`, `app_link`). Set the Setup URL of the app to
   `/oauth/callback`. The built-in `github-app` provider uses `APP`.
   `OAUTH1` connections sign each proxy call.
+- **A callback URL for each integration.** By default all integrations
+  share `/oauth/callback`, as in Nango. A malicious provider in your
+  integration list can then get an OAuth code of another provider. If you
+  do not trust each provider in the list, set `custom.own_callback` to
+  `"true"` on the other integrations. Their callback URL is then
+  `/oauth/callback/<integration key>`. Register that URL at the provider
+  and remove the shared one. See
+  [ADR 0058](docs/adr/0058-own-callback-url.md).
 - **Environments** come from the configuration, not from a database. There
   is no dashboard and no account key. The secret key of an environment in
   the configuration has full access.
@@ -1046,6 +1054,21 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   is a body for `POST /grants/narrow` that allows each past call and no
   path that the grant refuses. Read the list before you use it. See
   [ADR 0055](docs/adr/0055-grant-path-fit.md).
+- **Rehearsal.** `POST /grants/{id}/rehearse` runs the past calls of the
+  grant through a narrower grant before you make it. The body takes
+  `integrations`, `max_uses`, `require_purpose` and `approval`, as
+  `POST /grants/narrow` does. The reply counts the calls that the new
+  grant allows, holds for a person and refuses, and lists the refused
+  calls with the reason. Use it after you edit the body of a fit, and to
+  pick a rate window or a call limit. It makes no grant and sends
+  nothing. See [ADR 0057](docs/adr/0057-grant-rehearsal.md).
+- **Agents of one person.** `GET /grants/access?end_user_id=...` shows what
+  the agents of a person can reach now: each live grant, and `read` or
+  `write` for each integration. `POST /grants/revoke` with
+  `{"end_user_id": "..."}` stops all of them. It also ends a sign-in to
+  `/grant/mcp` whose access token is expired and whose refresh token still
+  works: a loop over the live grants misses that one. The connections stay.
+  See [ADR 0060](docs/adr/0060-agent-access.md).
 - **Tree.** `GET /grants/{id}/tree` shows the grant and each grant that
   was narrowed from it, depth first. Each node has the fields of
   `GET /grants/{id}`, for example `require_purpose` and `revoked_at`. It

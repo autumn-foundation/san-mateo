@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use axum::extract::{RawQuery, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
@@ -213,14 +213,19 @@ const RETURNED_PARAM: &str = "sm_returned";
 /// when each callback URL is the one of `server_url`.
 fn return_to_server(
     san: &SanMateo,
+    key: Option<&str>,
     raw_query: &str,
     query: &BTreeMap<String, String>,
 ) -> Option<Response> {
     if query.contains_key(RETURNED_PARAM) || !san.has_other_callback_url() {
         return None;
     }
+    // The callback keeps its integration key: the service checks it.
+    let own = key
+        .map(|k| format!("/{}", crate::template::encode_component(k)))
+        .unwrap_or_default();
     let to = format!(
-        "{}?{raw_query}&{RETURNED_PARAM}=1",
+        "{}{own}?{raw_query}&{RETURNED_PARAM}=1",
         san.server_callback_url()
     );
     // The query holds the authorization code: no cache keeps it, and no
@@ -244,34 +249,64 @@ pub(crate) async fn oauth_callback(
     RawQuery(q): RawQuery,
     headers: HeaderMap,
 ) -> Response {
+    callback(&san, None, q, &headers).await
+}
+
+/// `GET /oauth/callback/{key}`: the callback of one integration, see
+/// [`OWN_CALLBACK`](crate::service::OWN_CALLBACK). It ends only a flow of
+/// that integration.
+pub(crate) async fn oauth_callback_of(
+    State(san): State<SanMateo>,
+    Path(key): Path<String>,
+    RawQuery(q): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    callback(&san, Some(&key), q, &headers).await
+}
+
+async fn callback(
+    san: &SanMateo,
+    key: Option<&str>,
+    q: Option<String>,
+    headers: &HeaderMap,
+) -> Response {
     let query: BTreeMap<String, String> = query_pairs(q.as_deref()).into_iter().collect();
     let Some(binding) = san.oauth_browser_binding(&query) else {
-        return error_page(&san, &Error::InvalidOAuthState, ErrorPlace::Result);
+        return error_page(san, &Error::InvalidOAuthState, ErrorPlace::Result);
     };
-    if !has_flow_cookie(&headers, &binding) {
-        if let Some(redirect) = return_to_server(&san, q.as_deref().unwrap_or_default(), &query) {
+    if !has_flow_cookie(headers, &binding) {
+        if let Some(redirect) = return_to_server(san, key, q.as_deref().unwrap_or_default(), &query)
+        {
             return redirect;
         }
         tracing::warn!(
             "an OAuth callback came without its flow cookie: another browser started the flow, \
              or the connect page is not on the host of the server URL"
         );
-        return error_page(&san, &Error::InvalidOAuthState, ErrorPlace::Result);
+        return error_page(san, &Error::InvalidOAuthState, ErrorPlace::Result);
     }
     let clear = format!(
         "{}=; Max-Age=0; {}",
         flow_cookie_name(&binding),
-        flow_cookie_attributes(&san)
+        flow_cookie_attributes(san)
     );
-    let mut res = callback_page(&san, &query).await;
+    let mut res = callback_page(san, key, &query).await;
     if let Ok(v) = header::HeaderValue::from_str(&clear) {
         res.headers_mut().append(header::SET_COOKIE, v);
     }
     res
 }
 
-async fn callback_page(san: &SanMateo, query: &BTreeMap<String, String>) -> Response {
-    match san.oauth_callback(query).await {
+async fn callback_page(
+    san: &SanMateo,
+    key: Option<&str>,
+    query: &BTreeMap<String, String>,
+) -> Response {
+    let ended = match key {
+        Some(key) => san.oauth_callback_of(key, query).await,
+        None => san.oauth_callback(query).await,
+    };
+    match ended {
         Ok(c) => {
             let msg = json!({
                 "type": "san-mateo:auth",

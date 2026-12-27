@@ -93,7 +93,7 @@ pub use plan::{
     ShortConnection,
 };
 
-pub use modes::APP_LINK;
+pub use modes::{APP_LINK, OWN_CALLBACK};
 mod health;
 pub use health::{
     ConnectionHealth, ConnectionHealthItem, DEFAULT_IDLE_DAYS, HealthCounts, HealthQuery,
@@ -108,6 +108,8 @@ pub use webhook_explain::{
 };
 mod scope_gaps;
 pub use scope_gaps::IntegrationScopeGaps;
+mod agent_access;
+pub use agent_access::{AgentAccess, AgentGrant, IntegrationAccess};
 mod delete_impact;
 pub use delete_impact::{DeleteImpact, GrantLoss, MAX_IMPACT_GRANTS};
 mod key_rotation;
@@ -118,6 +120,8 @@ mod grant_fit;
 pub use grant_fit::{FitChange, GrantFit, IntegrationFit, MAX_NOT_GRANTED};
 mod grant_path_fit;
 pub use grant_path_fit::{FitPath, GrantPathFit, MAX_FIT_PATHS, MAX_FIT_SEGMENTS, PathsKept};
+mod grant_rehearsal;
+pub use grant_rehearsal::{GrantRehearsal, MAX_REFUSED_GROUPS, RefusedCalls, RehearsalSpec};
 mod grant_tree;
 pub use grant_tree::{GrantTree, GrantTreeNode};
 mod grant_release;
