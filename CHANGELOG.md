@@ -65,6 +65,13 @@ version change can break the API.
   call, the same path, and the same path with each id as `*`. `precedent`
   is `new`, `approved`, `denied` or `unknown`. `verus/policy.rs` proves
   that no number of approvals hides a denial. ADR 0056.
+- **Rehearse a narrower grant.** `POST /grants/{id}/rehearse` (scope
+  `environment:grants:read`) and `SanMateo::grant_rehearsal` run the past
+  calls of a grant through a child grant that nobody made yet. The reply
+  counts the calls that the child allows, holds for an approval and
+  refuses, and lists the refused calls with the reason. The rules, the
+  rate window and `max_uses` give the verdicts of the grant proxy, because
+  the rehearsal calls the same function. ADR 0057.
 - **A GitHub App in the `[san_mateo]` table.** `integration.app_link` is
   the public link of the app. `apply_integrations` puts it in
   `custom.app_link` and keeps the other custom keys. A file with no
@@ -217,6 +224,16 @@ version change can break the API.
   `X-Method-Override`, `_method` or `_HttpMethod` gets 403 `grant_method`.
   Read grants are in 0.3. Method lists and approvals are not in a release
   yet.
+- **A nested config value cannot set the host of a token URL.** A URL
+  template can read a path with dots, such as
+  `https://${connectionConfig.tenant.host}/oauth/token`. The end-user host
+  check did not see a value with the key `tenant.host`, and with a `||` in
+  the template it did not see an object `tenant`. Thus an end user in a
+  connect session, or an import (`environment:connections:create`), could
+  send the client secret of the integration to its own host. Now the check
+  finds the value where the template reads it. This needs a custom catalog
+  entry: the built-in catalog has no such URL, and the Nango catalog has one
+  only as a proxy base URL (`teamwork`).
 
 ### Upgrade
 
@@ -227,6 +244,10 @@ version change can break the API.
   the provider. While the shared URL stays registered there, the attack
   still works. `PATCH /integrations/{key}` replaces all of `custom`: send
   the other keys too.
+- A URL host that comes from a path with dots now needs what each other
+  host value needs: an `allowed` list or a pattern that fixes the domain in
+  the catalog, a value in the session defaults, or a host in the allowed
+  hosts of the proxy.
 - An app that gives an agent `GrantTool` with a `RemoteClient` must update.
   `RemoteClient` still takes an endpoint with `..` that stays below its
   integration: it sends the resolved path.

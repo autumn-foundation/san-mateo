@@ -42,7 +42,9 @@ did the call. A `POST` can then occur two times. Nango also accepts any
 - An end-user value that changes the host of a provider URL needs one of:
   an `allowed` list in the catalog, a `pattern` that fixes the domain, or a
   host in `proxy.allowed_hosts`. The check renders the URL with two probe
-  values and compares the last two host labels. A pattern fixes the domain
+  values and compares the last two host labels. The probe goes where the
+  template reads the value: in a key with dots (`tenant.host`), or in each
+  value of an object (`tenant`). A pattern fixes the domain
   when it rejects the probe hosts `san-mateo-probe.invalid` and
   `sanmateoprobe`, and also rejects the value with its host, or the last
   two labels of its host, replaced by a probe host. Thus a pattern for a
