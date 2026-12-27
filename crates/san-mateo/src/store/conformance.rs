@@ -173,6 +173,7 @@ fn connection(env: &str, key: &str, id: &str) -> ConnectionRow {
         refresh_attempts: 0,
         refresh_exhausted: false,
         version: 0,
+        refreshable: true,
     }
 }
 
@@ -928,17 +929,21 @@ pub async fn expiring_connections_match_a_check_of_each_row(s: Arc<dyn Store>) {
     let base = far_window() + Duration::seconds(50_000);
     let at = |secs| base + Duration::seconds(secs);
     let mut all = Vec::new();
-    for (i, (secs, exhausted)) in [
-        (Some(5), false),
-        (Some(5), false),
-        (Some(5), true),
-        (Some(5), false),
-        (Some(7), true),
-        (Some(8), false),
-        (None, false),
-        (None, true),
-        (Some(9), false),
-        (Some(9), false),
+    for (i, (secs, exhausted, refreshable)) in [
+        (Some(5), false, true),
+        (Some(5), false, true),
+        (Some(5), true, true),
+        (Some(5), false, true),
+        (Some(7), true, true),
+        (Some(8), false, true),
+        (None, false, true),
+        (None, true, true),
+        (Some(9), false, true),
+        (Some(9), false, true),
+        (Some(4), false, false),
+        (Some(5), false, false),
+        (Some(9), true, false),
+        (None, false, false),
     ]
     .into_iter()
     .enumerate()
@@ -946,6 +951,7 @@ pub async fn expiring_connections_match_a_check_of_each_row(s: Arc<dyn Store>) {
         let mut r = connection(&e, "gh", &format!("c{i}"));
         r.credentials_expires_at = secs.map(at);
         r.refresh_exhausted = exhausted;
+        r.refreshable = refreshable;
         all.push(s.upsert_connection(r).await.unwrap().row);
     }
     all.sort_by_key(|r| (r.credentials_expires_at, r.id));
@@ -963,7 +969,8 @@ pub async fn expiring_connections_match_a_check_of_each_row(s: Arc<dyn Store>) {
                 let want: Vec<Uuid> = all
                     .iter()
                     .filter(|r| {
-                        !r.refresh_exhausted
+                        r.refreshable
+                            && !r.refresh_exhausted
                             && r.credentials_expires_at
                                 .is_some_and(|t| t < before && (t, r.id) > *after)
                     })
@@ -980,6 +987,24 @@ pub async fn expiring_connections_match_a_check_of_each_row(s: Arc<dyn Store>) {
                 assert_eq!(got, want, "before {before}, after {after:?}, limit {limit}");
             }
         }
+    }
+
+    // An update and a replace each write `refreshable`, in both directions.
+    let mut row = all.remove(0);
+    for refreshable in [!row.refreshable, row.refreshable] {
+        row.refreshable = refreshable;
+        row = s.update_connection(&row).await.unwrap().unwrap();
+        assert_eq!(row.refreshable, refreshable);
+    }
+    for refreshable in [!row.refreshable, row.refreshable] {
+        row.refreshable = refreshable;
+        s.upsert_connection(row.clone()).await.unwrap();
+        row = s
+            .get_connection(&e, "gh", &row.connection_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.refreshable, refreshable);
     }
 }
 

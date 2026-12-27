@@ -141,6 +141,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "20261224080000_grant_end_user_index",
         include_str!("../migrations/20261224080000_grant_end_user_index/up.sql"),
     ),
+    (
+        "20261226220000_connection_refreshable",
+        include_str!("../migrations/20261226220000_connection_refreshable/up.sql"),
+    ),
 ];
 
 /// Returns all migrations as one SQL text. Tests and tools can run it.
@@ -994,6 +998,9 @@ impl Store for PgStore {
         use schema::sm_connections::dsl as cn;
         let mut c = self.conn().await?;
         let mut q = cn::sm_connections
+            // No parameter here: the text must have the predicate of the
+            // partial index.
+            .filter(cn::refreshable)
             .filter(cn::refresh_exhausted.eq(false))
             .filter(cn::credentials_expires_at.lt(before))
             .into_boxed();

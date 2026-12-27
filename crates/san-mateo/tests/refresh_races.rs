@@ -834,8 +834,10 @@ async fn a_refresh_write_survives_store_errors() {
 async fn the_sweep_reaches_due_rows_after_skipped_ones() {
     let h = ready().await;
     // Two tokens with no refresh token expire first.
-    connect_crm(&h, "at-a", None, Some(60)).await;
-    connect_crm(&h, "at-b", None, Some(120)).await;
+    let a = connect_crm(&h, "at-a", None, Some(60)).await;
+    let b = connect_crm(&h, "at-b", None, Some(120)).await;
+    as_old_row(&h, &a.connection_id).await;
+    as_old_row(&h, &b.connection_id).await;
     let c = connect_crm(&h, "at-c", Some("rt-c"), Some(600)).await;
     new_token(&h);
     let report = h
@@ -846,6 +848,102 @@ async fn the_sweep_reaches_due_rows_after_skipped_ones() {
     assert_eq!((report.refreshed, report.skipped), (1, 2), "{report:?}");
     let (_, creds) = stored(&h, &c.connection_id).await;
     assert_eq!(creds.bearer_token(), Some("at-2"));
+}
+
+/// Makes a row as the migration leaves it: `refreshable` is `true`, also
+/// for a token with no refresh token.
+async fn as_old_row(h: &Harness, connection_id: &str) {
+    let (mut row, _) = stored(h, connection_id).await;
+    row.refreshable = true;
+    h.store.update_connection(&row).await.unwrap().unwrap();
+}
+
+/// The connections in the range of the sweep, now and later.
+async fn in_sweep(h: &Harness) -> Vec<String> {
+    h.store
+        .connections_expiring_before(now(h) + chrono::Duration::days(365), None, 1_000)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.connection_id)
+        .collect()
+}
+
+#[tokio::test]
+async fn the_sweep_reads_only_tokens_that_a_refresh_can_renew() {
+    let h = ready().await;
+    let dead = connect_crm(&h, "at-a", None, Some(60)).await;
+    let live = connect_crm(&h, "at-b", Some("rt-b"), Some(600)).await;
+    assert_eq!(in_sweep(&h).await, vec![live.connection_id.clone()]);
+    new_token(&h);
+    let report = h
+        .san
+        .refresh_due(Duration::from_secs(30 * 60), 100)
+        .await
+        .unwrap();
+    assert_eq!((report.refreshed, report.skipped), (1, 0), "{report:?}");
+    // The refreshed token stays in the range.
+    assert_eq!(in_sweep(&h).await, vec![live.connection_id.clone()]);
+
+    // A reconnect that gives a refresh token puts the connection back, and
+    // one that gives none takes it out.
+    for (refresh_token, want) in [(Some("rt-a"), true), (None, false)] {
+        h.san
+            .import_connection(
+                "dev",
+                ImportConnection {
+                    connection_id: Some(dead.connection_id.clone()),
+                    provider_config_key: "crm".into(),
+                    credentials: Credentials::OAuth2(OAuth2Credentials {
+                        access_token: Secret::new("at-c"),
+                        refresh_token: refresh_token.map(Secret::new),
+                        expires_at: Some(now(&h) + chrono::Duration::seconds(60)),
+                        raw: json!({}),
+                    }),
+                    connection_config: serde_json::Map::new(),
+                    metadata: serde_json::Map::new(),
+                    tags: BTreeMap::new(),
+                    end_user: None,
+                    webhook_url_override: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(in_sweep(&h).await.contains(&dead.connection_id), want);
+    }
+}
+
+#[tokio::test]
+async fn the_sweep_marks_old_rows_one_time_and_at_most_100_a_tick() {
+    let h = ready().await;
+    for n in 0..101 {
+        let c = connect_crm(&h, &format!("at-{n}"), None, Some(60 + n)).await;
+        as_old_row(&h, &c.connection_id).await;
+    }
+    // An old row with credentials that do not open stays as it is.
+    let sealed = connect_crm(&h, "at-x", None, Some(600)).await;
+    as_old_row(&h, &sealed.connection_id).await;
+    let (mut row, _) = stored(&h, &sealed.connection_id).await;
+    row.credentials = "sm1.gone.x.y".to_owned();
+    let row = h.store.update_connection(&row).await.unwrap().unwrap();
+
+    let mut left = Vec::new();
+    for _ in 0..3 {
+        let report = h
+            .san
+            .refresh_due(Duration::from_secs(30 * 60), 100)
+            .await
+            .unwrap();
+        assert_eq!((report.refreshed, report.failed), (0, 0), "{report:?}");
+        left.push((report.skipped, in_sweep(&h).await.len()));
+    }
+    assert_eq!(left, vec![(102, 2), (2, 1), (1, 1)]);
+    let now = h
+        .store
+        .get_connection("dev", "crm", &sealed.connection_id)
+        .await
+        .unwrap();
+    assert_eq!(now, Some(row));
 }
 
 #[tokio::test]

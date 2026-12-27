@@ -103,7 +103,8 @@ fn unknown_connection(id: Uuid) -> Error {
 const CONNECTION_COLUMNS: &str = "id, environment, provider_config_key, connection_id, provider, \
      credentials, credentials_expires_at, connection_config, metadata, tags, end_user, \
      end_user_id, webhook_url_override, created_at, updated_at, last_fetched_at, \
-     last_refresh_success, last_refresh_failure, refresh_attempts, refresh_exhausted, version";
+     last_refresh_success, last_refresh_failure, refresh_attempts, refresh_exhausted, version, \
+     refreshable";
 
 /// The columns of `sm_records`, in the order of [`read_record`].
 const RECORD_COLUMNS: &str =
@@ -223,6 +224,7 @@ fn read_connection(r: &Row<'_>) -> rusqlite::Result<ConnectionRow> {
         refresh_attempts: r.get(18)?,
         refresh_exhausted: r.get(19)?,
         version: r.get(20)?,
+        refreshable: r.get(21)?,
     })
 }
 
@@ -1017,7 +1019,7 @@ impl Store for SqliteStore {
                 &format!(
                     "INSERT INTO sm_connections ({CONNECTION_COLUMNS}) VALUES \
                      (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-                     ?17, ?18, ?19, ?20, ?21) \
+                     ?17, ?18, ?19, ?20, ?21, ?22) \
                      ON CONFLICT (environment, provider_config_key, connection_id) DO UPDATE \
                      SET {}, version = sm_connections.version + 1 \
                      RETURNING {CONNECTION_COLUMNS}",
@@ -1170,7 +1172,8 @@ impl Store for SqliteStore {
         self.read(move |c| {
             let base = format!(
                 "SELECT {CONNECTION_COLUMNS} FROM sm_connections \
-                 WHERE refresh_exhausted = 0 AND credentials_expires_at < ?1"
+                 WHERE refreshable = 1 AND refresh_exhausted = 0 \
+                 AND credentials_expires_at < ?1"
             );
             let order = "ORDER BY credentials_expires_at, id LIMIT ?2";
             if let Some((t, id)) = after {
@@ -2992,7 +2995,7 @@ mod tests {
     #[test]
     fn each_change_parameter_is_its_column() {
         let columns: Vec<&str> = CONNECTION_COLUMNS.split(", ").collect();
-        assert_eq!(columns.len(), 21);
+        assert_eq!(columns.len(), 22);
         for (column, n) in rows::CHANGE_COLUMNS {
             assert_eq!(columns[usize::from(n) - 1], column);
         }
