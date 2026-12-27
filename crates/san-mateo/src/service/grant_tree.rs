@@ -110,7 +110,7 @@ pub(super) fn own(row: &GrantRow, now: u64) -> (u8, u64) {
 }
 
 /// `u64::MAX` is no limit.
-fn limit(left: u64) -> Option<u64> {
+pub(super) fn limit(left: u64) -> Option<u64> {
     (left != u64::MAX).then_some(left)
 }
 

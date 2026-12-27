@@ -88,13 +88,13 @@ pub use runtime::Runtime;
 pub use runtime::TokioRuntime;
 pub use secret::Secret;
 pub use service::{
-    ApiKey, ApiKeyCreated, Background, BackgroundSettings, CatalogDiff, CatalogVerdict,
-    CheckVerdict, Config, ConnectOptions, ConnectSession, ConnectSessionCreated,
+    AgentAccess, AgentGrant, ApiKey, ApiKeyCreated, Background, BackgroundSettings, CatalogDiff,
+    CatalogVerdict, CheckVerdict, Config, ConnectOptions, ConnectSession, ConnectSessionCreated,
     ConnectSessionInput, Connection, ConnectionHealth, ConnectionHealthItem, ConnectionPatch,
     ConnectionSummary, DeleteImpact, EnvironmentConfig, ExplainRefusal, ExplainedHeader,
     GRANT_TOKEN_PREFIX, GetOptions, Grant, GrantCreated, GrantIntegrationView, GrantLoss,
     GrantSpec, GrantView, HeaderSource, HealthCounts, HealthQuery, HealthState, ImportConnection,
-    InboundReply, InboundReport, Integration, IntegrationPatch, IntegrationPlan,
+    InboundReply, InboundReport, Integration, IntegrationAccess, IntegrationPatch, IntegrationPlan,
     IntegrationScopeGaps, IntegrationsPlan, KeyReport, KeyState, KeyUse, MAX_GRANT_CALLS,
     MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, MAX_IMPACT_GRANTS, McpApproval, McpAuthorizeOutcome,
     McpAuthorizeRequest, McpEndpoint, McpSignIn, McpSignInStatus, McpToken, McpTokenError,
