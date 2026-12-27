@@ -162,6 +162,16 @@ version change can break the API.
   Now the proxy charges each grant of the chain before each retry, and
   sends no retry when a grant has no call left. The send after a token
   refresh is not charged.
+- **The end of a grant stops its retries.** The grant proxy checked the
+  expiry one time, before the first send. It obeys a `Retry-After` of up
+  to 60 seconds before each retry. Thus an agent that asked for `Retries`
+  could write up to 9 minutes after its grant expired, and one more time
+  after the owner revoked the grant. Now a retry whose wait ends after the
+  expiry is not sent and not charged, and each send after the first one
+  reads the chain again. The agent gets the last reply of the provider. A
+  call whose grant expires before the first send gets `grant_expired`. A
+  grant with transaction tokens (ADR 0045) had the expiry check, but not
+  the check for a revocation.
 - **An import cannot send the client secret to a host of the caller.**
   `POST /connections` and `SanMateo::import_connection` now check the
   connection config as the connect flow does. Each value must fit its

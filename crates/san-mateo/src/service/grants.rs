@@ -36,6 +36,7 @@ use uuid::Uuid;
 use super::grant_rules::{
     GrantCall, call_path, checked_rules, narrow_rules, overrides_method, rules_verdict,
 };
+use super::proxying::PayingGrants;
 use super::transmitter::GrantEnd;
 use super::txn_token::{SignedTxnToken, TXN_TOKEN_HEADER, TxnCall, TxnTokens};
 use super::{GetOptions, Principal, SanMateo, invalid};
@@ -732,6 +733,8 @@ impl SanMateo {
     /// Each grant of the chain must allow the call, and each is charged one
     /// call for each send: a retry is charged too, and the budget stops
     /// the retries. A call that needed an approval gets no retry (ADR 0050).
+    /// The end of a grant of the chain, an expiry or a revocation, stops the
+    /// retries too: the caller gets the last reply.
     /// Each call, allowed or refused, gets an entry in the call log,
     /// with no body, header or query string. The entry has the goal and the
     /// intent of `request.purpose`, which never go upstream. A grant with
@@ -805,7 +808,13 @@ impl SanMateo {
                 integration,
                 connection,
                 request,
-                (&charges, txn),
+                (
+                    PayingGrants {
+                        chain: &chain,
+                        charges: &charges,
+                    },
+                    txn,
+                ),
             )
             .await;
         if let Err(Error::GrantRefused(verdict)) = &result {
@@ -1101,7 +1110,7 @@ impl SanMateo {
         Ok(rows)
     }
 
-    /// Sends the `request` that `charges` paid for with `connection`,
+    /// Sends the `request` that `grants` paid for with `connection`,
     /// the row that the grant picked. The proxy does not read the row again.
     /// The path never picks the host: any base URL override is dropped.
     async fn send_picked(
@@ -1110,14 +1119,14 @@ impl SanMateo {
         integration: &str,
         connection: ConnectionRow,
         mut request: ProxyRequest,
-        (charges, txn): (&[GrantCharge], Option<TxnTokens<'_>>),
+        (grants, txn): (PayingGrants<'_>, Option<TxnTokens<'_>>),
     ) -> Result<ProxyResponse> {
         request.base_url_override = None;
         let key = ConnectionKey::new(integration, &connection.connection_id);
         let conn = self
             .connection_from_row(env, &key, connection, GetOptions::default())
             .await?;
-        self.proxy_charged(env, &key, conn, request, charges, txn)
+        self.proxy_charged(env, &key, conn, request, grants, txn)
             .await
     }
 
