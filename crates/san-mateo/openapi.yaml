@@ -2415,7 +2415,7 @@ paths:
       operationId: listGrantCalls
       x-scope: "environment:grants:read"
       summary: Lists the call log of a grant, newest first.
-      description: Each call, allowed or refused, has an entry. An entry never holds a body, a header or a query string.
+      description: Each call, allowed or refused, has an entry, also when the caller hangs up before the reply. An entry never holds a body, a header or a query string.
       responses:
         "200":
           description: The calls.

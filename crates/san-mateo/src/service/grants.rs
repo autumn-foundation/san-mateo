@@ -31,6 +31,7 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::grant_rules::{
@@ -756,6 +757,11 @@ impl SanMateo {
     /// `txn`. In the last part-second of the chain no token can be live, so
     /// the grant refuses the call as expired.
     ///
+    /// The call runs in a tracked task. A caller that drops this future, for
+    /// example because its client hung up, does not stop the first send, and
+    /// the call log gets the entry with the reply of the provider. A retry
+    /// does not go out then. [`SanMateo::flush`] waits for the task.
+    ///
     /// # Errors
     ///
     /// [`Error::Unauthorized`] for an unknown token, [`Error::GrantRefused`]
@@ -767,9 +773,42 @@ impl SanMateo {
         &self,
         token: &str,
         integration: &str,
-        mut request: ProxyRequest,
+        request: ProxyRequest,
     ) -> Result<ProxyResponse> {
         let grant = self.grant_by_token(token).await?;
+        let san = self.clone();
+        let integration = integration.to_owned();
+        let caller = CancellationToken::new();
+        // A drop of this future cancels the token.
+        let _waits = caller.clone().drop_guard();
+        self.grant_task(async move {
+            san.grant_proxy_task(grant, &integration, request, &caller)
+                .await
+        })
+        .await
+    }
+
+    /// Runs one grant call in a task that [`Self::flush`] waits for. The
+    /// task writes the call log entry after the provider replies, so it must
+    /// not end when the caller goes away.
+    async fn grant_task<T: Send + 'static>(
+        &self,
+        call: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        self.spawn_tracked_with_result(call)
+            .await
+            .map_err(|_| Error::Internal("the grant call task stopped".to_owned()))?
+    }
+
+    /// The task of [`Self::grant_proxy`]. `caller` is cancelled when the
+    /// caller goes away.
+    async fn grant_proxy_task(
+        &self,
+        grant: GrantRow,
+        integration: &str,
+        mut request: ProxyRequest,
+        caller: &CancellationToken,
+    ) -> Result<ProxyResponse> {
         // The hook, the call log and the approval get the path that goes
         // upstream. The rules refuse a path that the URL parser changes.
         let path = call_path(&request.endpoint).into_owned();
@@ -812,6 +851,7 @@ impl SanMateo {
                     PayingGrants {
                         chain: &chain,
                         charges: &charges,
+                        caller: Some(caller),
                     },
                     txn,
                 ),
@@ -838,6 +878,9 @@ impl SanMateo {
     /// `POST /connections/{id}/tools/{name}/calls` do: the grant decides
     /// whether the action runs, not what it sends.
     ///
+    /// The call runs in a tracked task. The action runs to its end and the
+    /// call log gets the entry, also when the caller drops this future.
+    ///
     /// # Errors
     ///
     /// [`Error::Unauthorized`] for an unknown token, [`Error::GrantRefused`]
@@ -852,6 +895,24 @@ impl SanMateo {
         purpose: CallPurpose,
     ) -> Result<Value> {
         let grant = self.grant_by_token(token).await?;
+        let san = self.clone();
+        let (integration, tool) = (integration.to_owned(), tool.to_owned());
+        self.grant_task(async move {
+            san.grant_tool_task(grant, &integration, &tool, input, purpose)
+                .await
+        })
+        .await
+    }
+
+    /// The task of [`Self::grant_tool`].
+    async fn grant_tool_task(
+        &self,
+        grant: GrantRow,
+        integration: &str,
+        tool: &str,
+        input: Value,
+        purpose: CallPurpose,
+    ) -> Result<Value> {
         let call = GrantCall::Tool { name: tool };
         let purpose = self
             .purpose_or_log(&grant, integration, &call, purpose)

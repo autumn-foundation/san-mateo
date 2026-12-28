@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
+use futures::future::select;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use super::connections::RefreshMode;
 use super::txn_token::{TXN_TOKEN_HEADER, TxnCall, TxnTokens};
@@ -34,6 +36,16 @@ pub(super) struct PayingGrants<'a> {
     pub(super) chain: &'a [GrantRow],
     /// The charges for each retry.
     pub(super) charges: &'a [GrantCharge],
+    /// Cancelled when the caller of the grant call goes away. `None`: the
+    /// caller drops the future of the call, so there is nothing to tell.
+    pub(super) caller: Option<&'a CancellationToken>,
+}
+
+impl PayingGrants<'_> {
+    /// Whether the caller of the call went away before the reply.
+    fn caller_gone(&self) -> bool {
+        self.caller.is_some_and(CancellationToken::is_cancelled)
+    }
 }
 
 impl SanMateo {
@@ -160,6 +172,10 @@ impl SanMateo {
     /// the time of the send (ADR 0045). When the grant chain ends before a
     /// send, no live token exists: the proxy sends nothing more and gives
     /// the last reply, or [`Error::GrantRefused`] when there is none.
+    ///
+    /// When the caller of a grant call goes away, no send after the first
+    /// one goes out, and a wait before a retry ends. The proxy gives the
+    /// last reply, for the call log (ADR 0014).
     pub(super) async fn proxy_charged(
         &self,
         env: &str,
@@ -188,6 +204,12 @@ impl SanMateo {
         // The result of the send before this one.
         let mut last = None;
         loop {
+            // A first send has no `last`, so it always goes out.
+            if grants.caller_gone()
+                && let Some(last) = last
+            {
+                return proxy_result(last);
+            }
             let end = self.chain_end(env, grants.chain, attempt).await?;
             if end != policy::GRANT_ALLOW {
                 return last.map_or(Err(Error::GrantRefused(end)), proxy_result);
@@ -256,10 +278,7 @@ impl SanMateo {
             };
             match step {
                 Step::Retry(wait_ms) => {
-                    self.inner
-                        .runtime
-                        .sleep(Duration::from_millis(wait_ms))
-                        .await;
+                    self.wait_before_retry(grants, wait_ms).await;
                     attempt += 1;
                     last = Some(result);
                 }
@@ -293,10 +312,21 @@ impl SanMateo {
         Ok(policy::GRANT_ALLOW)
     }
 
+    /// Waits `wait_ms`, or until the caller of the grant call goes away.
+    async fn wait_before_retry(&self, grants: PayingGrants<'_>, wait_ms: u64) {
+        let wait = self.inner.runtime.sleep(Duration::from_millis(wait_ms));
+        match grants.caller {
+            Some(caller) => {
+                select(wait, std::pin::pin!(caller.cancelled())).await;
+            }
+            None => wait.await,
+        }
+    }
+
     /// Charges one retry after `wait_ms` to `grants`. `false`: the retry must
-    /// not go out, because a grant expires before then, no transaction token
-    /// can be live then, or a grant has no call left. Such a retry is not
-    /// charged.
+    /// not go out, because the caller went away, a grant expires before then,
+    /// no transaction token can be live then, or a grant has no call left.
+    /// Such a retry is not charged.
     async fn admit_retry(
         &self,
         env: &str,
@@ -304,6 +334,9 @@ impl SanMateo {
         txn: Option<&TxnTokens<'_>>,
         wait_ms: u64,
     ) -> Result<bool> {
+        if grants.caller_gone() {
+            return Ok(false);
+        }
         let at = self.now_ms().saturating_add(wait_ms);
         if grants
             .chain

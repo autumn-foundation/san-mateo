@@ -102,6 +102,14 @@ version change can break the API.
 
 ### Fixed
 
+- **A grant call whose client hangs up is in the call log.** The entry came
+  after the reply of the provider, in the task of the request, and the
+  server drops that task when the client goes away. Thus the write of an
+  agent with a short time-out reached the provider, but `GET
+  /grants/{id}/calls` and `GET /audit/ocsf` did not show it. Now
+  `SanMateo::grant_proxy` and `SanMateo::grant_tool` run each call in a
+  task that `SanMateo::flush` waits for. After a hang-up, the first send
+  still goes out and a retry does not. A tool runs to its end. (#190)
 - **A header value that is not ASCII goes through the proxy with `http`
   1.6.** `http` 1.6.0 refuses such text in `HeaderValue::from_str`. After
   a `cargo update`, `ReqwestTransport` refused a call with such a header

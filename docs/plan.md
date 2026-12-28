@@ -78,6 +78,7 @@ Selected scope: items 1 to 11.
 | Leak the token on an HTTP redirect. | The transport never follows redirects. |
 | Record TLS traffic now and decrypt it later with a quantum computer. | The transport offers the hybrid ML-KEM group `X25519MLKEM768` first. Strict values refuse an upstream without ML-KEM. See ADR 0009. |
 | Two refreshes at the same time. One rotated refresh token is lost. | Single flight in the process. A store lease across processes (120 s; a token call stops before the lease ends). Version check (CAS) on write. The write keeps the result only when the stored credentials did not change. The refresh runs in a tracked task, so a caller that goes away does not lose the new tokens. |
+| An agent hangs up before the provider replies. The call is not in the audit log. | Each grant call runs in a tracked task, which writes the entry after the reply. No retry goes out after the hang-up (ADR 0014). |
 | Lose the refresh token when the provider omits it. | Keep the old refresh token. |
 | Refresh in a loop against a broken provider. | 30 s cooldown after a failure. Exhausted after 4 days with failures. |
 | Do a `POST` two times after a 5xx. | Retry 5xx and network errors only for idempotent methods. A caller can opt in with `Retry-On`. |
