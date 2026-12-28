@@ -55,7 +55,7 @@ use crate::purpose::CallPurpose;
 use crate::secret::Secret;
 use crate::store::{
     ApprovalMode, ConnectionFilter, ConnectionRow, GrantActor, GrantCallRow, GrantCharge,
-    GrantIntegration, GrantRow, GrantWindowRow, RateCharge,
+    GrantIntegration, GrantRow, GrantWindowRow, RateCharge, replace_nul,
 };
 
 /// The method that the call log shows for a tool call. Its path is the
@@ -1355,7 +1355,12 @@ impl SanMateo {
         policy_hook_verdict(outcome)
     }
 
-    async fn log_grant_call(&self, row: GrantCallRow) {
+    async fn log_grant_call(&self, mut row: GrantCallRow) {
+        // The agent selects these texts. A refused call must be in the log
+        // too, so U+0000 does not stop the write.
+        row.integration = replace_nul(row.integration);
+        row.method = replace_nul(row.method);
+        row.path = replace_nul(row.path);
         if let Err(e) = self.inner.store.insert_grant_call(row).await {
             tracing::warn!(code = e.code(), "a grant call log entry was not written");
         }

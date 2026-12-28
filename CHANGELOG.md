@@ -102,6 +102,16 @@ version change can break the API.
 
 ### Fixed
 
+- **U+0000 in stored text.** Postgres cannot hold the character U+0000 in a
+  text, so a value with it gave 500 `store_error` there and worked on
+  SQLite. Now each store refuses it: a write gives 400 `invalid_body` with
+  the name of the field, and a lookup with it finds nothing. A record id
+  with U+0000 still fails its batch, and the sync error now names the
+  record. Record data and credentials can have the character, because San
+  Mateo seals them. A SQLite row from before this rule stays readable, and
+  a refresh puts U+FFFD in its place. New `store::check_text`,
+  `store::check_records` and `check_text` on each row: a custom `Store`
+  must call them to pass the conformance suite. ADR 0007. (#222)
 - **A header value that is not ASCII goes through the proxy with `http`
   1.6.** `http` 1.6.0 refuses such text in `HeaderValue::from_str`. After
   a `cargo update`, `ReqwestTransport` refused a call with such a header

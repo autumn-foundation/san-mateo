@@ -592,3 +592,21 @@ async fn the_grant_mcp_proxy_tool_asks_for_and_sends_the_purpose() {
     assert_eq!(log[0]["goal"], GOAL);
     assert_eq!(log[1]["verdict"], "no_purpose");
 }
+
+/// The agent selects the integration and the path. The log keeps the call
+/// when they have U+0000, which no store takes (issue 222).
+#[tokio::test]
+async fn a_call_with_nul_is_in_the_log() {
+    let h = ready().await;
+    let (id, token) = with_grant(&h, false).await;
+    let refused = h
+        .san
+        .grant_proxy(&token, "crm\0", ProxyRequest::get("/v3/a\0b"))
+        .await;
+    assert!(matches!(refused, Err(Error::GrantRefused(_))));
+    let id = id.parse().unwrap();
+    let log = h.san.grant_calls("dev", id, 10).await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].integration, "crm\u{fffd}");
+    assert!(!log[0].path.contains('\0'), "{:?}", log[0].path);
+}
