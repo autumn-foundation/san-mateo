@@ -729,6 +729,12 @@ version change can break the API.
   builds the index again, with a short lock on `sm_connections`. Stored
   rows start as refreshable, and the sweep corrects at most 100 a tick.
   ADR 0059.
+- **A small record prune no longer scans the records table on Postgres.**
+  `PATCH /records/prune` joined its due records again to `sm_records`, with
+  a scan of the records of all connections. `PgStore` now updates the rows
+  that it locked by their `ctid`. In the ledger profile at 8,000
+  connections, the prune after each sync goes from 75,023 to 18,141
+  buffers. No schema change.
 - **A record prune no longer reads the pruned records twice.** After its
   update, `PATCH /records/prune` asked if a record at or before the cursor
   still has data, and that read passed each record that was already

@@ -2111,9 +2111,9 @@ async fn main() {
                 record_pages.calls,
                 record_pages.cost
             );
-            // A prune that finds fewer records than its limit left none, and
-            // the other calls look only after the last pruned record. So
-            // the cost does not grow with the pruned records.
+            // A prune reads one record more than its limit to tell if some
+            // are left. So a second read, when there is one, must not cost
+            // the pruned records.
             assert!(
                 prune_more.cost <= prune_more.calls * 40,
                 "{}: {} reads for more records to prune cost {}",
