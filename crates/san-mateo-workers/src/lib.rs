@@ -1,7 +1,8 @@
 //! San Mateo in a Cloudflare Worker (ADR 0029).
 //!
 //! - [`DoStore`]: a [`san_mateo::Store`] on the SQL storage of a Durable
-//!   Object. It has the tables and the statements of `SqliteStore`.
+//!   Object. It comes from `san-mateo-sqlite`, which compiles one body for
+//!   it and for `SqliteStore` (ADR 0036).
 //! - `DoExec` (Worker only): runs the statements of a [`DoStore`] on
 //!   `ctx.storage.sql`, with each write in `transactionSync`.
 //! - `FetchTransport` (Worker only): outbound HTTP with `fetch`. It never
@@ -12,10 +13,6 @@
 //! ["rustcrypto"]` (ADR 0028). The `workers` example shows the Worker.
 
 pub mod http;
-pub mod sql;
-
-mod rows;
-mod store;
 
 #[cfg(target_arch = "wasm32")]
 mod durable;
@@ -30,4 +27,4 @@ pub use durable::DoExec;
 pub use fetch::FetchTransport;
 #[cfg(target_arch = "wasm32")]
 pub use runtime::WorkerRuntime;
-pub use store::DoStore;
+pub use san_mateo_sqlite::{DoStore, exec as sql, params};

@@ -342,7 +342,7 @@ the three parts that the portable core (ADR 0028) needs there:
 
 | Part | What it does |
 |---|---|
-| `DoStore` | The store, on the SQLite of a Durable Object. It runs the SQL and the migrations of `SqliteStore`, and each write in `transactionSync`. |
+| `DoStore` | The store, on the SQLite of a Durable Object. It has the same code and the same migrations as `SqliteStore`, and it runs each write in `transactionSync`. |
 | `FetchTransport` | Outbound calls with `fetch`. It never follows a redirect. It has a time limit and a body size limit. |
 | `WorkerRuntime` | Tasks with `spawn_local`, and Worker timers. |
 

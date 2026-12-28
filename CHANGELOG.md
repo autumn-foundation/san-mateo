@@ -570,6 +570,11 @@ version change can break the API.
 
 ### Changed
 
+- **One body for the two SQLite stores.** `SqliteStore` and `DoStore`
+  compile the same file, `crates/san-mateo-sqlite/src/store.rs`, so a
+  store change is one edit. `san-mateo-sqlite` has a new feature `exec`
+  with `DoStore` and its statement API. `san-mateo-workers` exports them
+  again: its public paths and its behaviour do not change. ADR 0036.
 - **A poll of the pending approval requests reads no old requests.** A
   store keeps each approval request, and a request with no decision keeps
   the state `pending`. So `GET /grant-approvals?status=pending` read back
