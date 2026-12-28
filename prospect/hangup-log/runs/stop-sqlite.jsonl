@@ -1,0 +1,4 @@
+{"arm":"A","duplicate_rows":0,"entries_without_hit":0,"log_write_warnings":0,"null_status":0,"open_after_1s":0,"open_at_end":121,"provider_hits":500,"rows":0,"scenario":"l3","sends":500,"store":"sqlite","unlogged":500}
+{"arm":"B","duplicate_rows":0,"entries_without_hit":0,"log_write_warnings":0,"null_status":0,"open_after_1s":500,"open_at_end":500,"provider_hits":500,"rows":500,"scenario":"l3","sends":500,"store":"sqlite","unlogged":0}
+{"arm":"C","duplicate_rows":0,"entries_without_hit":0,"log_write_warnings":0,"null_status":500,"open_after_1s":0,"open_at_end":95,"provider_hits":500,"rows":500,"scenario":"l3","sends":500,"store":"sqlite","unlogged":0}
+{"arm":"D","duplicate_rows":0,"entries_without_hit":0,"log_write_warnings":0,"null_status":500,"open_after_1s":0,"open_at_end":116,"provider_hits":500,"rows":500,"scenario":"l3","sends":500,"store":"sqlite","unlogged":0}

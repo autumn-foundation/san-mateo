@@ -1,0 +1,8 @@
+{"arm":"A","duplicate_rows":0,"entries_without_hit":0,"log_write_warnings":0,"null_status":0,"provider_hits":1730,"rows":617,"scenario":"l1a","sends":1730,"store":"pg","unlogged":1113}
+{"arm":"B","duplicate_rows":0,"entries_without_hit":0,"log_write_warnings":0,"null_status":0,"provider_hits":1967,"rows":1967,"scenario":"l1a","sends":1967,"store":"pg","unlogged":0}
+{"arm":"C","duplicate_rows":0,"entries_without_hit":192,"log_write_warnings":37,"null_status":1246,"provider_hits":1541,"rows":1733,"scenario":"l1a","sends":1541,"store":"pg","unlogged":0}
+{"arm":"D","duplicate_rows":171,"entries_without_hit":140,"log_write_warnings":0,"null_status":1214,"provider_hits":1074,"rows":1385,"scenario":"l1a","sends":1074,"store":"pg","unlogged":0}
+{"arm":"A","duplicate_rows":0,"entries_without_hit":0,"log_write_warnings":0,"null_status":0,"provider_hits":0,"rows":0,"scenario":"l1b","sends":0,"store":"pg","unlogged":0}
+{"arm":"B","duplicate_rows":0,"entries_without_hit":0,"log_write_warnings":0,"null_status":0,"provider_hits":617,"rows":617,"scenario":"l1b","sends":617,"store":"pg","unlogged":0}
+{"arm":"C","duplicate_rows":0,"entries_without_hit":24,"log_write_warnings":3,"null_status":26,"provider_hits":9,"rows":33,"scenario":"l1b","sends":9,"store":"pg","unlogged":0}
+{"arm":"D","duplicate_rows":0,"entries_without_hit":0,"log_write_warnings":0,"null_status":0,"provider_hits":0,"rows":0,"scenario":"l1b","sends":0,"store":"pg","unlogged":0}

@@ -1,6 +1,7 @@
 //! PROSPECT apparatus. NOT FOR PRODUCTION. See ../PREREG.md.
 //! `driver ARM STORE SCENARIO` prints one JSON line.
-//! STORE: sqlite | pg. SCENARIO: l1a | l1b | l2 | l3 | l4 | kill.
+//! STORE: sqlite | pg. SCENARIO: l1a | l1b | l2 | l3 | l4 | kill,
+//! and x1 (exploratory, not registered: l1b with a hang-up after 0 to 60 ms).
 use std::collections::HashSet;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -172,11 +173,19 @@ fn count(db: &str, p: &Provider) -> Value {
             .map(|l| l.rsplit_once('|').unwrap())
             .map(|(a, b)| (a.to_owned(), b == "1" || b == "true")).collect()
     };
+    // Added after the registered runs: the calls that the grants were charged.
+    let sum = "select coalesce(sum(uses), 0) from sm_grants";
+    let out = if db.starts_with("postgres") {
+        Command::new("psql").args([db, "-Atc", sum]).output().unwrap()
+    } else {
+        Command::new("python3").args(["-c", "import sqlite3,sys\nprint(sqlite3.connect(sys.argv[1]).execute(sys.argv[2]).fetchone()[0])", db, sum]).output().unwrap()
+    };
+    let charged: usize = String::from_utf8(out.stdout).unwrap().trim().parse().unwrap();
     let logged: HashSet<&str> = rows.iter().map(|r| r.0.as_str()).collect();
     let unlogged = hits.iter().filter(|h| !logged.contains(h.as_str())).count();
     let hit: HashSet<&str> = hits.iter().map(String::as_str).collect();
     json!({"provider_hits": hits.len(), "sends": p.sends.load(SeqCst), "rows": rows.len(),
-        "unlogged": unlogged,
+        "unlogged": unlogged, "charged": charged,
         "entries_without_hit": logged.iter().filter(|l| !hit.contains(*l)).count(),
         "null_status": rows.iter().filter(|r| r.1).count(),
         "duplicate_rows": rows.len() - logged.len()})
@@ -210,8 +219,8 @@ async fn main() {
         for (k, v) in more.as_object().unwrap() { out[k] = v.clone(); }
     };
     match sc {
-        "l1a" | "l1b" => {
-            let max_us = if sc == "l1a" { 40_000 } else { 8_000 };
+        "l1a" | "l1b" | "x1" => {
+            let max_us = match sc { "l1a" => 40_000, "l1b" => 8_000, _ => 60_000 };
             let seed = AtomicU64::new(190);
             let delays: Arc<Vec<u64>> = Arc::new((0..2000).map(|_| next(&seed) % max_us).collect());
             let mut set = tokio::task::JoinSet::new();

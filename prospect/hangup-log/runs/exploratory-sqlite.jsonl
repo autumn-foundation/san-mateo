@@ -1,0 +1,4 @@
+{"arm":"A","charged":1415,"duplicate_rows":0,"entries_without_hit":0,"log_write_warnings":0,"null_status":0,"provider_hits":1214,"rows":1183,"scenario":"x1","sends":1214,"store":"sqlite","unlogged":31}
+{"arm":"B","charged":1846,"duplicate_rows":0,"entries_without_hit":0,"log_write_warnings":0,"null_status":0,"provider_hits":1846,"rows":1846,"scenario":"x1","sends":1846,"store":"sqlite","unlogged":0}
+{"arm":"C","charged":1607,"duplicate_rows":0,"entries_without_hit":136,"log_write_warnings":90,"null_status":160,"provider_hits":1471,"rows":1607,"scenario":"x1","sends":1471,"store":"sqlite","unlogged":0}
+{"arm":"D","charged":1569,"duplicate_rows":1291,"entries_without_hit":126,"log_write_warnings":0,"null_status":1437,"provider_hits":1311,"rows":2728,"scenario":"x1","sends":1311,"store":"sqlite","unlogged":0}

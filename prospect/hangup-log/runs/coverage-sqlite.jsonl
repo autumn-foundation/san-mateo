@@ -1,0 +1,8 @@
+{"arm":"A","duplicate_rows":0,"entries_without_hit":0,"log_write_warnings":0,"null_status":0,"provider_hits":1445,"rows":419,"scenario":"l1a","sends":1445,"store":"sqlite","unlogged":1026}
+{"arm":"B","duplicate_rows":0,"entries_without_hit":0,"log_write_warnings":0,"null_status":0,"provider_hits":1284,"rows":1284,"scenario":"l1a","sends":1284,"store":"sqlite","unlogged":0}
+{"arm":"C","duplicate_rows":0,"entries_without_hit":274,"log_write_warnings":22,"null_status":776,"provider_hits":589,"rows":863,"scenario":"l1a","sends":589,"store":"sqlite","unlogged":0}
+{"arm":"D","duplicate_rows":58,"entries_without_hit":168,"log_write_warnings":0,"null_status":495,"provider_hits":327,"rows":553,"scenario":"l1a","sends":327,"store":"sqlite","unlogged":0}
+{"arm":"A","duplicate_rows":0,"entries_without_hit":0,"log_write_warnings":0,"null_status":0,"provider_hits":59,"rows":33,"scenario":"l1b","sends":59,"store":"sqlite","unlogged":26}
+{"arm":"B","duplicate_rows":0,"entries_without_hit":0,"log_write_warnings":0,"null_status":0,"provider_hits":601,"rows":601,"scenario":"l1b","sends":601,"store":"sqlite","unlogged":0}
+{"arm":"C","duplicate_rows":0,"entries_without_hit":124,"log_write_warnings":25,"null_status":144,"provider_hits":91,"rows":215,"scenario":"l1b","sends":91,"store":"sqlite","unlogged":0}
+{"arm":"D","duplicate_rows":40,"entries_without_hit":61,"log_write_warnings":0,"null_status":112,"provider_hits":51,"rows":152,"scenario":"l1b","sends":51,"store":"sqlite","unlogged":0}
