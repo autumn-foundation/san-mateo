@@ -277,12 +277,22 @@ connection (`"every 2 hours"`, 30 s or more, `null` for the default). The
 empties the data of old records and keeps their metadata; a save of the same
 data puts it back with no change event.
 
+The server gives its OpenAPI 3.1 document at `GET /openapi.yaml` (no key).
+An action is also a tool: `POST /connections/{id}/tools/{name}/calls` with
+`{"input": ...}` runs it, as in the Nango tools API. The older
+`POST /action/trigger` also works.
+
+The [`embedded`](crates/san-mateo/examples/embedded.rs) example is a full
+app that you can run. See [Examples](#examples).
+
+### Rehearse a sync
+
 Try a sync before it writes. `POST /sync/rehearse` (scope
 `environment:syncs:execute`, MCP tool `syncs_rehearse`, or
 `SanMateo::rehearse_sync`) runs the function for one connection and tells
 what a run would add, update and delete:
 
-```sh
+```bash
 curl -s -X POST "$SM/sync/rehearse" -H "Authorization: Bearer $KEY" \
   -d '{"provider_config_key": "github", "connection_id": "c1", "sync_name": "issues"}'
 ```
@@ -310,14 +320,6 @@ the provider calls. `changes` needs the scope `environment:records:read`
 too. A function that writes outside of its context, for example to a
 database of the app, must ask `ctx.is_rehearsal()` first. See
 [ADR 0061](docs/adr/0061-sync-rehearsal.md).
-
-The server gives its OpenAPI 3.1 document at `GET /openapi.yaml` (no key).
-An action is also a tool: `POST /connections/{id}/tools/{name}/calls` with
-`{"input": ...}` runs it, as in the Nango tools API. The older
-`POST /action/trigger` also works.
-
-The [`embedded`](crates/san-mateo/examples/embedded.rs) example is a full
-app that you can run. See [Examples](#examples).
 
 ### Syncs and actions in WASM
 
