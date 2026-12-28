@@ -286,6 +286,18 @@ async fn a_request_that_names_no_person_is_refused() {
         let (status, r) = call(&h, "POST", "/grants/revoke", &[AUTH], body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}: {r}");
     }
+    // `json!` can not hold a field two times.
+    let repeated = r#"{"end_user_id": "user-2", "end_user_id": "user-1"}"#;
+    let req = Request::post("/grants/revoke")
+        .header(AUTH.0, AUTH.1)
+        .header("content-type", "application/json")
+        .body(Body::from(repeated))
+        .unwrap();
+    let res = san_mateo::api::router(h.san.clone())
+        .oneshot(req)
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{repeated}");
     assert_eq!(grant_ids(&access(&h, "user-1").await), [id]);
 }
 

@@ -291,10 +291,10 @@ pub(super) async fn revoke_agent_access(
     body: Bytes,
 ) -> ApiResult<axum::Json<Value>> {
     // A stop cannot be undone. Take only an object: serde reads a JSON
-    // array as a struct too.
-    let fields: serde_json::Map<String, Value> = body_json(&body)?;
-    let b: RevokeAccessBody = serde_json::from_value(Value::Object(fields))
-        .map_err(|e| invalid(format!("the body is not valid: {e}")))?;
+    // array as a struct too. A map keeps only the last of two equal fields,
+    // so read the struct from the body: it refuses a repeated field.
+    body_json::<serde_json::Map<String, Value>>(&body)?;
+    let b: RevokeAccessBody = body_json(&body)?;
     let ended = san.revoke_agent_access(&env, &b.end_user_id).await?;
     Ok(axum::Json(json!({ "data": {
         "end_user_id": b.end_user_id,
