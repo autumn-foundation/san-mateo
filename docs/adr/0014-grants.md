@@ -66,6 +66,15 @@ proofs:
   Without this, the `Retries` and `Retry-On` headers of the grant holder
   made one call of the budget into up to 10 writes. The send after a token
   refresh is not charged: the provider refused the first send with a 401.
+- The end of a grant stops the call that is in progress. The proxy obeys a
+  `Retry-After` of up to 60 seconds before each of up to 9 retries, so
+  without this check a write went out minutes after the grant expired. A
+  retry whose wait ends after the expiry is not sent and not charged.
+  Before each send after the first one, the proxy reads the chain again,
+  and a revoked grant sends nothing more. The agent gets the last reply.
+  When the grant expires before the first send, the call is refused as
+  `grant_expired`. A revocation between the admission and the first send
+  does not stop that send: a check there costs a store read for each call.
 - A child grant does not store the integrations of its chain again. The
   proxy reads the chain at each call. `MAX_GRANT_DEPTH` (8) bounds that
   read.

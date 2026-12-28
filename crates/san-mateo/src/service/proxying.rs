@@ -14,6 +14,7 @@ use crate::paginate::Paginator;
 use crate::policy::{self, Outcome, RetryRule, Step};
 use crate::provider::Provider;
 use crate::proxy::{self as px, ProxyRequest, ProxyResponse};
+use crate::store::{GrantCharge, GrantRow};
 use crate::transport::{HttpRequest, HttpResponse, TransportError};
 
 /// The default page limit of [`SanMateo::paginate`].
@@ -23,6 +24,16 @@ const DEFAULT_MAX_PAGES: u32 = 100;
 pub(super) struct Prepared {
     pub(super) url: String,
     headers: Vec<(String, String)>,
+}
+
+/// The grants that pay for the sends of one proxy call. A call with a
+/// secret key has none.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PayingGrants<'a> {
+    /// The grants of the call, root first, as the admission read them.
+    pub(super) chain: &'a [GrantRow],
+    /// The charges for each retry.
+    pub(super) charges: &'a [GrantCharge],
 }
 
 impl SanMateo {
@@ -124,7 +135,8 @@ impl SanMateo {
         request: ProxyRequest,
     ) -> Result<ProxyResponse> {
         let conn = self.get_connection(env, key, GetOptions::default()).await?;
-        self.proxy_charged(env, key, conn, request, &[], None).await
+        self.proxy_charged(env, key, conn, request, PayingGrants::default(), None)
+            .await
     }
 
     /// Does [`Self::proxy`], and charges one call to each grant of
@@ -139,6 +151,11 @@ impl SanMateo {
     /// the caller has read with [`Self::get_connection`] or
     /// [`Self::connection_from_row`].
     ///
+    /// No send goes out after a grant of the chain expires, and no send
+    /// after the first one goes out after a revocation: a wait before a
+    /// retry, a token refresh and the policy hook take time. The proxy then
+    /// gives the last reply, or [`Error::GrantRefused`] when there is none.
+    ///
     /// With `txn`, each send carries a transaction token that is live at
     /// the time of the send (ADR 0045). When the grant chain ends before a
     /// send, no live token exists: the proxy sends nothing more and gives
@@ -149,7 +166,7 @@ impl SanMateo {
         key: &ConnectionKey,
         mut conn: Connection,
         request: ProxyRequest,
-        grants: &[crate::store::GrantCharge],
+        grants: PayingGrants<'_>,
         mut txn: Option<TxnTokens<'_>>,
     ) -> Result<ProxyResponse> {
         let provider = self.catalog().require(&conn.provider)?;
@@ -171,6 +188,10 @@ impl SanMateo {
         // The result of the send before this one.
         let mut last = None;
         loop {
+            let end = self.chain_end(env, grants.chain, attempt).await?;
+            if end != policy::GRANT_ALLOW {
+                return last.map_or(Err(Error::GrantRefused(end)), proxy_result);
+            }
             if let Some(t) = &mut txn {
                 match self.renew_txn_token(env, t, attempt) {
                     Ok(()) => {}
@@ -247,29 +268,63 @@ impl SanMateo {
         }
     }
 
+    /// Tells whether a grant of `chain` ended before send number `attempt`:
+    /// [`policy::GRANT_REVOKED`], [`policy::GRANT_EXPIRED`], or
+    /// [`policy::GRANT_ALLOW`] while each grant lives. The budget is not part
+    /// of it: the charge of the send decided that.
+    ///
+    /// The first send uses the rows that the admission read, so the usual
+    /// call needs no more store reads. A later send comes after a wait or a
+    /// token refresh, so it reads the rows again.
+    async fn chain_end(&self, env: &str, chain: &[GrantRow], attempt: u32) -> Result<u8> {
+        for g in chain {
+            let revoked = attempt > 1
+                && self
+                    .inner
+                    .store
+                    .get_grant(env, g.id)
+                    .await?
+                    .is_none_or(|now| now.revoked_at.is_some());
+            let end = grant_end(g, revoked, self.now_ms());
+            if end != policy::GRANT_ALLOW {
+                return Ok(end);
+            }
+        }
+        Ok(policy::GRANT_ALLOW)
+    }
+
     /// Charges one retry after `wait_ms` to `grants`. `false`: the retry must
-    /// not go out, because no transaction token can be live then or a grant
-    /// has no call left. Such a retry is not charged.
+    /// not go out, because a grant expires before then, no transaction token
+    /// can be live then, or a grant has no call left. Such a retry is not
+    /// charged.
     async fn admit_retry(
         &self,
         env: &str,
-        grants: &[crate::store::GrantCharge],
+        grants: PayingGrants<'_>,
         txn: Option<&TxnTokens<'_>>,
         wait_ms: u64,
     ) -> Result<bool> {
-        if let Some(t) = txn {
-            let at = self.now_ms().saturating_add(wait_ms);
-            if !self.txn_token_can_live(env, t.chain, t.call.integration, at)? {
-                return Ok(false);
-            }
-        }
-        if grants.is_empty() {
-            return Ok(true);
-        }
-        if !self.inner.store.charge_grants(grants, self.now()).await? {
+        let at = self.now_ms().saturating_add(wait_ms);
+        if grants
+            .chain
+            .iter()
+            .any(|g| grant_end(g, false, at) != policy::GRANT_ALLOW)
+        {
             return Ok(false);
         }
-        let ids: Vec<uuid::Uuid> = grants.iter().map(|g| g.id).collect();
+        if let Some(t) = txn
+            && !self.txn_token_can_live(env, t.chain, t.call.integration, at)?
+        {
+            return Ok(false);
+        }
+        if grants.charges.is_empty() {
+            return Ok(true);
+        }
+        let store = &self.inner.store;
+        if !store.charge_grants(grants.charges, self.now()).await? {
+            return Ok(false);
+        }
+        let ids: Vec<uuid::Uuid> = grants.charges.iter().map(|g| g.id).collect();
         self.signal_exhausted(env, &ids).await?;
         Ok(true)
     }
@@ -353,6 +408,22 @@ impl SanMateo {
         }
         Ok(records)
     }
+}
+
+/// The verdict of [`policy::grant_check`] on the life of `grant` alone, for
+/// a call that the admission allowed and charged.
+fn grant_end(grant: &GrantRow, revoked: bool, now_ms: u64) -> u8 {
+    policy::grant_check(
+        revoked,
+        now_ms,
+        crate::clock::to_ms(grant.expires_at),
+        0,
+        u64::MAX,
+        true,
+        true,
+        true,
+        true,
+    )
 }
 
 /// The answer of the proxy for the result of its last send.
