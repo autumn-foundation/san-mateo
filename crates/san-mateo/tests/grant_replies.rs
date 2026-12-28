@@ -34,8 +34,8 @@ async fn get(h: &Harness, uri: &str) -> (String, String) {
     (content_type, String::from_utf8(body.to_vec()).unwrap())
 }
 
-fn list(texts: &[&str]) -> Option<Vec<String>> {
-    Some(texts.iter().map(|x| (*x).to_owned()).collect())
+fn list(texts: &[&str]) -> Vec<String> {
+    texts.iter().map(|x| (*x).to_owned()).collect()
 }
 
 fn time(ms: i64) -> chrono::DateTime<chrono::Utc> {
@@ -84,9 +84,9 @@ fn full(id: u128, parent: u128) -> GrantRow {
             GrantIntegration {
                 key: "crm".to_owned(),
                 write: true,
-                methods: list(&["GET", "POST"]),
-                paths: list(&["/v3/\"a\"/**"]),
-                tools: list(&["send", "find"]),
+                methods: Some(list(&["GET", "POST"])),
+                paths: Some(list(&["/v3/\"a\"/**"])),
+                tools: Some(list(&["send", "find"])),
                 rate: Some(RateWindow {
                     calls: 5,
                     window_ms: 60_000,

@@ -16,6 +16,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::dpop::{one_proof, presented_token, request_urls};
+use super::grant_items::{
+    AccessItem, CallItem, Data, GrantItem, IntegrationAccessItem, TreeItem, standing_name,
+};
 use super::{
     ApiError, ApiResult, Caller, Env, body_json, header_str, invalid, proxy_request,
     proxy_response, query_get, query_pairs, rfc3339,
@@ -25,54 +28,23 @@ use crate::purpose::{CallPurpose, GOAL_HEADER, INTENT_HEADER};
 use crate::service::{
     AuditRows, AuthorizationDetail, DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCall, GrantCreated,
     GrantRunway, GrantSpec, GrantTree, NarrowSpec, RehearsalSpec, SanMateo, TokenPresentation,
-    from_authorization_details, to_authorization_details, verdict_name,
+    from_authorization_details, verdict_name,
 };
-use crate::store::{ApprovalMode, GrantCallRow, GrantIntegration};
+use crate::store::{ApprovalMode, GrantIntegration};
 
 /// The default number of call log rows.
 const DEFAULT_CALLS: u32 = 100;
 
+/// The JSON value of a grant, for a reply with one grant. A list writes
+/// [`GrantItem`] with no value.
 fn grant_json(g: &Grant) -> Value {
-    json!({
-        "id": g.id,
-        "parent_id": g.parent_id,
-        "display_name": g.display_name,
-        "end_user_id": g.end_user_id,
-        "integrations": g.integrations,
-        "authorization_details": to_authorization_details(&g.integrations),
-        "expires_at": rfc3339(g.expires_at),
-        "require_purpose": g.require_purpose,
-        "approval": g.approval,
-        "max_uses": g.max_uses,
-        "uses": g.uses,
-        "created_at": rfc3339(g.created_at),
-        "revoked_at": g.revoked_at.map(rfc3339),
-        "last_used_at": g.last_used_at.map(rfc3339),
-        "require_dpop": g.require_dpop,
-        "dpop_jkt": g.dpop_jkt,
-        "actor": g.actor,
-    })
+    json!(GrantItem::from(g))
 }
 
 fn created_json(c: &GrantCreated) -> Value {
     let mut v = grant_json(&c.grant);
     v["token"] = json!(c.token.expose());
     json!({ "data": v })
-}
-
-fn call_json(c: &GrantCallRow) -> Value {
-    json!({
-        "id": c.id,
-        "integration": c.integration,
-        "connection_id": c.connection_id,
-        "method": c.method,
-        "path": c.path,
-        "status": c.status,
-        "verdict": verdict_name(c.verdict),
-        "at": rfc3339(c.at),
-        "goal": c.goal,
-        "intent": c.intent,
-    })
 }
 
 fn grant_id(id: &str) -> ApiResult<Uuid> {
@@ -209,13 +181,10 @@ pub(super) async fn create_grant(
     Ok(axum::Json(created_json(&created)))
 }
 
-pub(super) async fn list_grants(
-    Env(env): Env,
-    State(san): State<SanMateo>,
-) -> ApiResult<axum::Json<Value>> {
+pub(super) async fn list_grants(Env(env): Env, State(san): State<SanMateo>) -> ApiResult<Response> {
     let grants = san.list_grants(&env).await?;
-    let data: Vec<Value> = grants.iter().map(grant_json).collect();
-    Ok(axum::Json(super::list_reply("data", data)))
+    let data: Vec<GrantItem<'_>> = grants.iter().map(Into::into).collect();
+    Ok(axum::Json(Data { data }).into_response())
 }
 
 pub(super) async fn get_grant(
@@ -242,7 +211,7 @@ pub(super) async fn agent_access(
     Env(env): Env,
     State(san): State<SanMateo>,
     RawQuery(q): RawQuery,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<Response> {
     let pairs = query_pairs(q.as_deref());
     let [(name, end_user_id)] = pairs.as_slice() else {
         return Err(invalid("give one query parameter: end_user_id"));
@@ -251,31 +220,20 @@ pub(super) async fn agent_access(
         return Err(invalid(format!("unknown query parameter {name}")));
     }
     let a = san.agent_access(&env, end_user_id).await?;
-    let integrations: Vec<Value> = a
-        .integrations
-        .iter()
-        .map(|i| {
-            json!({
-                "integration": i.integration,
-                "access": fit_name(i.access),
-                "grant_ids": i.grants,
+    let data = AccessItem {
+        end_user_id: &a.end_user_id,
+        grants: a.grants.iter().map(Into::into).collect(),
+        integrations: a
+            .integrations
+            .iter()
+            .map(|i| IntegrationAccessItem {
+                access: fit_name(i.access),
+                grant_ids: &i.grants,
+                integration: &i.integration,
             })
-        })
-        .collect();
-    let grants: Vec<Value> = a
-        .grants
-        .iter()
-        .map(|g| {
-            let mut v = grant_json(&g.grant);
-            v["calls_left"] = json!(g.calls_left);
-            v
-        })
-        .collect();
-    Ok(axum::Json(json!({ "data": {
-        "end_user_id": a.end_user_id,
-        "integrations": integrations,
-        "grants": grants,
-    }})))
+            .collect(),
+    };
+    Ok(axum::Json(Data { data }).into_response())
 }
 
 #[derive(Deserialize)]
@@ -307,7 +265,7 @@ pub(super) async fn grant_calls(
     State(san): State<SanMateo>,
     Path(id): Path<String>,
     RawQuery(q): RawQuery,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<Response> {
     let pairs = query_pairs(q.as_deref());
     let limit = match query_get(&pairs, "limit") {
         Some(v) => v
@@ -316,8 +274,8 @@ pub(super) async fn grant_calls(
         None => DEFAULT_CALLS,
     };
     let calls = san.grant_calls(&env, grant_id(&id)?, limit).await?;
-    let data: Vec<Value> = calls.iter().map(call_json).collect();
-    Ok(axum::Json(super::list_reply("data", data)))
+    let data: Vec<CallItem<'_>> = calls.iter().map(Into::into).collect();
+    Ok(axum::Json(Data { data }).into_response())
 }
 
 /// `GET /grants/{id}/fit`: the narrowest grant that allows each past call
@@ -477,9 +435,9 @@ pub(super) async fn grant_tree(
     Env(env): Env,
     State(san): State<SanMateo>,
     Path(id): Path<String>,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<Response> {
     let t = san.grant_tree(&env, grant_id(&id)?).await?;
-    Ok(axum::Json(tree_json(&t)))
+    Ok(tree_reply(&t))
 }
 
 /// `GET /grant/tree`: the holder of a grant token reads the tree below
@@ -489,7 +447,7 @@ pub(super) async fn holder_tree(
     State(san): State<SanMateo>,
     holder: GrantHolder,
     RawQuery(q): RawQuery,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<Response> {
     let token = holder.0.as_str();
     let pairs = query_pairs(q.as_deref());
     if let Some((name, _)) = pairs.iter().find(|(k, _)| k != "grant_id") {
@@ -497,7 +455,7 @@ pub(super) async fn holder_tree(
     }
     let target = query_get(&pairs, "grant_id").map(grant_id).transpose()?;
     let t = san.holder_grant_tree(token, target).await?;
-    Ok(axum::Json(tree_json(&t)))
+    Ok(tree_reply(&t))
 }
 
 /// `GET /grants/{id}/runway`: when the grant proxy starts to refuse the
@@ -578,39 +536,15 @@ fn runway_json(r: &GrantRunway) -> Value {
 
 /// The reply of a tree route. Each node is the grant as [`grant_json`]
 /// gives it, with its place in the tree. It holds no token.
-fn tree_json(t: &GrantTree) -> Value {
-    let nodes: Vec<Value> = t
-        .nodes
-        .iter()
-        .map(|n| {
-            let mut v = grant_json(&n.grant);
-            v["depth"] = json!(n.depth);
-            v["calls_left"] = json!(n.calls_left);
-            v["standing"] = json!(standing_name(n.standing));
-            v["effective_standing"] = json!(standing_name(n.effective_standing));
-            v["effective_calls_left"] = json!(n.effective_calls_left);
-            v["children"] = json!(n.children);
-            v["promised"] = json!(n.promised);
-            v["oversubscribed"] = json!(n.oversubscribed());
-            v
-        })
-        .collect();
-    json!({ "data": {
-        "root_id": t.root_id,
-        "grants": t.nodes.len(),
-        "live": t.live(),
-        "oversubscribed": t.oversubscribed(),
-        "nodes": nodes,
-    }})
-}
-
-/// The name of a standing: `live`, or the verdict name of the refusal.
-const fn standing_name(standing: u8) -> &'static str {
-    if standing == crate::policy::GRANT_ALLOW {
-        "live"
-    } else {
-        verdict_name(standing)
-    }
+fn tree_reply(t: &GrantTree) -> Response {
+    let data = TreeItem {
+        grants: t.nodes.len(),
+        live: t.live(),
+        nodes: t.nodes.iter().map(Into::into).collect(),
+        oversubscribed: t.oversubscribed(),
+        root_id: t.root_id,
+    };
+    axum::Json(Data { data }).into_response()
 }
 
 /// The name of a `FIT_*` value.

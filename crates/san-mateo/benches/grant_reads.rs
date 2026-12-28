@@ -56,16 +56,16 @@ fn number(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn texts(list: &[&str]) -> Option<Vec<String>> {
-    Some(list.iter().map(|x| (*x).to_owned()).collect())
+fn texts(list: &[&str]) -> Vec<String> {
+    list.iter().map(|x| (*x).to_owned()).collect()
 }
 
 /// The integrations of each root grant: one with finer rules, one without.
 fn integrations() -> Vec<GrantIntegration> {
     vec![
         GrantIntegration {
-            methods: texts(&["GET", "POST"]),
-            paths: texts(&["/v3/contacts/**", "/v3/notes/*"]),
+            methods: Some(texts(&["GET", "POST"])),
+            paths: Some(texts(&["/v3/contacts/**", "/v3/notes/*"])),
             rate: Some(RateWindow {
                 calls: 100,
                 window_ms: 60_000,
