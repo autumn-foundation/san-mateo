@@ -102,6 +102,13 @@ version change can break the API.
 
 ### Fixed
 
+- **An empty refresh token is no refresh token for the proxy too.** An
+  import can store an `OAUTH2` connection whose `refresh_token` is the
+  empty text. After a 401 of the provider, the proxy sent that empty token
+  to the token URL, stored a refresh failure and sent a failed `refresh`
+  webhook. `refresh_on_401` of the proxy explain was `true`. Now the proxy
+  uses the rule of the refresh sweep (ADR 0059): it starts no refresh and
+  gives the 401 back.
 - **A header value that is not ASCII goes through the proxy with `http`
   1.6.** `http` 1.6.0 refuses such text in `HeaderValue::from_str`. After
   a `cargo update`, `ReqwestTransport` refused a call with such a header
