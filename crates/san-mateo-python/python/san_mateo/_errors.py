@@ -2,8 +2,8 @@
 
 Each exception has ``code`` and ``status``: the same error code and HTTP
 status as the REST API. ``GrantRefused.code`` tells why a grant refuses a
-call: ``grant_revoked``, ``grant_expired``, ``grant_read_only``,
-``grant_exhausted`` or ``unknown_provider_config``.
+call. Each code and what to do:
+https://github.com/autumn-foundation/san-mateo#when-a-grant-refuses-a-call
 """
 
 from __future__ import annotations

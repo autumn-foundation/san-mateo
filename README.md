@@ -1129,6 +1129,36 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
 API keys use the scopes `environment:grants:list`, `:read`, `:create` and
 `:delete`. See [ADR 0014](docs/adr/0014-grants.md).
 
+### When a grant refuses a call
+
+A refusal of San Mateo has the error code in `error.code` and in the
+`San-Mateo-Error` header. A provider reply never has this header.
+`POST /grant/check` tells the refusal before the call, with
+`needs_approval` for a call that a person must approve.
+
+| Status | Code | Why | What to do |
+|---|---|---|---|
+| 400 | `grant_no_purpose` | The grant needs a goal and an intent. | Send [both](#goal-and-intent). |
+| 400 | `invalid_body` | San Mateo cannot read the goal, the intent, a header or the body. | Correct the request. |
+| 401 | `grant_revoked` | This grant or a grant above it was revoked or released. | Stop. Only a new grant helps. |
+| 401 | `grant_expired` | This grant or a grant above it is past its expiry. | Stop. Only a new grant helps. |
+| 403 | `grant_read_only` | The grant has read access, and the call can write. | Get a grant with `write: true`. |
+| 403 | `grant_method` | The rules do not allow the method, or the request asks the provider for another method. | Use an allowed method. |
+| 403 | `grant_path` | The rules do not allow the path, or the URL parser changes the path (for example `..`). | Use an allowed path. |
+| 403 | `grant_tool` | The integration of the grant does not name the tool. | Use a named tool. |
+| 403 | `grant_policy_denied` | The [policy engine](#an-outside-policy-engine) refused the call. | Do not retry. |
+| 403 | `approval_pending` | A person must [approve](#approval-gated-grants) the call. | Wait for the decision, then send the same call again. |
+| 403 | `approval_denied` | A person denied the call. | Do not retry. |
+| 404 | `unknown_provider_config` | The grant does not list the integration, or the end user has no working connection. | Read `connected` in the reply of `POST /grant/check`. When it is `false`, let the end user connect. |
+| 429 | `grant_exhausted` | This grant or a grant above it has no call left. | Stop. Only a new grant helps. |
+| 429 | `grant_rate_limited` | The rate window has no call left. | Try again in the next window. |
+| 503 | `grant_policy_unavailable` | The policy engine gave no decision. | Try again later. |
+
+An unknown token gives 401 `unauthorized`. A failed
+[DPoP check](#dpop-bound-grants) gives 401 with a `dpop` code. A
+connection whose token expired, with a refresh that failed a short time
+ago, gives 424 `connection_refresh_backoff`: try again later.
+
 ### Goal and intent
 
 An agent can tell why it makes a call: the `goal` of the user (the task,
@@ -1252,9 +1282,7 @@ curl -s "$SM/grant/proxy/github/user" \
   the public key in its `jwk` header. Its claims are `jti`, `htm` (the
   method), `htu` (the URL with no query), `iat` and `ath` (the SHA-256 of
   the token). A proof is good for 2 minutes and one use.
-- Each holder route checks it: `/grant`, `/grant/check`,
-  `/grant/release`, `/grant/tree`, `/grant/runway`, `/grants/narrow`,
-  `/grant/proxy` and `/grant/mcp`.
+- Each route that takes a grant token checks it.
 - A child of a DPoP grant requires DPoP too. It keeps the key of its
   parent, or takes the `dpop_jkt` of a sub-agent in the narrow request.
 - A refusal is 401 with `dpop_required`, `invalid_dpop_proof` or
