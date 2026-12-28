@@ -242,9 +242,22 @@ version change can break the API.
   finds the value where the template reads it. This needs a custom catalog
   entry: the built-in catalog has no such URL, and the Nango catalog has one
   only as a proxy base URL (`teamwork`).
+- **An MCP client cannot run a script in the login page of the app.** Any
+  person can be an MCP client: the client is a URL with a metadata
+  document. San Mateo took each redirect URI in that document, also a
+  `javascript:` URI, and gave it to the app as `redirect_to` after an
+  approval or a denial. An app that opens `redirect_to` from a script or a
+  link then ran the script of the client in its own page, with the session
+  of the person. An app that sends an HTTP redirect was safe: browsers do
+  not run a script from a `Location` header. Now a redirect URI must be an
+  `https` URL, or an `http` URL of `localhost` or a loopback address, as
+  MCP 2026-07-28 says. ADR 0018.
 
 ### Upgrade
 
+- An MCP client with a redirect URI of its own scheme (`agent://...`), or
+  of `http` on another host, now gets 400 at `/oauth2/{env}/authorize`. The
+  client must list an `https` or a loopback URI in its metadata document.
 - If a provider in your integration list is not one that you trust, give
   each other `OAUTH2` integration its own callback URL. Register
   `<callback URL>/<integration key>` at the provider, set

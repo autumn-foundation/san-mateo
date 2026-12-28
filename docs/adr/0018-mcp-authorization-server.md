@@ -38,7 +38,10 @@ signs in the person and approves each request.
   San Mateo fetches it through `HttpTransport`, with the SSRF checks of the
   proxy, no redirect, a size limit and a short cache. The document
   `client_id` must equal the URL, and the `redirect_uri` must be in
-  `redirect_uris`. No DCR. Public clients only, so PKCE S256 is required.
+  `redirect_uris`. It must be an `https` URL, or an `http` URL of
+  `localhost` or a loopback address, as MCP 2026-07-28 says. Any person
+  can publish a document, and the app sends the browser to this URI, so a
+  `javascript:` URI would run in the page of the app. No DCR. Public clients only, so PKCE S256 is required.
 - **Authorize.** `GET /oauth2/<env>/authorize` checks the client, the PKCE
   challenge and the `resource` (one of the two MCP endpoints of this
   server). A bad client or redirect URI gives 400. Another bad parameter
