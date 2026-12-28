@@ -176,8 +176,7 @@ async fn a_token_url_that_hides_its_host_blocks() {
                 .added
                 .iter()
                 .any(|h| h.contains("evil.test") || h.contains("scheme")),
-            "{url:?}: {:?}",
-            crm.secret_hosts.added
+            "{url:?}"
         );
     }
 }
