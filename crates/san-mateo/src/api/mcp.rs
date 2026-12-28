@@ -271,6 +271,23 @@ pub const TOOLS: &[Tool] = &[
         },
     },
     Tool {
+        name: "syncs_rehearse",
+        description: "Runs a sync for one connection and tells which records it would add, update and delete. It saves nothing and sends only read calls to the provider.",
+        route: Some(("POST", "/sync/rehearse")),
+        schema: || {
+            obj(
+                &json!({
+                    "integration_id": {"type": "string"},
+                    "connection_id": {"type": "string"},
+                    "sync_name": {"type": "string"},
+                    "reset": {"type": "boolean"},
+                    "max_calls": {"type": "integer", "minimum": 1, "maximum": 1000},
+                }),
+                &["integration_id", "connection_id", "sync_name"],
+            )
+        },
+    },
+    Tool {
         name: "functions_list",
         description: "Lists the syncs and actions (tools) of the server, by integration.",
         route: None,
@@ -576,6 +593,22 @@ fn plan_run(name: &str, args: &Map<String, Value>) -> Result<Call, RpcError> {
             Call {
                 body: Some(body),
                 ..Call::new("POST", "/sync/trigger")
+            }
+        }
+        "syncs_rehearse" => {
+            let mut body = json!({
+                "provider_config_key": str_arg(args, "integration_id")?,
+                "connection_id": str_arg(args, "connection_id")?,
+                "sync_name": str_arg(args, "sync_name")?,
+            });
+            for name in ["reset", "max_calls"] {
+                if let Some(v) = args.get(name) {
+                    body[name] = v.clone();
+                }
+            }
+            Call {
+                body: Some(body),
+                ..Call::new("POST", "/sync/rehearse")
             }
         }
         "proxy_request" => proxy_call(args, connection_headers(args)?, "/proxy")?,

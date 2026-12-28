@@ -285,6 +285,42 @@ An action is also a tool: `POST /connections/{id}/tools/{name}/calls` with
 The [`embedded`](crates/san-mateo/examples/embedded.rs) example is a full
 app that you can run. See [Examples](#examples).
 
+### Rehearse a sync
+
+Try a sync before it writes. `POST /sync/rehearse` (scope
+`environment:syncs:execute`, MCP tool `syncs_rehearse`, or
+`SanMateo::rehearse_sync`) runs the function for one connection and tells
+what a run would add, update and delete:
+
+```bash
+curl -s -X POST "$SM/sync/rehearse" -H "Authorization: Bearer $KEY" \
+  -d '{"provider_config_key": "github", "connection_id": "c1", "sync_name": "issues"}'
+```
+
+```json
+{ "data": {
+  "sync_name": "issues", "connection_id": "c1", "provider_config_key": "github",
+  "success": true, "error": null, "complete": true,
+  "last_sync_date": "2026-12-28T08:00:00Z",
+  "calls": 3, "max_calls": 100, "limit_reached": false, "blocked": [],
+  "models": [{ "model": "Issue", "added": 1, "updated": 1, "unchanged": 240, "deleted": 0 }],
+  "changes": [
+    { "model": "Issue", "id": "77", "change": "updated", "fields": ["state", "title"] },
+    { "model": "Issue", "id": "81", "change": "added", "fields": null }
+  ],
+  "checkpoint_changed": true
+} }
+```
+
+A rehearsal saves no record, checkpoint or sync state and sends no `sync`
+webhook. It sends only read calls to the provider: a `POST` goes in
+`blocked`, the function gets an error for it, and `complete` is `false`.
+`"reset": true` starts as a first run, and `max_calls` (default 100) limits
+the provider calls. `changes` needs the scope `environment:records:read`
+too. A function that writes outside of its context, for example to a
+database of the app, must ask `ctx.is_rehearsal()` first. See
+[ADR 0061](docs/adr/0061-sync-rehearsal.md).
+
 ### Syncs and actions in WASM
 
 With the feature `wasm-functions`, a sync or an action can be a WASM

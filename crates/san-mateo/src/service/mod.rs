@@ -122,6 +122,12 @@ mod grant_path_fit;
 pub use grant_path_fit::{FitPath, GrantPathFit, MAX_FIT_PATHS, MAX_FIT_SEGMENTS, PathsKept};
 mod grant_rehearsal;
 pub use grant_rehearsal::{GrantRehearsal, MAX_REFUSED_GROUPS, RefusedCalls, RehearsalSpec};
+mod sync_rehearsal;
+pub use sync_rehearsal::{
+    BlockedCall, MAX_BLOCKED_CALLS, MAX_REHEARSED_CHANGES, ModelCounts, RecordChange,
+    RehearsedChange, SyncRehearsal, SyncRehearsalOptions,
+};
+pub(crate) use sync_rehearsal::{Checkpoint, Rehearsing};
 mod grant_tree;
 pub use grant_tree::{GrantTree, GrantTreeNode};
 mod grant_release;

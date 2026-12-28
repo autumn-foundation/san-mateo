@@ -1226,6 +1226,49 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /sync/rehearse:
+    post:
+      tags: [Syncs]
+      operationId: rehearseSync
+      x-scope: "environment:syncs:execute"
+      summary: Runs a sync for one connection with no write, and tells what a run would change.
+      description: |
+        Runs the sync function now, and waits for its end. It saves no
+        record, checkpoint or sync state, and it sends no `sync` webhook.
+        It sends only read calls to the provider (`GET`, `HEAD` and
+        `OPTIONS`, with no method override). `complete` is `false` when the
+        function failed or a call was refused: then a run can change more.
+        The function is code of the app: what it writes outside of San
+        Mateo, it writes here too. A token that expired is refreshed and
+        stored. An error of the function gives 200 with `success: false`.
+        See ADR 0061.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [provider_config_key, connection_id, sync_name]
+              properties:
+                provider_config_key: { type: string }
+                connection_id: { type: string }
+                sync_name: { type: string }
+                reset: { type: boolean, default: false, description: Start with no checkpoint and no last sync date. The stored records stay. }
+                max_calls: { type: integer, minimum: 1, maximum: 1000, default: 100, description: The most provider calls. The next call gives the function an error. }
+      responses:
+        "200":
+          description: What the run would do.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/SyncRehearsal" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /sync/pause:
     post:
       tags: [Syncs]
@@ -3607,6 +3650,58 @@ components:
                   event_type: { type: [string, "null"] }
                   body_json: { type: boolean }
   schemas:
+    SyncRehearsal:
+      type: object
+      required: [sync_name, connection_id, provider_config_key, success, error, complete, last_sync_date, calls, max_calls, limit_reached, blocked, models, changes, checkpoint_changed]
+      properties:
+        sync_name: { type: string }
+        connection_id: { type: string }
+        provider_config_key: { type: string }
+        success: { type: boolean, description: true when the function gave no error. }
+        error: { type: [string, "null"] }
+        complete: { type: boolean, description: true when the function succeeded and no call was refused. }
+        last_sync_date: { type: [string, "null"], format: date-time, description: The last sync date that the function saw. }
+        calls: { type: integer, minimum: 0, description: The provider calls that the function made. A retry does not count. }
+        max_calls: { type: integer, minimum: 1 }
+        limit_reached: { type: boolean, description: true when a call past `max_calls` was refused. }
+        blocked:
+          type: array
+          maxItems: 20
+          description: The calls that can change something. They were not sent.
+          items:
+            type: object
+            required: [method, path]
+            properties:
+              method: { type: string, description: A `GET` is here when it asks the provider for another method. }
+              path: { type: string, description: The endpoint with no query. }
+        models:
+          type: array
+          description: The counts of each model that the function wrote to, sorted by model.
+          items:
+            type: object
+            required: [model, added, updated, unchanged, deleted]
+            properties:
+              model: { type: string }
+              added: { type: integer, minimum: 0 }
+              updated: { type: integer, minimum: 0 }
+              unchanged: { type: integer, minimum: 0 }
+              deleted: { type: integer, minimum: 0 }
+        changes:
+          type: [array, "null"]
+          maxItems: 100
+          description: The first changes, in order, with no record value. null when the key does not have the scope `environment:records:read`.
+          items:
+            type: object
+            required: [model, id, change, fields]
+            properties:
+              model: { type: string }
+              id: { type: string }
+              change: { type: string, enum: [added, updated, deleted] }
+              fields:
+                type: [array, "null"]
+                description: The top-level fields that differ, for an update of a stored record that has its data. Otherwise null.
+                items: { type: string }
+        checkpoint_changed: { type: boolean, description: true when the function saved or cleared its checkpoint. }
     GrantTree:
       type: object
       properties:

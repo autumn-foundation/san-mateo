@@ -3678,6 +3678,93 @@ proof fn lemma_no_agent_does_more_than_the_access_says(
     }
 }
 
+// ---------------------------------------------------------- sync rehearsal
+
+/// The rehearsal sends the call.
+pub const REHEARSE_SEND: u8 = 0;
+/// The rehearsal refuses the call: it can change something.
+pub const REHEARSE_WRITE: u8 = 1;
+/// The rehearsal refuses the call: it sent its last call.
+pub const REHEARSE_LIMIT: u8 = 2;
+
+/// Spec: the decision on one provider call of a rehearsal.
+pub open spec fn spec_rehearsal_call(writes: bool, sent: int, max: int) -> u8 {
+    if writes {
+        REHEARSE_WRITE
+    } else if sent >= max {
+        REHEARSE_LIMIT
+    } else {
+        REHEARSE_SEND
+    }
+}
+
+/// Decides one provider call of a sync rehearsal (ADR 0061).
+pub fn rehearsal_call(writes: bool, sent: u32, max: u32) -> (r: u8)
+    ensures
+        r == spec_rehearsal_call(writes, sent as int, max as int),
+        r == REHEARSE_SEND ==> !writes && sent < max,
+{
+    if writes {
+        REHEARSE_WRITE
+    } else if sent >= max {
+        REHEARSE_LIMIT
+    } else {
+        REHEARSE_SEND
+    }
+}
+
+/// Spec: the calls that go out when a sync makes `calls`, in order. The
+/// value of a call tells if it can change something.
+pub open spec fn spec_rehearsal_sent(calls: Seq<bool>, max: int) -> Seq<bool>
+    decreases calls.len(),
+{
+    if calls.len() == 0 {
+        Seq::empty()
+    } else {
+        let before = spec_rehearsal_sent(calls.drop_last(), max);
+        if spec_rehearsal_call(calls.last(), before.len() as int, max) == REHEARSE_SEND {
+            before.push(calls.last())
+        } else {
+            before
+        }
+    }
+}
+
+/// No call that can change something goes out, and at most `max` calls go
+/// out, for each list of calls.
+proof fn lemma_rehearsal_sends_only_reads(calls: Seq<bool>, max: int)
+    requires
+        max >= 0,
+    ensures
+        spec_rehearsal_sent(calls, max).len() <= max,
+        forall|i: int|
+            0 <= i < spec_rehearsal_sent(calls, max).len() ==> !spec_rehearsal_sent(calls, max)[i],
+    decreases calls.len(),
+{
+    if calls.len() > 0 {
+        lemma_rehearsal_sends_only_reads(calls.drop_last(), max);
+    }
+}
+
+/// A sync that makes at most `max` calls, all reads, gets each of them: a
+/// rehearsal of it is the same as a run.
+proof fn lemma_rehearsal_sends_each_read_of_a_small_sync(calls: Seq<bool>, max: int)
+    requires
+        calls.len() <= max,
+        forall|i: int| 0 <= i < calls.len() ==> !calls[i],
+    ensures
+        spec_rehearsal_sent(calls, max) =~= calls,
+    decreases calls.len(),
+{
+    if calls.len() > 0 {
+        assert(!calls[calls.len() - 1]);
+        assert forall|i: int| 0 <= i < calls.drop_last().len() implies !calls.drop_last()[i] by {
+            assert(calls.drop_last()[i] == calls[i]);
+        }
+        lemma_rehearsal_sends_each_read_of_a_small_sync(calls.drop_last(), max);
+    }
+}
+
 // -------------------------------------------------------- transaction token
 
 /// The longest life of a transaction token: 5 minutes (ADR 0045).
