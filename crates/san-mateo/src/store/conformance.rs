@@ -3908,10 +3908,13 @@ pub async fn sealed_values(s: Arc<dyn Store>) {
 /// Text with U+0000: Postgres `TEXT` and `JSONB` cannot hold it.
 const NUL: &str = "a\0b";
 
-fn refused<T: std::fmt::Debug>(what: &str, result: Result<T, Error>) {
+/// The panic text has no row and no error text: a row can hold a hash or a
+/// sealed value.
+fn refused<T>(what: &str, result: Result<T, Error>) {
     match result {
-        Err(Error::Invalid(m)) => assert!(m.contains("U+0000"), "{what}: {m}"),
-        other => panic!("{what}: {other:?}"),
+        Err(Error::Invalid(m)) => assert!(m.contains("U+0000"), "{what}: another refusal"),
+        Err(e) => panic!("{what}: {}", e.code()),
+        Ok(_) => panic!("{what}: the store took the text"),
     }
 }
 
