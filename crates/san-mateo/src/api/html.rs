@@ -4,7 +4,6 @@
 //! only the inline script and style of the page.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -14,7 +13,7 @@ use serde_json::json;
 use super::{query_get, query_pairs};
 use crate::crypto::constant_time_eq;
 use crate::error::Error;
-use crate::provider::{AuthMode, Provider};
+use crate::provider::{AuthMode, FieldSchema, Provider};
 use crate::service::SanMateo;
 
 /// Escapes text for HTML content and attribute values.
@@ -334,50 +333,73 @@ async fn callback_page(
     }
 }
 
-/// Writes the inputs of a form. `described_by` is the id of the element
-/// that shows the form result, so a screen reader reads the result with
-/// each field.
+/// Writes one input of a form. The field rules of the catalog win over
+/// `label`: the title, the secret mark and whether a value is required.
+/// `name` is the name of the input, and `attributes` ends its tag. A
+/// `masked` input hides its text with no secret mark in the catalog.
+fn input(
+    name: &str,
+    label: &str,
+    schema: Option<&FieldSchema>,
+    masked: bool,
+    attributes: &str,
+) -> String {
+    let label = schema
+        .and_then(|s| s.title.as_deref())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or(label);
+    let secret = masked || schema.is_some_and(|s| s.secret.unwrap_or(false));
+    let required = !schema.is_some_and(FieldSchema::can_be_empty);
+    format!(
+        "<label>{}<input name=\"{}\" type=\"{}\"{}{attributes}></label>",
+        escape(label),
+        escape(name),
+        if secret { "password" } else { "text" },
+        if required { " required" } else { "" },
+    )
+}
+
+/// Writes the inputs of a form: the credentials `names` with their labels,
+/// then the connection config. `described_by` is the id of the element that
+/// shows the form result, so a screen reader reads the result with each
+/// field.
 fn field_inputs(provider: &Provider, names: &[(&str, &str)], described_by: Option<&str>) -> String {
     let described = described_by
         .map(|id| format!(" aria-describedby=\"{}\"", escape(id)))
         .unwrap_or_default();
     let mut out = String::new();
     for (name, label) in names {
-        let _ = write!(
-            out,
-            "<label>{}<input name=\"{}\" type=\"{}\" required{described}></label>",
-            escape(label),
-            escape(name),
-            if name.contains("password") || name.contains("secret") || name.contains("apiKey") {
-                "password"
-            } else {
-                "text"
-            }
-        );
-    }
-    for (name, schema) in &provider.connection_config {
-        if schema.automated.unwrap_or(false) {
-            continue;
+        let schema = provider.credentials.get(*name);
+        if schema.is_none_or(FieldSchema::on_form) {
+            let masked = ["password", "secret", "apiKey"]
+                .iter()
+                .any(|n| name.contains(n));
+            out.push_str(&input(name, label, schema, masked, &described));
         }
-        let label = schema.title.clone().unwrap_or_else(|| name.clone());
-        let _ = write!(
-            out,
-            "<label>{}<input name=\"params[{}]\" type=\"text\"{}{}{described}></label>",
-            escape(&label),
-            escape(name),
-            schema
-                .example
-                .as_deref()
-                .map(|e| format!(" placeholder=\"{}\"", escape(e)))
-                .unwrap_or_default(),
-            if schema.optional.unwrap_or(false) {
-                ""
-            } else {
-                " required"
-            }
-        );
+    }
+    for (name, schema) in config_fields(provider) {
+        let placeholder = schema
+            .example
+            .as_deref()
+            .map(|e| format!(" placeholder=\"{}\"", escape(e)))
+            .unwrap_or_default();
+        out.push_str(&input(
+            &format!("params[{name}]"),
+            name,
+            Some(schema),
+            false,
+            &format!("{placeholder}{described}"),
+        ));
     }
     out
+}
+
+/// The connection config fields that the person fills.
+fn config_fields(provider: &Provider) -> impl Iterator<Item = (&String, &FieldSchema)> {
+    provider
+        .connection_config
+        .iter()
+        .filter(|(_, s)| !s.automated.unwrap_or(false) && s.on_form())
 }
 
 fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provider) -> String {
@@ -403,16 +425,12 @@ fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provid
             },
             provider
                 .credentials
-                .iter()
-                .map(|(k, f)| (k.as_str(), f.title.as_deref().unwrap_or(k.as_str())))
+                .keys()
+                .map(|k| (k.as_str(), k.as_str()))
                 .collect(),
         ),
         AuthMode::OAuth2 => {
-            if provider
-                .connection_config
-                .values()
-                .all(|s| s.automated.unwrap_or(false))
-            {
+            if config_fields(provider).next().is_none() {
                 return format!(
                     "<section>{title}<a class=\"button\" href=\"{server}/oauth/connect/{}?{token_q}\">Connect</a></section>",
                     escape(key)
@@ -538,6 +556,13 @@ pub(crate) async fn connect_page(State(san): State<SanMateo>, RawQuery(q): RawQu
         if let Some(p) = san.catalog().get(&i.provider) {
             let mut shown = (*p).clone();
             shown.display_name.clone_from(&i.display_name);
+            // A session default wins over the value of the person, so the
+            // form does not ask for one.
+            if let Some(d) = session.integrations_config_defaults.get(&i.unique_key) {
+                shown
+                    .connection_config
+                    .retain(|name, _| !d.connection_config.contains_key(name));
+            }
             sections.push_str(&integration_section(&san, &token, &i.unique_key, &shown));
         }
     }
