@@ -764,6 +764,26 @@ impl SanMateo {
         &self,
         token: &str,
         integration: &str,
+        request: ProxyRequest,
+    ) -> Result<ProxyResponse> {
+        // PROSPECT arm B: the full call in a tracked task.
+        if prospect_arm() == b'B' {
+            let san = self.clone();
+            let (token, integration) = (token.to_owned(), integration.to_owned());
+            return self
+                .spawn_tracked_with_result(async move {
+                    san.grant_proxy_here(&token, &integration, request).await
+                })
+                .await
+                .map_err(|_| Error::Internal("the grant call task stopped".to_owned()))?;
+        }
+        self.grant_proxy_here(token, integration, request).await
+    }
+
+    async fn grant_proxy_here(
+        &self,
+        token: &str,
+        integration: &str,
         mut request: ProxyRequest,
     ) -> Result<ProxyResponse> {
         let grant = self.grant_by_token(token).await?;
@@ -785,6 +805,7 @@ impl SanMateo {
             mut log,
             chain,
             txn,
+            mut guard,
         } = self
             .admit_grant_call(
                 grant,
@@ -794,6 +815,12 @@ impl SanMateo {
                 (Some(&mut request), None),
             )
             .await?;
+        // PROSPECT arm D: one entry before the send. The entry after the
+        // reply has a new id and stands in for the UPDATE of the status.
+        if prospect_arm() == b'D' {
+            self.inner.store.insert_grant_call(log.clone()).await?;
+            log.id = self.inner.entropy.uuid();
+        }
         let txn = txn.map(|current| TxnTokens {
             chain: &chain,
             call: txn_call(&log, call.needs_write()),
@@ -812,7 +839,15 @@ impl SanMateo {
             log.verdict = *verdict;
         }
         log.status = result.as_ref().ok().map(|r| r.status);
+        // PROSPECT arm C: the guard has the final entry, with the same id,
+        // until the write ended.
+        if let Some(g) = &mut guard {
+            g.row = Some(log.clone());
+        }
         self.log_grant_call(log).await;
+        if let Some(g) = &mut guard {
+            g.row = None;
+        }
         result
     }
 
@@ -1035,6 +1070,11 @@ impl SanMateo {
             }
         }
         let charges = chain_charges(&chain, integration);
+        // PROSPECT arm C: armed just before the charge.
+        let mut guard = (prospect_arm() == b'C').then(|| CallGuard {
+            san: self.clone(),
+            row: Some(log.clone()),
+        });
         if !self.inner.store.charge_grants(&charges, now).await? {
             // Another call took the last call or the last window slot. Say
             // which one.
@@ -1044,7 +1084,14 @@ impl SanMateo {
             } else {
                 GRANT_EXHAUSTED
             };
-            return refuse(log, verdict).await;
+            if let Some(row) = guard.as_mut().and_then(|g| g.row.as_mut()) {
+                row.verdict = verdict;
+            }
+            let refused = refuse(log, verdict).await;
+            if let Some(g) = &mut guard {
+                g.row = None;
+            }
+            return refused;
         }
         self.signal_exhausted(&env, &ids).await?;
         Ok(Admitted {
@@ -1053,6 +1100,7 @@ impl SanMateo {
             log,
             chain,
             txn,
+            guard,
         })
     }
 
@@ -1516,6 +1564,36 @@ struct Admitted {
     /// The transaction token of the first send, when the integration gets
     /// one.
     txn: Option<SignedTxnToken>,
+    /// PROSPECT arm C.
+    guard: Option<CallGuard>,
+}
+
+/// PROSPECT: the arm of the assay, read once. `A` is the code of `main`.
+fn prospect_arm() -> u8 {
+    static ARM: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ARM.get_or_init(|| {
+        std::env::var("PROSPECT_HANGUP")
+            .ok()
+            .and_then(|v| v.bytes().next())
+            .unwrap_or(b'A')
+    })
+}
+
+/// PROSPECT arm C: writes the entry in a tracked task when the call is
+/// dropped before its entry is written.
+struct CallGuard {
+    san: SanMateo,
+    row: Option<GrantCallRow>,
+}
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        if let Some(row) = self.row.take() {
+            let san = self.san.clone();
+            self.san
+                .spawn_tracked(async move { san.log_grant_call(row).await });
+        }
+    }
 }
 
 /// The facts of the call of `log` for its transaction tokens.
