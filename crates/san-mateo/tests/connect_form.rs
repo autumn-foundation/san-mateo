@@ -20,7 +20,7 @@ use san_mateo::{
 use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 
-const CATALOG: &str = r"
+const CATALOG: &str = r#"
 key_as_user:
     display_name: Key As User
     auth_mode: BASIC
@@ -88,7 +88,18 @@ shop:
         shop: {type: string, title: Shop, pattern: '^[a-z]+$'}
         kind: {type: string, title: '', hidden: true, default_value: seller}
     proxy: {base_url: https://api.example.com}
-";
+guided:
+    display_name: Guided
+    auth_mode: API_KEY
+    credentials:
+        apiKey: {type: string, title: API Key, description: 'Settings > <i>Keys</i>.'}
+    connection_config:
+        a_site: {type: string, title: Site, prefix: 'https://', suffix: .example.com}
+        b_region: {type: string, title: Region, enum: [us, 'e"u'], description: Your region}
+        c_plan: {type: string, title: Plan, enum: [free, pro], default_value: pro}
+        d_kind: {type: string, title: Kind, enum: [x, y], optional: true, description: Kind}
+    proxy: {base_url: https://api.example.com}
+"#;
 
 async fn ready() -> Harness {
     let h = harness_with_catalog(Registry::new(), CATALOG);
@@ -101,6 +112,7 @@ async fn ready() -> Harness {
         "machine",
         "twostep",
         "shop",
+        "guided",
     ] {
         let oauth = key == "shop";
         let new = NewIntegration {
@@ -327,4 +339,33 @@ async fn the_token_modes_send_the_catalog_default() {
         panic!("not OAUTH2_CC credentials")
     };
     assert_eq!(stored.client_secret, Secret::new("none"));
+}
+
+#[tokio::test]
+async fn a_form_shows_the_help_the_choices_and_the_fixed_text() {
+    let h = ready().await;
+    let html = page(&h, "guided", json!({})).await;
+    // The help is markup-safe, and the input names it before the result.
+    for want in [
+        "<input name=\"apiKey\" type=\"password\" required \
+         aria-describedby=\"hint-guided-apiKey result-guided\"></label>\
+         <p class=\"hint\" id=\"hint-guided-apiKey\">Settings &gt; &lt;i&gt;Keys&lt;/i&gt;.</p>",
+        "<label>Site<span class=\"row\"><span>https://</span>\
+         <input name=\"params[a_site]\" type=\"text\" required aria-describedby=\"result-guided\">\
+         <span>.example.com</span></span></label>",
+        // A required choice starts empty, so the person must choose.
+        "<select name=\"params[b_region]\" required \
+         aria-describedby=\"hint-guided-params[b_region] result-guided\">\
+         <option value=\"\">Choose a value</option>\
+         <option>us</option><option>e&quot;u</option></select>",
+        // A default is the first choice of the person.
+        "<select name=\"params[c_plan]\" aria-describedby=\"result-guided\">\
+         <option>free</option><option selected>pro</option></select>",
+        // An optional choice can stay empty. Help that repeats the label is
+        // not shown.
+        "<select name=\"params[d_kind]\" aria-describedby=\"result-guided\">\
+         <option value=\"\">No value</option><option>x</option><option>y</option></select>",
+    ] {
+        assert!(html.contains(want), "no {want} in {html}");
+    }
 }

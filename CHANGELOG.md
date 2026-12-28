@@ -112,7 +112,11 @@ version change can break the API.
   catalog title, does not require a field that can be empty, and masks a
   `secret` field. It also leaves out a connection config field that
   `integrations_config_defaults` of the session sets. The connect calls
-  fill an empty credential field with its `default_value`. `FieldSchema`
+  fill an empty credential field with its `default_value`. The form also
+  shows the catalog `description` as help text, a closed set of values
+  (`enum`) as a list, and the `prefix` and `suffix` around the input. An
+  RSA private key that lost its line breaks in a one-line input, or has
+  them as `\n` text, signs again. `FieldSchema`
   has the new field `hidden`: add it to a struct literal that names each
   field. (#225)
 - **A header value that is not ASCII goes through the proxy with `http`
