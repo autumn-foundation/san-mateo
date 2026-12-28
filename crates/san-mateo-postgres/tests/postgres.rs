@@ -1156,6 +1156,106 @@ async fn the_grant_call_seq_migration_keeps_the_place_of_old_cursors() {
         .unwrap();
 }
 
+/// Waits until the backend `pid` waits for a lock.
+async fn wait_for_lock(url: &str, pid: i32) {
+    use diesel::sql_types::{Bool, Integer};
+    use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl as _};
+    #[derive(diesel::QueryableByName)]
+    struct Waits {
+        #[diesel(sql_type = Bool)]
+        waits: bool,
+    }
+    let mut admin = AsyncPgConnection::establish(url).await.unwrap();
+    for _ in 0..500 {
+        let w = diesel::sql_query(
+            "SELECT coalesce(wait_event_type = 'Lock', false) AS waits \
+             FROM pg_stat_activity WHERE pid = $1",
+        )
+        .bind::<Integer, _>(pid)
+        .get_result::<Waits>(&mut admin)
+        .await
+        .unwrap();
+        if w.waits {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the backend {pid} did not wait for a lock");
+}
+
+/// A prune waits for another writer of its records, then uses the rows that
+/// the writer left. A key rotation changes only the sealed data: the prune
+/// empties the new row version. A save moves the record after the cursor:
+/// the record keeps its data.
+#[tokio::test]
+async fn a_prune_uses_the_rows_that_a_concurrent_writer_left() {
+    use diesel::sql_types::Uuid as SqlUuid;
+    use diesel_async::{
+        AsyncConnection as _, AsyncPgConnection, RunQueryDsl as _, SimpleAsyncConnection as _,
+    };
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+        return;
+    };
+    let s = PgStore::connect(&url, 1).unwrap();
+    s.migrate().await.unwrap();
+    let at = |secs| Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap();
+    for (limit, more) in [(10, false), (2, false), (1, true)] {
+        let conn = new_connection(&s).await;
+        for (i, ext) in ["resealed", "saved", "same"].into_iter().enumerate() {
+            let w = writes(conn, ext, 1, "h1");
+            s.upsert_records(conn, "m", w, at(i64::try_from(i).unwrap()))
+                .await
+                .unwrap();
+        }
+        let query = RecordQuery {
+            model: "m".into(),
+            limit: 10,
+            ..RecordQuery::default()
+        };
+        let last = s.list_records(conn, &query).await.unwrap().pop().unwrap();
+        let until = san_mateo::records::Cursor {
+            updated_at_us: last.updated_at.timestamp_micros(),
+            id: last.id,
+        };
+        let pid = pool_pid(&s).await;
+
+        let mut other = AsyncPgConnection::establish(&url).await.unwrap();
+        other.batch_execute("BEGIN").await.unwrap();
+        for sql in [
+            "UPDATE sm_records SET data = 'sm1.new.x' \
+             WHERE connection = $1 AND external_id = 'resealed0'",
+            "UPDATE sm_records SET data = 'sm1.k.new', updated_at = updated_at + interval '1 day' \
+             WHERE connection = $1 AND external_id = 'saved0'",
+        ] {
+            let n = diesel::sql_query(sql)
+                .bind::<SqlUuid, _>(conn)
+                .execute(&mut other)
+                .await
+                .unwrap();
+            assert_eq!(n, 1);
+        }
+        let (pruned, ()) = tokio::join!(s.prune_records(conn, "m", until, limit, at(60)), async {
+            wait_for_lock(&url, pid).await;
+            other.batch_execute("COMMIT").await.unwrap();
+        });
+        let n = u64::from(limit.min(2));
+        assert_eq!(pruned.unwrap(), (n, more), "limit {limit}");
+        let rows = s.list_records(conn, &query).await.unwrap();
+        let left: Vec<_> = rows
+            .iter()
+            .filter(|r| !r.data.is_empty())
+            .map(|r| r.external_id.as_str())
+            .collect();
+        let want: &[&str] = if more {
+            &["same0", "saved0"]
+        } else {
+            &["saved0"]
+        };
+        assert_eq!(left, want, "limit {limit}");
+    }
+}
+
 /// The key ring key of the tests in this file, random for each process.
 /// `CodeQL` (`rust/hard-coded-cryptographic-value`) reports a key in the
 /// source, also in a test.

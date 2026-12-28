@@ -1690,6 +1690,8 @@ struct Counts {
     audit_grants: cursor_reads::Reads,
     /// The reads that tell whether a prune left more records.
     prune_more: cursor_reads::Reads,
+    /// The writes of the small prunes: 20 records for each call.
+    prune_writes: cursor_reads::Reads,
     /// The webhook signing key reads of all workloads.
     key_reads: u64,
     /// The reads of all grants of the environment.
@@ -1947,6 +1949,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         audit_pages: cursor.audit,
         audit_grants: cursor.audit_grants,
         prune_more: cursor.prune_more,
+        prune_writes: cursor.prune_writes,
         key_reads,
         grant_lists,
         grant_cost: grant_reads_m.profile.values().map(|s| s.cost).sum(),
@@ -2034,6 +2037,7 @@ async fn main() {
                 audit_pages,
                 audit_grants,
                 prune_more,
+                prune_writes,
                 key_reads,
                 grant_lists,
                 grant_cost,
@@ -2107,15 +2111,28 @@ async fn main() {
                 record_pages.calls,
                 record_pages.cost
             );
-            // A prune that finds fewer records than its limit left none, and
-            // the other calls look only after the last pruned record. So
-            // the cost does not grow with the pruned records.
+            // A prune reads one record more than its limit to tell if some
+            // are left. So a second read, when there is one, must not cost
+            // the pruned records.
             assert!(
                 prune_more.cost <= prune_more.calls * 40,
                 "{}: {} reads for more records to prune cost {}",
                 probe.name(),
                 prune_more.calls,
                 prune_more.cost
+            );
+            // The write of a small prune costs its 20 records: not the
+            // other records of the table.
+            let limit = match probe {
+                Probe::Sqlite { .. } => 700,
+                Probe::Postgres { .. } => 400,
+            };
+            assert!(
+                prune_writes.cost <= prune_writes.calls * limit,
+                "{}: {} small prune writes cost {}",
+                probe.name(),
+                prune_writes.calls,
+                prune_writes.cost
             );
             // A page of the audit export reads its grants, then the grants
             // above them, with one statement for each level of a chain: not
