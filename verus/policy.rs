@@ -2604,9 +2604,17 @@ proof fn lemma_narrowed_tools_never_widen(parent: Set<int>, asked: Set<int>, t: 
 {
 }
 
-/// Spec: a running window holds the call at `now`.
+/// The least time that a call can be older than the start of a rate window
+/// and still count in it: 60 seconds.
+pub const RATE_CLOCK_SLACK_MS: u64 = 60_000;
+
+/// Spec: a running window holds the call at `now`. A call that is older
+/// than the start was overtaken, and the window holds it too. Only a call
+/// that is older by more than a window and the slack is outside: the clock
+/// went back.
 pub open spec fn spec_window_open(now: int, has_window: bool, start: int, window: int) -> bool {
-    has_window && now >= start && now - start < window
+    has_window && now - start < window && (start - now <= window || start - now
+        <= RATE_CLOCK_SLACK_MS)
 }
 
 /// Charges one call against a rate window, and returns `(allowed, start,
@@ -2622,7 +2630,10 @@ pub fn rate_window_charge(
     ensures
         !r.0 ==> r.1 == start_ms && r.2 == uses,
         r.0 ==> 1 <= r.2 <= calls,
-        r.0 ==> r.1 <= now_ms,
+        r.0 ==> r.1 == start_ms || r.1 == now_ms,
+        // An overtaken call never opens the window again.
+        has_window && now_ms < start_ms && start_ms - now_ms <= RATE_CLOCK_SLACK_MS ==> r.1
+            == start_ms && r.2 >= uses,
         spec_window_open(now_ms as int, has_window, start_ms as int, window_ms as int) && r.0
             ==> r.1 == start_ms && r.2 == uses + 1,
         spec_window_open(now_ms as int, has_window, start_ms as int, window_ms as int) && uses
@@ -2632,7 +2643,17 @@ pub fn rate_window_charge(
         !spec_window_open(now_ms as int, has_window, start_ms as int, window_ms as int) && r.0
             ==> r.1 == now_ms && r.2 == 1,
 {
-    if !has_window || now_ms < start_ms || now_ms - start_ms >= window_ms {
+    let slack = if window_ms > RATE_CLOCK_SLACK_MS {
+        window_ms
+    } else {
+        RATE_CLOCK_SLACK_MS
+    };
+    let ended = if now_ms < start_ms {
+        start_ms - now_ms > slack
+    } else {
+        now_ms - start_ms >= window_ms
+    };
+    if !has_window || ended {
         if calls == 0 {
             (false, start_ms, uses)
         } else {
@@ -2674,7 +2695,17 @@ pub open spec fn rate_window_charge_spec(
     calls: u64,
     window_ms: u64,
 ) -> (bool, u64, u64) {
-    if !has_window || now_ms < start_ms || now_ms - start_ms >= window_ms {
+    let slack = if window_ms > RATE_CLOCK_SLACK_MS {
+        window_ms
+    } else {
+        RATE_CLOCK_SLACK_MS
+    };
+    let ended = if now_ms < start_ms {
+        start_ms - now_ms > slack
+    } else {
+        now_ms - start_ms >= window_ms
+    };
+    if !has_window || ended {
         if calls == 0 {
             (false, start_ms, uses)
         } else {

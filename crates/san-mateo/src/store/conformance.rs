@@ -2577,6 +2577,14 @@ pub async fn grant_rate_windows(s: Arc<dyn Store>) {
     assert!(!s.charge_grants(&other, t(902)).await.unwrap());
     assert_eq!(s.list_grant_windows(&[child.id]).await.unwrap().len(), 2);
 
+    // A call that read the time before the window started, and is charged
+    // after it, counts in the window. It does not open the window again.
+    assert!(!s.charge_grants(&both(5), t(99)).await.unwrap());
+    assert!(!s.charge_grants(&both(5), t(400)).await.unwrap());
+    let rows = s.list_grant_windows(&[child.id]).await.unwrap();
+    let linear = rows.iter().find(|w| w.integration == "linear").unwrap();
+    assert_eq!((linear.window_start, linear.uses), (t(100), 2));
+
     // A new window starts when the last one ended.
     assert!(s.charge_grants(&both(5), t(1_100)).await.unwrap());
     let rows = s.list_grant_windows(&[child.id]).await.unwrap();

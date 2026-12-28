@@ -495,8 +495,9 @@ pub struct GrantWindowRow {
 /// Charges one rate window with [`crate::policy::rate_window_charge`].
 ///
 /// `row` is the stored window, if any. Returns the new state, or `None`
-/// when the window refuses the call. Each store calls this inside the
-/// transaction of the charge, so the proved kernel decides.
+/// when the window refuses the call. `at` can be before the start of the
+/// window, when another call overtook this one. Each store calls this
+/// inside the transaction of the charge, so the proved kernel decides.
 #[must_use]
 pub fn charge_window(
     row: Option<&GrantWindowRow>,

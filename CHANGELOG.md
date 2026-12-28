@@ -102,6 +102,13 @@ version change can break the API.
 
 ### Fixed
 
+- **Overlapping calls do not pass the rate window of a grant.** A call
+  that other calls overtook, for example while it waited for the policy
+  engine, set the window back to one use. Then the grant sent more calls
+  than its `rate`. Now such a call counts in the window that it finds
+  (`policy::rate_window_charge`, proved with Verus), and the charge reads
+  the time after the policy engine replies. `rate` is not in a release
+  yet. (#196)
 - **A header value that is not ASCII goes through the proxy with `http`
   1.6.** `http` 1.6.0 refuses such text in `HeaderValue::from_str`. After
   a `cargo update`, `ReqwestTransport` refused a call with such a header
