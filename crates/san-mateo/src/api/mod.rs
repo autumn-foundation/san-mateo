@@ -36,6 +36,7 @@ use crate::store::ConnectionFilter;
 
 mod dpop;
 mod grant_approvals;
+mod grant_items;
 mod grant_mcp;
 mod grants;
 mod html;

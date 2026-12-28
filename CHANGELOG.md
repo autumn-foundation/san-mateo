@@ -580,6 +580,13 @@ version change can break the API.
 
 ### Changed
 
+- **The grant list, the grant tree and the call log make no JSON value for
+  each item.** `GET /grants`, `GET /grants/{id}/tree`, `GET /grant/tree`,
+  `GET /grants/access` and `GET /grants/{id}/calls` write each item from
+  its row. The replies keep their bytes. `cargo xtask bench grant_reads`
+  (a list of 400 grants, a tree of 4 and a log of 100 calls): instructions
+  -53.8 %, heap blocks -75.2 %, heap bytes -49.5 %
+  (`docs/perf/grant_reads/README.md`).
 - **A poll of the pending approval requests reads no old requests.** A
   store keeps each approval request, and a request with no decision keeps
   the state `pending`. So `GET /grant-approvals?status=pending` read back
