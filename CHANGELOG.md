@@ -354,7 +354,9 @@ version change can break the API.
   gets a new host, so a deploy step can stop. It writes nothing.
   `SanMateo::catalog_diff`, `CatalogDiff` and `CatalogVerdict` in Rust.
   `policy::catalog_change` and `policy::catalog_blocks`, proved in Verus
-  never to hide a new host. ADR 0054.
+  never to hide a new host. A URL whose text does not show for certain
+  which host the HTTP client uses, for example one with a `\` before an
+  `@`, is a new host (issue #204). ADR 0054.
 - **Camel steps through a grant.** `SanMateoComponent::with_caller` takes a
   `ProviderCaller` in place of a `SanMateo`, so a `san-mateo:` step calls
   through a grant, in the same process or against a hosted San Mateo. The
