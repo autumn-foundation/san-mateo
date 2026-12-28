@@ -102,6 +102,16 @@ version change can break the API.
 
 ### Fixed
 
+- **The health report asks for a reconnect when no refresh can help.**
+  `GET /health/connections` gave `expired` and the step `refresh` for an
+  expired token with no refresh token, but no read and no sweep can renew
+  it. Now such a connection has the new state `lapsed` and the step
+  `reconnect`, and it comes before `failing`. `counts` has the new field
+  `lapsed`. A row from before the `refreshable` column shows as `expired`
+  until the refresh sweep corrects it. `HealthState::Lapsed` and
+  `HealthCounts::lapsed` are new, so a `match` or a struct literal needs
+  them. `policy::connection_health` has the new argument `refreshable`,
+  and `HEALTH_EXHAUSTED` is now 5. (#216)
 - **A header value that is not ASCII goes through the proxy with `http`
   1.6.** `http` 1.6.0 refuses such text in `HeaderValue::from_str`. After
   a `cargo update`, `ReqwestTransport` refused a call with such a header

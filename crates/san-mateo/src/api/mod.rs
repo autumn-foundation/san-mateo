@@ -1231,6 +1231,7 @@ async fn connection_health(
             "idle": c.idle,
             "expired": c.expired,
             "failing": c.failing,
+            "lapsed": c.lapsed,
             "exhausted": c.exhausted,
         },
         "attention": attention,

@@ -21,6 +21,16 @@ use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 
 async fn import(h: &Harness, key: &str, id: &str, expires_in: Option<Duration>) {
+    import_with(h, key, id, expires_in, Some("rt-health")).await;
+}
+
+async fn import_with(
+    h: &Harness,
+    key: &str,
+    id: &str,
+    expires_in: Option<Duration>,
+    refresh_token: Option<&str>,
+) {
     let now = now(h);
     h.san
         .import_connection(
@@ -30,7 +40,7 @@ async fn import(h: &Harness, key: &str, id: &str, expires_in: Option<Duration>) 
                 provider_config_key: key.into(),
                 credentials: Credentials::OAuth2(OAuth2Credentials {
                     access_token: "at-health".into(),
-                    refresh_token: Some("rt-health".into()),
+                    refresh_token: refresh_token.map(Into::into),
                     expires_at: expires_in.map(|d| now + d),
                     raw: json!({}),
                 }),
@@ -372,7 +382,7 @@ async fn the_route_gives_the_report_as_json() {
     assert_eq!(data["idle_days"], 30);
     assert_eq!(
         data["counts"],
-        json!({"healthy": 1, "idle": 1, "expired": 1, "failing": 1, "exhausted": 1})
+        json!({"healthy": 1, "idle": 1, "expired": 1, "failing": 1, "lapsed": 0, "exhausted": 1})
     );
     let attention = data["attention"].as_array().unwrap();
     assert_eq!(attention.len(), 4);
@@ -389,6 +399,84 @@ async fn the_route_gives_the_report_as_json() {
     let text = body.to_string();
     assert!(!text.contains("at-health"), "the reply holds a token");
     assert!(!text.contains("rt-health"), "the reply holds a token");
+}
+
+/// `(connection_id, state, next_step)` of each item of the route.
+async fn steps(h: &Harness) -> Vec<(String, String, String)> {
+    let (status, body) = get(h, "/health/connections", SECRET).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    body["data"]["attention"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                text(&c["connection_id"]),
+                text(&c["state"]),
+                text(&c["next_step"]),
+            )
+        })
+        .collect()
+}
+
+/// No read can renew an expired token with no refresh token. Only the end
+/// user can, so the report asks for a reconnect. (#216)
+#[tokio::test]
+async fn an_expired_token_with_no_refresh_token_asks_for_a_reconnect() {
+    let h = ready().await;
+    let hour = Some(Duration::hours(1));
+    import_with(&h, "crm", "none", hour, None).await;
+    import_with(&h, "crm", "empty", hour, Some("")).await;
+    import(&h, "crm", "renewable", hour).await;
+    import(&h, "crm", "failing", hour).await;
+    import(&h, "crm", "dead", hour).await;
+    set_failures(&h, "crm", "failing", 2, false).await;
+    set_failures(&h, "crm", "dead", 4, true).await;
+    assert_eq!(steps(&h).await.len(), 2, "no token is expired yet");
+
+    h.clock.advance(Duration::hours(2));
+    let want = [
+        ("dead", "exhausted", "reconnect"),
+        ("empty", "lapsed", "reconnect"),
+        ("none", "lapsed", "reconnect"),
+        ("failing", "failing", "watch"),
+        ("renewable", "expired", "refresh"),
+    ]
+    .map(|(id, state, step)| (id.to_owned(), state.to_owned(), step.to_owned()));
+    assert_eq!(steps(&h).await, want);
+    let (_, body) = get(&h, "/health/connections", SECRET).await;
+    assert_eq!(
+        body["data"]["counts"],
+        json!({"healthy": 0, "idle": 0, "expired": 1, "failing": 1, "lapsed": 2, "exhausted": 1})
+    );
+
+    // The reconnect is the step that works.
+    import(&h, "crm", "none", Some(Duration::hours(1))).await;
+    assert!(steps(&h).await.iter().all(|(id, ..)| id != "none"));
+}
+
+/// A row from before the `refreshable` column says that a refresh can renew
+/// it. The refresh sweep corrects the row, and then the report. (#216)
+#[tokio::test]
+async fn the_sweep_corrects_the_state_of_an_old_row() {
+    let h = ready().await;
+    import_with(&h, "crm", "old", Some(Duration::hours(1)), None).await;
+    let mut row = h
+        .store
+        .get_connection("dev", "crm", "old")
+        .await
+        .unwrap()
+        .unwrap();
+    row.refreshable = true;
+    h.store.update_connection(&row).await.unwrap().unwrap();
+    h.clock.advance(Duration::hours(2));
+    assert_eq!(steps(&h).await[0].1, "expired");
+    h.san
+        .refresh_due(std::time::Duration::from_secs(300), 10)
+        .await
+        .unwrap();
+    assert_eq!(steps(&h).await[0].1, "lapsed");
 }
 
 #[tokio::test]
