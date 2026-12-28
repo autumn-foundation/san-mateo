@@ -75,6 +75,28 @@ async fn sends_method_headers_and_body() {
     assert_eq!(res.header_value("x-seen-auth"), Some("Bearer tok"));
 }
 
+/// `http` 1.6 refuses text that is not ASCII in `HeaderValue::from_str`.
+/// RFC 9110, section 5.5 permits these bytes, and `http` 1.5 sent them.
+#[tokio::test]
+async fn sends_a_header_value_that_is_not_ascii() {
+    let app = Router::new().route(
+        "/name",
+        post(|headers: HeaderMap| async move { headers["x-name"].as_bytes().to_vec() }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let t = transport(1024);
+    let post = |value: &str| {
+        t.send(HttpRequest::new("POST", format!("http://{addr}/name")).header("x-name", value))
+    };
+    assert_eq!(post("résumé").await.unwrap().body, "résumé".as_bytes());
+    assert!(
+        matches!(post("a\r\nb: c").await, Err(TransportError::Invalid(_))),
+        "a control character stays out"
+    );
+}
+
 #[tokio::test]
 async fn never_follows_redirects() {
     let base = serve().await;

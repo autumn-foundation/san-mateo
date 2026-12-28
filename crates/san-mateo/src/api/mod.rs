@@ -1996,9 +1996,10 @@ fn proxy_response(reply: crate::proxy::ProxyResponse) -> Response {
         if k.eq_ignore_ascii_case(crate::caller::ERROR_HEADER) {
             continue;
         }
+        // `from_str` refuses text that is not ASCII, from `http` 1.6 on.
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(&v),
+            HeaderValue::from_bytes(v.as_bytes()),
         ) {
             res.headers_mut().append(name, value);
         }
