@@ -470,3 +470,55 @@ async fn authorization_details_make_a_grant() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {r}");
     }
 }
+
+/// The preflight gives the verdict of the proxy for a path with a query
+/// string. The rules see the path only, and a query that asks for another
+/// method is refused.
+#[tokio::test]
+async fn the_check_and_the_proxy_agree_on_a_path_with_a_query() {
+    let h = ready().await;
+    connect_crm(&h, "at-1", None, None).await;
+    stub(&h);
+    let listed = json!([{"key": "crm", "write": true, "paths": ["/v3/notes", "/v3/*/7"]}]);
+    let open = json!([{"key": "crm", "write": true}]);
+    for query in [
+        "",
+        "?",
+        "?state=open",
+        "?x=/b",
+        "?x=/../b",
+        "?a=1?b=2",
+        "?_method=GET",
+    ] {
+        h.http.reply(
+            "GET",
+            &format!("{NOTES}{query}"),
+            HttpResponse::json(200, &json!([])),
+        );
+    }
+    for (rules, path, refusal) in [
+        (&listed, "/v3/notes", None),
+        (&listed, "/v3/notes?", None),
+        (&listed, "/v3/notes?state=open", None),
+        (&listed, "/v3/notes?x=/b", None),
+        (&listed, "/v3/notes?x=/../b", None),
+        (&listed, "/v3/notes?a=1?b=2", None),
+        (&listed, "/v3/notes?_method=GET", None),
+        (&listed, "/v3/notes?_method=DELETE", Some("grant_method")),
+        (&listed, "/v3/contacts?x=/v3/notes", Some("grant_path")),
+        (&listed, "/v3/contacts?_method=DELETE", Some("grant_path")),
+        (&listed, "/v3/deals/8?x=/7", Some("grant_path")),
+        (&open, "/v3/notes?state=open", None),
+        (&open, "/v3/notes?_method=DELETE", Some("grant_method")),
+    ] {
+        let (_, token, _) = new_grant(&h, rules.clone()).await;
+        let c = check(&h, &token, json!({"integration": "crm", "path": path})).await;
+        assert_eq!(c["refusal"], json!(refusal), "check {path}");
+        assert_eq!(c["allowed"], refusal.is_none(), "check {path}");
+        let (status, r) = proxy(&h, &token, "GET", path).await;
+        match refusal {
+            None => assert_eq!(status, StatusCode::OK, "proxy {path}: {r}"),
+            Some(code) => assert_eq!(r["error"]["code"], code, "proxy {path}"),
+        }
+    }
+}

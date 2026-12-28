@@ -133,6 +133,12 @@ version change can break the API.
   its own statement: up to some hundred for one page. Now it sends one
   statement for each level of the longest grant chain. The events do not
   change. New `Store::get_grants`, with a default for a store of your own.
+- **The grant check reads a path with a query string as the proxy does.**
+  `POST /grant/check` compared the query string with the path rules, so
+  `/issues?state=open` got `grant_path` while the grant proxy allowed the
+  call. Now the rules see the path only. A query that asks for another
+  method, for example `?_method=DELETE`, gives `grant_method`, as in the
+  proxy. The `path` of the check is not in a release yet. (#197)
 
 ### Security
 

@@ -287,7 +287,10 @@ pub enum GrantCall<'a> {
     Proxy {
         /// The HTTP method.
         method: &'a str,
-        /// The path, without the query string.
+        /// The path, without the query string. Only
+        /// [`crate::SanMateo::grant_preflight_call`] also takes a path with
+        /// one: it cuts the query, and refuses one that asks for another
+        /// method.
         path: Option<&'a str>,
     },
     /// A tool (action) call. It counts as a call that can change
