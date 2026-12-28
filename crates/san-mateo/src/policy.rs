@@ -1317,6 +1317,34 @@ pub const fn agent_access(so_far: u8, standing: u8, may_write: bool) -> u8 {
     }
 }
 
+// ----------------------------------------------------------- sync rehearsal
+
+/// The rehearsal sends the call.
+pub const REHEARSE_SEND: u8 = 0;
+/// The rehearsal refuses the call: it can change something.
+pub const REHEARSE_WRITE: u8 = 1;
+/// The rehearsal refuses the call: it sent its last call.
+pub const REHEARSE_LIMIT: u8 = 2;
+
+/// Decides one provider call of a sync rehearsal (ADR 0061).
+///
+/// `writes` tells if the call can change something. `sent` is the number of
+/// calls that the rehearsal sent before, and `max` the most that it sends.
+///
+/// The Verus spec proves, for each list of calls, that no call that can
+/// change something goes out, that at most `max` calls go out, and that a
+/// sync with at most `max` calls, all reads, gets each of them.
+#[must_use]
+pub const fn rehearsal_call(writes: bool, sent: u32, max: u32) -> u8 {
+    if writes {
+        REHEARSE_WRITE
+    } else if sent >= max {
+        REHEARSE_LIMIT
+    } else {
+        REHEARSE_SEND
+    }
+}
+
 // -------------------------------------------------------- transaction token
 
 /// The longest life of a transaction token: 5 minutes (ADR 0045).
@@ -2414,6 +2442,7 @@ mod tests {
             "integration_loss",
             "delete_impact",
             "agent_access",
+            "rehearsal_call",
             "key_state",
             "catalog_change",
             "catalog_blocks",
@@ -2461,6 +2490,15 @@ mod tests {
         assert_eq!(agent_access(FIT_READ, GRANT_ALLOW, true), FIT_WRITE);
         assert_eq!(agent_access(FIT_READ, GRANT_EXPIRED, true), FIT_READ);
         assert_eq!(agent_access(FIT_WRITE, GRANT_ALLOW, false), FIT_WRITE);
+    }
+
+    #[test]
+    fn a_rehearsal_sends_reads_up_to_its_limit() {
+        assert_eq!(rehearsal_call(false, 0, 1), REHEARSE_SEND);
+        assert_eq!(rehearsal_call(false, 1, 1), REHEARSE_LIMIT);
+        assert_eq!(rehearsal_call(true, 0, 1), REHEARSE_WRITE);
+        assert_eq!(rehearsal_call(true, 1, 1), REHEARSE_WRITE);
+        assert_eq!(rehearsal_call(false, 0, 0), REHEARSE_LIMIT);
     }
 
     #[test]

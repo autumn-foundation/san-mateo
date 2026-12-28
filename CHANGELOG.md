@@ -80,6 +80,14 @@ version change can break the API.
   each grant of the end user and end each sign-in to `/grant/mcp`, also one
   whose access token is expired. New `policy::agent_access`: `verus/policy.rs`
   proves that the access never hides what a grant can do. ADR 0060.
+- **Rehearse a sync.** `POST /sync/rehearse` (scope
+  `environment:syncs:execute`, MCP tool `syncs_rehearse`) and
+  `SanMateo::rehearse_sync` run a sync function for one connection and tell
+  which records a run would add, update and delete, and which fields
+  differ. A rehearsal saves nothing, sends no `sync` webhook, and sends
+  only read calls to the provider. New `SyncContext::is_rehearsal`. New
+  `policy::rehearsal_call`: `verus/policy.rs` proves that no call that can
+  change something goes out. ADR 0061.
 - **A GitHub App in the `[san_mateo]` table.** `integration.app_link` is
   the public link of the app. `apply_integrations` puts it in
   `custom.app_link` and keeps the other custom keys. A file with no

@@ -305,6 +305,26 @@ impl SanMateo {
         request: ProxyRequest,
         options: PaginateOptions,
     ) -> Result<Vec<Value>> {
+        self.paginate_through(env, key, request, options, |page| {
+            self.proxy(env, key, page)
+        })
+        .await
+    }
+
+    /// Reads all pages as [`SanMateo::paginate`], with `send` for the call
+    /// of each page.
+    pub(crate) async fn paginate_through<F, R>(
+        &self,
+        env: &str,
+        key: &ConnectionKey,
+        request: ProxyRequest,
+        options: PaginateOptions,
+        send: F,
+    ) -> Result<Vec<Value>>
+    where
+        F: Fn(ProxyRequest) -> R + Send + Sync,
+        R: Future<Output = Result<ProxyResponse>> + Send,
+    {
         let row = self.connection_row(env, key).await?;
         let provider = self.catalog().require(&row.provider)?;
         let config = options
@@ -323,7 +343,7 @@ impl SanMateo {
         set_params(&mut page, &request.params, paginator.first().params);
         let mut records = Vec::new();
         for _ in 0..max_pages {
-            let reply = self.proxy(env, key, page.clone()).await?;
+            let reply = send(page.clone()).await?;
             if !reply.is_success() {
                 return Err(Error::Upstream(format!(
                     "a page reply has status {}",
