@@ -8,6 +8,7 @@ mod common;
 
 use common::*;
 use san_mateo::store::Store as _;
+use san_mateo::transport::HttpResponse;
 use san_mateo::{
     ConnectionKey, Credentials, ImportConnection, NewIntegration, ProxyRequest, Registry, Secret,
 };
@@ -134,9 +135,57 @@ async fn the_sweep_and_the_proxy_agree_on_each_auth_mode() {
     }
 }
 
+/// `OAUTH2` credentials with a refresh token that is the empty text, as an
+/// import can give them.
+fn empty_refresh_token() -> Value {
+    json!({"type": "OAUTH2", "access_token": "t", "refresh_token": ""})
+}
+
 #[tokio::test]
-async fn the_answers_for_an_empty_refresh_token() {
-    let credentials = json!({"type": "OAUTH2", "access_token": "t", "refresh_token": ""});
-    // The two copies of the rule do not agree here.
-    assert_eq!(answers(credentials).await, (false, true));
+async fn an_empty_refresh_token_is_no_refresh_token() {
+    assert_eq!(answers(empty_refresh_token()).await, (false, false));
+}
+
+#[tokio::test]
+async fn a_401_starts_no_refresh_with_an_empty_refresh_token() {
+    let h = harness_of_modes().await;
+    let key = import(&h, empty_refresh_token()).await;
+    h.san.flush().await;
+    let hooks = webhooks_sent(&h).len();
+    h.http.reply(
+        "GET",
+        "https://api.oauth2.example.com/v1/me",
+        HttpResponse::new(401, "expired"),
+    );
+    h.http.reply(
+        "POST",
+        "https://auth.oauth2.example.com/token",
+        HttpResponse::json(400, &json!({"error": "invalid_request"})),
+    );
+    let reply = h
+        .san
+        .proxy("dev", &key, ProxyRequest::get("/v1/me"))
+        .await
+        .unwrap();
+    h.san.flush().await;
+
+    assert_eq!(reply.status, 401, "the caller gets the 401 of the provider");
+    assert!(
+        h.http
+            .requests_to("https://auth.oauth2.example.com/token")
+            .is_empty(),
+        "no token call"
+    );
+    let row = h
+        .store
+        .get_connection("dev", &key.provider_config_key, &key.connection_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.last_refresh_failure, None, "no failure is stored");
+    assert_eq!(
+        webhooks_sent(&h).len(),
+        hooks,
+        "no failure webhook goes out"
+    );
 }
