@@ -13,6 +13,7 @@ use smop::prelude::*;
 
 mod bench;
 mod camel;
+mod ci_cache;
 mod deps;
 mod embed;
 mod http1;
@@ -54,6 +55,9 @@ enum Command {
     /// Count the third-party packages and the duplicate crates of each
     /// build profile. With `--check`, fail over the ceilings.
     Deps(deps::Args),
+    /// Count how often the CI jobs found their cache, and replay the same
+    /// jobs with other save rules. Needs `gh`.
+    CiCache(ci_cache::Args),
     /// Run fmt, clippy and test, in that order. The pre-commit hook runs
     /// this command.
     PreCommit,
@@ -169,6 +173,7 @@ fn run(command: Command) -> Result<()> {
         Command::Test => cargo(TEST),
         Command::Bench(args) => bench::run(&root, &args),
         Command::Deps(args) => deps::run(&root, &args),
+        Command::CiCache(args) => ci_cache::run(&root, &args),
         Command::PreCommit => {
             cargo(FMT)?;
             cargo(CLIPPY)?;
