@@ -128,7 +128,8 @@ and the `status` of the REST API:
 
 | Exception | When |
 |---|---|
-| `GrantRefused` | The grant refuses the call. `code` is `grant_revoked`, `grant_expired`, `grant_read_only`, `grant_exhausted` or `unknown_provider_config`. |
+| `GrantRefused` | The grant refuses the call. `code` tells why. [Each code and what to do](https://github.com/autumn-foundation/san-mateo#when-a-grant-refuses-a-call). |
+| `SanMateoError` with the code `approval_pending` | A person must approve the call. It is not a `GrantRefused`. |
 | `UnknownGrant` | No grant has this id. |
 | `Unauthorized` | A key or a token is wrong. |
 | `RefreshExhausted` | The token refresh stopped. The end user must connect again. |
