@@ -94,6 +94,12 @@ version change can break the API.
 
 ### Fixed
 
+- **A header value that is not ASCII goes through the proxy with `http`
+  1.6.** `http` 1.6.0 refuses such text in `HeaderValue::from_str`. After
+  a `cargo update`, `ReqwestTransport` refused a call with such a header
+  (`bad header value`), and the proxy routes dropped such a header of the
+  provider, for example a `Content-Disposition` with `résumé.pdf`. Now both
+  accept it with each `http` 1.x release.
 - **A callback URL on another host or path connects again.** In an
   environment whose OAuth callback URL (`SAN_MATEO_<ENV>_CALLBACK_URL`,
   `callback_url`) is not below the server URL, each `OAUTH2`, `OAUTH1` and
