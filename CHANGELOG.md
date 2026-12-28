@@ -80,6 +80,14 @@ version change can break the API.
   each grant of the end user and end each sign-in to `/grant/mcp`, also one
   whose access token is expired. New `policy::agent_access`: `verus/policy.rs`
   proves that the access never hides what a grant can do. ADR 0060.
+- **Rehearse a sync.** `POST /sync/rehearse` (scope
+  `environment:syncs:execute`, MCP tool `syncs_rehearse`) and
+  `SanMateo::rehearse_sync` run a sync function for one connection and tell
+  which records a run would add, update and delete, and which fields
+  differ. A rehearsal saves nothing, sends no `sync` webhook, and sends
+  only read calls to the provider. New `SyncContext::is_rehearsal`. New
+  `policy::rehearsal_call`: `verus/policy.rs` proves that no call that can
+  change something goes out. ADR 0061.
 - **A GitHub App in the `[san_mateo]` table.** `integration.app_link` is
   the public link of the app. `apply_integrations` puts it in
   `custom.app_link` and keeps the other custom keys. A file with no
@@ -94,6 +102,12 @@ version change can break the API.
 
 ### Fixed
 
+- **A header value that is not ASCII goes through the proxy with `http`
+  1.6.** `http` 1.6.0 refuses such text in `HeaderValue::from_str`. After
+  a `cargo update`, `ReqwestTransport` refused a call with such a header
+  (`bad header value`), and the proxy routes dropped such a header of the
+  provider, for example a `Content-Disposition` with `résumé.pdf`. Now both
+  accept it with each `http` 1.x release.
 - **A callback URL on another host or path connects again.** In an
   environment whose OAuth callback URL (`SAN_MATEO_<ENV>_CALLBACK_URL`,
   `callback_url`) is not below the server URL, each `OAUTH2`, `OAUTH1` and
@@ -170,6 +184,16 @@ version change can break the API.
   Now the proxy charges each grant of the chain before each retry, and
   sends no retry when a grant has no call left. The send after a token
   refresh is not charged.
+- **The end of a grant stops its retries.** The grant proxy checked the
+  expiry one time, before the first send. It obeys a `Retry-After` of up
+  to 60 seconds before each retry. Thus an agent that asked for `Retries`
+  could write up to 9 minutes after its grant expired, and one more time
+  after the owner revoked the grant. Now a retry whose wait ends after the
+  expiry is not sent and not charged, and each send after the first one
+  reads the chain again. The agent gets the last reply of the provider. A
+  call whose grant expires before the first send gets `grant_expired`. A
+  grant with transaction tokens (ADR 0045) had the expiry check, but not
+  the check for a revocation.
 - **An import cannot send the client secret to a host of the caller.**
   `POST /connections` and `SanMateo::import_connection` now check the
   connection config as the connect flow does. Each value must fit its
@@ -575,6 +599,13 @@ version change can break the API.
   store change is one edit. `san-mateo-sqlite` has a new feature `exec`
   with `DoStore` and its statement API. `san-mateo-workers` exports them
   again: its public paths and its behaviour do not change. ADR 0036.
+- **The grant list, the grant tree and the call log make no JSON value for
+  each item.** `GET /grants`, `GET /grants/{id}/tree`, `GET /grant/tree`,
+  `GET /grants/access` and `GET /grants/{id}/calls` write each item from
+  its row. The replies keep their bytes. `cargo xtask bench grant_reads`
+  (a list of 400 grants, a tree of 4 and a log of 100 calls): instructions
+  -53.8 %, heap blocks -75.2 %, heap bytes -49.5 %
+  (`docs/perf/grant_reads/README.md`).
 - **A poll of the pending approval requests reads no old requests.** A
   store keeps each approval request, and a request with no decision keeps
   the state `pending`. So `GET /grant-approvals?status=pending` read back
@@ -734,6 +765,12 @@ version change can break the API.
   builds the index again, with a short lock on `sm_connections`. Stored
   rows start as refreshable, and the sweep corrects at most 100 a tick.
   ADR 0059.
+- **A small record prune no longer scans the records table on Postgres.**
+  `PATCH /records/prune` joined its due records again to `sm_records`, with
+  a scan of the records of all connections. `PgStore` now updates the rows
+  that it locked by their `ctid`. In the ledger profile at 8,000
+  connections, the prune after each sync goes from 75,023 to 18,141
+  buffers. No schema change.
 - **A record prune no longer reads the pruned records twice.** After its
   update, `PATCH /records/prune` asked if a record at or before the cursor
   still has data, and that read passed each record that was already

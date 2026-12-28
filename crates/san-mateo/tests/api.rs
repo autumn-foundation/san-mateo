@@ -680,6 +680,42 @@ async fn get_connection_hides_refresh_tokens() {
     assert_eq!(v["connection_config"]["Refresh-Token"], "rt-cfg");
 }
 
+/// `http` 1.6 refuses text that is not ASCII in `HeaderValue::from_str`.
+/// The caller still gets such a header of the provider.
+#[tokio::test]
+async fn the_proxy_keeps_a_reply_header_that_is_not_ascii() {
+    let h = ready().await;
+    let conn = connect_crm(&h, "at-1", None, None).await;
+    let disposition = "attachment; filename=\"résumé.pdf\"";
+    h.http.reply(
+        "GET",
+        "https://api.crm.example.com/v3/file",
+        HttpResponse::new(200, "x")
+            .header("content-disposition", disposition)
+            .header("x-bad", "a\nb"),
+    );
+    let r = call(
+        &h,
+        "GET",
+        "/proxy/v3/file",
+        &[
+            AUTH,
+            ("connection-id", conn.connection_id.as_str()),
+            ("provider-config-key", "crm"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        r.headers
+            .get("content-disposition")
+            .map(axum::http::HeaderValue::as_bytes),
+        Some(disposition.as_bytes())
+    );
+    assert!(!r.headers.contains_key("x-bad"));
+}
+
 #[tokio::test]
 async fn proxy_over_http() {
     let h = ready().await;

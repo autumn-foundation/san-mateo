@@ -30,12 +30,13 @@ use crate::service::{
     APP_LINK, ApiKey, CONNECT_TOKEN_PREFIX, ConnectOptions, ConnectSession, ConnectSessionCreated,
     ConnectSessionInput, Connection, ConnectionPatch, GetOptions, HealthQuery, ImportConnection,
     InboundReply, Integration, IntegrationPatch, NewIntegration, Principal, RecordsRequest,
-    SanMateo, SyncStatusEntry, TriggerOptions,
+    SanMateo, SyncRehearsalOptions, SyncStatusEntry, TriggerOptions,
 };
 use crate::store::ConnectionFilter;
 
 mod dpop;
 mod grant_approvals;
+mod grant_items;
 mod grant_mcp;
 mod grants;
 mod html;
@@ -89,6 +90,7 @@ const CONNECTIONS_READ_CREDENTIALS: &str = "environment:connections:read_credent
 const CONNECTIONS_UPDATE: &str = "environment:connections:update";
 const CONNECTIONS_DELETE: &str = "environment:connections:delete";
 const CONNECT_SESSIONS: &str = "environment:connect_sessions:write";
+const RECORDS_READ: &str = "environment:records:read";
 const SYNCS_EXECUTE: &str = "environment:syncs:execute";
 const TOOLS_CALL: &str = "environment:tools:call";
 const FULL: &str = crate::scopes::FULL_ACCESS;
@@ -145,9 +147,10 @@ pub const ROUTES: &[RouteSpec] = &[
     r("DELETE", "/connection/{id}", CONNECTIONS_DELETE),
     r("ANY", "/proxy/{*path}", "environment:proxy"),
     r("ANY", "/explain/proxy/{*path}", "environment:proxy"),
-    r("GET", "/records", "environment:records:read"),
+    r("GET", "/records", RECORDS_READ),
     r("PATCH", "/records/prune", "environment:records:write"),
     r("POST", "/sync/trigger", SYNCS_EXECUTE),
+    r("POST", "/sync/rehearse", SYNCS_EXECUTE),
     r("POST", "/sync/pause", SYNCS_EXECUTE),
     r("POST", "/sync/start", SYNCS_EXECUTE),
     r("GET", "/sync/status", "environment:syncs:read"),
@@ -378,6 +381,7 @@ pub fn router(san: SanMateo) -> Router {
         .route("/records", get(list_records))
         .route("/records/prune", patch(prune_records))
         .route("/sync/trigger", post(trigger_syncs))
+        .route("/sync/rehearse", post(rehearse_sync))
         .route("/sync/pause", post(pause_syncs))
         .route("/sync/start", post(start_syncs))
         .route("/sync/status", get(sync_status))
@@ -1995,9 +1999,10 @@ fn proxy_response(reply: crate::proxy::ProxyResponse) -> Response {
         if k.eq_ignore_ascii_case(crate::caller::ERROR_HEADER) {
             continue;
         }
+        // `from_str` refuses text that is not ASCII, from `http` 1.6 on.
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(&v),
+            HeaderValue::from_bytes(v.as_bytes()),
         ) {
             res.headers_mut().append(name, value);
         }
@@ -2118,6 +2123,70 @@ async fn trigger_syncs(
     )
     .await?;
     Ok(axum::Json(json!({"success": true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RehearseSyncBody {
+    provider_config_key: String,
+    connection_id: String,
+    sync_name: String,
+    #[serde(default)]
+    reset: bool,
+    #[serde(default)]
+    max_calls: Option<u32>,
+}
+
+/// `POST /sync/rehearse`: what a run would change, with no write (ADR 0061).
+async fn rehearse_sync(
+    Env(env): Env,
+    Caller(caller): Caller,
+    State(san): State<SanMateo>,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let b: RehearseSyncBody = body_json(&body)?;
+    let key = ConnectionKey::new(b.provider_config_key, b.connection_id);
+    let options = SyncRehearsalOptions {
+        reset: b.reset,
+        max_calls: b.max_calls,
+    };
+    let r = san.rehearse_sync(&env, &key, &b.sync_name, options).await?;
+    // The route scope is `syncs:execute`. The changes hold record ids and
+    // field names, so they need `records:read` too.
+    let changes = caller
+        .scopes
+        .require(RECORDS_READ)
+        .is_ok()
+        .then_some(&r.changes);
+    let models: Vec<Value> = r
+        .models
+        .iter()
+        .map(|(model, c)| {
+            json!({
+                "model": model,
+                "added": c.added,
+                "updated": c.updated,
+                "unchanged": c.unchanged,
+                "deleted": c.deleted,
+            })
+        })
+        .collect();
+    Ok(axum::Json(json!({ "data": {
+        "sync_name": r.sync_name,
+        "connection_id": r.connection.connection_id,
+        "provider_config_key": r.connection.provider_config_key,
+        "success": r.success,
+        "error": r.error,
+        "complete": r.complete,
+        "last_sync_date": r.last_sync_date,
+        "calls": r.calls,
+        "max_calls": r.max_calls,
+        "limit_reached": r.limit_reached,
+        "blocked": r.blocked,
+        "models": models,
+        "changes": changes,
+        "checkpoint_changed": r.checkpoint_changed,
+    }})))
 }
 
 async fn pause_syncs(

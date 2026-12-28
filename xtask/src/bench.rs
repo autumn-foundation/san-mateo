@@ -32,6 +32,7 @@ const WORKLOADS: &[(&str, &str)] = &[
     ("webhook_receive", "san-mateo"),
     ("grant_proxy", "san-mateo"),
     ("grant_mcp", "san-mateo"),
+    ("grant_reads", "san-mateo"),
     ("sync_run", "san-mateo"),
 ];
 

@@ -18,7 +18,7 @@ use crate::model::ConnectionKey;
 use crate::paginate::PaginationConfig;
 use crate::proxy::{ProxyRequest, ProxyResponse};
 use crate::records::BatchOutcome;
-use crate::service::SanMateo;
+use crate::service::{Checkpoint, Rehearsing, SanMateo};
 use crate::store::SyncCounts;
 
 /// The description of a sync.
@@ -99,6 +99,8 @@ pub struct SyncContext {
     /// The default frequency of the sync, for a state row that the
     /// checkpoint write adds.
     pub(crate) frequency_ms: u64,
+    /// Set for a rehearsal: then the context writes nothing (ADR 0061).
+    pub(crate) rehearsal: Option<Rehearsing>,
 }
 
 impl std::fmt::Debug for SyncContext {
@@ -124,6 +126,15 @@ impl SyncContext {
         &self.environment
     }
 
+    /// Returns `true` in a rehearsal (ADR 0061). Then the context saves
+    /// nothing and refuses each call that can change something. A sync that
+    /// writes outside of its context, for example to a database of the app,
+    /// must skip that write.
+    #[must_use]
+    pub const fn is_rehearsal(&self) -> bool {
+        self.rehearsal.is_some()
+    }
+
     /// Returns the start of the last successful run, if any. Read changes
     /// since this time: changes during that run come after it.
     #[must_use]
@@ -135,8 +146,13 @@ impl SyncContext {
     ///
     /// # Errors
     ///
-    /// The errors of [`SanMateo::proxy`].
+    /// The errors of [`SanMateo::proxy`]. In a rehearsal,
+    /// [`crate::Error::Function`] for a call that can change something and
+    /// for a call past the limit.
     pub async fn proxy(&self, request: ProxyRequest) -> Result<ProxyResponse> {
+        if let Some(r) = &self.rehearsal {
+            r.admit(&request)?;
+        }
         self.san.proxy(&self.environment, &self.key, request).await
     }
 
@@ -160,7 +176,9 @@ impl SyncContext {
         options: PaginateOptions,
     ) -> Result<Vec<Value>> {
         self.san
-            .paginate(&self.environment, &self.key, request, options)
+            .paginate_through(&self.environment, &self.key, request, options, |page| {
+                self.proxy(page)
+            })
             .await
     }
 
@@ -170,10 +188,18 @@ impl SyncContext {
     ///
     /// The errors of [`SanMateo::save_records`].
     pub async fn batch_save(&self, model: &str, records: Vec<Value>) -> Result<BatchOutcome> {
-        let out = self
-            .san
-            .save_records(&self.environment, &self.key, model, records)
-            .await?;
+        let out = match &self.rehearsal {
+            Some(r) => {
+                self.san
+                    .rehearse_save(r, self.connection, model, records)
+                    .await?
+            }
+            None => {
+                self.san
+                    .save_records(&self.environment, &self.key, model, records)
+                    .await?
+            }
+        };
         self.lock_outcome().extend(out.clone());
         Ok(out)
     }
@@ -190,10 +216,18 @@ impl SyncContext {
     ///
     /// The errors of [`SanMateo::delete_records`].
     pub async fn batch_delete(&self, model: &str, records: Vec<Value>) -> Result<BatchOutcome> {
-        let out = self
-            .san
-            .delete_records(&self.environment, &self.key, model, records)
-            .await?;
+        let out = match &self.rehearsal {
+            Some(r) => {
+                self.san
+                    .rehearse_delete(r, self.connection, model, records)
+                    .await?
+            }
+            None => {
+                self.san
+                    .delete_records(&self.environment, &self.key, model, records)
+                    .await?
+            }
+        };
         self.lock_outcome().extend(out.clone());
         Ok(out)
     }
@@ -238,6 +272,9 @@ impl SyncContext {
     /// Store errors, and [`crate::Error::Crypto`] when the sealed value
     /// does not open.
     pub async fn get_checkpoint(&self) -> Result<Option<Value>> {
+        if let Some(Checkpoint::Own(own)) = self.rehearsal.as_ref().map(Rehearsing::checkpoint) {
+            return Ok(own);
+        }
         self.san
             .sync_checkpoint(self.connection, &self.sync_name)
             .await
@@ -250,6 +287,10 @@ impl SyncContext {
     ///
     /// Store and seal errors.
     pub async fn save_checkpoint(&self, checkpoint: Value) -> Result<()> {
+        if let Some(r) = &self.rehearsal {
+            r.set_checkpoint(Some(checkpoint));
+            return Ok(());
+        }
         self.san
             .write_sync_checkpoint(
                 self.connection,
@@ -266,6 +307,10 @@ impl SyncContext {
     ///
     /// Store errors.
     pub async fn clear_checkpoint(&self) -> Result<()> {
+        if let Some(r) = &self.rehearsal {
+            r.set_checkpoint(None);
+            return Ok(());
+        }
         self.san
             .write_sync_checkpoint(self.connection, &self.sync_name, self.frequency_ms, None)
             .await

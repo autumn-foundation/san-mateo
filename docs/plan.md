@@ -267,7 +267,8 @@ sees the tree below its grant, ADR 0041), and `/grants/:id/runway` and
 `/grant/runway` (when a grant stops, at its expiry or when the calls of
 its chain run out at a recent rate, ADR 0042), and
 `/grant/tools/:key/:name` (a tool call with a grant that names the tool,
-ADR 0047).
+ADR 0047), and `/sync/rehearse` (what a run of a sync would change, with
+no write, ADR 0061).
 The binary adds `san-mateo catalog-diff <file>...`: what a new provider
 catalog changes for the integrations in use, and each new host that gets
 a secret, the tokens or the end user, with exit code 3 to stop a deploy
