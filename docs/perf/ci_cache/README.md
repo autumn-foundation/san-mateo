@@ -50,3 +50,26 @@ one full set: 9959 MiB, in the replay: 8754 MiB, budget: 9536 MiB
 | replay: each branch saves | 288/88/620 | 28/9/46 | 11/4/68 | 1121 |
 | replay: only main saves | 529/150/317 | 49/14/20 | 23/9/51 | 941 |
 | replay: only main saves, `--without` | 510/131/189 | 56/14/13 | 41/10/32 | 800 |
+
+## After: only `main` saves, and one set fits
+
+Each `rust-cache` step now has `save-if: ${{ github.event_name == 'push' }}`,
+and the `wasm` job and the Linux wheel have no cache. The table above
+replays the jobs of the baseline with these two changes in its last line:
+
+| Counter | Each branch saves | Only `main` saves, 10 caches | Change |
+|---|---|---|---|
+| `test` jobs with no cache | 68 of 83 | 32 of 83 | -53 % |
+| `clippy` jobs with no cache | 46 of 83 | 13 of 83 | -72 % |
+| `clippy` + `test`, mean time | 1,121 s | 800 s | -29 % |
+
+This is a replay, not a measurement of new runs. Run the command again on a
+window after the merge to get the measured numbers.
+
+The two changes go together. When only `main` saves but one set stays at
+9,959 MiB, the set is over 10 GB in decimal bytes and evicts itself: 51 of
+83 `test` jobs miss.
+
+The cost: the `wasm` job and the Linux wheel take about 75 s longer than
+with a cache. A pull request that changes `Cargo.lock` builds the changed
+crates again on each push, because it does not save its own cache.
