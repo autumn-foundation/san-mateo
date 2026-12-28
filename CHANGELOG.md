@@ -127,6 +127,12 @@ version change can break the API.
   URIs. Thus a CAEP `session-revoked` next to an event whose URI sorts
   before it got 202 and revoked nothing. Now a SET revokes when any of its
   events revokes. The receiver is not in a release yet. (#146)
+- **The root path of a provider goes through a hosted proxy.** `/proxy/`,
+  `/explain/proxy/` and `/grant/proxy/{key}/` gave 404 `unknown_route`, so
+  a call to `/` worked with an embedded San Mateo and failed with a hosted
+  one, also when `/grant/check` allowed it. Now they take `/`, with the
+  same scope, grant rules and call log as another path. `api::ROUTES` has
+  the three new routes. (#205)
 
 - **The audit export reads the grants of a page together.** `GET
   /audit/ocsf` read each grant of a page, and each grant above it, with
