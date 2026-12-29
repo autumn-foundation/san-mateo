@@ -25,6 +25,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{Error, Result};
 use crate::paginate::PaginationConfig;
+use crate::template;
 
 /// The built-in catalog source. It comes from public provider docs.
 pub const BUILTIN_YAML: &str = include_str!("../providers/providers.yaml");
@@ -600,6 +601,49 @@ impl Provider {
                 m.get(key).map(String::as_str)
             }
         }
+    }
+
+    /// Renders the templates of a header or parameter map of this provider.
+    /// It leaves out an entry when each missing value is an optional field of
+    /// the catalog.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Template`] when the syntax is wrong, or when a value is
+    /// missing that is not an optional field.
+    pub fn render_params(
+        &self,
+        params: &BTreeMap<String, String>,
+        vars: &serde_json::Value,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
+        for (name, value) in params {
+            let value = template::render_optional(value, vars, |p| self.is_optional_field(p))?;
+            if let Some(value) = value {
+                out.insert(name.clone(), value);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `true` when the template path reads a field that a person can leave
+    /// empty. An automated field is not one: San Mateo fills it, so a missing
+    /// value is not a choice of the person.
+    fn is_optional_field(&self, path: &str) -> bool {
+        let Some((source, field)) = path.split_once('.') else {
+            return false;
+        };
+        let schemas = match source {
+            "connectionConfig" => &self.connection_config,
+            "credentials" => &self.credentials,
+            _ => return false,
+        };
+        // A path can read a value inside the field.
+        let root = field.split('.').next().unwrap_or(field);
+        schemas
+            .get(field)
+            .or_else(|| schemas.get(root))
+            .is_some_and(|s| s.optional.unwrap_or(false) && !s.automated.unwrap_or(false))
     }
 
     /// Returns the refresh margin in ms.

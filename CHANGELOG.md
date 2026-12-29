@@ -118,6 +118,20 @@ version change can break the API.
 
 ### Fixed
 
+- **An empty optional field does not stop a connection.** A token request,
+  a signed JWT or an authorization URL with a value from an optional
+  catalog field (`optional: true`) failed with `missing value` when the
+  person left the field empty. Now San Mateo leaves out that header,
+  parameter or claim, as the proxy does. A missing value of another kind
+  stays an error. New `Provider::render_params`. (#246)
+- **An empty optional field does not stop a connection.** A browser form
+  sends each empty field. When such a field sets the host of a provider
+  URL, for example "Login host" of Salesforce, the connect flow refused
+  the empty value with 400 `invalid_body`. Now an empty or null value in
+  the connection config of a connect call is the same as a value not sent:
+  the catalog default or the normal host applies, and the connection does
+  not store the empty value. An import with an empty or null host value
+  also works. The host rule for all other values does not change. (#244)
 - **Overlapping calls do not pass the rate window of a grant.** A call
   that other calls overtook, for example while it waited for the policy
   engine, set the window back to one use. Then the grant sent more calls
