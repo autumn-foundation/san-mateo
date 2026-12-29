@@ -1722,7 +1722,7 @@ struct Counts {
     /// The lists of the `approval inbox` workload: statements and cost.
     inbox_lists: (u64, u64),
     /// The record counts of `san-mateo keys`: statements and cost.
-    key_counts: (u64, u64),
+    rotation_reads: (u64, u64),
     /// The records that these counts read.
     sealed_records: u64,
 }
@@ -1982,7 +1982,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         grant_cost: grant_reads_m.profile.values().map(|s| s.cost).sum(),
         sweep_pages,
         inbox_lists: approvals.inbox,
-        key_counts: rotation.counts,
+        rotation_reads: rotation.counts,
         sealed_records: rotation.records,
     };
     (out, counts)
@@ -2072,7 +2072,7 @@ async fn main() {
                 grant_cost,
                 sweep_pages,
                 inbox_lists,
-                key_counts,
+                rotation_reads,
                 sealed_records,
             } = counts;
             // Write the profile before the checks: a failed check also shows
@@ -2215,10 +2215,10 @@ async fn main() {
                 // full values.
                 let limit = sealed_records / 8 + (size as u64) * 2 * 14 / 10;
                 assert!(
-                    key_counts.1 <= limit,
+                    rotation_reads.1 <= limit,
                     "Postgres read {} buffers to count {sealed_records} records by key, \
                      the limit is {limit}",
-                    key_counts.1
+                    rotation_reads.1
                 );
                 // The webhook routing reads the route table: a few buffers
                 // for each webhook at each size, not all connections of the
