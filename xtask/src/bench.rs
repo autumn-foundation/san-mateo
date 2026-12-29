@@ -24,6 +24,7 @@ const SIZE_VARIABLE: &str = "SAN_MATEO_BENCH_SIZE";
 /// The workloads, with the package that holds each one.
 const WORKLOADS: &[(&str, &str)] = &[
     ("audit_export", "san-mateo"),
+    ("connection_read", "san-mateo"),
     ("connections_list", "san-mateo"),
     ("providers_list", "san-mateo"),
     ("proxy_load", "san-mateo"),
