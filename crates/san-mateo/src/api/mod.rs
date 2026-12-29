@@ -831,9 +831,18 @@ async fn receive_webhook(
 ) -> ApiResult<Response> {
     let request = inbound_request(q.as_deref(), &headers, &body, &[])?;
     Ok(match san.receive_webhook(&env, &key, request).await? {
-        InboundReply::Challenge(text) => {
-            ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
-        }
+        InboundReply::Challenge(text) if text.is_empty() => StatusCode::NO_CONTENT.into_response(),
+        // The text can come from the query of a request with no auth. A
+        // browser must not guess that it is HTML.
+        InboundReply::Challenge(text) => (
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            text,
+        )
+            .into_response(),
+        InboundReply::Accepted(r) if r.empty_reply => StatusCode::NO_CONTENT.into_response(),
         InboundReply::Accepted(_) => axum::Json(json!({"success": true})).into_response(),
     })
 }

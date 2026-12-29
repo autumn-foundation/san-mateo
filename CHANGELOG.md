@@ -8,18 +8,15 @@ version change can break the API.
 
 ### Added
 
-- **AWS, Google Cloud and Azure.** New auth mode `AWS_SIGV4`: San Mateo
-  assumes an IAM role of the end user, or takes access keys, and signs each
-  proxy call (`POST /auth/aws-sigv4/{key}`, `SanMateo::connect_aws_sigv4`,
-  `aws::Signer`). A role must require the external ID that the connect page
-  shows. New providers: `aws-sigv4`, `aws-s3`, `aws-bedrock`,
-  `aws-iam-sigv4`, `google-cloud`, `google-cloud-storage`,
-  `google-service-account`, `google-cloud-service-account`, `azure`,
-  `azure-user`, `azure-certificate`, `azure-blob-storage` and
-  `azure-blob-storage-cc`. The Nango header template `awsSigV4(...)` works
-  too. A grant with a path list refuses a copy source header, such as
-  `x-amz-copy-source`. `AuthMode`, `Credentials` and `Provider` have a new
-  variant or field. ADR 0065.
+- **Webhooks from Notion, Linear, Sentry, Zendesk, Stripe, Telegram,
+  Discord and Microsoft Graph.** The built-in providers check the webhook
+  signature, answer the URL check, and find the connection and the event
+  type. The `inbound_webhook` block takes Ed25519 signatures, a header with the send
+  time and many signatures, a send time in the body, in milliseconds or in
+  RFC 3339, a secret for each connection, a secret in the body, a URL check
+  in the query and an empty 204 reply. The new sync `GraphSubscription`
+  makes a Microsoft Graph subscription for each connection and renews it.
+  See "Provider webhooks" in the README. ADR 0063.
 - **Sign-in with an AT Protocol account.** New auth mode `ATPROTO_OAUTH2` and
   built-in providers `bluesky` and `atproto`. The end user gives a handle, a
   DID or a server URL. San Mateo finds the server of the account, signs the
@@ -58,6 +55,18 @@ version change can break the API.
   `token_request_method` and, for `TWO_STEP`, `token_response_metadata`.
   `tokens::JwtAlg` has new variants. SAML assertions (SAP SuccessFactors)
   are not signed: the form asks for one. ADR 0012. (#225)
+- **AWS, Google Cloud and Azure.** New auth mode `AWS_SIGV4`: San Mateo
+  assumes an IAM role of the end user, or takes access keys, and signs each
+  proxy call (`POST /auth/aws-sigv4/{key}`, `SanMateo::connect_aws_sigv4`,
+  `aws::Signer`). A role must require the external ID that the connect page
+  shows. New providers: `aws-sigv4`, `aws-s3`, `aws-bedrock`,
+  `aws-iam-sigv4`, `google-cloud`, `google-cloud-storage`,
+  `google-service-account`, `google-cloud-service-account`, `azure`,
+  `azure-user`, `azure-certificate`, `azure-blob-storage` and
+  `azure-blob-storage-cc`. The Nango header template `awsSigV4(...)` works
+  too. A grant with a path list refuses a copy source header, such as
+  `x-amz-copy-source`. `AuthMode`, `Credentials` and `Provider` have a new
+  variant or field. ADR 0065.
 - **24 providers in the built-in catalog.** OAuth: `gmail`,
   `google-drive`, `google-docs`, `google-sheets`, `outlook`, `sharepoint`,
   `canva`, `cloudflare`, `figma`, `pagerduty-oauth`, `sentry`, `supabase`
@@ -439,6 +448,17 @@ version change can break the API.
 
 ### Upgrade
 
+- The built-in `notion`, `linear`, `zendesk`, `stripe` and `discord`
+  providers now check the signature of the provider. They no longer take the
+  `webhookSecret` of the connection in `X-Nango-Webhook-Secret`, in
+  `X-San-Mateo-Webhook-Secret` or in the query. Set the webhook secret that
+  the provider gives (README, "Provider webhooks").
+- In Rust, `inbound::hmac_facts` is now `inbound::signature_facts`, and it,
+  `shared_secret_facts`, `signed_bytes` and `challenge_reply` have new
+  parameters. The fields of `provider::WebhookChallenge` are optional.
+  `WebhookSignature`, `InboundWebhook` and `InboundReport` have new fields.
+  An empty `InboundReply::Challenge` is a 204. `SignatureMode` has the new
+  variant `Ed25519`.
 - If a provider in your integration list is not one that you trust, give
   each other `OAUTH2` integration its own callback URL. Register
   `<callback URL>/<integration key>` at the provider, set

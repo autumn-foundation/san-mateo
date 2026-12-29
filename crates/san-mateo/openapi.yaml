@@ -1563,10 +1563,13 @@ paths:
       description: |
         The provider sends its webhooks to this URL. There is no secret key:
         the signature check is the auth. With a provider signature config,
-        San Mateo checks the HMAC with the webhook secret of the integration.
-        Else it checks the `webhookSecret` of the connection metadata, sent
-        in `X-Nango-Webhook-Secret` or the `nangoWebhookSecret` query
-        parameter. A wrong or stale signature is always refused. A webhook
+        San Mateo checks the signature with the webhook secret of the
+        integration. For Zendesk and Stripe, the `webhookSecret` in the
+        metadata of the connection that `connectionId` names comes first.
+        With no signature config, San Mateo checks that `webhookSecret`
+        against the place that the provider uses (the Telegram header, the
+        `clientState` of Microsoft Graph), `X-Nango-Webhook-Secret` or the
+        `nangoWebhookSecret` query parameter. A wrong or stale signature is always refused. A webhook
         with no signature or no secret goes through only when the
         integration has `allow_unverified_webhooks`. San Mateo then sends a
         `forward` event to the environment webhook URLs.
@@ -1606,6 +1609,8 @@ paths:
                   success: { type: boolean }
             text/plain:
               schema: { type: string }
+        "204":
+          description: As for 200, for a provider that wants an empty reply (Discord).
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
@@ -3937,7 +3942,7 @@ components:
       type: object
       required: [mode, secret_set, signature_present, signature_valid, fresh, check]
       properties:
-        mode: { type: string, enum: [hmac, shared_secret] }
+        mode: { type: string, enum: [hmac, ed25519, shared_secret] }
         secret_set: { type: boolean }
         signature_present: { type: boolean }
         signature_valid: { type: boolean }

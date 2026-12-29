@@ -389,29 +389,98 @@ pub enum SignatureEncoding {
     Base64,
 }
 
-/// How a provider signs its webhooks: HMAC-SHA256 with the webhook secret
-/// of the integration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The algorithm of an inbound webhook signature.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureAlgorithm {
+    /// HMAC-SHA256. The webhook secret is the key.
+    #[default]
+    HmacSha256,
+    /// Ed25519. The webhook secret is the public key of the provider, as
+    /// 64 hex digits.
+    Ed25519,
+}
+
+/// The format of the send time of an inbound webhook.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimestampFormat {
+    /// Unix time in seconds.
+    #[default]
+    Seconds,
+    /// Unix time in milliseconds.
+    Milliseconds,
+    /// RFC 3339 text, for example `2021-03-25T05:09:27Z`.
+    Rfc3339,
+}
+
+/// How a provider signs its webhooks. The key is the webhook secret of the
+/// integration, or of the connection with `connection_secret`.
+///
+/// The send time comes from one place: `timestamp_key`, else
+/// `timestamp_header`, else `timestamp_pointer`. With one of them, a stale
+/// webhook is refused. The provider must sign the time. If it does not, a
+/// person who replays a webhook can send a new time.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebhookSignature {
     /// The header with the signature.
     pub header: String,
+    /// The algorithm. Default HMAC-SHA256.
+    #[serde(default)]
+    pub algorithm: SignatureAlgorithm,
+    /// Set when the header is a list such as `t=1700000000,v1=ab,v1=cd`:
+    /// the key of the signatures. One valid signature is sufficient, because
+    /// a provider sends one for each active secret. San Mateo ignores the
+    /// other keys.
+    #[serde(default)]
+    pub signature_key: Option<String>,
     /// Text before the signature in the header, for example `sha256=`.
     #[serde(default)]
     pub prefix: Option<String>,
     /// The signature encoding. Default hex.
     #[serde(default)]
     pub encoding: SignatureEncoding,
-    /// The signed bytes. `${body}` is the raw body and `${header.NAME}` is
-    /// a header value. Default `${body}`.
+    /// The signed bytes. `${body}` is the raw body, `${header.NAME}` is a
+    /// header value and `${timestamp}` is the send time as the provider
+    /// wrote it. Default `${body}`.
     #[serde(default)]
     pub signed: Option<String>,
-    /// The header with the send time in Unix seconds. With it, a stale
-    /// webhook is refused.
+    /// The key of the send time in the list of the signature header.
+    #[serde(default)]
+    pub timestamp_key: Option<String>,
+    /// The header with the send time.
     #[serde(default)]
     pub timestamp_header: Option<String>,
+    /// A JSON pointer to the send time in the body.
+    #[serde(default)]
+    pub timestamp_pointer: Option<String>,
+    /// The format of the send time. Default Unix seconds.
+    #[serde(default)]
+    pub timestamp_format: TimestampFormat,
     /// The largest age of a webhook in seconds. Default 300.
     #[serde(default)]
     pub tolerance_secs: Option<u64>,
+    /// `true` when each account at the provider makes its own webhook with
+    /// its own secret. Then the `webhookSecret` in the metadata of the
+    /// connection that the `connectionId` query parameter names is the key.
+    /// With no such secret, the webhook secret of the integration is the key.
+    #[serde(default)]
+    pub connection_secret: bool,
+}
+
+/// Where a provider with no signature sends the shared secret of a
+/// connection. San Mateo looks here first, then in its own header and query
+/// parameter.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookSharedSecret {
+    /// A header.
+    #[serde(default)]
+    pub header: Option<String>,
+    /// A JSON pointer in the body. One `*` segment is each item of an
+    /// array, for example `/value/*/clientState`: then each item must have
+    /// the secret.
+    #[serde(default)]
+    pub pointer: Option<String>,
 }
 
 /// A rule that finds the connections of an inbound webhook: the body value
@@ -425,14 +494,23 @@ pub struct WebhookRoute {
 }
 
 /// A URL check from the provider. San Mateo answers it and forwards nothing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A check has the `query` parameter, or the value `equals` at `pointer`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebhookChallenge {
+    /// A query parameter that marks a check. San Mateo sends its value back
+    /// as plain text.
+    #[serde(default)]
+    pub query: Option<String>,
     /// A JSON pointer in the body.
-    pub pointer: String,
+    #[serde(default)]
+    pub pointer: Option<String>,
     /// The value at `pointer` that marks a check.
-    pub equals: String,
-    /// A JSON pointer to the value to send back as plain text.
-    pub reply: String,
+    #[serde(default)]
+    pub equals: Option<String>,
+    /// A JSON pointer to the value to send back as plain text. With none,
+    /// the reply is an empty 204.
+    #[serde(default)]
+    pub reply: Option<String>,
 }
 
 /// Where the event type of an inbound webhook is. San Mateo uses the
@@ -455,6 +533,10 @@ pub struct InboundWebhook {
     /// secret in its metadata (`webhookSecret`).
     #[serde(default, deserialize_with = "de_lenient")]
     pub signature: Option<WebhookSignature>,
+    /// Where the provider sends the shared secret of a connection. San Mateo
+    /// uses it only with no `signature`.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub shared_secret: Option<WebhookSharedSecret>,
     /// Rules to find the connections. San Mateo uses the first rule that
     /// gives a value.
     #[serde(default)]
@@ -465,6 +547,10 @@ pub struct InboundWebhook {
     /// Where the event type is. Webhook handlers subscribe to event types.
     #[serde(default, deserialize_with = "de_lenient")]
     pub event_type: Option<WebhookEventType>,
+    /// `true` when the provider wants an empty 204 for each webhook that San
+    /// Mateo takes. Default: a 200 with a JSON body.
+    #[serde(default)]
+    pub empty_reply: bool,
 }
 
 /// Where a `TWO_STEP` token reply has the token and its expiry.
@@ -1191,7 +1277,10 @@ mod tests {
         assert_eq!(sig.tolerance_secs, Some(300));
         assert_eq!(slack.routing.len(), 2);
         assert_eq!(slack.routing[0].connection_config, "team.id");
-        assert_eq!(slack.challenge.unwrap().equals, "url_verification");
+        assert_eq!(
+            slack.challenge.unwrap().equals.as_deref(),
+            Some("url_verification")
+        );
         assert!(cat.get("gitlab").unwrap().inbound_webhook.is_none());
     }
 

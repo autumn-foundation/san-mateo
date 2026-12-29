@@ -1,11 +1,12 @@
 //! Public key signatures: signing with a PEM key, ES256 signing with a raw
-//! P-256 scalar, the public keys of both, and RS256 and ES256 checks.
+//! P-256 scalar, the public keys of both, and RS256, ES256 and Ed25519
+//! checks.
 //!
 //! Two backends give the same functions (ADR 0028):
 //!
 //! - `aws-lc`: aws-lc-rs, a C library. Servers and desktop apps use it.
-//! - `rustcrypto`: `rsa` 0.10 and `p256`, pure Rust. A WebAssembly host,
-//!   such as a Cloudflare Worker, uses it.
+//! - `rustcrypto`: `rsa` 0.10, `p256`, `p384` and `ed25519-dalek`, pure
+//!   Rust. A WebAssembly host, such as a Cloudflare Worker, uses it.
 //!
 //! When both features are on, `aws-lc` is in use. RSA PKCS#1 v1.5 is
 //! deterministic, so the tests require the same signature bytes from both
@@ -63,7 +64,7 @@ mod aws {
     use aws_lc_rs::signature::KeyPair as _;
     use aws_lc_rs::signature::{
         ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING,
-        EcdsaKeyPair, EcdsaSigningAlgorithm, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256,
+        ED25519, EcdsaKeyPair, EcdsaSigningAlgorithm, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256,
         RSA_PKCS1_SHA384, RSA_PSS_SHA256, RsaEncoding, RsaPublicKeyComponents, UnparsedPublicKey,
     };
     use rustls_pki_types::PrivateKeyDer;
@@ -163,6 +164,12 @@ mod aws {
 
     pub fn es256_verify(point: &[u8], message: &[u8], signature: &[u8]) -> bool {
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
+            .verify(message, signature)
+            .is_ok()
+    }
+
+    pub fn ed25519_verify(public: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        UnparsedPublicKey::new(&ED25519, public)
             .verify(message, signature)
             .is_ok()
     }
@@ -280,6 +287,16 @@ mod rc {
         };
         key.verify(message, &sig).is_ok()
     }
+
+    pub fn ed25519_verify(public: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        let Ok(key) = ed25519_dalek::VerifyingKey::try_from(public) else {
+            return false;
+        };
+        let Ok(sig) = ed25519_dalek::Signature::from_slice(signature) else {
+            return false;
+        };
+        key.verify_strict(message, &sig).is_ok()
+    }
 }
 
 #[cfg(feature = "aws-lc")]
@@ -384,6 +401,12 @@ pub fn es256_verify(point: &[u8], message: &[u8], signature: &[u8]) -> bool {
     backend::es256_verify(point, message, signature)
 }
 
+/// Checks an Ed25519 signature (64 bytes) with a public key of 32 bytes.
+#[must_use]
+pub fn ed25519_verify(public: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    backend::ed25519_verify(public, message, signature)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +457,24 @@ mod tests {
         assert!(!rs256_verify(&[0xff; 128], &[1, 0, 1], b"m", &[0; 128]));
         assert!(!es256_verify(&[4; 65], b"m", &[0; 64]));
         assert!(!es256_verify(&[], b"m", &[]));
+        assert!(!ed25519_verify(&[], b"m", &[]));
+        assert!(!ed25519_verify(&[1; 31], b"m", &[0; 64]));
+        assert!(!ed25519_verify(&[0xff; 32], b"m", &[0; 64]));
+    }
+
+    /// RFC 8032, section 7.1, test 2.
+    #[test]
+    fn the_rfc_8032_ed25519_vector_passes() {
+        let public =
+            hex::decode("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+                .unwrap();
+        let sig = hex::decode(
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da\
+             085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+        )
+        .unwrap();
+        assert!(ed25519_verify(&public, &[0x72], &sig));
+        assert!(!ed25519_verify(&public, &[0x73], &sig));
     }
 
     #[test]
@@ -609,6 +650,21 @@ mod tests {
                 assert!(aws::es256_verify(&point, &message, sig.as_ref()));
                 assert!(rc::es256_verify(&point, &message, sig.as_ref()), "{i}");
                 assert!(!rc::es256_verify(&point, b"other", sig.as_ref()));
+            }
+        }
+
+        #[test]
+        fn ed25519_signatures_cross_check() {
+            use aws_lc_rs::signature::Ed25519KeyPair;
+            for i in 0..32_u8 {
+                let k = Ed25519KeyPair::generate().unwrap();
+                let public = k.public_key().as_ref().to_vec();
+                let message = [i; 9];
+                let sig = k.sign(&message);
+                assert!(aws::ed25519_verify(&public, &message, sig.as_ref()));
+                assert!(rc::ed25519_verify(&public, &message, sig.as_ref()), "{i}");
+                assert!(!aws::ed25519_verify(&public, b"other", sig.as_ref()));
+                assert!(!rc::ed25519_verify(&public, b"other", sig.as_ref()));
             }
         }
 
