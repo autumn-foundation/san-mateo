@@ -195,6 +195,12 @@ fn bound_key(provider: &Provider, key: &str) -> bool {
             .is_some_and(|w| w.routing.iter().any(|r| r.connection_config == key))
 }
 
+/// Returns `true` for a connection config value that is not given: null or
+/// an empty text. A template reads both as a missing value.
+fn is_blank(value: &Value) -> bool {
+    value.is_null() || value.as_str().is_some_and(str::is_empty)
+}
+
 /// Returns `true` for a valid connection id: 1 to 255 printable chars.
 pub(crate) fn valid_connection_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_CONNECTION_ID_LEN && !id.chars().any(char::is_control)
@@ -428,9 +434,12 @@ impl SanMateo {
     pub(super) fn connection_config(
         &self,
         provider: &Provider,
-        user: Map<String, Value>,
+        mut user: Map<String, Value>,
         defaults: &Map<String, Value>,
     ) -> Result<Map<String, Value>> {
+        // A browser form sends each empty field. Remove it before the
+        // checks, so that it gives the same result as a field not sent.
+        user.retain(|_, v| !is_blank(v));
         let user_keys: Vec<String> = user
             .keys()
             .filter(|k| !defaults.contains_key(*k))
@@ -515,7 +524,12 @@ impl SanMateo {
             };
             check_field(name, schema, &value)?;
         }
-        let keys: Vec<String> = cfg.keys().cloned().collect();
+        // A template reads a blank value as missing, so it sets no host.
+        let keys: Vec<String> = cfg
+            .iter()
+            .filter(|(_, v)| !is_blank(v))
+            .map(|(k, _)| k.clone())
+            .collect();
         self.check_hosts(provider, cfg, &keys, &secret_url_templates(provider))
     }
 
@@ -577,16 +591,6 @@ impl SanMateo {
         } else {
             integration.scopes.clone()
         }
-    }
-
-    pub(super) fn render_params(
-        params: &BTreeMap<String, String>,
-        vars: &Value,
-    ) -> Result<BTreeMap<String, String>> {
-        params
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), template::render(v, vars)?)))
-            .collect()
     }
 
     /// The callback route below `server_url`. The browser holds the flow
@@ -723,7 +727,9 @@ impl SanMateo {
             ))
         })?;
         let auth_url = template::render_url(auth_url, &vars)?;
-        let mut params = Self::render_params(&t.provider.authorization_params, &vars)?;
+        let mut params = t
+            .provider
+            .render_params(&t.provider.authorization_params, &vars)?;
         params.extend(options.authorization_params);
         if let Some(us) =
             user_scope.filter(|_| USER_SCOPE_PROVIDERS.contains(&t.provider.name.as_str()))
@@ -1008,7 +1014,7 @@ impl SanMateo {
                 String::from_utf8(bytes).map_err(|_| Error::Crypto)
             })
             .transpose()?;
-        let token_params = Self::render_params(&provider.token_params, &vars)?;
+        let token_params = provider.render_params(&provider.token_params, &vars)?;
         let params = oauth2::code_exchange_params(
             code,
             &row.redirect_uri,
@@ -1382,7 +1388,7 @@ impl SanMateo {
             })?;
         let url = template::render_url(url, &vars)?;
         crate::proxy::check_upstream(&url, None, false, &self.inner.config.proxy)?;
-        let token_params = Self::render_params(&provider.token_params, &vars)?;
+        let token_params = provider.render_params(&provider.token_params, &vars)?;
         let params =
             oauth2::client_credentials_params(scopes, provider.scope_separator(), &token_params);
         let request =

@@ -147,16 +147,68 @@ fn set_path(vars: &mut Value, path: &str, value: Value) {
 }
 
 fn render_with(template: &str, vars: &Value, url: bool) -> Result<String> {
-    let alts = alternatives(template)?;
+    render_or_missing(template, vars, url)?.map_err(|p| missing_value(&p))
+}
+
+fn missing_value(path: &str) -> Error {
+    Error::Template(format!("missing value: {path}"))
+}
+
+/// Renders a template. The inner error is a path with no value, when each
+/// alternative has one.
+fn render_or_missing(
+    template: &str,
+    vars: &Value,
+    url: bool,
+) -> Result<std::result::Result<String, String>> {
     let mut missing = String::new();
-    for nodes in &alts {
+    for nodes in &alternatives(template)? {
         match eval(nodes, vars, url) {
-            Ok(s) => return Ok(s),
+            Ok(s) => return Ok(Ok(s)),
             Err(Fail::Missing(p)) => missing = p,
             Err(Fail::Bad(m)) => return Err(Error::Template(m)),
         }
     }
-    Err(Error::Template(format!("missing value: {missing}")))
+    Ok(Err(missing))
+}
+
+/// Does [`render`], but gives `None` when values are missing and
+/// `optional` accepts the path of each missing value.
+///
+/// # Errors
+///
+/// The errors of [`render`].
+pub(crate) fn render_optional(
+    template: &str,
+    vars: &Value,
+    optional: impl Fn(&str) -> bool,
+) -> Result<Option<String>> {
+    match render_or_missing(template, vars, false)? {
+        Ok(s) => Ok(Some(s)),
+        Err(first) => {
+            if missing_paths(template, vars)?.iter().all(|p| optional(p)) {
+                Ok(None)
+            } else {
+                Err(missing_value(&first))
+            }
+        }
+    }
+}
+
+/// Returns the paths that the template reads and that are not in `vars`,
+/// are `null` or are empty.
+///
+/// # Errors
+///
+/// [`Error::Template`] when the syntax is wrong.
+pub(crate) fn missing_paths(template: &str, vars: &Value) -> Result<Vec<String>> {
+    let mut paths = paths(template)?;
+    paths.retain(|p| match lookup(vars, p) {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        Some(_) => false,
+    });
+    Ok(paths)
 }
 
 /// Returns `true` when the template has a `${` placeholder.
@@ -711,6 +763,34 @@ mod tests {
             render("${base64(${missing})}", &v),
             Err(Error::Template(_))
         ));
+    }
+
+    #[test]
+    fn optional_values() {
+        let v = json!({"a": "1", "empty": "", "null": null, "list": []});
+        let render = |t| render_optional(t, &v, |p| p != "need");
+        assert_eq!(render("${a}"), Ok(Some("1".to_owned())));
+        for t in [
+            "${gone}",
+            "${empty}",
+            "${null}",
+            "x-${a}-${gone}",
+            "${base64(${gone})}",
+            "${gone} || ${empty}",
+        ] {
+            assert_eq!(render(t), Ok(None), "{t}");
+        }
+        assert_eq!(render("${gone} || ${a}"), Ok(Some("1".to_owned())));
+        // Each missing value must be optional.
+        for t in ["${need}", "${gone}${need}", "${need} || ${gone}"] {
+            assert!(
+                matches!(render(t), Err(Error::Template(m)) if m.starts_with("missing value: ")),
+                "{t}"
+            );
+        }
+        // A value of a wrong type is an error, also next to a missing value.
+        assert!(render("${list}${gone}").is_err());
+        assert!(render("${gone").is_err());
     }
 
     #[test]
