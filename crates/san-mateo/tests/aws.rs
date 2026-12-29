@@ -88,11 +88,11 @@ async fn session_of(h: &Harness, user: Option<&str>) -> String {
     s.token.expose().to_owned()
 }
 
-fn map(v: Value) -> Map<String, Value> {
+fn map(v: &Value) -> Map<String, Value> {
     v.as_object().cloned().unwrap()
 }
 
-fn config(v: Value) -> ConnectOptions {
+fn config(v: &Value) -> ConnectOptions {
     ConnectOptions {
         connection_config: map(v),
         ..ConnectOptions::default()
@@ -118,7 +118,7 @@ fn denied() -> HttpResponse {
     )
 }
 
-fn hour() -> chrono::Duration {
+const fn hour() -> chrono::Duration {
     chrono::Duration::hours(1)
 }
 
@@ -135,8 +135,8 @@ async fn role_connection(h: &Harness) -> Connection {
         .connect_aws_sigv4(
             &token,
             "role",
-            map(json!({"role_arn": ROLE})),
-            config(json!({"region": "eu-west-1"})),
+            map(&json!({"role_arn": ROLE})),
+            config(&json!({"region": "eu-west-1"})),
         )
         .await
         .unwrap()
@@ -198,8 +198,8 @@ async fn a_role_that_requires_no_external_id_is_refused() {
             .connect_aws_sigv4(
                 &token,
                 "role",
-                map(json!({"role_arn": role})),
-                config(json!({"region": "eu-west-1"})),
+                map(&json!({"role_arn": role})),
+                config(&json!({"region": "eu-west-1"})),
             )
             .await
     };
@@ -258,7 +258,7 @@ async fn an_external_id_is_for_one_end_user() {
 #[tokio::test]
 async fn access_keys_are_checked_and_sign_calls() {
     let h = clouds().await;
-    let keys = || map(json!({"access_key_id": "AKIAUSER", "secret_access_key": random()}));
+    let keys = || map(&json!({"access_key_id": "AKIAUSER", "secret_access_key": random()}));
     h.http.reply("POST", STS, HttpResponse::new(200, "<ok/>"));
     let token = session_of(&h, None).await;
     let conn = h
@@ -267,7 +267,7 @@ async fn access_keys_are_checked_and_sign_calls() {
             &token,
             "sqs",
             keys(),
-            config(json!({"service": "email", "signing_name": "ses", "region": "us-west-2"})),
+            config(&json!({"service": "email", "signing_name": "ses", "region": "us-west-2"})),
         )
         .await
         .unwrap();
@@ -306,7 +306,12 @@ async fn access_keys_are_checked_and_sign_calls() {
     // A region cannot change the host.
     assert!(
         h.san
-            .connect_aws_sigv4(&token, "keys", keys(), config(json!({"region": "x.evil/"})))
+            .connect_aws_sigv4(
+                &token,
+                "keys",
+                keys(),
+                config(&json!({"region": "x.evil/"}))
+            )
             .await
             .is_err()
     );
@@ -316,7 +321,7 @@ async fn access_keys_are_checked_and_sign_calls() {
 async fn a_store_that_is_not_aws_gets_no_sts_check() {
     let h = clouds().await;
     let token = session_of(&h, None).await;
-    let keys = map(json!({"access_key_id": "tid", "secret_access_key": random()}));
+    let keys = map(&json!({"access_key_id": "tid", "secret_access_key": random()}));
     let conn = h
         .san
         .connect_aws_sigv4(&token, "store", keys, ConnectOptions::default())
@@ -349,7 +354,7 @@ async fn the_nango_header_form_signs() {
             "inspector",
             "AKIABASIC".to_owned(),
             Secret::new(random()),
-            config(json!({"region": "us-east-2"})),
+            config(&json!({"region": "us-east-2"})),
         )
         .await
         .unwrap();
@@ -377,7 +382,7 @@ async fn an_imported_role_is_checked() {
             role_arn: Some(ROLE.to_owned()),
             external_id: external_id.map(str::to_owned),
         }),
-        connection_config: map(json!({"region": "eu-west-1"})),
+        connection_config: map(&json!({"region": "eu-west-1"})),
         metadata: Map::new(),
         tags: BTreeMap::default(),
         end_user: None,
@@ -486,7 +491,7 @@ async fn azure_apps_get_a_token_for_the_api_they_call() {
                 key,
                 "app".to_owned(),
                 Secret::new(random()),
-                config(cfg),
+                config(&cfg),
             )
             .await
             .unwrap();
@@ -527,8 +532,8 @@ async fn signed_assertions_get_cloud_tokens() {
         .connect_two_step(
             &token,
             "cert",
-            map(json!({"clientId": "app", "certificateThumbprint": "tp", "privateKey": PEM})),
-            config(json!({"tenantId": tenant})),
+            map(&json!({"clientId": "app", "certificateThumbprint": "tp", "privateKey": PEM})),
+            config(&json!({"tenantId": tenant})),
         )
         .await
         .unwrap();
@@ -549,10 +554,10 @@ async fn signed_assertions_get_cloud_tokens() {
             &token,
             "gcp",
             map(
-                json!({"serviceAccountEmailAddress": "a@p.iam.gserviceaccount.com",
+                &json!({"serviceAccountEmailAddress": "a@p.iam.gserviceaccount.com",
                        "privateKey": PEM, "scopes": "", "delegatedAccessEmailAddress": ""}),
             ),
-            config(json!({"service": "compute"})),
+            config(&json!({"service": "compute"})),
         )
         .await
         .unwrap();
