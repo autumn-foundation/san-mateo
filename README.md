@@ -1032,11 +1032,18 @@ items are different:
 - **Functions.** Syncs and actions are Rust types, not TypeScript scripts.
   In-process syncs are not durable. Use `san-mateo-harvest` for durable syncs.
 - **Auth modes.** San Mateo supports `OAUTH2`, `OAUTH2_CC`, `API_KEY`,
-  `BASIC`, `NONE`, `TWO_STEP`, `JWT` (HS256 and RS256), `APP` (GitHub App
+  `BASIC`, `NONE`, `TWO_STEP`, `JWT` (HS256, RS256, RS384, PS256, ES256 and ES384), `APP` (GitHub App
   installations) and `OAUTH1` (OAuth 1.0a, `HMAC-SHA1` or `PLAINTEXT`).
   The catalog reads all other modes. The service rejects them with
   `unsupported_auth_mode`. `TWO_STEP` and `JWT` keep the fields of the end
-  user (sealed) to get or sign the next token. For `APP`, the integration
+  user (sealed) to get or sign the next token. For a `TWO_STEP` provider
+  that needs a signed token (Google service accounts, Salesforce JWT and
+  others), San Mateo signs it for each token request. It does not sign
+  SAML. When the catalog entry has `integration_config` (Epic,
+  eClinicalWorks, ModMed), the developer gives the key: the client id is
+  `clientId`, the client secret is the PEM private key, `custom.keyId` is
+  the key id, and `scope` is `custom.scope` or the integration scopes. For
+  `APP`, the integration
   client id is the app id, the client secret is the PEM private key, and
   `custom.app_link` is the public link of the app (Nango names:
   `app_id`, `private_key`, `app_link`). Set the Setup URL of the app to

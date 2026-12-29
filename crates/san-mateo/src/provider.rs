@@ -558,7 +558,8 @@ pub struct TokenResponse {
 /// The signature of a `JWT` provider.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JwtSignature {
-    /// `RSA` (RS256) or `HMAC` (HS256).
+    /// `RSA` (RS256), `EC` (ES256) or `HMAC` (HS256). The `alg` of the
+    /// token header wins.
     #[serde(default)]
     pub protocol: String,
 }
@@ -580,6 +581,48 @@ pub struct JwtToken {
     /// `exp`.
     #[serde(default, deserialize_with = "de_string_map")]
     pub payload: BTreeMap<String, String>,
+}
+
+/// The assertion that San Mateo makes for the token request of a
+/// `TWO_STEP` provider: `${credentials.assertion}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Assertion {
+    /// `jwt`. San Mateo does not make an assertion of another type, such as
+    /// `saml`.
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    /// The template of the signing key.
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub key: Option<String>,
+    /// The life in seconds. Default 5 minutes.
+    #[serde(default, rename = "lifetimeInSeconds", deserialize_with = "de_opt_u64")]
+    pub lifetime_in_seconds: Option<u64>,
+    /// Header values. `alg` names the algorithm. Values can be templates.
+    #[serde(default, deserialize_with = "de_string_map")]
+    pub header: BTreeMap<String, String>,
+    /// Claims. Values can be templates.
+    #[serde(default, deserialize_with = "de_string_map")]
+    pub payload: BTreeMap<String, String>,
+}
+
+/// One token call of a `TWO_STEP` provider. A later call reads the reply of
+/// call N as `${stepN.<path>}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenStep {
+    /// The method: `POST` (the default) or `GET`.
+    #[serde(default)]
+    pub token_request_method: Option<String>,
+    /// The URL. It can be a template.
+    pub token_url: String,
+    /// Headers. Values can be templates.
+    #[serde(default, deserialize_with = "de_string_map")]
+    pub token_headers: BTreeMap<String, String>,
+    /// The body, or the query of a `GET`. Values can be templates.
+    #[serde(default, deserialize_with = "de_string_map")]
+    pub token_params: BTreeMap<String, String>,
+    /// The body format. Default JSON.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub body_format: Option<BodyFormat>,
 }
 
 /// The `OAuth1` signature method.
@@ -685,13 +728,30 @@ pub struct Provider {
     /// `TWO_STEP`: headers of the token request. Values can be templates.
     #[serde(default, deserialize_with = "de_string_map")]
     pub token_headers: BTreeMap<String, String>,
+    /// `TWO_STEP`: the method of the token request. Default `POST`.
+    #[serde(default)]
+    pub token_request_method: Option<String>,
+    /// `TWO_STEP`: token calls after the first one. The last reply has the
+    /// token.
+    #[serde(default)]
+    pub additional_steps: Vec<TokenStep>,
+    /// `TWO_STEP`: the assertion that San Mateo signs.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub assertion: Option<Assertion>,
+    /// `TWO_STEP`: inputs of the end user for the assertion.
+    #[serde(default, deserialize_with = "de_schema_map")]
+    pub assertion_option: BTreeMap<String, FieldSchema>,
+    /// Values that the developer sets on the integration.
+    #[serde(default, deserialize_with = "de_schema_map")]
+    pub integration_config: BTreeMap<String, FieldSchema>,
     /// `TWO_STEP`: where the reply has the token.
     #[serde(default, deserialize_with = "de_lenient")]
     pub token_response: Option<TokenResponse>,
     /// `JWT`: the signature.
     #[serde(default, deserialize_with = "de_lenient")]
     pub signature: Option<JwtSignature>,
-    /// `JWT`: the token claims and key.
+    /// `JWT`: the token claims and key. `TWO_STEP`: the same, for the
+    /// `${token}` of the token request.
     #[serde(default, deserialize_with = "de_lenient")]
     pub token: Option<JwtToken>,
     /// `OAUTH1`: the temporary credentials (request token) URL.
@@ -719,6 +779,24 @@ impl Provider {
                 m.get(key).map(String::as_str)
             }
         }
+    }
+
+    /// The assertion that San Mateo signs, if any.
+    #[must_use]
+    pub fn signed_assertion(&self) -> Option<&Assertion> {
+        let assertion = self.assertion.as_ref();
+        assertion.filter(|a| a.kind.eq_ignore_ascii_case("jwt"))
+    }
+
+    /// The credential fields that the end user gives: `credentials` with
+    /// no field that San Mateo signs, then `assertion_option`.
+    pub fn person_fields(&self) -> impl Iterator<Item = (&String, &FieldSchema)> {
+        let signs = self.signed_assertion().is_some();
+        let options = self.assertion_option.iter().filter(move |_| signs);
+        self.credentials
+            .iter()
+            .filter(move |(_, s)| !(signs && s.automated.unwrap_or(false)))
+            .chain(options)
     }
 
     /// Renders the templates of a header or parameter map of this provider.
@@ -754,6 +832,7 @@ impl Provider {
         let schemas = match source {
             "connectionConfig" => &self.connection_config,
             "credentials" => &self.credentials,
+            "assertionOption" => &self.assertion_option,
             _ => return false,
         };
         // A path can read a value inside the field.
@@ -1057,6 +1136,11 @@ fn de_schema_map<'de, D: Deserializer<'de>>(
         }
     }
     Ok(out)
+}
+
+fn de_opt_u64<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<u64>, D::Error> {
+    let v = serde_norway::Value::deserialize(d)?;
+    Ok(scalar_to_string(v).and_then(|s| s.parse().ok()))
 }
 
 fn de_opt_bool<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<bool>, D::Error> {

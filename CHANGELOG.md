@@ -9,14 +9,28 @@ version change can break the API.
 ### Added
 
 - **Webhooks from Notion, Linear, Sentry, Zendesk, Stripe, Telegram,
-  Discord and Microsoft Graph.** The built-in providers check the webhook signature, answer the
-  URL check, and find the connection and the event type. The
+  Discord and Microsoft Graph.** The built-in providers check the webhook
+  signature, answer the URL check, and find the connection and the event type. The
   `inbound_webhook` block takes Ed25519 signatures, a header with the send
   time and many signatures, a send time in the body, in milliseconds or in
   RFC 3339, a secret for each connection, a secret in the body, a URL check
   in the query and an empty 204 reply. The new sync `GraphSubscription`
   makes a Microsoft Graph subscription for each connection and renews it.
   See "Provider webhooks" in the README. ADR 0063.
+- **Signed token requests.** San Mateo signs the token that some
+  `TWO_STEP` providers of the Nango catalog need: `${token}` (Google
+  service accounts, Salesforce JWT, ServiceNow JWT) and the `assertion`
+  block of type `jwt` (Apple Business Manager, Microsoft with a
+  certificate, NetSuite client credentials, Workday Adaptive Planning,
+  Epic, eClinicalWorks, ModMed). Before, no person could connect them. New
+  algorithms: `RS384`, `PS256`, `ES256` and `ES384`, next to `RS256` and
+  `HS256`. `JWT` providers use them too, so Apple App Store connects. An
+  `alg` that San Mateo does not know is an error now, not HS256. San Mateo
+  also reads `assertion_option`, `integration_config` (the developer sets
+  these values on the integration), `additional_steps`,
+  `token_request_method` and, for `TWO_STEP`, `token_response_metadata`.
+  `tokens::JwtAlg` has new variants. SAML assertions (SAP SuccessFactors)
+  are not signed: the form asks for one. ADR 0012. (#225)
 - **24 providers in the built-in catalog.** OAuth: `gmail`,
   `google-drive`, `google-docs`, `google-sheets`, `outlook`, `sharepoint`,
   `canva`, `cloudflare`, `figma`, `pagerduty-oauth`, `sentry`, `supabase`
