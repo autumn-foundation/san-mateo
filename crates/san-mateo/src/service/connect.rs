@@ -1252,6 +1252,28 @@ impl SanMateo {
         })
     }
 
+    /// Fills an empty credential field from the catalog: its default, or
+    /// an empty value for an optional field.
+    fn credential_or_default(provider: &Provider, name: &str, value: String) -> Result<String> {
+        if !value.is_empty() {
+            return Ok(value);
+        }
+        provider
+            .credentials
+            .get(name)
+            .filter(|s| s.can_be_empty())
+            .map(|s| s.default_value.clone().unwrap_or_default())
+            .ok_or_else(|| Error::MissingField(name.to_owned()))
+    }
+
+    /// The same as [`Self::credential_or_default`], for a secret.
+    fn secret_or_default(provider: &Provider, name: &str, value: Secret) -> Result<Secret> {
+        if !value.is_empty() {
+            return Ok(value);
+        }
+        Self::credential_or_default(provider, name, String::new()).map(Secret::new)
+    }
+
     async fn connect_with(
         &self,
         token: &str,
@@ -1287,16 +1309,15 @@ impl SanMateo {
         api_key: Secret,
         options: ConnectOptions,
     ) -> Result<Connection> {
-        self.connect_with(token, integration, AuthMode::ApiKey, options, |_| {
-            if api_key.is_empty() {
-                return Err(Error::MissingField("apiKey".to_owned()));
-            }
+        self.connect_with(token, integration, AuthMode::ApiKey, options, |t| {
+            let api_key = Self::secret_or_default(&t.provider, "apiKey", api_key)?;
             Ok(Credentials::ApiKey { api_key })
         })
         .await
     }
 
-    /// Makes a Basic auth connection.
+    /// Makes a Basic auth connection. An empty user name or password gets
+    /// the default of the catalog.
     ///
     /// # Errors
     ///
@@ -1310,10 +1331,12 @@ impl SanMateo {
         password: Secret,
         options: ConnectOptions,
     ) -> Result<Connection> {
-        self.connect_with(token, integration, AuthMode::Basic, options, |_| {
-            if username.is_empty() {
-                return Err(Error::MissingField("username".to_owned()));
-            }
+        self.connect_with(token, integration, AuthMode::Basic, options, |t| {
+            let username = Self::credential_or_default(&t.provider, "username", username)?;
+            // An empty password with no default is valid: many providers
+            // take a key as the user name.
+            let password =
+                Self::secret_or_default(&t.provider, "password", password).unwrap_or_default();
             Ok(Credentials::Basic { username, password })
         })
         .await
@@ -1386,12 +1409,8 @@ impl SanMateo {
         let t = self
             .target(token, integration, &[AuthMode::OAuth2ClientCredentials])
             .await?;
-        if client_id.is_empty() {
-            return Err(Error::MissingField("client_id".to_owned()));
-        }
-        if client_secret.is_empty() {
-            return Err(Error::MissingField("client_secret".to_owned()));
-        }
+        let client_id = Self::credential_or_default(&t.provider, "client_id", client_id)?;
+        let client_secret = Self::secret_or_default(&t.provider, "client_secret", client_secret)?;
         let cfg = self.connection_config(
             &t.provider,
             options.connection_config,

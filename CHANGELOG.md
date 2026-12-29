@@ -112,6 +112,23 @@ version change can break the API.
   a refresh puts U+FFFD in its place. New `store::check_text`,
   `store::check_records` and `check_text` on each row: a custom `Store`
   must call them to pass the conformance suite. ADR 0007. (#222)
+- **The connect form asks only for what the provider needs.** The form
+  marked each credential field as required and ignored the field rules of
+  the catalog. A person with one API key could not submit the form of a
+  `BASIC` provider that takes the key as the user name (Stripe,
+  Greenhouse, Freshdesk and others), and a provider with an empty user name
+  (Affinity, Azure DevOps, Lemlist) could not connect at all. Now the form
+  leaves out a `hidden` field that has a default or is optional, uses the
+  catalog title, does not require a field that can be empty, and masks a
+  `secret` field. It also leaves out a connection config field that
+  `integrations_config_defaults` of the session sets. The connect calls
+  fill an empty credential field with its `default_value`. The form also
+  shows the catalog `description` as help text, a closed set of values
+  (`enum`) as a list, and the `prefix` and `suffix` around the input. An
+  RSA private key that lost its line breaks in a one-line input, or has
+  them as `\n` text, signs again. `FieldSchema`
+  has the new field `hidden`: add it to a struct literal that names each
+  field. (#225)
 - **A header value that is not ASCII goes through the proxy with `http`
   1.6.** `http` 1.6.0 refuses such text in `HeaderValue::from_str`. After
   a `cargo update`, `ReqwestTransport` refused a call with such a header
