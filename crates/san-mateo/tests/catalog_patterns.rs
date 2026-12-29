@@ -145,10 +145,8 @@ async fn a_look_ahead_that_permits_each_domain_needs_an_allowed_host() {
     .unwrap();
     integrations(&h).await;
     let url = start(&h, "crm", "acme.crm.example").await.unwrap();
-    assert!(
-        url.starts_with("https://acme.crm.example/authorize?"),
-        "{url}"
-    );
+    // No URL in the message: it holds the OAuth state.
+    assert!(url.starts_with("https://acme.crm.example/authorize?"));
     assert!(start(&h, "crm", "attacker.example").await.is_err());
 }
 
@@ -156,10 +154,8 @@ async fn a_look_ahead_that_permits_each_domain_needs_an_allowed_host() {
 async fn a_look_ahead_with_a_fixed_domain_needs_no_allowed_host() {
     let h = ready().await;
     let url = start(&h, "fixed", "acme.crm.example").await.unwrap();
-    assert!(
-        url.starts_with("https://acme.crm.example/authorize?"),
-        "{url}"
-    );
+    // No URL in the message: it holds the OAuth state.
+    assert!(url.starts_with("https://acme.crm.example/authorize?"));
     for host in ["admin.crm.example", "acme.attacker.example"] {
         let e = start(&h, "fixed", host).await.unwrap_err();
         assert!(matches!(e, Error::Invalid(_)), "{e:?}");
