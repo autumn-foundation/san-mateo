@@ -102,6 +102,12 @@ version change can break the API.
 
 ### Fixed
 
+- **An empty optional field does not stop a connection.** A token request,
+  a signed JWT or an authorization URL with a value from an optional
+  catalog field (`optional: true`) failed with `missing value` when the
+  person left the field empty. Now San Mateo leaves out that header,
+  parameter or claim, as the proxy does. A missing value of another kind
+  stays an error. New `Provider::render_params`. (#246)
 - **Overlapping calls do not pass the rate window of a grant.** A call
   that other calls overtook, for example while it waited for the policy
   engine, set the window back to one use. Then the grant sent more calls
