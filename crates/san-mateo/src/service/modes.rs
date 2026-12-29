@@ -88,8 +88,8 @@ fn reply_message(body: &[u8]) -> Option<String> {
     })
 }
 
-/// Checks the inputs of the end user against the provider `credentials`
-/// fields. An empty field gets its catalog default.
+/// Checks the inputs of the end user against the fields of the provider, see
+/// [`Provider::person_fields`]. An empty field gets its catalog default.
 fn check_fields(provider: &Provider, mut fields: Map<String, Value>) -> Result<Map<String, Value>> {
     if let Some(k) = fields
         .keys()
@@ -97,7 +97,10 @@ fn check_fields(provider: &Provider, mut fields: Map<String, Value>) -> Result<M
     {
         return Err(invalid(format!("the credential field {k} is reserved")));
     }
-    for (name, schema) in &provider.credentials {
+    if provider.signed_assertion().is_some() {
+        fields.remove("assertion");
+    }
+    for (name, schema) in provider.person_fields() {
         let present = match fields.get(name) {
             None | Some(Value::Null) => false,
             Some(Value::String(s)) => !s.is_empty(),
@@ -113,6 +116,47 @@ fn check_fields(provider: &Provider, mut fields: Map<String, Value>) -> Result<M
         }
     }
     Ok(fields)
+}
+
+/// Sets the values that the developer gives on the integration
+/// (`integration_config`) in the credential fields. They win over a value of
+/// the end user.
+///
+/// `clientId` is the client id of the integration, a secret value is its
+/// client secret, and each other value is in `custom`. `scope` can also come
+/// from the scopes of the integration.
+fn add_integration_values(
+    provider: &Provider,
+    integration: &IntegrationRow,
+    client_secret: Option<&Secret>,
+    fields: &mut Map<String, Value>,
+) -> Result<()> {
+    for (name, schema) in &provider.integration_config {
+        let (value, place) = if schema.secret.unwrap_or(false) {
+            let secret = client_secret.map(|s| s.expose().to_owned());
+            (secret, "client_secret".to_owned())
+        } else if matches!(name.as_str(), "clientId" | "client_id") {
+            (integration.client_id.clone(), "client_id".to_owned())
+        } else {
+            let scopes = || {
+                (name == "scope").then(|| {
+                    SanMateo::requested_scopes(integration, provider)
+                        .join(provider.scope_separator())
+                })
+            };
+            let value = integration.custom.get(name).cloned().or_else(scopes);
+            (value, format!("custom.{name}"))
+        };
+        if let Some(v) = value.filter(|v| !v.is_empty()) {
+            fields.insert(name.clone(), json!(v));
+        } else if !fields.contains_key(name) && !schema.can_be_empty() {
+            return Err(invalid(format!(
+                "the integration {} has no {place}: the developer of the app must set it",
+                integration.unique_key
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl SanMateo {
@@ -141,25 +185,50 @@ impl SanMateo {
             .map_err(|_| provider_error(code, None, "the token reply is not JSON"))
     }
 
-    /// Gets a `TWO_STEP` token with the inputs of the end user.
+    /// Gets a `TWO_STEP` token with the inputs of the end user. It also
+    /// returns the `token_response_metadata` of the replies.
     pub(super) async fn two_step_credentials(
         &self,
         provider: &Provider,
+        integration: &IntegrationRow,
         cfg: &Map<String, Value>,
         fields: Map<String, Value>,
         code: &'static str,
-    ) -> Result<Credentials> {
-        let vars = json!({ "connectionConfig": cfg, "credentials": fields });
-        let request = tokens::two_step_request(provider, &vars)?;
-        let raw = self.token_json(request, code).await?;
+    ) -> Result<(Credentials, Map<String, Value>)> {
+        // The values of the integration and the signed assertion are not
+        // stored with the connection: each token call gets the current ones.
+        let mut values = fields.clone();
+        if !provider.integration_config.is_empty() {
+            let secret = self.client_secret(integration)?;
+            add_integration_values(provider, integration, secret.as_ref(), &mut values)?;
+        }
+        let mut vars = json!({
+            "connectionConfig": cfg,
+            "assertionOption": values,
+            "credentials": values,
+            "random": self.random_token(16),
+        });
+        tokens::sign_two_step(provider, &mut vars, self.now())?;
+        let mut raw = Value::Null;
+        let mut metadata = Map::new();
+        for (i, call) in tokens::two_step_calls(provider)?.iter().enumerate() {
+            let request = tokens::two_step_call_request(call, &vars)?;
+            raw = self.token_json(request, code).await?;
+            metadata.extend(crate::oauth2::extract_metadata(
+                &raw,
+                &provider.token_response_metadata,
+            ));
+            vars[format!("step{}", i + 1)] = raw.clone();
+        }
         let (token, expires_at) = tokens::two_step_token(provider, &raw, self.now())
             .map_err(|_| provider_error(code, None, "the reply has no token"))?;
-        Ok(Credentials::TwoStep(TokenCredentials {
+        let creds = Credentials::TwoStep(TokenCredentials {
             token,
             expires_at,
             raw,
             fields,
-        }))
+        });
+        Ok((creds, metadata))
     }
 
     /// Signs a `JWT` mode token with the inputs of the end user.
@@ -169,7 +238,11 @@ impl SanMateo {
         cfg: &Map<String, Value>,
         fields: Map<String, Value>,
     ) -> Result<Credentials> {
-        let vars = json!({ "connectionConfig": cfg, "credentials": fields });
+        let vars = json!({
+            "connectionConfig": cfg,
+            "credentials": fields,
+            "random": self.random_token(16),
+        });
         let (token, expires_at) = tokens::jwt_token(provider, &vars, self.now())?;
         Ok(Credentials::Jwt(TokenCredentials {
             token,
@@ -228,7 +301,7 @@ impl SanMateo {
             .target(token, integration, std::slice::from_ref(&mode))
             .await?;
         let fields = check_fields(&t.provider, fields)?;
-        let cfg = self.connection_config(
+        let mut cfg = self.connection_config(
             &t.provider,
             options.connection_config,
             &t.defaults.connection_config,
@@ -236,8 +309,17 @@ impl SanMateo {
         let creds = if mode == AuthMode::Jwt {
             self.jwt_credentials(&t.provider, &cfg, fields)?
         } else {
-            self.two_step_credentials(&t.provider, &cfg, fields, "token_exchange_failed")
-                .await?
+            let (creds, metadata) = self
+                .two_step_credentials(
+                    &t.provider,
+                    &t.integration,
+                    &cfg,
+                    fields,
+                    "token_exchange_failed",
+                )
+                .await?;
+            cfg.extend(metadata);
+            creds
         };
         self.verify_credentials(&t.provider, &creds, &cfg).await?;
         let key = ConnectionKey::new(integration, t.connection_id(self));

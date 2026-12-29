@@ -8,6 +8,32 @@ version change can break the API.
 
 ### Added
 
+- **AWS, Google Cloud and Azure.** New auth mode `AWS_SIGV4`: San Mateo
+  assumes an IAM role of the end user, or takes access keys, and signs each
+  proxy call (`POST /auth/aws-sigv4/{key}`, `SanMateo::connect_aws_sigv4`,
+  `aws::Signer`). A role must require the external ID that the connect page
+  shows. New providers: `aws-sigv4`, `aws-s3`, `aws-bedrock`,
+  `aws-iam-sigv4`, `google-cloud`, `google-cloud-storage`,
+  `google-service-account`, `google-cloud-service-account`, `azure`,
+  `azure-user`, `azure-certificate`, `azure-blob-storage` and
+  `azure-blob-storage-cc`. The Nango header template `awsSigV4(...)` works
+  too. A grant with a path list refuses a copy source header, such as
+  `x-amz-copy-source`. `AuthMode`, `Credentials` and `Provider` have a new
+  variant or field. ADR 0063.
+- **Signed token requests.** San Mateo signs the token that some
+  `TWO_STEP` providers of the Nango catalog need: `${token}` (Google
+  service accounts, Salesforce JWT, ServiceNow JWT) and the `assertion`
+  block of type `jwt` (Apple Business Manager, Microsoft with a
+  certificate, NetSuite client credentials, Workday Adaptive Planning,
+  Epic, eClinicalWorks, ModMed). Before, no person could connect them. New
+  algorithms: `RS384`, `PS256`, `ES256` and `ES384`, next to `RS256` and
+  `HS256`. `JWT` providers use them too, so Apple App Store connects. An
+  `alg` that San Mateo does not know is an error now, not HS256. San Mateo
+  also reads `assertion_option`, `integration_config` (the developer sets
+  these values on the integration), `additional_steps`,
+  `token_request_method` and, for `TWO_STEP`, `token_response_metadata`.
+  `tokens::JwtAlg` has new variants. SAML assertions (SAP SuccessFactors)
+  are not signed: the form asks for one. ADR 0012. (#225)
 - **Integration delete impact.** `GET /integrations/{key}/delete-impact`
   (scope `environment:integrations:delete`, MCP tool
   `integrations_delete_impact`, `SanMateo::integration_delete_impact`)

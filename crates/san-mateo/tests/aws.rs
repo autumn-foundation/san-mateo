@@ -1,5 +1,5 @@
 //! The `AWS_SIGV4` mode and the cloud entries of the built-in catalog
-//! (ADR 0062).
+//! (ADR 0063).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 
 use axum::body::Body;
 use axum::http::Request;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::*;
 use san_mateo::credentials::{AwsCredentials, Credentials};
 use san_mateo::transport::{HttpRequest, HttpResponse};
@@ -19,6 +21,7 @@ use san_mateo::{
 use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 
+const PEM: &str = include_str!("data/test-only-rsa-pkcs8.pem");
 const STS: &str = "https://sts.us-east-1.amazonaws.com/";
 const ROLE: &str = "arn:aws:iam::123456789012:role/SanMateo";
 
@@ -49,6 +52,8 @@ async fn clouds() -> Harness {
         ("store", "s3-like", false),
         ("azure", "azure", false),
         ("blob", "azure-blob-storage-cc", false),
+        ("cert", "azure-certificate", false),
+        ("gcp", "google-cloud-service-account", false),
     ] {
         h.san
             .create_integration(
@@ -496,6 +501,81 @@ async fn azure_apps_get_a_token_for_the_api_they_call() {
         let sent = &h.http.requests_to(url)[0];
         assert_eq!(sent.header_value("authorization"), Some("Bearer at"));
     }
+}
+
+/// The claims and the header of the JWT in `field` of a token request.
+fn jwt(r: &HttpRequest, field: &str) -> (Value, Value) {
+    let form = form(r);
+    let mut parts = form[field].split('.').map(|p| {
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).unwrap_or_default()).unwrap_or_default()
+    });
+    (parts.next().unwrap(), parts.next().unwrap())
+}
+
+#[tokio::test]
+async fn signed_assertions_get_cloud_tokens() {
+    let h = clouds().await;
+    let tenant = "11111111-2222-3333-4444-555555555555";
+    let azure = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token");
+    let google = "https://oauth2.googleapis.com/token";
+    let ok = || HttpResponse::json(200, &json!({"access_token": "at", "expires_in": 3599}));
+    h.http.reply("POST", &azure, ok());
+    h.http.reply("POST", google, ok());
+
+    let token = session_of(&h, None).await;
+    h.san
+        .connect_two_step(
+            &token,
+            "cert",
+            map(json!({"clientId": "app", "certificateThumbprint": "tp", "privateKey": PEM})),
+            config(json!({"tenantId": tenant})),
+        )
+        .await
+        .unwrap();
+    let (header, claims) = jwt(&h.http.requests_to(&azure)[0], "client_assertion");
+    assert_eq!(
+        (&header["alg"], &header["x5t#S256"]),
+        (&json!("PS256"), &json!("tp"))
+    );
+    assert_eq!(
+        (&claims["iss"], &claims["aud"]),
+        (&json!("app"), &json!(azure))
+    );
+
+    // An empty delegate and empty scopes: the form of a person.
+    let conn = h
+        .san
+        .connect_two_step(
+            &token,
+            "gcp",
+            map(
+                json!({"serviceAccountEmailAddress": "a@p.iam.gserviceaccount.com",
+                       "privateKey": PEM, "scopes": "", "delegatedAccessEmailAddress": ""}),
+            ),
+            config(json!({"service": "compute"})),
+        )
+        .await
+        .unwrap();
+    let (_, claims) = jwt(&h.http.requests_to(google)[0], "assertion");
+    assert_eq!(
+        claims["scope"],
+        "https://www.googleapis.com/auth/cloud-platform"
+    );
+    assert_eq!(claims.get("sub"), None);
+    let url = "https://compute.googleapis.com/compute/v1/projects/p";
+    h.http.reply("GET", url, HttpResponse::new(200, "{}"));
+    h.san
+        .proxy(
+            "dev",
+            &conn.key(),
+            ProxyRequest::get("/compute/v1/projects/p"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.http.requests_to(url)[0].header_value("authorization"),
+        Some("Bearer at")
+    );
 }
 
 #[test]

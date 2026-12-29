@@ -764,8 +764,19 @@ impl SanMateo {
                 Ok(Credentials::OAuth2ClientCredentials(fresh))
             }
             Credentials::TwoStep(old) => {
-                self.two_step_credentials(provider, &cfg, old.fields.clone(), "refresh_failed")
-                    .await
+                let integration = self
+                    .integration_row(&row.environment, &row.provider_config_key)
+                    .await?;
+                let (fresh, _) = self
+                    .two_step_credentials(
+                        provider,
+                        &integration,
+                        &cfg,
+                        old.fields.clone(),
+                        "refresh_failed",
+                    )
+                    .await?;
+                Ok(fresh)
             }
             Credentials::Jwt(old) => self.jwt_credentials(provider, &cfg, old.fields.clone()),
             Credentials::App(_) => {

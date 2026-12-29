@@ -149,6 +149,9 @@ paths and the rate window.
 - A fixed window lets up to twice `calls` through around the end of a
   window. A sliding window needs a row for each call. The fixed window is
   one row, and the chain of a child can add a tighter window.
+- A copy source header (`x-amz-copy-source` and the same headers of Google
+  Cloud Storage and Azure) names a second path. A grant with a path list
+  refuses such a call with `grant_path` (ADR 0063).
 - The method list has no way to name a method outside the seven. Such a
   call needs a grant with no method list.
 
