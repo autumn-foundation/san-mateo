@@ -74,6 +74,15 @@ verdicts: `GRANT_METHOD` (403 `grant_method`), `GRANT_PATH` (403
   `sm_grant_windows`, holds one row for each grant and integration with
   a window. `Store::charge_grants` now takes a `GrantCharge` for each
   grant, and `Store::list_grant_windows` reads the windows.
+- A call reads the time before it has the lock, and the clocks of two
+  servers differ. So a charge can be older than the start of the window
+  that it finds. Such a call was overtaken: it counts in that window, and
+  does not open the window again (issue 196). The proxy reads the time for
+  the charge after the policy hook, so the wait for the hook does not make
+  the call old. A charge that is older than the start by more than one
+  window and more than 60 seconds (`RATE_CLOCK_SLACK_MS`) starts a new
+  window: the clock went back. After a smaller step back, the window ends
+  later by the size of the step.
 
 ### Narrowing
 
@@ -122,8 +131,8 @@ paths and the rate window.
   tools that the parent names.
 - `rate_window_charge`: a refusal changes nothing, an allowed call never
   takes a window past `calls`, and an allowed call in a running window
-  adds exactly one use. `lemma_window_never_overfills`: the bound is an
-  invariant.
+  adds exactly one use. An overtaken call never opens the window again.
+  `lemma_window_never_overfills`: the bound is an invariant.
 - `grant_fit_methods`: the fit keeps the method of each counted call and
   adds no method.
 

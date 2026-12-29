@@ -1044,11 +1044,15 @@ impl SanMateo {
             }
         }
         let charges = chain_charges(&chain, integration);
-        if !self.inner.store.charge_grants(&charges, now).await? {
+        // The policy hook and the reads above take time, and other calls can
+        // open a new rate window in that time. So the charge reads the time
+        // again.
+        let charged_at = self.now();
+        if !self.inner.store.charge_grants(&charges, charged_at).await? {
             // Another call took the last call or the last window slot. Say
             // which one.
             let windows = self.chain_windows(&chain, integration).await?;
-            let verdict = if rate_refuses(&chain, integration, now, &windows) {
+            let verdict = if rate_refuses(&chain, integration, charged_at, &windows) {
                 GRANT_RATE_LIMITED
             } else {
                 GRANT_EXHAUSTED

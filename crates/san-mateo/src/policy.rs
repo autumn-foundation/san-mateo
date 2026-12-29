@@ -771,17 +771,31 @@ pub const fn tool_check(listed: bool) -> u8 {
     if listed { GRANT_ALLOW } else { GRANT_TOOL }
 }
 
+/// The least time that a call can be older than the start of a rate window
+/// and still count in it: 60 seconds.
+///
+/// A call reads the time before it waits for the grant row, and the clocks
+/// of two servers differ. So its time can be before the start of the window
+/// that another call opened.
+pub const RATE_CLOCK_SLACK_MS: u64 = 60_000;
+
 /// Charges one call against a rate window, and returns `(allowed, start,
 /// uses)`: the verdict, and the window after the charge (ADR 0047).
 ///
 /// `has_window` is false before the first call. A window starts at the
 /// first call after the last window ended, and holds `calls` calls for
-/// `window_ms` milliseconds. A clock that goes back starts a new window. A
-/// refused charge changes nothing.
+/// `window_ms` milliseconds. A refused charge changes nothing.
+///
+/// A call can be older than the start of the window: another call overtook
+/// it. It counts in that window, and does not open the window again. Only
+/// a call that is older than the start by more than one window, and by more
+/// than [`RATE_CLOCK_SLACK_MS`], starts a new window: then the clock went
+/// back, and a grant must not wait until the clock is at the old time again.
 ///
 /// The Verus spec proves that a window never holds more than `calls`
 /// calls, that each allowed call in a running window adds exactly one use,
-/// and that a refusal leaves the window as it is.
+/// that an overtaken call never moves the start, and that a refusal leaves
+/// the window as it is.
 #[must_use]
 pub const fn rate_window_charge(
     now_ms: u64,
@@ -791,7 +805,17 @@ pub const fn rate_window_charge(
     calls: u64,
     window_ms: u64,
 ) -> (bool, u64, u64) {
-    if !has_window || now_ms < start_ms || now_ms - start_ms >= window_ms {
+    let slack = if window_ms > RATE_CLOCK_SLACK_MS {
+        window_ms
+    } else {
+        RATE_CLOCK_SLACK_MS
+    };
+    let ended = if now_ms < start_ms {
+        start_ms - now_ms > slack
+    } else {
+        now_ms - start_ms >= window_ms
+    };
+    if !has_window || ended {
         if calls == 0 {
             (false, start_ms, uses)
         } else {
@@ -2626,6 +2650,48 @@ mod tests {
         assert_eq!(failure_days_left(4, max), 0);
         assert_eq!(failure_days_left(u32::MAX, max), 0);
         assert_eq!(failure_days_left(0, 0), 0);
+    }
+
+    #[test]
+    fn rate_window_charge_cases() {
+        let w = 60_000;
+        let t = 10 * w;
+        assert_eq!(rate_window_charge(t, false, 0, 0, 2, w), (true, t, 1));
+        assert_eq!(rate_window_charge(t + w - 1, true, t, 1, 2, w).2, 2);
+        assert_eq!(rate_window_charge(t + w, true, t, 2, 2, w).1, t + w);
+        // A call that was overtaken counts in the running window.
+        assert_eq!(rate_window_charge(t - 1, true, t, 1, 2, w), (true, t, 2));
+        assert_eq!(rate_window_charge(t - 1, true, t, 2, 2, w), (false, t, 2));
+        assert_eq!(rate_window_charge(t - w, true, t, 2, 2, w), (false, t, 2));
+        // The clock went back by more than a window: a new window.
+        let back = t - w - 1;
+        assert_eq!(rate_window_charge(back, true, t, 2, 2, w), (true, back, 1));
+        // A window shorter than the slack keeps the slack.
+        let s = RATE_CLOCK_SLACK_MS;
+        assert!(!rate_window_charge(t - s, true, t, 1, 1, 1_000).0);
+        assert!(rate_window_charge(t - s - 1, true, t, 1, 1, 1_000).0);
+        assert!(rate_window_charge(0, true, u64::MAX, 1, 1, 1_000).0);
+        assert!(!rate_window_charge(t, false, 0, 0, 0, w).0);
+    }
+
+    proptest! {
+        #[test]
+        fn a_burst_in_any_order_never_passes_the_rate(
+            offsets in proptest::collection::vec(0u64..1_000, 1..40), calls in 1u64..10,
+        ) {
+            // All times are in one window length, so one window holds them.
+            let (mut row, mut sent) = (None, 0u64);
+            for o in offsets {
+                let (start, uses) = row.unwrap_or((0, 0));
+                let (ok, start, uses) =
+                    rate_window_charge(5_000 + o, row.is_some(), start, uses, calls, 1_000);
+                if ok {
+                    row = Some((start, uses));
+                    sent += 1;
+                }
+            }
+            prop_assert!(sent <= calls, "{sent} calls, limit {calls}");
+        }
     }
 
     #[test]

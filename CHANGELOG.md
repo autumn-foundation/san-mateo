@@ -102,6 +102,13 @@ version change can break the API.
 
 ### Fixed
 
+- **Overlapping calls do not pass the rate window of a grant.** A call
+  that other calls overtook, for example while it waited for the policy
+  engine, set the window back to one use. Then the grant sent more calls
+  than its `rate`. Now such a call counts in the window that it finds
+  (`policy::rate_window_charge`, proved with Verus), and the charge reads
+  the time after the policy engine replies. `rate` is not in a release
+  yet. (#196)
 - **The health report asks for a reconnect when no refresh can help.**
   `GET /health/connections` gave `expired` and the step `refresh` for an
   expired token with no refresh token, but no read and no sweep can renew
