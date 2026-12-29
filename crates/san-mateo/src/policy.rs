@@ -952,23 +952,39 @@ pub const fn function_may(grants: u8, cap: u8) -> bool {
 pub const HEALTH_OK: u8 = 0;
 /// Health state: no caller read the credentials for the idle time.
 pub const HEALTH_IDLE: u8 = 1;
-/// Health state: the stored token is expired. The next read refreshes it.
+/// Health state: the stored token is expired, and a refresh can renew it.
+/// The next read refreshes it.
 pub const HEALTH_EXPIRED: u8 = 2;
 /// Health state: a refresh failed, and no refresh worked after it.
 pub const HEALTH_FAILING: u8 = 3;
+/// Health state: the stored token is expired, and no refresh can renew it.
+/// The end user must connect again.
+pub const HEALTH_LAPSED: u8 = 4;
 /// Health state: refresh stopped. The end user must connect again.
-pub const HEALTH_EXHAUSTED: u8 = 4;
+pub const HEALTH_EXHAUSTED: u8 = 5;
 
 /// Returns the health state of one connection (ADR 0033).
 ///
-/// The worst fact wins: exhausted, then failing (`attempts` above zero),
-/// then expired, then idle. The Verus spec proves that the state is
-/// `HEALTH_OK` only when no fact is true, and that an exhausted connection
-/// is always `HEALTH_EXHAUSTED`.
+/// The worst fact wins: exhausted, then lapsed (`expired` and not
+/// `refreshable`), then failing (`attempts` above zero), then expired, then
+/// idle. The Verus spec proves that the state is `HEALTH_OK` only when no
+/// fact is true, that an exhausted connection is always
+/// `HEALTH_EXHAUSTED`, and that `HEALTH_EXPIRED` comes only for a token
+/// that a refresh can renew.
 #[must_use]
-pub const fn connection_health(exhausted: bool, attempts: u32, expired: bool, idle: bool) -> u8 {
+// Each argument is one fact of the row, as in the Verus spec.
+#[allow(clippy::fn_params_excessive_bools)]
+pub const fn connection_health(
+    exhausted: bool,
+    attempts: u32,
+    expired: bool,
+    refreshable: bool,
+    idle: bool,
+) -> u8 {
     if exhausted {
         HEALTH_EXHAUSTED
+    } else if expired && !refreshable {
+        HEALTH_LAPSED
     } else if attempts > 0 {
         HEALTH_FAILING
     } else if expired {
@@ -2606,12 +2622,24 @@ mod tests {
 
     #[test]
     fn the_worst_health_fact_wins() {
-        assert_eq!(connection_health(false, 0, false, false), HEALTH_OK);
-        assert_eq!(connection_health(false, 0, false, true), HEALTH_IDLE);
-        assert_eq!(connection_health(false, 0, true, true), HEALTH_EXPIRED);
-        assert_eq!(connection_health(false, 1, true, true), HEALTH_FAILING);
-        assert_eq!(connection_health(true, 0, false, false), HEALTH_EXHAUSTED);
-        assert_eq!(connection_health(true, 4, true, true), HEALTH_EXHAUSTED);
+        for (exhausted, attempts, expired, refreshable, idle, want) in [
+            (false, 0, false, true, false, HEALTH_OK),
+            (false, 0, false, false, false, HEALTH_OK),
+            (false, 0, false, true, true, HEALTH_IDLE),
+            (false, 0, true, true, true, HEALTH_EXPIRED),
+            (false, 1, true, true, true, HEALTH_FAILING),
+            (false, 1, false, false, true, HEALTH_FAILING),
+            (false, 0, true, false, true, HEALTH_LAPSED),
+            (false, 1, true, false, true, HEALTH_LAPSED),
+            (true, 0, false, true, false, HEALTH_EXHAUSTED),
+            (true, 4, true, false, true, HEALTH_EXHAUSTED),
+        ] {
+            assert_eq!(
+                connection_health(exhausted, attempts, expired, refreshable, idle),
+                want,
+                "{exhausted} {attempts} {expired} {refreshable} {idle}"
+            );
+        }
     }
 
     #[test]
@@ -2701,12 +2729,15 @@ mod tests {
             exhausted in any::<bool>(),
             attempts in 0_u32..10,
             expired in any::<bool>(),
+            refreshable in any::<bool>(),
             idle in any::<bool>(),
         ) {
-            let s = connection_health(exhausted, attempts, expired, idle);
+            let s = connection_health(exhausted, attempts, expired, refreshable, idle);
             prop_assert!(s <= HEALTH_EXHAUSTED);
             prop_assert_eq!(s == HEALTH_OK, !exhausted && attempts == 0 && !expired && !idle);
             prop_assert_eq!(s == HEALTH_EXHAUSTED, exhausted);
+            prop_assert_eq!(s == HEALTH_LAPSED, !exhausted && expired && !refreshable);
+            prop_assert!(s != HEALTH_EXPIRED || refreshable);
         }
 
         #[test]

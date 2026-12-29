@@ -108,7 +108,7 @@ fn tools() -> Value {
                 "properties": {
                     "integration": {"type": "string", "description": "The integration key."},
                     "method": {"type": "string", "description": "The HTTP method. Default GET."},
-                    "path": {"type": "string", "description": "The provider path, to check the path rules of the grant too."},
+                    "path": {"type": "string", "description": "The provider path, with or without its query string, to check the path rules of the grant too."},
                     "tool": {"type": "string", "description": "A tool name, to check a tool call instead of a proxy call."},
                     "goal": {"type": "string", "maxLength": MAX_GOAL_CHARS, "description": GOAL_DESCRIPTION},
                     "intent": {"type": "string", "maxLength": MAX_INTENT_CHARS, "description": INTENT_DESCRIPTION},

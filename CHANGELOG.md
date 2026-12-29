@@ -109,6 +109,26 @@ version change can break the API.
   (`policy::rate_window_charge`, proved with Verus), and the charge reads
   the time after the policy engine replies. `rate` is not in a release
   yet. (#196)
+- **The health report asks for a reconnect when no refresh can help.**
+  `GET /health/connections` gave `expired` and the step `refresh` for an
+  expired token with no refresh token, but no read and no sweep can renew
+  it. Now such a connection has the new state `lapsed` and the step
+  `reconnect`, and it comes before `failing`. `counts` has the new field
+  `lapsed`. A row from before the `refreshable` column shows as `expired`
+  until the refresh sweep corrects it. `HealthState::Lapsed` and
+  `HealthCounts::lapsed` are new, so a `match` or a struct literal needs
+  them. `policy::connection_health` has the new argument `refreshable`,
+  and `HEALTH_EXHAUSTED` is now 5. (#216)
+- **U+0000 in stored text.** Postgres cannot hold the character U+0000 in a
+  text, so a value with it gave 500 `store_error` there and worked on
+  SQLite. Now each store refuses it: a write gives 400 `invalid_body` with
+  the name of the field, and a lookup with it finds nothing. A record id
+  with U+0000 still fails its batch, and the sync error now names the
+  record. Record data and credentials can have the character, because San
+  Mateo seals them. A SQLite row from before this rule stays readable, and
+  a refresh puts U+FFFD in its place. New `store::check_text`,
+  `store::check_records` and `check_text` on each row: a custom `Store`
+  must call them to pass the conformance suite. ADR 0007. (#222)
 - **The connect form asks only for what the provider needs.** The form
   marked each credential field as required and ignored the field rules of
   the catalog. A person with one API key could not submit the form of a
@@ -163,6 +183,12 @@ version change can break the API.
   its own statement: up to some hundred for one page. Now it sends one
   statement for each level of the longest grant chain. The events do not
   change. New `Store::get_grants`, with a default for a store of your own.
+- **The grant check reads a path with a query string as the proxy does.**
+  `POST /grant/check` compared the query string with the path rules, so
+  `/issues?state=open` got `grant_path` while the grant proxy allowed the
+  call. Now the rules see the path only. A query that asks for another
+  method, for example `?_method=DELETE`, gives `grant_method`, as in the
+  proxy. The `path` of the check is not in a release yet. (#197)
 - **A read child of a grant names only the read methods.** A child grant
   or an exchanged grant with read access kept `POST` in `methods` when its
   parent had it. `POST /grants/narrow` then refused the

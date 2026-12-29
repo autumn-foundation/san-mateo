@@ -45,10 +45,14 @@ pub enum HealthState {
     Healthy,
     /// No caller read the credentials for the idle time.
     Idle,
-    /// The stored token is expired. The next read refreshes it.
+    /// The stored token is expired, and a refresh can renew it. The next
+    /// read refreshes it.
     Expired,
     /// A refresh failed, and no refresh worked after it.
     Failing,
+    /// The stored token is expired, and no refresh can renew it, for example
+    /// with no refresh token. The end user must connect again.
+    Lapsed,
     /// Refresh stopped. The end user must connect again.
     Exhausted,
 }
@@ -60,6 +64,7 @@ impl HealthState {
             policy::HEALTH_IDLE => Self::Idle,
             policy::HEALTH_EXPIRED => Self::Expired,
             policy::HEALTH_FAILING => Self::Failing,
+            policy::HEALTH_LAPSED => Self::Lapsed,
             policy::HEALTH_EXHAUSTED => Self::Exhausted,
             _ => Self::Healthy,
         }
@@ -73,6 +78,7 @@ impl HealthState {
             Self::Idle => "idle",
             Self::Expired => "expired",
             Self::Failing => "failing",
+            Self::Lapsed => "lapsed",
             Self::Exhausted => "exhausted",
         }
     }
@@ -88,7 +94,7 @@ impl HealthState {
             Self::Idle => "review",
             Self::Expired => "refresh",
             Self::Failing => "watch",
-            Self::Exhausted => "reconnect",
+            Self::Lapsed | Self::Exhausted => "reconnect",
         }
     }
 }
@@ -126,11 +132,13 @@ pub struct HealthCounts {
     pub healthy: u64,
     /// Idle connections.
     pub idle: u64,
-    /// Connections with an expired token.
+    /// Connections with an expired token that a refresh can renew.
     pub expired: u64,
     /// Connections with a failed refresh.
     pub failing: u64,
-    /// Connections that must connect again.
+    /// Connections with an expired token that no refresh can renew.
+    pub lapsed: u64,
+    /// Connections whose refresh stopped.
     pub exhausted: u64,
 }
 
@@ -141,6 +149,7 @@ impl HealthCounts {
             HealthState::Idle => &mut self.idle,
             HealthState::Expired => &mut self.expired,
             HealthState::Failing => &mut self.failing,
+            HealthState::Lapsed => &mut self.lapsed,
             HealthState::Exhausted => &mut self.exhausted,
         };
         *n = n.saturating_add(1);
@@ -165,12 +174,17 @@ impl SanMateo {
     /// Gives the health of each connection of the environment `env`.
     ///
     /// The state of a connection is the worst of these facts
-    /// ([`policy::connection_health`]): refresh stopped (exhausted), a
+    /// ([`policy::connection_health`]): refresh stopped (exhausted), the
+    /// stored token is expired and no refresh can renew it (lapsed), a
     /// refresh failed (failing), the stored token is expired (expired), no
     /// caller read the credentials for the idle time (idle). For a
     /// connection that no caller read, the idle time starts at its
     /// creation. It writes nothing, opens no credentials and calls no
     /// provider.
+    ///
+    /// [`ConnectionRow::refreshable`] tells if a refresh can renew the
+    /// token. A row from before that column can show as expired until the
+    /// refresh sweep corrects it.
     ///
     /// # Errors
     ///
@@ -226,6 +240,7 @@ fn health_state(
         row.refresh_exhausted,
         row.refresh_attempts,
         expired,
+        row.refreshable,
         idle,
     ))
 }

@@ -2034,12 +2034,16 @@ pub open spec fn function_grants_spec(is_sync: bool, declared: u8) -> u8 {
 pub const HEALTH_OK: u8 = 0;
 /// Health state: no caller read the credentials for the idle time.
 pub const HEALTH_IDLE: u8 = 1;
-/// Health state: the stored token is expired. The next read refreshes it.
+/// Health state: the stored token is expired, and a refresh can renew it.
+/// The next read refreshes it.
 pub const HEALTH_EXPIRED: u8 = 2;
 /// Health state: a refresh failed, and no refresh worked after it.
 pub const HEALTH_FAILING: u8 = 3;
+/// Health state: the stored token is expired, and no refresh can renew it.
+/// The end user must connect again.
+pub const HEALTH_LAPSED: u8 = 4;
 /// Health state: refresh stopped. The end user must connect again.
-pub const HEALTH_EXHAUSTED: u8 = 4;
+pub const HEALTH_EXHAUSTED: u8 = 5;
 
 /// Spec: no bad fact about the connection is true.
 pub open spec fn spec_healthy(exhausted: bool, attempts: int, expired: bool, idle: bool) -> bool {
@@ -2047,17 +2051,26 @@ pub open spec fn spec_healthy(exhausted: bool, attempts: int, expired: bool, idl
 }
 
 /// Returns the health state of one connection (ADR 0033).
-pub fn connection_health(exhausted: bool, attempts: u32, expired: bool, idle: bool) -> (r: u8)
+pub fn connection_health(
+    exhausted: bool,
+    attempts: u32,
+    expired: bool,
+    refreshable: bool,
+    idle: bool,
+) -> (r: u8)
     ensures
         r <= HEALTH_EXHAUSTED,
         (r == HEALTH_OK) == spec_healthy(exhausted, attempts as int, expired, idle),
         (r == HEALTH_EXHAUSTED) == exhausted,
-        (r == HEALTH_FAILING) == (!exhausted && attempts > 0),
-        r == HEALTH_EXPIRED ==> expired,
+        (r == HEALTH_LAPSED) == (!exhausted && expired && !refreshable),
+        (r == HEALTH_FAILING) == (!exhausted && !(expired && !refreshable) && attempts > 0),
+        r == HEALTH_EXPIRED ==> expired && refreshable,
         r == HEALTH_IDLE ==> idle,
 {
     if exhausted {
         HEALTH_EXHAUSTED
+    } else if expired && !refreshable {
+        HEALTH_LAPSED
     } else if attempts > 0 {
         HEALTH_FAILING
     } else if expired {

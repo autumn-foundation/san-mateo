@@ -684,7 +684,11 @@ impl SanMateo {
             return Ok(Write::Superseded);
         }
         change(&mut row);
-        let stored = self.inner.store.update_connection(&row).await?;
+        let stored = self
+            .inner
+            .store
+            .update_connection(&row.without_nul())
+            .await?;
         Ok(stored.map_or(Write::Lost, |r| Write::Stored(Box::new(r))))
     }
 
@@ -966,7 +970,7 @@ impl SanMateo {
         }
         let marked = ConnectionRow {
             refreshable: false,
-            ..row.clone()
+            ..row.clone().without_nul()
         };
         if let Err(e) = self.inner.store.update_connection(&marked).await {
             tracing::warn!(code = e.code(), "the sweep did not mark a connection");

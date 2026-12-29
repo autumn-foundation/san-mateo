@@ -2348,3 +2348,34 @@ async fn the_connect_page_has_a_recovery_step_for_each_form_error() {
     assert!(html.contains("Check your network connection"), "{html}");
     assert!(html.contains("aria-invalid"), "{html}");
 }
+
+/// Postgres cannot hold U+0000 in a text. Each store refuses it as a bad
+/// request, and a lookup with it finds nothing (issue 222).
+#[tokio::test]
+async fn nul_text_is_a_bad_request_and_not_a_store_error() {
+    let h = ready().await;
+    let conn = connect_crm(&h, "at", None, None).await;
+    let body = json!({
+        "connection_id": conn.connection_id,
+        "provider_config_key": "crm",
+        "metadata": {"note": "\u{0}"},
+    });
+    let r = call(&h, "PATCH", "/connections/metadata", &[AUTH], Some(body)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert_eq!(r.json()["error"]["code"], "invalid_body");
+    assert!(r.text().contains("metadata"), "{}", r.text());
+
+    for uri in [
+        "/connections/x%00?provider_config_key=crm",
+        "/connections/x?provider_config_key=crm%00",
+        "/integrations/x%00",
+    ] {
+        let r = call(&h, "GET", uri, &[AUTH], None).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}: {}", r.text());
+    }
+
+    let uri = format!("/records?model=a%00&connection_id={}", conn.connection_id);
+    let headers = [AUTH, ("provider-config-key", "crm")];
+    let r = call(&h, "GET", &uri, &headers, None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+}

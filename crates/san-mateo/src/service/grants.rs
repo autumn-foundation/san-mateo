@@ -55,7 +55,7 @@ use crate::purpose::CallPurpose;
 use crate::secret::Secret;
 use crate::store::{
     ApprovalMode, ConnectionFilter, ConnectionRow, GrantActor, GrantCallRow, GrantCharge,
-    GrantIntegration, GrantRow, GrantWindowRow, RateCharge,
+    GrantIntegration, GrantRow, GrantWindowRow, RateCharge, replace_nul,
 };
 
 /// The method that the call log shows for a tool call. Its path is the
@@ -1168,7 +1168,8 @@ impl SanMateo {
 
     /// Tells the holder of `token` whether `call` to `integration` with
     /// `purpose` would go through now: a proxy call with its method and,
-    /// when given, its path, or a tool call. The preflight of
+    /// when given, its path, or a tool call. The path can have a query
+    /// string, as the endpoint of the call has. The preflight of
     /// [`SanMateo::grant_proxy`] and [`SanMateo::grant_tool`], with the
     /// rules of [`SanMateo::grant_preflight`].
     ///
@@ -1188,6 +1189,24 @@ impl SanMateo {
         let connection = self.grant_connection(&grant, integration).await?;
         let windows = self.chain_windows(&chain, integration).await?;
         let now = self.now();
+        // The rules and the hook get the path in the form of the proxy. The
+        // query can ask for another method, which the proxy refuses.
+        let path;
+        let (call, overrides) = match call {
+            GrantCall::Proxy {
+                method,
+                path: Some(endpoint),
+            } => {
+                path = call_path(endpoint);
+                let call = GrantCall::Proxy {
+                    method,
+                    path: Some(&path),
+                };
+                let request = ProxyRequest::new(method, endpoint);
+                (call, overrides_method(&request))
+            }
+            other => (other, false),
+        };
         let mut verdict = chain_verdict(
             &chain,
             now,
@@ -1197,6 +1216,9 @@ impl SanMateo {
             (purpose.goal.is_some(), purpose.intent.is_some()),
             &windows,
         );
+        if verdict == GRANT_ALLOW && overrides {
+            verdict = GRANT_METHOD;
+        }
         if verdict == GRANT_ALLOW && connection.is_none() {
             verdict = GRANT_OTHER_END_USER;
         }
@@ -1226,7 +1248,7 @@ impl SanMateo {
                         GrantCall::Tool { .. } => TOOL_CALL_METHOD.to_owned(),
                     },
                     path: match call {
-                        GrantCall::Proxy { path, .. } => path.map(|p| call_path(p).into_owned()),
+                        GrantCall::Proxy { path, .. } => path.map(str::to_owned),
                         GrantCall::Tool { name } => Some(name.to_owned()),
                     },
                     write: call.needs_write(),
@@ -1359,7 +1381,12 @@ impl SanMateo {
         policy_hook_verdict(outcome)
     }
 
-    async fn log_grant_call(&self, row: GrantCallRow) {
+    async fn log_grant_call(&self, mut row: GrantCallRow) {
+        // The agent selects these texts. A refused call must be in the log
+        // too, so U+0000 does not stop the write.
+        row.integration = replace_nul(row.integration);
+        row.method = replace_nul(row.method);
+        row.path = replace_nul(row.path);
         if let Err(e) = self.inner.store.insert_grant_call(row).await {
             tracing::warn!(code = e.code(), "a grant call log entry was not written");
         }

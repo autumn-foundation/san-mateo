@@ -19,6 +19,9 @@ use crate::records::{Change, LastAction, RecordQuery};
 
 mod memory;
 pub use memory::MemoryStore;
+mod text;
+pub(crate) use text::replace_nul;
+pub use text::{check_records, check_text};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod conformance;
@@ -892,6 +895,12 @@ pub struct SealedChange {
 }
 
 /// Storage for San Mateo.
+///
+/// No stored text has U+0000, because Postgres cannot hold it. Each method
+/// that takes a row calls the `check_text` of the row first, and
+/// [`Store::upsert_records`] calls [`check_records`]. They give
+/// [`crate::Error::Invalid`] and write nothing. A lookup with U+0000 is not
+/// an error: it finds nothing.
 #[async_trait]
 pub trait Store: Send + Sync + 'static {
     /// Adds an integration. [`crate::Error::Conflict`] when the key exists.
