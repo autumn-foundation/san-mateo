@@ -139,6 +139,9 @@ struct Flaky {
     hold_lookups: AtomicUsize,
     held: Semaphore,
     go: Semaphore,
+    /// Each read gives metadata with U+0000, as a row that an older
+    /// version wrote.
+    old_nul: AtomicBool,
 }
 
 impl Flaky {
@@ -149,6 +152,7 @@ impl Flaky {
             hold_lookups: AtomicUsize::new(0),
             held: Semaphore::new(0),
             go: Semaphore::new(0),
+            old_nul: AtomicBool::new(false),
         }
     }
 
@@ -192,7 +196,11 @@ impl Store for Flaky {
         key: &str,
         connection_id: &str,
     ) -> Result<Option<ConnectionRow>> {
-        self.inner.get_connection(env, key, connection_id).await
+        let mut row = self.inner.get_connection(env, key, connection_id).await?;
+        if let Some(row) = row.as_mut().filter(|_| self.old_nul.load(Ordering::SeqCst)) {
+            row.metadata = json!({"note": "a\u{0}"});
+        }
+        Ok(row)
     }
     async fn list_connections(
         &self,
@@ -826,6 +834,35 @@ async fn a_refresh_write_survives_store_errors() {
     assert_eq!(got.credentials.refresh_token(), Some("rt-2"));
     let (_, creds) = stored(&h, &conn.connection_id).await;
     assert_eq!(creds.refresh_token(), Some("rt-2"));
+}
+
+/// `SqliteStore` took U+0000 before issue 222. The provider has used the
+/// old refresh token, so the write of the new one must not be refused.
+#[tokio::test]
+async fn a_refresh_of_an_old_row_with_nul_keeps_the_new_token() {
+    let mut flaky = None;
+    let h = harness_on(
+        Registry::new(),
+        |http| Arc::new(http) as Arc<dyn HttpTransport>,
+        |memory| {
+            let f = Arc::new(Flaky::new(memory));
+            flaky = Some(f.clone());
+            f as Arc<dyn Store>
+        },
+    );
+    let flaky = flaky.unwrap();
+    add_integrations(&h).await;
+    let conn = connect_crm(&h, "at-1", Some("rt-1"), Some(60)).await;
+    h.clock.advance(chrono::Duration::minutes(5));
+    new_token(&h);
+    flaky.old_nul.store(true, Ordering::SeqCst);
+    h.san
+        .get_connection("dev", &conn.key(), GetOptions::default())
+        .await
+        .unwrap();
+    let (row, creds) = stored(&h, &conn.connection_id).await;
+    assert_eq!(creds.refresh_token(), Some("rt-2"));
+    assert_eq!(row.metadata, json!({"note": "a\u{fffd}"}));
 }
 
 // ----------------------------------------------------- M4: sweep starvation
