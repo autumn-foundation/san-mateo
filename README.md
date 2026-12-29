@@ -622,17 +622,18 @@ See [ADR 0051](docs/adr/0051-integration-delete-impact.md).
 Which connections are about to break? `GET /health/connections` (scope
 `environment:connections:list`, MCP tool `connections_health`, or
 `SanMateo::connection_health`) gives the state of each connection, worst
-first: `exhausted` (refresh stopped: send a reconnect link), `failing` (a
-refresh failed: `failure_days_left` more days of failures make it
-exhausted), `expired` (the next read refreshes it) and `idle` (no read for
-`idle_days`, default 30, `0` turns it off). It opens no credentials and
-calls no provider:
+first: `exhausted` (refresh stopped: send a reconnect link), `lapsed` (the
+token is expired and no refresh can renew it, for example with no refresh
+token: send a reconnect link), `failing` (a refresh failed:
+`failure_days_left` more days of failures make it exhausted), `expired`
+(the next read refreshes it) and `idle` (no read for `idle_days`, default
+30, `0` turns it off). It opens no credentials and calls no provider:
 
 ```json
 { "data": {
   "checked_at": "2026-12-12T09:00:00Z",
   "idle_days": 30,
-  "counts": { "healthy": 37, "idle": 1, "expired": 0, "failing": 1, "exhausted": 1 },
+  "counts": { "healthy": 37, "idle": 1, "expired": 0, "failing": 1, "lapsed": 0, "exhausted": 1 },
   "attention": [
     { "connection_id": "u-9", "provider_config_key": "github", "provider": "github",
       "state": "exhausted", "next_step": "reconnect",

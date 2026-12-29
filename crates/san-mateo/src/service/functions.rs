@@ -24,7 +24,9 @@ use crate::functions::{ActionContext, SyncContext, SyncFunction};
 use crate::model::ConnectionKey;
 use crate::policy;
 use crate::records::BatchOutcome;
-use crate::store::{ConnectionFilter, ConnectionRow, SyncCounts, SyncStateRow, SyncStatus};
+use crate::store::{
+    ConnectionFilter, ConnectionRow, SyncCounts, SyncStateRow, SyncStatus, replace_nul,
+};
 use crate::webhook::{ErrorPayload, SyncEvent, WebhookEvent};
 
 /// The life of a sync lease.
@@ -114,12 +116,16 @@ impl SanMateo {
         conn: Uuid,
         sync: &dyn SyncFunction,
     ) -> Result<SyncStateRow> {
-        Ok(self
+        let mut state = self
             .inner
             .store
             .get_sync_state(conn, &sync.spec().name)
             .await?
-            .unwrap_or_else(|| Self::default_state(conn, sync)))
+            .unwrap_or_else(|| Self::default_state(conn, sync));
+        // A run writes this state back. An older version stored U+0000 in
+        // SQLite, and the store now refuses it.
+        state.last_error = state.last_error.map(replace_nul);
+        Ok(state)
     }
 
     /// Returns the state of `sync` for each of `conns`, in the same order.
@@ -299,7 +305,9 @@ impl SanMateo {
             // that came during this run.
             state.last_success_at = Some(started);
         }
-        state.last_error = result.as_ref().err().map(ToString::to_string);
+        // The text can come from the provider. Without this write, the sync
+        // stays `RUNNING`, so the store must not refuse it.
+        state.last_error = result.as_ref().err().map(|e| replace_nul(e.to_string()));
         state.last_counts = run_counts;
         let frequency = Duration::from_millis(effective_frequency_ms(&state, sync.as_ref()));
         // The store keeps a pause that a caller set during the run.

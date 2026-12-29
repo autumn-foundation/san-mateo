@@ -1,6 +1,6 @@
 # ADR 0033: The health of the connections
 
-- Status: Accepted
+- Status: Accepted. Amended on 2026-12-28: the state `lapsed`.
 - Date: 2026-12-12
 
 ## Context
@@ -20,8 +20,9 @@ for that end user fails.
 
 ## Decision
 
-- `policy::connection_health(exhausted, attempts, expired, idle)` gives
-  the state of one connection. The worst fact wins: `HEALTH_EXHAUSTED`,
+- `policy::connection_health(exhausted, attempts, expired, refreshable,
+  idle)` gives the state of one connection. The worst fact wins:
+  `HEALTH_EXHAUSTED`, then `HEALTH_LAPSED` (expired and not refreshable),
   then `HEALTH_FAILING` (attempts above zero), then `HEALTH_EXPIRED`,
   then `HEALTH_IDLE`, else `HEALTH_OK`.
   `policy::failure_days_left(attempts, max_days)` gives the days of
@@ -37,6 +38,13 @@ for that end user fails.
   worst state first, then the fewest days left, then the connection id.
   Each item has a `next_step`: `reconnect`, `watch`, `refresh` or
   `review`.
+- A token with an expiry and no refresh token is `lapsed` when it expires:
+  no read and no sweep can renew it. Its next step is `reconnect`. It
+  comes before `failing`, because a failing refresh can still work. The
+  fact is `ConnectionRow::refreshable` (ADR 0059), so the report still
+  opens no credentials. The Verus spec proves that `HEALTH_EXPIRED` comes
+  only for a refreshable connection, so its next step, `refresh`, can
+  work. (#216)
 - A token is expired when `credentials_expires_at` is at or before now
   (`token_expired` with a zero buffer). A connection is idle when no
   caller read it for the idle time (default 30 days). For a connection
@@ -67,6 +75,9 @@ for that end user fails.
   read (TWO_STEP, JWT) is often expired between reads, and the next read
   fixes it. The state tells the operator that the refresh sweep did not
   run for it.
+- A row from before the `refreshable` column says that a refresh can renew
+  it. The report shows it as `expired` until the refresh sweep corrects
+  the row (ADR 0059).
 - The key reach of ADR 0025 shows the new route and the new tool for a
   key with `environment:connections:list`, from `ROUTES`, with no other
   change.

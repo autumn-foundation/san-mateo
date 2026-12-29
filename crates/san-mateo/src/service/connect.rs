@@ -1089,7 +1089,8 @@ impl SanMateo {
             .inner
             .store
             .get_connection(env, &key.provider_config_key, &key.connection_id)
-            .await?;
+            .await?
+            .map(ConnectionRow::without_nul);
         let sealed = self.inner.keys.seal_json(
             &credentials,
             &Self::connection_aad(env, &key.provider_config_key, &key.connection_id),
