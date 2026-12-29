@@ -27,7 +27,7 @@ an example file.
 
 | AC | Status | Evidence |
 |---|---|---|
-| AC1 Catalog | Done | u: `provider::{reads_fields, alias_is_a_shallow_merge, bad_catalogs, builtin_catalog_covers_each_supported_mode, reads_the_full_nango_catalog_when_present}`. CI gets the Nango `providers.yaml` at a fixed commit and runs the last test on it (more than 1,000 providers, 80% or more with a supported mode). `core/t/api.rs::providers`. Built-in catalog: `core/providers/providers.yaml`, 36 providers. |
+| AC1 Catalog | Done | u: `provider::{reads_fields, alias_is_a_shallow_merge, bad_catalogs, builtin_catalog_covers_each_supported_mode, reads_the_full_nango_catalog_when_present}`. CI gets the Nango `providers.yaml` at a fixed commit and runs the last test on it (more than 1,000 providers, 80% or more with a supported mode). `core/t/api.rs::providers`. Built-in catalog: `core/providers/providers.yaml`. `core/t/builtin_providers.rs` signs in, refreshes and calls with its entries. |
 | AC2 Templates | Done | u: `template::{plain_values, missing_values_fail, fallback_uses_the_first_complete_alternative, optional_values, functions, url_positions, host_injection_is_rejected, finds_values_that_set_the_host}`. `core/t/proxy.rs::{interpolated_base_url, optional_template_values_are_left_out}`, `core/t/optional_token_values.rs`. |
 | AC3 Integrations | Done | `core/t/auth_flows.rs::integrations_crud_hides_and_seals_the_secret`, `core/t/api.rs::integrations_over_http`. |
 | AC4 Connect sessions | Done | `core/t/auth_flows.rs::connect_sessions_store_only_a_hash_and_expire`, `core/t/api.rs::connect_sessions_over_http`, `core/t/hardening.rs::webhook_overrides_cannot_point_to_internal_hosts`. |

@@ -81,8 +81,14 @@ pub fn render_url(template: &str, vars: &Value) -> Result<String> {
 /// (`tenant.host`) gets the probe and not an object `tenant`. In an object,
 /// each value gets the probe, so the template uses the same `||` part as
 /// with the real value.
+///
+/// A template that does not read `path` gives `false`, also when it does
+/// not render: for example a base URL that comes from the token reply.
 #[must_use]
 pub fn value_sets_host(template: &str, vars: &Value, path: &str) -> bool {
+    if paths(template).is_ok_and(|read| !read.iter().any(|p| overlaps(p, path))) {
+        return false;
+    }
     let site = |probe: &str| -> Option<String> {
         let mut v = vars.clone();
         match lookup_mut(&mut v, path) {
@@ -97,6 +103,17 @@ pub fn value_sets_host(template: &str, vars: &Value, path: &str) -> bool {
     let (a, b) = (site("smprobea"), site("smprobeb"));
     // A probe that makes no URL can be a full URL in the real value.
     a.is_none() || b.is_none() || a != b
+}
+
+/// Returns `true` when one of two dotted paths is the other path, or holds
+/// it.
+fn overlaps(a: &str, b: &str) -> bool {
+    let holds = |outer: &str, inner: &str| {
+        inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    holds(a, b) || holds(b, a)
 }
 
 /// Replaces `value` with `probe`. An object keeps its keys, and each value
@@ -576,6 +593,12 @@ mod tests {
             p
         ));
         assert!(!value_sets_host("https://api.example.com/x", &v, p));
+        // The template does not read the value, and its own value is not
+        // known yet.
+        assert!(!value_sets_host("${connectionConfig.later}", &v, p));
+        assert!(!value_sets_host("${connectionConfig.dd}", &v, p));
+        // A nested read is a read.
+        assert!(value_sets_host("${connectionConfig.d.later}", &v, p));
         // The probe also works for a path that has no value.
         assert!(value_sets_host(
             "https://${connectionConfig.new}/x",

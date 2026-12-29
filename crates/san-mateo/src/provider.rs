@@ -223,7 +223,8 @@ pub struct FieldSchema {
     /// An example value.
     #[serde(default, deserialize_with = "de_opt_string")]
     pub example: Option<String>,
-    /// A regular expression that the value must match.
+    /// A regular expression that the value must match. It can have
+    /// look-around, as in the Nango catalog.
     #[serde(default, deserialize_with = "de_opt_string")]
     pub pattern: Option<String>,
     /// `true` when the field can be empty.
@@ -270,6 +271,37 @@ impl FieldSchema {
     #[must_use]
     pub fn on_form(&self) -> bool {
         !self.hidden.unwrap_or(false) || !self.can_be_empty()
+    }
+}
+
+/// Compiles the pattern of a catalog field. Each check of a pattern uses
+/// this function, so all of them agree on the patterns that are valid.
+///
+/// A pattern with look-around can backtrack. Then a match stops with an
+/// error at the step limit of the engine. The caller must refuse the value.
+pub(crate) fn compile_pattern(
+    pattern: &str,
+) -> std::result::Result<fancy_regex::Regex, Box<fancy_regex::Error>> {
+    fancy_regex::Regex::new(pattern).map_err(Box::new)
+}
+
+/// Logs each connection config pattern of `provider` that does not compile.
+/// The catalog still loads: one bad entry must not stop the other
+/// providers.
+fn warn_bad_patterns(provider: &Provider) {
+    for (field, schema) in &provider.connection_config {
+        let Some(pattern) = &schema.pattern else {
+            continue;
+        };
+        if let Err(e) = compile_pattern(pattern) {
+            tracing::warn!(
+                provider = %provider.name,
+                field = %field,
+                pattern = %pattern,
+                error = %e,
+                "a catalog pattern is not valid: a connection with a value for this field fails"
+            );
+        }
     }
 }
 
@@ -885,6 +917,7 @@ impl Catalog {
                 .map_err(|e| Error::Invalid(format!("provider {name}: {e}")))?;
             p.name.clone_from(name);
             p.read_aws_header();
+            warn_bad_patterns(&p);
             providers.insert(name.clone(), Arc::new(p));
         }
         Ok(Self { providers })
@@ -1405,6 +1438,14 @@ two-step:
         };
         let c = Catalog::from_yaml_file(path).unwrap();
         assert!(c.len() > 1_000, "{}", c.len());
+        for p in c.iter() {
+            for (field, schema) in &p.connection_config {
+                if let Some(pattern) = &schema.pattern {
+                    let re = compile_pattern(pattern);
+                    assert!(re.is_ok(), "{} {field}: {pattern}", p.name);
+                }
+            }
+        }
         let supported = c.iter().filter(|p| p.auth_mode.is_supported()).count();
         assert!(supported * 100 / c.len() >= 80, "{supported}");
     }

@@ -16,7 +16,7 @@ use san_mateo::store::Store;
 use san_mateo::transport::HttpResponse;
 use san_mateo::{
     Catalog, ConnectOptions, ConnectSessionInput, EnvironmentConfig, Error, GetOptions,
-    ImportConnection, IntegrationPatch, KeyRing, NewIntegration, SanMateo, Secret,
+    ImportConnection, IntegrationPatch, KeyRing, NewIntegration, Registry, SanMateo, Secret,
 };
 use serde_json::{Map, json};
 
@@ -1007,4 +1007,77 @@ async fn key_rotation_keeps_connections_readable() {
         .await
         .unwrap();
     assert_eq!(got.credentials.bearer_token(), Some("at-1"));
+}
+
+/// `HubSpot` stops `/oauth/v1/token` on 2027-02-16. Its new token endpoint
+/// takes each parameter in the form body. A refresh reads the URL from the
+/// catalog, so a connection from before the change moves too.
+#[tokio::test]
+async fn hubspot_exchanges_and_refreshes_at_the_dated_token_url() {
+    const TOKEN_URL: &str = "https://api.hubapi.com/oauth/2026-03/token";
+    let h = harness_with_catalog(Registry::new(), include_str!("../providers/providers.yaml"));
+    h.san
+        .create_integration(
+            "dev",
+            NewIntegration {
+                unique_key: "hubspot".to_owned(),
+                provider: "hubspot".to_owned(),
+                client_id: Some("hs-client".to_owned()),
+                client_secret: Some(Secret::new("hs-secret")),
+                scopes: vec!["oauth".to_owned()],
+                ..NewIntegration::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    h.http.reply(
+        "POST",
+        TOKEN_URL,
+        token_reply("at-1", Some("rt-1"), Some(1_800)),
+    );
+    let token = session(&h).await;
+    let url = h
+        .san
+        .oauth_start(&token, "hubspot", ConnectOptions::default())
+        .await
+        .unwrap();
+    let cb = BTreeMap::from([
+        ("code".to_owned(), "code-1".to_owned()),
+        ("state".to_owned(), query_of(&url)["state"].clone()),
+    ]);
+    let conn = h.san.oauth_callback(&cb).await.unwrap();
+
+    h.http.reply(
+        "POST",
+        TOKEN_URL,
+        token_reply("at-2", Some("rt-1"), Some(1_800)),
+    );
+    let key = ConnectionKey::new("hubspot", conn.connection_id);
+    let options = GetOptions {
+        force_refresh: true,
+        ..GetOptions::default()
+    };
+    let conn = h.san.get_connection("dev", &key, options).await.unwrap();
+    let Credentials::OAuth2(credentials) = &conn.credentials else {
+        panic!("the connection must have OAuth2 credentials");
+    };
+    assert_eq!(credentials.access_token.expose(), "at-2");
+
+    let requests = h.http.requests_to(TOKEN_URL);
+    let grants: Vec<String> = requests
+        .iter()
+        .map(|r| {
+            assert_eq!(r.url, TOKEN_URL);
+            assert_eq!(
+                r.header_value("content-type"),
+                Some("application/x-www-form-urlencoded")
+            );
+            let form: BTreeMap<String, String> =
+                url::form_urlencoded::parse(&r.body).into_owned().collect();
+            assert!(form.contains_key("client_id") && form.contains_key("client_secret"));
+            form["grant_type"].clone()
+        })
+        .collect();
+    assert_eq!(grants, ["authorization_code", "refresh_token"]);
 }
