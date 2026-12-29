@@ -74,6 +74,37 @@ box:
             after: [retry-after]
     docs: https://developer.box.com/guides/authentication/oauth2/
 
+canva:
+    display_name: Canva
+    auth_mode: OAUTH2
+    categories: [design]
+    # Each refresh token works one time.
+    authorization_url: https://www.canva.com/api/oauth/authorize
+    token_url: https://api.canva.com/rest/v1/oauth/token
+    token_request_auth_method: basic
+    proxy:
+        base_url: https://api.canva.com/rest
+        retry:
+            after: [retry-after]
+    docs: https://www.canva.dev/docs/apps/rest-apis/authentication/
+
+cloudflare:
+    display_name: Cloudflare
+    auth_mode: OAUTH2
+    categories: [dev-tools]
+    # A refresh token needs the scope offline_access and the refresh token
+    # grant on the OAuth client. Keep offline_access when you set the scopes
+    # of the integration. The other scopes are permission names, for example
+    # account.read.
+    authorization_url: https://dash.cloudflare.com/oauth2/auth
+    token_url: https://dash.cloudflare.com/oauth2/token
+    default_scopes: [offline_access]
+    proxy:
+        base_url: https://api.cloudflare.com/client/v4
+        retry:
+            after: [retry-after]
+    docs: https://developers.cloudflare.com/fundamentals/oauth/create-an-oauth-client/
+
 discord:
     display_name: Discord
     auth_mode: OAUTH2
@@ -99,6 +130,23 @@ dropbox:
         retry:
             after: [retry-after]
     docs: https://developers.dropbox.com/oauth-guide
+
+figma:
+    display_name: Figma
+    auth_mode: OAUTH2
+    categories: [design]
+    # Figma has a separate refresh URL. A refresh gives no new refresh
+    # token: the first one stays valid.
+    authorization_url: https://www.figma.com/oauth
+    token_url: https://api.figma.com/v1/oauth/token
+    refresh_url: https://api.figma.com/v1/oauth/refresh
+    token_request_auth_method: basic
+    default_scopes: ['current_user:read', 'file_content:read']
+    proxy:
+        base_url: https://api.figma.com
+        retry:
+            after: [retry-after]
+    docs: https://developers.figma.com/docs/rest-api/oauth-apps/
 
 github:
     display_name: GitHub (user OAuth)
@@ -184,6 +232,25 @@ gitlab:
             limit_name_in_request: per_page
     docs: https://docs.gitlab.com/ee/api/oauth2.html
 
+gmail:
+    alias: google
+    display_name: Gmail
+    categories: [productivity, communication]
+    # Google restricts most Gmail read scopes: a public app can need a
+    # security assessment.
+    default_scopes: [https://www.googleapis.com/auth/gmail.readonly]
+    proxy:
+        base_url: https://gmail.googleapis.com
+        retry:
+            after: [retry-after]
+        paginate:
+            type: cursor
+            cursor_path_in_response: nextPageToken
+            cursor_name_in_request: pageToken
+            limit_name_in_request: maxResults
+            response_path: messages
+    docs: https://developers.google.com/workspace/gmail/api/auth/scopes
+
 google:
     display_name: Google
     auth_mode: OAUTH2
@@ -221,12 +288,52 @@ google-calendar:
             response_path: items
     docs: https://developers.google.com/calendar/api/guides/auth
 
+google-docs:
+    alias: google
+    display_name: Google Docs
+    default_scopes: [https://www.googleapis.com/auth/documents.readonly]
+    proxy:
+        base_url: https://docs.googleapis.com
+        retry:
+            after: [retry-after]
+    docs: https://developers.google.com/workspace/docs/api/auth
+
+google-drive:
+    alias: google
+    display_name: Google Drive
+    categories: [storage, productivity]
+    # drive.file reaches only the files that the user opens with the app or
+    # that the app makes. The wider Drive scopes are restricted.
+    default_scopes: [https://www.googleapis.com/auth/drive.file]
+    proxy:
+        # The root, because an upload goes to /upload/drive/v3.
+        base_url: https://www.googleapis.com
+        retry:
+            after: [retry-after]
+        paginate:
+            type: cursor
+            cursor_path_in_response: nextPageToken
+            cursor_name_in_request: pageToken
+            limit_name_in_request: pageSize
+            response_path: files
+    docs: https://developers.google.com/workspace/drive/api/guides/api-specific-auth
+
+google-sheets:
+    alias: google
+    display_name: Google Sheets
+    default_scopes: [https://www.googleapis.com/auth/spreadsheets.readonly]
+    proxy:
+        base_url: https://sheets.googleapis.com
+        retry:
+            after: [retry-after]
+    docs: https://developers.google.com/workspace/sheets/api/scopes
+
 hubspot:
     display_name: HubSpot
     auth_mode: OAUTH2
     categories: [crm, marketing]
     authorization_url: https://app.hubspot.com/oauth/authorize
-    token_url: https://api.hubapi.com/oauth/v1/token
+    token_url: https://api.hubapi.com/oauth/2026-03/token
     proxy:
         base_url: https://api.hubapi.com
         retry:
@@ -237,7 +344,7 @@ hubspot:
             cursor_name_in_request: after
             limit_name_in_request: limit
             response_path: results
-    docs: https://developers.hubspot.com/docs/api/oauth-quickstart-guide
+    docs: https://developers.hubspot.com/docs/api-reference/2026-03/authentication/manage-oauth-tokens
 
 intercom:
     display_name: Intercom
@@ -299,6 +406,31 @@ notion:
             after: [retry-after]
     docs: https://developers.notion.com/docs/authorization
 
+# Keep offline_access when you set the scopes of the integration. Without
+# it, Microsoft gives no refresh token.
+outlook:
+    alias: microsoft
+    display_name: Outlook
+    categories: [productivity, communication]
+    default_scopes: [offline_access, Mail.Read]
+    docs: https://learn.microsoft.com/en-us/graph/outlook-mail-concept-overview
+
+# The region of an EU account needs its own API host: load a catalog file
+# with this provider as the alias.
+pagerduty-oauth:
+    display_name: PagerDuty (OAuth)
+    auth_mode: OAUTH2
+    categories: [dev-tools]
+    # The scopes depend on the kind of the app: read or write for classic
+    # OAuth, or a list such as incidents.read for scoped OAuth.
+    authorization_url: https://identity.pagerduty.com/oauth/authorize
+    token_url: https://identity.pagerduty.com/oauth/token
+    proxy:
+        base_url: https://api.pagerduty.com
+        headers:
+            accept: application/vnd.pagerduty+json;version=2
+    docs: https://docs.pagerduty.com/developer/oauth-functionality
+
 salesforce:
     display_name: Salesforce
     auth_mode: OAUTH2
@@ -316,6 +448,31 @@ salesforce:
     proxy:
         base_url: ${connectionConfig.instance_url}
     docs: https://help.salesforce.com/s/articleView?id=sf.remoteaccess_oauth_web_server_flow.htm
+
+sentry:
+    display_name: Sentry
+    auth_mode: OAUTH2
+    categories: [dev-tools]
+    # The slash at the end is necessary: San Mateo follows no redirect.
+    authorization_url: https://sentry.io/oauth/authorize/
+    token_url: https://sentry.io/oauth/token/
+    default_scopes: ['org:read', 'project:read', 'event:read']
+    proxy:
+        base_url: https://sentry.io/api/0
+        retry:
+            at: [x-sentry-rate-limit-reset]
+            remaining: x-sentry-rate-limit-remaining
+        paginate:
+            type: link
+            link_rel_in_response_header: next
+    docs: https://docs.sentry.io/api/guides/oauth/
+
+sharepoint:
+    alias: microsoft
+    display_name: SharePoint
+    categories: [storage, productivity]
+    default_scopes: [offline_access, Sites.Read.All]
+    docs: https://learn.microsoft.com/en-us/graph/api/resources/sharepoint
 
 slack:
     display_name: Slack
@@ -368,10 +525,28 @@ spotify:
             after: [retry-after]
     docs: https://developer.spotify.com/documentation/web-api/tutorials/code-flow
 
+supabase:
+    display_name: Supabase
+    auth_mode: OAUTH2
+    categories: [database, dev-tools]
+    # The OAuth app sets the scopes, not the authorization request.
+    authorization_url: https://api.supabase.com/v1/oauth/authorize
+    token_url: https://api.supabase.com/v1/oauth/token
+    token_request_auth_method: basic
+    proxy:
+        base_url: https://api.supabase.com
+        retry:
+            after: [retry-after]
+    docs: https://supabase.com/docs/guides/integrations/build-a-supabase-oauth-integration
+
 xero:
     display_name: Xero
     auth_mode: OAUTH2
     categories: [accounting]
+    # An app from before 2026-03-02 must change to the granular scopes by
+    # September 2027, for example accounting.invoices in place of
+    # accounting.transactions. Each user must then connect again. A newer app
+    # has only the granular scopes.
     authorization_url: https://login.xero.com/identity/connect/authorize
     token_url: https://identity.xero.com/connect/token
     default_scopes: [offline_access]
@@ -387,6 +562,13 @@ zendesk:
     categories: [support, ticketing]
     authorization_url: https://${connectionConfig.subdomain}.zendesk.com/oauth/authorizations/new
     token_url: https://${connectionConfig.subdomain}.zendesk.com/oauth/tokens
+    # A client from before 2026-04-30 gets a refresh token only when the
+    # request sets expires_in. The values are 30 minutes, the default of
+    # Zendesk, and 90 days, the maximum. A refresh sends them again.
+    token_params:
+        expires_in: '1800'
+        refresh_token_expires_in: '7776000'
+    default_scopes: [read]
     connection_config:
         subdomain:
             type: string
@@ -400,6 +582,20 @@ zendesk:
         retry:
             after: [retry-after]
     docs: https://developer.zendesk.com/documentation/ticketing/working-with-oauth/creating-and-using-oauth-tokens-with-the-api/
+
+zoom:
+    display_name: Zoom
+    auth_mode: OAUTH2
+    categories: [communication, video]
+    # The app in the Zoom Marketplace sets the scopes.
+    authorization_url: https://zoom.us/oauth/authorize
+    token_url: https://zoom.us/oauth/token
+    token_request_auth_method: basic
+    proxy:
+        base_url: https://api.zoom.us/v2
+        retry:
+            after: [retry-after]
+    docs: https://developers.zoom.us/docs/integrations/oauth/
 
 # --------------------------------------------------------------- OAUTH2_CC
 
@@ -451,6 +647,100 @@ anthropic:
             after: [retry-after]
     docs: https://docs.anthropic.com/en/api/overview
 
+brave-search:
+    display_name: Brave Search
+    auth_mode: API_KEY
+    categories: [search]
+    # No verification: Brave has no free call that checks a key.
+    proxy:
+        base_url: https://api.search.brave.com/res
+        headers:
+            x-subscription-token: ${apiKey}
+    docs: https://api-dashboard.search.brave.com/documentation/guides/authentication
+
+exa:
+    display_name: Exa
+    auth_mode: API_KEY
+    categories: [search, ai]
+    proxy:
+        base_url: https://api.exa.ai
+        headers:
+            x-api-key: ${apiKey}
+        verification:
+            method: GET
+            endpoints: [/v0/teams/me]
+        retry:
+            after: [retry-after]
+    docs: https://exa.ai/docs/reference/quickstart
+
+firecrawl:
+    display_name: Firecrawl
+    auth_mode: API_KEY
+    categories: [search, ai]
+    proxy:
+        base_url: https://api.firecrawl.dev
+        headers:
+            authorization: Bearer ${apiKey}
+        verification:
+            method: GET
+            endpoints: [/v2/team/credit-usage]
+        retry:
+            after: [retry-after]
+    docs: https://docs.firecrawl.dev/api-reference/v2-introduction
+
+fly-machines:
+    display_name: Fly Machines
+    auth_mode: API_KEY
+    categories: [dev-tools]
+    # The key is all of the token, with its FlyV1 prefix. Sprites does not
+    # accept it.
+    proxy:
+        base_url: https://api.machines.dev
+        headers:
+            authorization: Bearer ${apiKey}
+        verification:
+            method: GET
+            endpoints: [/v1/tokens/current]
+        retry:
+            after: [retry-after]
+    docs: https://docs.machines.dev/
+
+gemini:
+    display_name: Gemini
+    auth_mode: API_KEY
+    categories: [ai]
+    proxy:
+        base_url: https://generativelanguage.googleapis.com
+        headers:
+            x-goog-api-key: ${apiKey}
+        verification:
+            method: GET
+            endpoints: [/v1beta/models]
+        retry:
+            after: [retry-after]
+        paginate:
+            type: cursor
+            cursor_path_in_response: nextPageToken
+            cursor_name_in_request: pageToken
+            limit_name_in_request: pageSize
+            response_path: models
+    docs: https://ai.google.dev/gemini-api/docs/api-key
+
+mistral:
+    display_name: Mistral
+    auth_mode: API_KEY
+    categories: [ai]
+    proxy:
+        base_url: https://api.mistral.ai
+        headers:
+            authorization: Bearer ${apiKey}
+        verification:
+            method: GET
+            endpoints: [/v1/models]
+        retry:
+            after: [retry-after]
+    docs: https://docs.mistral.ai/api
+
 openai:
     display_name: OpenAI
     auth_mode: API_KEY
@@ -465,6 +755,21 @@ openai:
         retry:
             after: [retry-after]
     docs: https://platform.openai.com/docs/api-reference/authentication
+
+openrouter:
+    display_name: OpenRouter
+    auth_mode: API_KEY
+    categories: [ai]
+    proxy:
+        base_url: https://openrouter.ai/api
+        headers:
+            authorization: Bearer ${apiKey}
+        verification:
+            method: GET
+            endpoints: [/v1/key]
+        retry:
+            after: [retry-after]
+    docs: https://openrouter.ai/docs/api/reference/authentication
 
 pagerduty:
     display_name: PagerDuty
@@ -512,6 +817,22 @@ sendgrid:
             at: [x-ratelimit-reset]
     docs: https://www.twilio.com/docs/sendgrid/api-reference/how-to-use-the-sendgrid-v3-api/authentication
 
+sprites:
+    display_name: Sprites
+    auth_mode: API_KEY
+    categories: [dev-tools]
+    # A Sprites token. A Fly.io token does not work here.
+    proxy:
+        base_url: https://api.sprites.dev
+        headers:
+            authorization: Bearer ${apiKey}
+        verification:
+            method: GET
+            endpoints: [/v1/sprites]
+        retry:
+            after: [retry-after]
+    docs: https://fly.io/auth.md
+
 stripe:
     display_name: Stripe
     auth_mode: API_KEY
@@ -524,6 +845,39 @@ stripe:
             method: GET
             endpoints: [/v1/balance]
     docs: https://docs.stripe.com/api/authentication
+
+telegram:
+    display_name: Telegram (bot)
+    auth_mode: API_KEY
+    categories: [communication]
+    # The token is a part of the path. The colon in it goes as %3A, and the
+    # Bot API server decodes the path.
+    credentials:
+        apiKey:
+            type: string
+            title: Bot token
+            description: The token from BotFather, for example 123456:ABC-DEF.
+    proxy:
+        base_url: https://api.telegram.org/bot${apiKey}
+        verification:
+            method: GET
+            endpoints: [/getMe]
+    docs: https://core.telegram.org/bots/api#making-requests
+
+typesafe:
+    display_name: TypeSafe
+    auth_mode: API_KEY
+    categories: [ai]
+    proxy:
+        base_url: https://api.typesafe.ai
+        headers:
+            authorization: Bearer ${apiKey}
+        verification:
+            method: GET
+            endpoints: [/v1/models]
+        retry:
+            after: [retry-after]
+    docs: https://docs.typesafe.ai/models
 
 # ------------------------------------------------------------------- BASIC
 
@@ -582,6 +936,37 @@ jira-basic:
         retry:
             after: [retry-after]
     docs: https://developer.atlassian.com/cloud/jira/platform/basic-auth-for-rest-apis/
+
+# An API token with scopes does not work on the site address of jira-basic.
+jira-scoped:
+    display_name: Jira (API token with scopes)
+    auth_mode: BASIC
+    categories: [ticketing]
+    connection_config:
+        cloudId:
+            type: string
+            title: Cloud ID
+            description: Open https://your-site.atlassian.net/_edge/tenant_info and copy the cloudId value.
+            pattern: '^[0-9a-zA-Z-]+$'
+    credentials:
+        username:
+            type: string
+            title: Email
+            format: email
+        password:
+            type: string
+            title: API token
+            description: The token needs the scope read:jira-user or read:jira-work.
+    proxy:
+        base_url: https://api.atlassian.com/ex/jira/${connectionConfig.cloudId}
+        verification:
+            method: GET
+            # One reply with a 2xx status is enough. The first call needs
+            # read:jira-user, the second read:jira-work.
+            endpoints: [/rest/api/3/myself, /rest/api/3/project/search]
+        retry:
+            after: [retry-after]
+    docs: https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/
 
 mailgun:
     display_name: Mailgun

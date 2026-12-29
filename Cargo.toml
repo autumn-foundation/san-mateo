@@ -29,6 +29,8 @@ axum = { version = "0.8", default-features = false, features = ["json", "query",
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+# Catalog patterns. The Nango catalog has look-ahead, and `regex` has none.
+fancy-regex = { version = "0.19", default-features = false, features = ["std", "unicode", "variable-lookbehinds"] }
 futures = "0.3"
 hex = "0.4"
 hmac = "0.13"
@@ -36,7 +38,6 @@ http = "1"
 percent-encoding = "2"
 proptest = "1"
 rand = "0.8"
-regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 # `ReqwestTransport` uses aws-lc-rs for ML-KEM key exchange. See ADR 0009.
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
