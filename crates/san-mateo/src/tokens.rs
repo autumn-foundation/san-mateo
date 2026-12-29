@@ -28,20 +28,12 @@ fn provider_error(code: &'static str, message: impl Into<String>) -> Error {
     }
 }
 
-fn render_map(
-    m: &std::collections::BTreeMap<String, String>,
-    vars: &Value,
-) -> Result<Vec<(String, String)>> {
-    m.iter()
-        .map(|(k, v)| Ok((k.clone(), template::render(v, vars)?)))
-        .collect()
-}
-
 /// Returns the token request of a `TWO_STEP` provider. `vars` has
 /// `connectionConfig` and `credentials` (the inputs of the end user).
 ///
 /// The body is `token_params` as JSON, or as a form with
-/// `body_format: form`.
+/// `body_format: form`. A header or parameter that reads an empty optional
+/// field is left out.
 ///
 /// # Errors
 ///
@@ -52,7 +44,7 @@ pub fn two_step_request(provider: &Provider, vars: &Value) -> Result<HttpRequest
         .token_url_for(&AuthMode::TwoStep)
         .ok_or_else(|| Error::Internal(format!("provider {} has no token URL", provider.name)))?;
     let url = template::render_url(url, vars)?;
-    let params = render_map(&provider.token_params, vars)?;
+    let params = provider.render_params(&provider.token_params, vars)?;
     let mut req = HttpRequest::new("POST", url)
         .header("accept", "application/json")
         .header("user-agent", crate::oauth2::USER_AGENT);
@@ -67,7 +59,7 @@ pub fn two_step_request(provider: &Provider, vars: &Value) -> Result<HttpRequest
         req.header("content-type", "application/json")
             .body(Value::Object(obj).to_string().into_bytes())
     };
-    for (k, v) in render_map(&provider.token_headers, vars)? {
+    for (k, v) in provider.render_params(&provider.token_headers, vars)? {
         req = req.header(&k, v);
     }
     Ok(req)
@@ -232,7 +224,7 @@ fn rs256(pem: &str, message: &[u8]) -> Result<Vec<u8>> {
 /// `${credentials.privateKey}`), the header and payload templates and the
 /// life (`expires_in_ms`, default 5 minutes). `signature.protocol: RSA`
 /// (or `alg: RS256`) signs with RS256. Else HS256. San Mateo adds `iat` and
-/// `exp`.
+/// `exp`. A header or claim that reads an empty optional field is left out.
 ///
 /// # Errors
 ///
@@ -250,7 +242,8 @@ pub fn jwt_token(
             .unwrap_or("${credentials.privateKey}"),
         vars,
     )?;
-    let header: Map<String, Value> = render_map(&cfg.header, vars)?
+    let header: Map<String, Value> = provider
+        .render_params(&cfg.header, vars)?
         .into_iter()
         .map(|(k, v)| (k, json!(v)))
         .collect();
@@ -262,7 +255,8 @@ pub fn jwt_token(
     let alg = if rsa { JwtAlg::Rs256 } else { JwtAlg::Hs256 };
     let ttl_ms = cfg.expires_in_ms.unwrap_or(DEFAULT_JWT_TTL_MS);
     let exp = now + chrono::Duration::milliseconds(i64::try_from(ttl_ms).unwrap_or(i64::MAX / 4));
-    let mut payload: Map<String, Value> = render_map(&cfg.payload, vars)?
+    let mut payload: Map<String, Value> = provider
+        .render_params(&cfg.payload, vars)?
         .into_iter()
         .map(|(k, v)| (k, json!(v)))
         .collect();
