@@ -4230,7 +4230,13 @@ components:
       type: object
       properties:
         allowed_integrations: { type: array, items: { type: string } }
-        integrations_config_defaults: { type: object }
+        integrations_config_defaults:
+          type: object
+          description: >-
+            The defaults that the developer set. A `connection_config` value
+            is `REDACTED` when the catalog marks its field `secret` or
+            `automated`, or does not have the field. The connect flow uses
+            the real value.
         endUser: { oneOf: [{ $ref: "#/components/schemas/EndUser" }, { type: "null" }] }
         isReconnecting: { type: boolean }
         tags: { $ref: "#/components/schemas/Tags" }

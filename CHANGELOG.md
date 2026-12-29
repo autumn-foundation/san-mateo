@@ -424,9 +424,22 @@ version change can break the API.
   finds the value where the template reads it. This needs a custom catalog
   entry: the built-in catalog has no such URL, and the Nango catalog has one
   only as a proxy base URL (`teamwork`).
+- **An end user cannot read a secret of the session defaults.** The connect
+  link has the token of the connect session, and `GET /connect/session` gave
+  the holder of that token each value of `integrations_config_defaults`.
+  Some fields of a Nango catalog are a secret of the developer that only
+  the session defaults can set, such as `developer_token` of `google-ads`.
+  Thus an end user could read it. Now a `connection_config` value is
+  `REDACTED` when the catalog marks its field `secret` or `automated`, or
+  does not have the field. The connect flow and the proxy use the real
+  value. The built-in catalog has no such secret field.
 
 ### Upgrade
 
+- A frontend that reads `integrations_config_defaults` from
+  `GET /connect/session` gets `REDACTED` for the values above. The keys do
+  not change. If an end user had a connect link with a secret in its
+  defaults, replace that secret at the provider.
 - If a provider in your integration list is not one that you trust, give
   each other `OAUTH2` integration its own callback URL. Register
   `<callback URL>/<integration key>` at the provider, set

@@ -1850,6 +1850,11 @@ See [ADR 0022](docs/adr/0022-ocsf-audit-export.md).
   catalog `pattern` that fixes the domain, or a host in
   `SAN_MATEO_ALLOWED_HOSTS`. Values in the session defaults come from you
   and need no check.
+- **Session defaults.** The end user holds the connect session token, so
+  `GET /connect/session` shows `REDACTED` for a `connection_config` default
+  that the catalog marks `secret` or `automated`, or does not have. Do not
+  put a secret in `authorization_params`: these values go in the provider
+  URL in the browser.
 - **OAuth parameters.** An end user cannot set `client_id`,
   `client_secret`, `redirect_uri`, `state`, `scope`, `response_type` or the
   PKCE parameters. Session defaults can set them.

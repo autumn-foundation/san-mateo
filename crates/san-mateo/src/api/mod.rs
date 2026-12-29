@@ -1425,7 +1425,7 @@ async fn get_session(
     State(san): State<SanMateo>,
     SessionToken(token): SessionToken,
 ) -> ApiResult<axum::Json<Value>> {
-    let s = san.connect_session(&token).await?;
+    let s = san.connect_session_for_holder(&token).await?;
     Ok(axum::Json(json!({ "data": session_json(&s) })))
 }
 

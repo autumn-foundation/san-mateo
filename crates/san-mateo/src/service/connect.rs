@@ -226,6 +226,18 @@ fn is_blank(value: &Value) -> bool {
     value.is_null() || value.as_str().is_some_and(str::is_empty)
 }
 
+/// Returns `true` when the holder of a connect session token can read a
+/// session default for the connection config key `key`.
+///
+/// A person can type a value for a declared field that is not `secret` and
+/// not `automated`, so its value is no secret of the developer. Only the
+/// developer can set the other keys.
+fn default_is_readable(provider: Option<&Provider>, key: &str) -> bool {
+    provider
+        .and_then(|p| p.connection_config.get(key))
+        .is_some_and(|s| !s.secret.unwrap_or(false) && !s.automated.unwrap_or(false))
+}
+
 /// Returns `true` for a valid connection id: 1 to 255 printable chars.
 pub(crate) fn valid_connection_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_CONNECTION_ID_LEN && !id.chars().any(char::is_control)
@@ -406,6 +418,39 @@ impl SanMateo {
             return Err(Error::InvalidConnectSession);
         }
         Ok(to_session(row))
+    }
+
+    /// Reads a live connect session for the holder of its token: the end
+    /// user has the token in the connect link.
+    ///
+    /// The session defaults can hold a secret that the developer sends to
+    /// the provider, such as the developer token of an ads API. Such a value
+    /// is [`REDACTED`](super::REDACTED). Its key stays, so a frontend knows
+    /// that the field is set. The connect calls use
+    /// [`Self::connect_session`], which has the values.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::connect_session`], and store errors.
+    pub(crate) async fn connect_session_for_holder(&self, token: &str) -> Result<ConnectSession> {
+        let mut session = self.connect_session(token).await?;
+        for (integration, defaults) in &mut session.integrations_config_defaults {
+            if defaults.connection_config.is_empty() {
+                continue;
+            }
+            let row = self
+                .inner
+                .store
+                .get_integration(&session.environment, integration)
+                .await?;
+            let provider = row.and_then(|r| self.catalog().get(&r.provider));
+            for (key, value) in &mut defaults.connection_config {
+                if !default_is_readable(provider.as_deref(), key) {
+                    *value = json!(super::REDACTED);
+                }
+            }
+        }
+        Ok(session)
     }
 
     /// Deletes a connect session.
