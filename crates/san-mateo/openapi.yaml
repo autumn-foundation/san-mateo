@@ -3472,7 +3472,9 @@ components:
                   - { type: string }
                   - { type: array, items: { type: string } }
               provider_config_key: { type: string }
-              metadata: { type: object }
+              metadata:
+                type: object
+                description: A key or a text with the character U+0000 gives 400 `invalid_body`.
     Syncs:
       required: true
       content:

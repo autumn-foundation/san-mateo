@@ -103,6 +103,8 @@ where
     record_purge_removes_one_model(make().await).await;
     environments_are_isolated(make().await).await;
     sealed_values(make().await).await;
+    writes_refuse_nul_text(make().await).await;
+    a_lookup_with_nul_finds_nothing(make().await).await;
 }
 
 fn env() -> String {
@@ -3901,4 +3903,267 @@ pub async fn sealed_values(s: Arc<dyn Store>) {
     }
     let oauth = s.take_oauth_session(&hash).await.unwrap().unwrap();
     assert_eq!(oauth.code_verifier, Some(new("pkce")));
+}
+
+/// Text with U+0000: Postgres `TEXT` and `JSONB` cannot hold it.
+const NUL: &str = "a\0b";
+
+/// The panic text has no row and no error text: a row can hold a hash or a
+/// sealed value.
+fn refused<T>(what: &str, result: Result<T, Error>) {
+    match result {
+        Err(Error::Invalid(m)) => assert!(m.contains("U+0000"), "{what}: another refusal"),
+        Err(e) => panic!("{what}: {}", e.code()),
+        Ok(_) => panic!("{what}: the store took the text"),
+    }
+}
+
+/// No store takes U+0000 in a text, so a store change never finds text
+/// that the new store cannot hold (issue 222).
+pub async fn writes_refuse_nul_text(s: Arc<dyn Store>) {
+    let e = env();
+    let nul = || NUL.to_owned();
+
+    let mut i = integration(&e, NUL);
+    refused("unique_key", s.insert_integration(i.clone()).await);
+    "gh".clone_into(&mut i.unique_key);
+    s.insert_integration(i.clone()).await.unwrap();
+    let mut bad = i.clone();
+    bad.scopes.push(nul());
+    refused("scopes", s.update_integration(bad).await);
+    let mut bad = i.clone();
+    bad.custom.insert(nul(), "v".to_owned());
+    refused("custom", s.update_integration(bad).await);
+    assert_eq!(s.get_integration(&e, "gh").await.unwrap(), Some(i));
+
+    let good = connection(&e, "gh", "c1");
+    let bad_rows: Vec<(&str, ConnectionRow)> = vec![
+        ("connection_id", connection(&e, "gh", NUL)),
+        (
+            "metadata value",
+            ConnectionRow {
+                metadata: json!({"a": [{"b": NUL}]}),
+                ..good.clone()
+            },
+        ),
+        (
+            "metadata key",
+            ConnectionRow {
+                metadata: json!({"a": {NUL: 1}}),
+                ..good.clone()
+            },
+        ),
+        (
+            "connection_config",
+            ConnectionRow {
+                connection_config: json!({"note": NUL}),
+                ..good.clone()
+            },
+        ),
+        (
+            "tags",
+            ConnectionRow {
+                tags: BTreeMap::from([("t".to_owned(), nul())]),
+                ..good.clone()
+            },
+        ),
+        (
+            "end_user",
+            ConnectionRow {
+                end_user: Some(EndUser {
+                    id: "u".to_owned(),
+                    organization: Some(Organization {
+                        id: "o".to_owned(),
+                        display_name: Some(nul()),
+                    }),
+                    ..EndUser::default()
+                }),
+                ..good.clone()
+            },
+        ),
+    ];
+    for (what, row) in bad_rows {
+        refused(what, s.upsert_connection(row).await);
+    }
+    // The six characters `\u0000` are text with no U+0000.
+    let good = ConnectionRow {
+        metadata: json!({"note": "\\u0000"}),
+        ..good
+    };
+    let conn = s.upsert_connection(good).await.unwrap().row;
+    let bad = ConnectionRow {
+        metadata: json!({"note": NUL}),
+        ..conn.clone()
+    };
+    refused("update_connection", s.update_connection(&bad).await);
+    let stored = s.get_connection(&e, "gh", "c1").await.unwrap();
+    assert_eq!(stored.as_ref(), Some(&conn));
+
+    let mut session = connect_session(&e, &format!("h-{e}"), t(4_000_000_000));
+    session.integrations_config_defaults = BTreeMap::from([(
+        "gh".to_owned(),
+        IntegrationDefaults {
+            connection_config: serde_json::Map::from_iter([("k".to_owned(), json!(NUL))]),
+            ..IntegrationDefaults::default()
+        },
+    )]);
+    refused("connect session", s.insert_connect_session(session).await);
+    let mut oauth = oauth_session(&e, &format!("s-{e}"), t(4_000_000_000));
+    oauth.connection_config = json!({"note": NUL});
+    refused("OAuth session", s.insert_oauth_session(oauth).await);
+
+    // One bad record refuses the batch, before any write.
+    let batch = vec![write(conn.id, "good", "h"), write(conn.id, NUL, "h")];
+    refused(
+        "record batch",
+        s.upsert_records(conn.id, "m", batch, t(1)).await,
+    );
+    assert!(list_model(&s, conn.id, "m").await.is_empty());
+
+    let mut state = sync_state(conn.id, "sync");
+    state.last_error = Some(nul());
+    refused("put_sync_state", s.put_sync_state(state.clone()).await);
+    refused("set_sync_paused", s.set_sync_paused(state.clone()).await);
+    refused(
+        "set_sync_frequency",
+        s.set_sync_frequency(state.clone()).await,
+    );
+    refused("set_sync_checkpoint", s.set_sync_checkpoint(state).await);
+    assert!(s.list_sync_states(conn.id).await.unwrap().is_empty());
+
+    let mut key = api_key(&e, "key", 1);
+    key.display_name = nul();
+    refused("API key", s.insert_api_key(key).await);
+
+    let g = grant(&e, None, 1, None);
+    s.insert_grant(g.clone()).await.unwrap();
+    let mut bad = grant(&e, None, 1, None);
+    bad.end_user_id = nul();
+    refused("grant end user", s.insert_grant(bad).await);
+    let mut bad = grant(&e, None, 1, None);
+    bad.integrations = vec![GrantIntegration {
+        tools: Some(vec![nul()]),
+        ..GrantIntegration::new("gh", true)
+    }];
+    refused("grant tools", s.insert_grant(bad).await);
+    let mut held = approval(&e, g.id, "h", 1);
+    held.path = nul();
+    refused("approval", s.park_grant_approval(held).await);
+    let call = GrantCallRow {
+        id: Uuid::new_v4(),
+        environment: e.clone(),
+        grant_id: g.id,
+        integration: nul(),
+        connection_id: None,
+        method: "GET".to_owned(),
+        path: "/".to_owned(),
+        status: None,
+        verdict: 0,
+        at: t(1),
+        goal: None,
+        intent: None,
+    };
+    refused("grant call", s.insert_grant_call(call).await);
+
+    let mut request = mcp_request(&e, 1);
+    request.state = Some(nul());
+    refused("sign-in", s.insert_mcp_auth_request(request).await);
+    let request = mcp_request(&e, 1);
+    s.insert_mcp_auth_request(request.clone()).await.unwrap();
+    let decision = McpAuthDecision {
+        approval: Some(json!({"end_user_id": NUL})),
+        ..approve(&refresh_hash(), 100)
+    };
+    let decided = s
+        .decide_mcp_auth_request(&e, request.id, decision, t(2))
+        .await;
+    refused("sign-in decision", decided);
+    let mut bad = family(&e, 1, 100);
+    bad.client_name = nul();
+    let added = s.insert_mcp_refresh_family(bad, &refresh_hash()).await;
+    refused("refresh family", added);
+}
+
+/// No stored text has U+0000. So a lookup with it finds nothing, and it is
+/// not a database error (issue 222).
+pub async fn a_lookup_with_nul_finds_nothing(s: Arc<dyn Store>) {
+    let e = env();
+    s.insert_integration(integration(&e, "gh")).await.unwrap();
+    let conn = s
+        .upsert_connection(connection(&e, "gh", "c1"))
+        .await
+        .unwrap()
+        .row;
+    s.upsert_records(conn.id, "m", vec![write(conn.id, "r1", "h")], t(1))
+        .await
+        .unwrap();
+
+    assert_eq!(s.get_integration(&e, NUL).await.unwrap(), None);
+    assert!(!s.delete_integration(&e, NUL).await.unwrap());
+    for (key, id) in [("gh", NUL), (NUL, "c1")] {
+        assert_eq!(s.get_connection(&e, key, id).await.unwrap(), None);
+        assert_eq!(s.delete_connection(&e, key, id).await.unwrap(), None);
+    }
+    let nul = || Some(NUL.to_owned());
+    for filter in [
+        ConnectionFilter {
+            provider_config_key: nul(),
+            ..ConnectionFilter::default()
+        },
+        ConnectionFilter {
+            connection_id: nul(),
+            ..ConnectionFilter::default()
+        },
+        ConnectionFilter {
+            end_user_id: nul(),
+            ..ConnectionFilter::default()
+        },
+        ConnectionFilter {
+            connection_config: Some(("subdomain".to_owned(), NUL.to_owned())),
+            ..ConnectionFilter::default()
+        },
+        ConnectionFilter {
+            connection_config: Some((NUL.to_owned(), "acme".to_owned())),
+            ..ConnectionFilter::default()
+        },
+    ] {
+        let found = s.list_connections(&e, &filter).await.unwrap();
+        assert!(found.is_empty(), "{filter:?}");
+    }
+    assert!(s.list_connection_keys(&e, NUL).await.unwrap().is_empty());
+    assert_eq!(s.get_sync_state(conn.id, NUL).await.unwrap(), None);
+    for (key, sync) in [("gh", NUL), (NUL, "sync")] {
+        let found = s.list_integration_sync_states(&e, key, sync).await.unwrap();
+        assert!(found.is_empty());
+    }
+    assert!(s.list_end_user_grants(&e, NUL).await.unwrap().is_empty());
+
+    let query = |model: &str, ids: &[&str]| RecordQuery {
+        model: model.to_owned(),
+        limit: 10,
+        external_ids: ids.iter().map(|&i| i.to_owned()).collect(),
+        ..RecordQuery::default()
+    };
+    // An empty list of ids selects each record, so a list with only this
+    // id must not become empty.
+    for (q, n) in [
+        (query(NUL, &[]), 0),
+        (query("m", &[NUL]), 0),
+        (query("m", &[NUL, "r1"]), 1),
+    ] {
+        assert_eq!(s.list_records(conn.id, &q).await.unwrap().len(), n, "{q:?}");
+    }
+    assert_eq!(s.purge_records(conn.id, NUL).await.unwrap(), 0);
+    let until = Cursor {
+        updated_at_us: t(9).timestamp_micros(),
+        id: Uuid::nil(),
+    };
+    let pruned = s.prune_records(conn.id, NUL, until, 5, t(2)).await.unwrap();
+    assert_eq!(pruned, (0, false));
+    let gone = vec![(Uuid::new_v4(), "x".to_owned())];
+    assert_eq!(
+        s.delete_records(conn.id, NUL, gone, t(2)).await.unwrap(),
+        vec![("x".to_owned(), Change::Ignored)]
+    );
+    assert_eq!(list_model(&s, conn.id, "m").await.len(), 1);
 }

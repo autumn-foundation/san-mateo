@@ -112,6 +112,16 @@ version change can break the API.
   `HealthCounts::lapsed` are new, so a `match` or a struct literal needs
   them. `policy::connection_health` has the new argument `refreshable`,
   and `HEALTH_EXHAUSTED` is now 5. (#216)
+- **U+0000 in stored text.** Postgres cannot hold the character U+0000 in a
+  text, so a value with it gave 500 `store_error` there and worked on
+  SQLite. Now each store refuses it: a write gives 400 `invalid_body` with
+  the name of the field, and a lookup with it finds nothing. A record id
+  with U+0000 still fails its batch, and the sync error now names the
+  record. Record data and credentials can have the character, because San
+  Mateo seals them. A SQLite row from before this rule stays readable, and
+  a refresh puts U+FFFD in its place. New `store::check_text`,
+  `store::check_records` and `check_text` on each row: a custom `Store`
+  must call them to pass the conformance suite. ADR 0007. (#222)
 - **The connect form asks only for what the provider needs.** The form
   marked each credential field as required and ignored the field rules of
   the catalog. A person with one API key could not submit the form of a

@@ -42,7 +42,7 @@ use san_mateo::store::{
     EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow, GrantWindowRow,
     IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation,
     OAuthSessionRow, RecordRow, RecordWrite, SealedChange, SealedColumn, SealedValue, Store,
-    SyncStateRow, Upserted, charge_window, unknown_grant_call,
+    SyncStateRow, Upserted, charge_window, check_records, unknown_grant_call,
 };
 use san_mateo::{Error, Result};
 use serde_json::Value;
@@ -173,6 +173,13 @@ impl std::fmt::Debug for PgStore {
 /// API does not show to callers.
 fn db(e: impl std::fmt::Display) -> Error {
     Error::Store(format!("postgres: {e}"))
+}
+
+/// Returns `true` when a text has U+0000. Postgres refuses such a parameter,
+/// also in a lookup. No row can have the text, so a lookup does not send
+/// it: the answer is that nothing matches.
+fn never_stored<T: AsRef<str>>(texts: impl IntoIterator<Item = T>) -> bool {
+    texts.into_iter().any(|t| t.as_ref().contains('\0'))
 }
 
 fn from_micros(us: i64) -> Result<DateTime<Utc>> {
@@ -733,6 +740,7 @@ async fn write_batch(
 impl Store for PgStore {
     async fn insert_integration(&self, row: IntegrationRow) -> Result<()> {
         use schema::sm_integrations::dsl as i;
+        row.check_text()?;
         let mut c = self.conn().await?;
         let n = diesel::insert_into(i::sm_integrations)
             .values(rows::IntegrationDb::from_row(&row)?)
@@ -751,6 +759,7 @@ impl Store for PgStore {
 
     async fn update_integration(&self, row: IntegrationRow) -> Result<bool> {
         use schema::sm_integrations::dsl as i;
+        row.check_text()?;
         let mut c = self.conn().await?;
         let n = diesel::update(
             i::sm_integrations
@@ -766,6 +775,9 @@ impl Store for PgStore {
 
     async fn get_integration(&self, env: &str, key: &str) -> Result<Option<IntegrationRow>> {
         use schema::sm_integrations::dsl as i;
+        if never_stored([key]) {
+            return Ok(None);
+        }
         let mut c = self.conn().await?;
         i::sm_integrations
             .filter(i::environment.eq(env))
@@ -796,6 +808,9 @@ impl Store for PgStore {
 
     async fn delete_integration(&self, env: &str, key: &str) -> Result<bool> {
         use schema::{sm_connections::dsl as cn, sm_integrations::dsl as i};
+        if never_stored([key]) {
+            return Ok(false);
+        }
         let mut c = self.conn().await?;
         let (env, key) = (env.to_owned(), key.to_owned());
         c.transaction(async |c| {
@@ -824,6 +839,7 @@ impl Store for PgStore {
 
     async fn upsert_connection(&self, row: ConnectionRow) -> Result<Upserted> {
         use schema::sm_connections::dsl as cn;
+        row.check_text()?;
         let new = rows::ConnectionDb::from_row(&row)?;
         let mut c = self.conn().await?;
         // Two tries: a concurrent delete can remove the row between the steps.
@@ -874,6 +890,9 @@ impl Store for PgStore {
         connection_id: &str,
     ) -> Result<Option<ConnectionRow>> {
         use schema::sm_connections::dsl as cn;
+        if never_stored([key, connection_id]) {
+            return Ok(None);
+        }
         let mut c = self.conn().await?;
         cn::sm_connections
             .filter(cn::environment.eq(env))
@@ -893,6 +912,19 @@ impl Store for PgStore {
         env: &str,
         filter: &ConnectionFilter,
     ) -> Result<Vec<ConnectionRow>> {
+        let config = filter.connection_config.as_ref();
+        if never_stored(
+            [
+                &filter.provider_config_key,
+                &filter.connection_id,
+                &filter.end_user_id,
+            ]
+            .into_iter()
+            .flatten()
+            .chain(config.into_iter().flat_map(|(key, value)| [key, value])),
+        ) {
+            return Ok(Vec::new());
+        }
         let mut c = self.conn().await?;
         let rows = load_connections(&mut c, env, filter).await.map_err(db)?;
         rows.into_iter().map(rows::ConnectionDb::into_row).collect()
@@ -904,6 +936,9 @@ impl Store for PgStore {
         integration: &str,
     ) -> Result<Vec<(Uuid, String)>> {
         use schema::sm_connections::dsl as cn;
+        if never_stored([integration]) {
+            return Ok(Vec::new());
+        }
         let mut c = self.conn().await?;
         // The order of `load_connections`. The statement reads only the
         // two key columns.
@@ -938,6 +973,7 @@ impl Store for PgStore {
 
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>> {
         use schema::sm_connections::dsl as cn;
+        row.check_text()?;
         let new = rows::ConnectionDb::from_row(row)?;
         let mut c = self.conn().await?;
         diesel::update(
@@ -973,6 +1009,9 @@ impl Store for PgStore {
         connection_id: &str,
     ) -> Result<Option<ConnectionRow>> {
         use schema::sm_connections::dsl as cn;
+        if never_stored([key, connection_id]) {
+            return Ok(None);
+        }
         let mut c = self.conn().await?;
         let (env, key, cid) = (env.to_owned(), key.to_owned(), connection_id.to_owned());
         let found = c
@@ -1076,6 +1115,7 @@ impl Store for PgStore {
 
     async fn insert_connect_session(&self, row: ConnectSessionRow) -> Result<()> {
         use schema::sm_connect_sessions::dsl as s;
+        row.check_text()?;
         let mut c = self.conn().await?;
         diesel::insert_into(s::sm_connect_sessions)
             .values(rows::SessionDb::from_row(&row)?)
@@ -1125,6 +1165,7 @@ impl Store for PgStore {
 
     async fn insert_oauth_session(&self, row: OAuthSessionRow) -> Result<()> {
         use schema::sm_oauth_sessions::dsl as o;
+        row.check_text()?;
         let mut c = self.conn().await?;
         diesel::insert_into(o::sm_oauth_sessions)
             .values(rows::OAuthDb::from_row(row))
@@ -1149,6 +1190,7 @@ impl Store for PgStore {
 
     async fn insert_mcp_auth_request(&self, row: McpAuthRequestRow) -> Result<()> {
         use schema::sm_mcp_auth_requests::dsl as m;
+        row.check_text()?;
         let mut c = self.conn().await?;
         let n = diesel::insert_into(m::sm_mcp_auth_requests)
             .values(rows::McpAuthDb::from_row(row))
@@ -1184,6 +1226,7 @@ impl Store for PgStore {
         at: DateTime<Utc>,
     ) -> Result<bool> {
         use schema::sm_mcp_auth_requests::dsl as m;
+        decision.check_text()?;
         let mut c = self.conn().await?;
         let n = diesel::update(
             m::sm_mcp_auth_requests
@@ -1232,6 +1275,7 @@ impl Store for PgStore {
         token_hash: &str,
     ) -> Result<()> {
         use schema::{sm_mcp_refresh_families::dsl as f, sm_mcp_refresh_tokens::dsl as t};
+        row.check_text()?;
         let created = row.created_at;
         let id = row.id;
         let value = rows::McpRefreshFamilyDb::from_row(row);
@@ -1442,6 +1486,7 @@ impl Store for PgStore {
         rows: Vec<RecordWrite>,
         now: DateTime<Utc>,
     ) -> Result<Vec<(String, Change)>> {
+        check_records(model, &rows)?;
         let mut c = self.conn().await?;
         let model = model.to_owned();
         let order = id_order(rows.iter().map(|w| w.id));
@@ -1503,6 +1548,9 @@ impl Store for PgStore {
         now: DateTime<Utc>,
     ) -> Result<Vec<(String, Change)>> {
         use schema::sm_records::dsl as r;
+        if never_stored([model]) {
+            return Ok(ids.into_iter().map(|(_, e)| (e, Change::Ignored)).collect());
+        }
         let mut c = self.conn().await?;
         let model = model.to_owned();
         let order = id_order(ids.iter().map(|(id, _)| *id));
@@ -1569,6 +1617,9 @@ impl Store for PgStore {
         now: DateTime<Utc>,
     ) -> Result<(u64, bool)> {
         use diesel::sql_types::{BigInt, Uuid as SqlUuid};
+        if never_stored([model]) {
+            return Ok((0, false));
+        }
         let ts = from_micros(until.updated_at_us)?;
         let mut c = self.conn().await?;
         let model = model.to_owned();
@@ -1617,6 +1668,9 @@ impl Store for PgStore {
 
     async fn purge_records(&self, connection: Uuid, model: &str) -> Result<u64> {
         use schema::sm_records::dsl as r;
+        if never_stored([model]) {
+            return Ok(0);
+        }
         let mut c = self.conn().await?;
         let model = model.to_owned();
         c.transaction(async |c| {
@@ -1640,6 +1694,16 @@ impl Store for PgStore {
     async fn list_records(&self, connection: Uuid, query: &RecordQuery) -> Result<Vec<RecordRow>> {
         use schema::sm_records::dsl as r;
         type Key = Record<(Timestamptz, SqlUuid)>;
+        // An empty list of ids selects each record. So only a list that
+        // had no other id stops here.
+        let ids: Vec<&String> = query
+            .external_ids
+            .iter()
+            .filter(|id| !never_stored([id]))
+            .collect();
+        if never_stored([&query.model]) || (ids.is_empty() && !query.external_ids.is_empty()) {
+            return Ok(Vec::new());
+        }
         let mut q = r::sm_records
             .filter(r::connection.eq(connection))
             .filter(r::model.eq(&query.model))
@@ -1658,8 +1722,8 @@ impl Store for PgStore {
         if let Some(us) = query.modified_after_us {
             q = q.filter(r::updated_at.ge(from_micros(us)?));
         }
-        if !query.external_ids.is_empty() {
-            q = q.filter(r::external_id.eq_any(&query.external_ids));
+        if !ids.is_empty() {
+            q = q.filter(r::external_id.eq_any(ids));
         }
         if !query.filter.is_empty() {
             // The parts are fixed text, so this SQL has no caller input.
@@ -1691,6 +1755,7 @@ impl Store for PgStore {
     }
 
     async fn put_sync_state(&self, row: SyncStateRow) -> Result<()> {
+        row.check_text()?;
         // `paused`, `frequency_override_ms` and `checkpoint` have their own
         // writes: keep the stored values.
         self.write_sync_state(
@@ -1705,6 +1770,7 @@ impl Store for PgStore {
     }
 
     async fn set_sync_paused(&self, row: SyncStateRow) -> Result<()> {
+        row.check_text()?;
         self.write_sync_state(
             &row,
             "jsonb_set(sm_sync_states.data, '{paused}', EXCLUDED.data -> 'paused')",
@@ -1713,6 +1779,7 @@ impl Store for PgStore {
     }
 
     async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
+        row.check_text()?;
         self.write_sync_state(
             &row,
             "jsonb_set(sm_sync_states.data, '{frequency_override_ms}', \
@@ -1722,6 +1789,7 @@ impl Store for PgStore {
     }
 
     async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()> {
+        row.check_text()?;
         self.write_sync_state(
             &row,
             "jsonb_set(sm_sync_states.data, '{checkpoint}', EXCLUDED.data -> 'checkpoint')",
@@ -1735,6 +1803,9 @@ impl Store for PgStore {
         sync_name: &str,
     ) -> Result<Option<SyncStateRow>> {
         use schema::sm_sync_states::dsl as s;
+        if never_stored([sync_name]) {
+            return Ok(None);
+        }
         let mut c = self.conn().await?;
         let found: Option<Value> = s::sm_sync_states
             .filter(s::connection.eq(connection))
@@ -1773,6 +1844,9 @@ impl Store for PgStore {
     ) -> Result<Vec<SyncStateRow>> {
         use schema::sm_connections::dsl as cn;
         use schema::sm_sync_states::dsl as s;
+        if never_stored([integration, sync_name]) {
+            return Ok(Vec::new());
+        }
         let mut c = self.conn().await?;
         // One statement for all connections. The planner selects the join:
         // for a large integration it hashes the two tables
@@ -1793,6 +1867,7 @@ impl Store for PgStore {
     }
     async fn insert_api_key(&self, row: ApiKeyRow) -> Result<()> {
         use schema::sm_api_keys::dsl as k;
+        row.check_text()?;
         let mut c = self.conn().await?;
         let n = diesel::insert_into(k::sm_api_keys)
             .values(rows::ApiKeyDb::from_row(&row)?)
@@ -1863,6 +1938,7 @@ impl Store for PgStore {
 
     async fn insert_grant(&self, row: GrantRow) -> Result<()> {
         use schema::sm_grants::dsl as g;
+        row.check_text()?;
         let value = rows::GrantDb::from_row(&row)?;
         let (env, parent) = (row.environment.clone(), row.parent_id);
         let mut c = self.conn().await?;
@@ -1957,6 +2033,9 @@ impl Store for PgStore {
 
     async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
         use schema::sm_grants::dsl as g;
+        if never_stored([end_user_id]) {
+            return Ok(Vec::new());
+        }
         let mut c = self.conn().await?;
         let rows: Vec<rows::GrantDb> = g::sm_grants
             .filter(g::environment.eq(env))
@@ -2107,6 +2186,7 @@ impl Store for PgStore {
     async fn park_grant_approval(&self, row: GrantApprovalRow) -> Result<GrantApprovalRow> {
         use schema::sm_grant_approvals::dsl as a;
         use schema::sm_grants::dsl as g;
+        row.check_text()?;
         let value = rows::GrantApprovalDb::from_row(&row);
         let mut c = self.conn().await?;
         c.transaction(async |c| {
@@ -2268,6 +2348,7 @@ impl Store for PgStore {
 
     async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {
         use schema::sm_grant_calls::dsl as k;
+        row.check_text()?;
         let mut c = self.conn().await?;
         diesel::insert_into(k::sm_grant_calls)
             .values(rows::GrantCallDb::from_row(&row))
