@@ -8,8 +8,8 @@ version change can break the API.
 
 ### Added
 
-- **Webhooks from Notion, Linear, Zendesk, Stripe, Discord and Microsoft
-  Graph.** The built-in providers check the webhook signature, answer the
+- **Webhooks from Notion, Linear, Sentry, Zendesk, Stripe, Telegram,
+  Discord and Microsoft Graph.** The built-in providers check the webhook signature, answer the
   URL check, and find the connection and the event type. The
   `inbound_webhook` block takes Ed25519 signatures, a header with the send
   time and many signatures, a send time in the body, in milliseconds or in

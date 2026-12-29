@@ -453,3 +453,73 @@ async fn microsoft_validates_the_url_and_checks_each_client_state() {
     }
     assert_eq!(forwards(&h).await, vec![to("c1"), to("c1")]);
 }
+
+#[tokio::test]
+async fn sentry_events_go_to_the_installation() {
+    let secret = common::random_secret();
+    let h = harness("sentry", Some(&secret), false).await;
+    for (id, uuid) in [("c1", "u1"), ("c2", "u2")] {
+        connect(
+            &h,
+            id,
+            oauth(),
+            json!({"installation_uuid": uuid}),
+            json!({}),
+        )
+        .await;
+    }
+    let body = r#"{"action":"created","installation":{"uuid":"u2"},"data":{}}"#;
+    let sig = hmac_hex(&secret, body);
+    let headers = [
+        ("sentry-hook-signature", sig.as_str()),
+        ("sentry-hook-resource", "issue"),
+        // Sentry does not sign the time, so an old time changes nothing.
+        ("sentry-hook-timestamp", "1"),
+    ];
+    assert_eq!(status(&h, "", &headers, body).await, StatusCode::OK);
+    assert_eq!(forwards(&h).await, vec![to("c2")]);
+    assert_eq!(
+        explain(&h, &[], &headers, body).await["event_type"],
+        "issue"
+    );
+    let changed = body.replace("u2", "u1");
+    assert_eq!(
+        status(&h, "", &headers, &changed).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// Each bot is a connection with its own `secret_token`.
+#[tokio::test]
+async fn telegram_updates_need_the_secret_of_the_bot() {
+    let (one, two) = (common::random_secret(), common::random_secret());
+    let h = harness("telegram", None, false).await;
+    for (id, secret) in [("c1", &one), ("c2", &two)] {
+        connect(
+            &h,
+            id,
+            api_key(),
+            json!({}),
+            json!({"webhookSecret": secret}),
+        )
+        .await;
+    }
+    let body = r#"{"update_id":1,"message":{"text":"hi"}}"#;
+    let headers = [("x-telegram-bot-api-secret-token", one.as_str())];
+    assert_eq!(
+        status(&h, "?connectionId=c1", &headers, body).await,
+        StatusCode::OK
+    );
+    for query in ["?connectionId=c2", "?connectionId=none", ""] {
+        assert_eq!(
+            status(&h, query, &headers, body).await,
+            StatusCode::UNAUTHORIZED,
+            "{query}"
+        );
+    }
+    assert_eq!(
+        status(&h, "?connectionId=c1", &[], body).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(forwards(&h).await, vec![to("c1")]);
+}

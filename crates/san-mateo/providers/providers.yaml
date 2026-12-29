@@ -517,6 +517,18 @@ sentry:
             type: link
             link_rel_in_response_header: next
     docs: https://docs.sentry.io/api/guides/oauth/
+    # Webhooks of an integration in the Sentry Integration Platform. The
+    # webhook secret is its client secret. Sentry does not sign the
+    # `sentry-hook-timestamp` header, so there is no age check. Set
+    # `installation_uuid` in the connection config.
+    inbound_webhook:
+        signature:
+            header: sentry-hook-signature
+        routing:
+            - pointer: /installation/uuid
+              connection_config: installation_uuid
+        event_type:
+            header: sentry-hook-resource
 
 sharepoint:
     alias: microsoft
@@ -943,6 +955,11 @@ telegram:
             method: GET
             endpoints: [/getMe]
     docs: https://core.telegram.org/bots/api#making-requests
+    # Give `setWebhook` a `secret_token`: the `webhookSecret` of the
+    # connection metadata. Add `?connectionId=` to the URL.
+    inbound_webhook:
+        shared_secret:
+            header: x-telegram-bot-api-secret-token
 
 typesafe:
     display_name: TypeSafe

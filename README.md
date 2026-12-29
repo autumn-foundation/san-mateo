@@ -468,11 +468,13 @@ Give the provider the `webhook_url` of the integration
 | GitHub, Slack | `webhook_secret` of the integration | The body |
 | Notion | `webhook_secret`: the `verification_token` | `workspace_id`, from the sign-in |
 | Linear | `webhook_secret` | `organizationId` in the connection config. Your backend sets it. |
+| Sentry | `webhook_secret`: the client secret | `installation_uuid` in the connection config. Your backend sets it. |
 | Zendesk | `webhookSecret` in the connection metadata | `?connectionId=` |
 | Stripe, one endpoint for each connection | `webhookSecret` in the connection metadata | `?connectionId=` |
 | Stripe Connect, one endpoint | `webhook_secret` | `account_id` in the connection config. Your backend sets it. |
+| Telegram | `webhookSecret` in the connection metadata: the `secret_token` of `setWebhook` | `?connectionId=` |
 | Discord | `webhook_secret`: the public key of the app | `?connectionId=`, or none |
-| Microsoft Graph | `webhookSecret` in the connection metadata: the `clientState` | `?connectionId=` |
+| Microsoft Graph, Outlook, SharePoint | `webhookSecret` in the connection metadata: the `clientState` | `?connectionId=` |
 
 - **Notion.** Notion sends its `verification_token` one time, before you
   have a secret. Set `allow_unverified_webhooks`, and start the setup in
@@ -1089,8 +1091,8 @@ items are different:
   providers. A provider `inbound_webhook` block (a San Mateo extension of
   the Nango file format) sets the signature check, the routing rules, the
   URL check and the event type. The built-in `github`, `slack`, `notion`,
-  `linear`, `zendesk`, `stripe`, `discord` and `microsoft` providers have
-  one: see [Provider webhooks](#provider-webhooks). Routing rules replace the Nango TypeScript routing
+  `linear`, `sentry`, `zendesk`, `stripe`, `telegram`, `discord` and
+  `microsoft` providers have one: see [Provider webhooks](#provider-webhooks). Routing rules replace the Nango TypeScript routing
   scripts. A wrong or stale signature is always refused. An unsigned
   webhook goes through only with `allow_unverified_webhooks`, and then has
   `unverified: true`. Syncs take webhooks with `webhook_subscriptions` and

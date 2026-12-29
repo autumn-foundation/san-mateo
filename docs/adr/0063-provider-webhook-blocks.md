@@ -14,6 +14,8 @@ and Slack have a block in the built-in catalog. The next providers differ:
 | --- | --- |
 | Notion | None for the signature. It sends the secret one time, at the setup. |
 | Linear | The signed send time is in the body, in milliseconds. |
+| Sentry | None. |
+| Telegram | No signature. A shared secret in its own header. |
 | Zendesk | The send time is RFC 3339 text. Each account has its own secret. |
 | Stripe | One header has the send time and one signature for each active secret. |
 | Discord | Ed25519. The ping and each event need an empty 204. |
@@ -41,7 +43,8 @@ and Slack have a block in the built-in catalog. The next providers differ:
   pass one check with each of them.
 - San Mateo checks the age only of a send time that the provider signs. The
   `linear-timestamp` header has no signature, so the block uses the time in
-  the body. Notion signs no time, so its block has no age check.
+  the body. Notion and Sentry sign no time, so their blocks have no
+  age check.
 - With `connection_secret`, an unknown connection gives the same 401 as a
   wrong secret, as for a shared secret.
 - `GraphSubscription` is a sync. It makes the Graph subscription of a
@@ -59,13 +62,13 @@ and could then sign webhooks.
 
 ## Results
 
-- Good: six more providers work with no app code, and other providers with
+- Good: eight more providers work with no app code, and other providers with
   these shapes need only a catalog block.
 - Bad: the five providers with a new `signature` no longer take the
   `x-nango-webhook-secret` header. A relay that used it must send the
   provider signature.
 - Bad: the `webhookSecret` of a connection is in the connection metadata,
   which is not sealed (ADR 0010). It now also holds Zendesk and Stripe keys.
-- Bad: a Notion webhook can be replayed. A product must remove duplicates.
+- Bad: a Notion or Sentry webhook can be replayed. A product must remove duplicates.
 - Not included: Discord interactions (they need a reply that the app makes)
   and the encrypted content of Graph notifications.
