@@ -102,6 +102,12 @@ version change can break the API.
 
 ### Fixed
 
+- **HubSpot sign-ins and refreshes work after 2027-02-16.** HubSpot stops
+  its OAuth v1 API on that day, and the built-in entry `hubspot` used the
+  token URL `/oauth/v1/token`. Now it uses `/oauth/2026-03/token`. A
+  refresh reads the URL from the catalog, so a stored connection uses the
+  new URL at its next refresh. Update before that day. A catalog file of
+  your own that has a `hubspot` entry needs the same change.
 - **Overlapping calls do not pass the rate window of a grant.** A call
   that other calls overtook, for example while it waited for the policy
   engine, set the window back to one use. Then the grant sent more calls

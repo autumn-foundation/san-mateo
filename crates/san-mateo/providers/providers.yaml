@@ -226,7 +226,7 @@ hubspot:
     auth_mode: OAUTH2
     categories: [crm, marketing]
     authorization_url: https://app.hubspot.com/oauth/authorize
-    token_url: https://api.hubapi.com/oauth/v1/token
+    token_url: https://api.hubapi.com/oauth/2026-03/token
     proxy:
         base_url: https://api.hubapi.com
         retry:
@@ -237,7 +237,7 @@ hubspot:
             cursor_name_in_request: after
             limit_name_in_request: limit
             response_path: results
-    docs: https://developers.hubspot.com/docs/api/oauth-quickstart-guide
+    docs: https://developers.hubspot.com/docs/api-reference/2026-03/authentication/manage-oauth-tokens
 
 intercom:
     display_name: Intercom
