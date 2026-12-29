@@ -34,3 +34,32 @@ The cost of one call (callgrind, inclusive):
 a `serde_json::Value` tree. The route writes the tree one time and drops it.
 The token reply of the provider (`raw`), the connection config and the
 metadata are deep copies of trees that the route owns.
+
+## After: the reply borrows the connection
+
+`api::list_items::ConnectionReply` holds references to the fields of the
+connection, and `axum::Json` writes them directly. `Credentials::into_json`
+moves the token reply into the JSON value of the credentials, and
+`SanMateo::to_connection` moves the connection config and the metadata out of
+the row. The fields are in the order of their names, as in a `Value`, so the
+bytes of the reply do not change. The same code still removes the refresh
+tokens. The tests in `crates/san-mateo/tests/connection_reply.rs` are from
+before the change and pass with no change.
+
+| Counter | Before | After | Change |
+|---|---|---|---|
+| Instructions | 176,914 | 118,790 | -32.9 % |
+| Heap blocks | 208 | 109 | -47.6 % |
+| Heap bytes | 27,163 | 16,966 | -37.5 % |
+
+The top costs after the change (inclusive, for each call):
+
+| Function | Instructions for each call | Part of the call |
+|---|---|---|
+| `SanMateo::get_connection` | 47,343 | 39.9 % |
+| of it: `open_credentials` (decrypt, then parse) | 35,984 | 30.3 % |
+| `axum::Json::into_response` (write the reply) | 24,679 | 20.8 % |
+| `api::Env` (the API key check) | 12,910 | 10.9 % |
+| `Credentials::into_json` | 6,760 | 5.7 % |
+
+The rest is the decryption, the parse of the credentials and the JSON text.

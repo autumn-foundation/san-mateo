@@ -98,6 +98,14 @@ fn as_map(v: &Value) -> Map<String, Value> {
     }
 }
 
+/// Does [`as_map`] for a value that the caller owns, with no copy.
+fn into_map(v: Value) -> Map<String, Value> {
+    match v {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    }
+}
+
 /// The metadata of a connection in a list, with no shared webhook secret.
 ///
 /// The shared secret (`webhookSecret`) is the auth of an inbound webhook of
@@ -143,8 +151,8 @@ impl SanMateo {
             connection_id: row.connection_id,
             provider: row.provider,
             credentials,
-            connection_config: as_map(&row.connection_config),
-            metadata: as_map(&row.metadata),
+            connection_config: into_map(row.connection_config),
+            metadata: into_map(row.metadata),
             tags: row.tags,
             end_user: row.end_user,
             webhook_url_override: row.webhook_url_override,

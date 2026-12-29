@@ -1,9 +1,11 @@
-//! The items of the connection list and the provider list.
+//! The items of the connection list and the provider list, and the reply of
+//! one connection.
 //!
 //! Each item borrows the row that it shows, so the reply is written with no
 //! `serde_json::Value` tree. The fields are in the order of their names:
 //! `Value` writes them in that order, and the reply keeps its bytes. See
-//! `docs/perf/connections_list/README.md`.
+//! `docs/perf/connections_list/README.md` and
+//! `docs/perf/connection_read/README.md`.
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -34,8 +36,28 @@ pub(super) struct ConnectionItem<'a> {
     tags: &'a Tags,
 }
 
+/// The reply of `GET /connections/{connection_id}` and `POST /connections`.
 #[derive(Serialize)]
-struct EndUserItem<'a> {
+pub(super) struct ConnectionReply<'a> {
+    pub(super) connection_config: Map<String, Value>,
+    pub(super) connection_id: &'a str,
+    pub(super) created_at: String,
+    pub(super) credentials: Value,
+    pub(super) end_user: Option<EndUserItem<'a>>,
+    /// Always empty. Nango has this field.
+    pub(super) errors: [(); 0],
+    pub(super) id: Uuid,
+    pub(super) last_fetched_at: Option<String>,
+    pub(super) metadata: &'a Map<String, Value>,
+    pub(super) provider: &'a str,
+    pub(super) provider_config_key: &'a str,
+    pub(super) tags: &'a Tags,
+    pub(super) updated_at: String,
+    pub(super) webhook_url_override: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub(super) struct EndUserItem<'a> {
     display_name: Option<&'a str>,
     email: Option<&'a str>,
     id: &'a str,

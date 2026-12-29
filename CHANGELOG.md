@@ -628,6 +628,13 @@ version change can break the API.
 
 ### Changed
 
+- **A connection read makes no JSON value for the full connection.** `GET
+  /connections/{connection_id}`, the call that gives an app its token, and
+  `POST /connections` copied each field into a JSON value, then wrote the
+  value and dropped it. Now they write the reply from the connection. The
+  replies keep their bytes, and refresh tokens stay hidden as before.
+  `cargo xtask bench connection_read`: instructions -32.9 %, heap blocks
+  -47.6 %, heap bytes -37.5 % (`docs/perf/connection_read/README.md`).
 - **The grant list, the grant tree and the call log make no JSON value for
   each item.** `GET /grants`, `GET /grants/{id}/tree`, `GET /grant/tree`,
   `GET /grants/access` and `GET /grants/{id}/calls` write each item from
