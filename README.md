@@ -457,6 +457,55 @@ The server reads the file of `SAN_MATEO_CONFIG` at each start.
 `SAN_MATEO_BIND` wins over `bind`, and a relative `catalog` path starts at
 the directory of the file.
 
+### Provider webhooks
+
+Give the provider the `webhook_url` of the integration
+(`https://<server>/webhook/{env}/{key}`). A connection id goes in the query:
+`?connectionId=<id>`.
+
+| Provider | The secret | How San Mateo finds the connection |
+| --- | --- | --- |
+| GitHub, Slack | `webhook_secret` of the integration | The body |
+| Notion | `webhook_secret`: the `verification_token` | `workspace_id`, from the sign-in |
+| Linear | `webhook_secret` | `organizationId` in the connection config. Your backend sets it. |
+| Sentry | `webhook_secret`: the client secret | `installation_uuid` in the connection config. Your backend sets it. |
+| Zendesk | `webhookSecret` in the connection metadata | `?connectionId=` |
+| Stripe, one endpoint for each connection | `webhookSecret` in the connection metadata | `?connectionId=` |
+| Stripe Connect, one endpoint | `webhook_secret` | `account_id` in the connection config. Your backend sets it. |
+| Telegram | `webhookSecret` in the connection metadata: the `secret_token` of `setWebhook` | `?connectionId=` |
+| Discord | `webhook_secret`: the public key of the app | `?connectionId=`, or none |
+| Microsoft Graph, Outlook, SharePoint | `webhookSecret` in the connection metadata: the `clientState` | `?connectionId=` |
+
+- **Notion.** Notion sends its `verification_token` one time, before you
+  have a secret. Set `allow_unverified_webhooks`, and start the setup in
+  Notion. The token comes to your backend in a `forward` event with
+  `unverified: true`. Give it to Notion, set it as the `webhook_secret`,
+  and set `allow_unverified_webhooks` to `false`. A connection from before
+  this version has no `workspace_id`: connect it again.
+- **Microsoft Graph.** A Graph subscription ends after 1 hour to 30 days.
+  Register a `GraphSubscription` sync. It makes the subscription of each
+  connection and renews it:
+
+```rust
+use std::time::Duration;
+
+use san_mateo::{GraphSubscription, Registry};
+
+fn main() {
+    // The connection metadata needs a `webhookSecret`: a random text of at
+    // most 128 characters.
+    let registry = Registry::new().sync(
+        GraphSubscription::new("microsoft", "me/messages", "created,updated")
+            .lifetime(Duration::from_secs(6 * 24 * 3600)),
+    );
+    assert_eq!(registry.syncs().len(), 1);
+}
+```
+
+A webhook handler for Graph subscribes to `*`: one Graph request can have
+many change types. See
+[ADR 0063](docs/adr/0063-provider-webhook-blocks.md).
+
 ### Providers in TOML
 
 A provider catalog file can be TOML or the Nango `providers.yaml` format.
@@ -1146,8 +1195,9 @@ items are different:
 - **Provider webhooks.** `POST /webhook/{env}/{key}` takes webhooks from
   providers. A provider `inbound_webhook` block (a San Mateo extension of
   the Nango file format) sets the signature check, the routing rules, the
-  URL check and the event type. The built-in `github` and `slack`
-  providers have one. Routing rules replace the Nango TypeScript routing
+  URL check and the event type. The built-in `github`, `slack`, `notion`,
+  `linear`, `sentry`, `zendesk`, `stripe`, `telegram`, `discord` and
+  `microsoft` providers have one: see [Provider webhooks](#provider-webhooks). Routing rules replace the Nango TypeScript routing
   scripts. A wrong or stale signature is always refused. An unsigned
   webhook goes through only with `allow_unverified_webhooks`, and then has
   `unverified: true`. Syncs take webhooks with `webhook_subscriptions` and
@@ -1875,7 +1925,8 @@ See [ADR 0022](docs/adr/0022-ocsf-audit-export.md).
   changes only webhooks that San Mateo cannot check. Without a provider
   signature, an unknown `connectionId` gives the same 401 as a wrong
   secret, so the route does not tell which connections exist. See
-  [ADR 0010](docs/adr/0010-inbound-provider-webhooks.md).
+  [ADR 0010](docs/adr/0010-inbound-provider-webhooks.md) and
+  [ADR 0063](docs/adr/0063-provider-webhook-blocks.md).
 - **DNS.** The SSRF check reads IP literals. It does not resolve host names.
   Put a network policy in front of San Mateo if a provider host can resolve
   to a private address.
