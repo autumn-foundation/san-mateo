@@ -102,6 +102,12 @@ version change can break the API.
 
 ### Fixed
 
+- **An empty optional field does not stop a connection.** A token request,
+  a signed JWT or an authorization URL with a value from an optional
+  catalog field (`optional: true`) failed with `missing value` when the
+  person left the field empty. Now San Mateo leaves out that header,
+  parameter or claim, as the proxy does. A missing value of another kind
+  stays an error. New `Provider::render_params`. (#246)
 - **An empty optional field does not stop a connection.** A browser form
   sends each empty field. When such a field sets the host of a provider
   URL, for example "Login host" of Salesforce, the connect flow refused

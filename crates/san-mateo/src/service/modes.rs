@@ -451,7 +451,8 @@ impl SanMateo {
         })?;
         let request_url = crate::proxy::add_query(
             &template::render_url(request_url, &vars)?,
-            &Self::render_params(&t.provider.request_params, &vars)?
+            &t.provider
+                .render_params(&t.provider.request_params, &vars)?
                 .into_iter()
                 .collect::<Vec<_>>(),
         )?;
@@ -484,7 +485,9 @@ impl SanMateo {
             .map_err(|_| invalid("the authorization URL is not valid"))?;
         {
             let mut q = url.query_pairs_mut();
-            for (k, v) in Self::render_params(&t.provider.authorization_params, &vars)?
+            for (k, v) in t
+                .provider
+                .render_params(&t.provider.authorization_params, &vars)?
                 .into_iter()
                 .chain(extra)
                 .chain(t.defaults.authorization_params.clone())

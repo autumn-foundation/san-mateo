@@ -411,22 +411,6 @@ pub fn auth_headers(credentials: &Credentials, provider: &Provider) -> Vec<(Stri
         .collect()
 }
 
-/// Returns `true` when `template` reads a value that is not in `vars`, is
-/// `null` or is empty.
-///
-/// # Errors
-///
-/// [`Error::Template`] when the syntax is wrong.
-fn lacks_value(template: &str, vars: &Value) -> Result<bool> {
-    Ok(crate::template::paths(template)?
-        .iter()
-        .any(|p| match crate::template::lookup(vars, p) {
-            None | Some(Value::Null) => true,
-            Some(Value::String(s)) => s.is_empty(),
-            Some(_) => false,
-        }))
-}
-
 /// Renders each template of `map`. As in Nango, it skips an entry with a
 /// missing value. `lower` makes the names lower case.
 fn render_map(
@@ -440,7 +424,7 @@ fn render_map(
             Ok(value) if lower => out.push((k.to_ascii_lowercase(), value)),
             Ok(value) => out.push((k.clone(), value)),
             Err(e) => {
-                if !lacks_value(v, vars)? {
+                if crate::template::missing_paths(v, vars)?.is_empty() {
                     return Err(e);
                 }
             }

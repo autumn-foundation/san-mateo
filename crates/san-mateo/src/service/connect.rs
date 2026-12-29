@@ -589,16 +589,6 @@ impl SanMateo {
         }
     }
 
-    pub(super) fn render_params(
-        params: &BTreeMap<String, String>,
-        vars: &Value,
-    ) -> Result<BTreeMap<String, String>> {
-        params
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), template::render(v, vars)?)))
-            .collect()
-    }
-
     /// The callback route below `server_url`. The browser holds the flow
     /// cookie for this URL.
     pub(crate) fn server_callback_url(&self) -> String {
@@ -733,7 +723,9 @@ impl SanMateo {
             ))
         })?;
         let auth_url = template::render_url(auth_url, &vars)?;
-        let mut params = Self::render_params(&t.provider.authorization_params, &vars)?;
+        let mut params = t
+            .provider
+            .render_params(&t.provider.authorization_params, &vars)?;
         params.extend(options.authorization_params);
         if let Some(us) =
             user_scope.filter(|_| USER_SCOPE_PROVIDERS.contains(&t.provider.name.as_str()))
@@ -1018,7 +1010,7 @@ impl SanMateo {
                 String::from_utf8(bytes).map_err(|_| Error::Crypto)
             })
             .transpose()?;
-        let token_params = Self::render_params(&provider.token_params, &vars)?;
+        let token_params = provider.render_params(&provider.token_params, &vars)?;
         let params = oauth2::code_exchange_params(
             code,
             &row.redirect_uri,
@@ -1392,7 +1384,7 @@ impl SanMateo {
             })?;
         let url = template::render_url(url, &vars)?;
         crate::proxy::check_upstream(&url, None, false, &self.inner.config.proxy)?;
-        let token_params = Self::render_params(&provider.token_params, &vars)?;
+        let token_params = provider.render_params(&provider.token_params, &vars)?;
         let params =
             oauth2::client_credentials_params(scopes, provider.scope_separator(), &token_params);
         let request =
