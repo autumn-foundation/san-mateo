@@ -2,14 +2,17 @@
 //! (`JWT` mode) and GitHub App JWTs (`APP` mode). Pure functions: the
 //! service sends the requests.
 
+use std::collections::BTreeMap;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::{Map, Value, json};
 
 use crate::error::{Error, Result};
-use crate::provider::{AuthMode, BodyFormat, Provider, TokenResponse};
+use crate::provider::{AuthMode, BodyFormat, Provider, TokenResponse, TokenStep};
 use crate::secret::Secret;
+use crate::sig::{self, PemAlg};
 use crate::template;
 use crate::transport::HttpRequest;
 
@@ -28,41 +31,86 @@ fn provider_error(code: &'static str, message: impl Into<String>) -> Error {
     }
 }
 
-/// Returns the token request of a `TWO_STEP` provider. `vars` has
-/// `connectionConfig` and `credentials` (the inputs of the end user).
-///
-/// The body is `token_params` as JSON, or as a form with
-/// `body_format: form`. A header or parameter that reads an empty optional
-/// field is left out.
+/// The token calls of a `TWO_STEP` provider, in order.
 ///
 /// # Errors
 ///
-/// [`Error::Internal`] when the provider has no token URL,
-/// [`Error::Template`] for a missing value.
-pub fn two_step_request(provider: &Provider, vars: &Value) -> Result<HttpRequest> {
+/// [`Error::Internal`] when the provider has no token URL.
+pub fn two_step_calls(provider: &Provider) -> Result<Vec<TokenStep>> {
     let url = provider
         .token_url_for(&AuthMode::TwoStep)
         .ok_or_else(|| Error::Internal(format!("provider {} has no token URL", provider.name)))?;
-    let url = template::render_url(url, vars)?;
-    let params = provider.render_params(&provider.token_params, vars)?;
-    let mut req = HttpRequest::new("POST", url)
+    let first = TokenStep {
+        token_request_method: provider.token_request_method.clone(),
+        token_url: url.to_owned(),
+        token_headers: provider.token_headers.clone(),
+        token_params: provider.token_params.clone(),
+        body_format: provider.body_format,
+    };
+    let mut calls = vec![first];
+    calls.extend(provider.additional_steps.iter().cloned());
+    Ok(calls)
+}
+
+/// Returns the request of one `TWO_STEP` token call. `vars` has
+/// `connectionConfig`, `credentials` (the inputs of the end user) and
+/// `stepN` (the earlier replies).
+///
+/// The body is `token_params` as JSON, or as a form with
+/// `body_format: form`. A `GET` has no body: they go into the query. A
+/// header or parameter that reads an empty optional field is left out.
+///
+/// # Errors
+///
+/// [`Error::Template`] for a missing value.
+pub fn two_step_call_request(
+    provider: &Provider,
+    call: &TokenStep,
+    vars: &Value,
+) -> Result<HttpRequest> {
+    let mut url = template::render_url(&call.token_url, vars)?;
+    let params = provider.render_params(&call.token_params, vars)?;
+    let form = || {
+        url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(params.iter())
+            .finish()
+    };
+    let get = call
+        .token_request_method
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("GET"));
+    if get && !params.is_empty() {
+        url.push(if url.contains('?') { '&' } else { '?' });
+        url.push_str(&form());
+    }
+    let mut req = HttpRequest::new(if get { "GET" } else { "POST" }, url)
         .header("accept", "application/json")
         .header("user-agent", crate::oauth2::USER_AGENT);
-    req = if provider.body_format == Some(BodyFormat::Form) {
-        let body = url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs(params.iter())
-            .finish();
-        req.header("content-type", "application/x-www-form-urlencoded")
-            .body(body.into_bytes())
-    } else {
-        let obj: Map<String, Value> = params.into_iter().map(|(k, v)| (k, json!(v))).collect();
-        req.header("content-type", "application/json")
-            .body(Value::Object(obj).to_string().into_bytes())
-    };
-    for (k, v) in provider.render_params(&provider.token_headers, vars)? {
+    if !get {
+        req = if call.body_format == Some(BodyFormat::Form) {
+            req.header("content-type", "application/x-www-form-urlencoded")
+                .body(form().into_bytes())
+        } else {
+            let obj: Map<String, Value> = params.into_iter().map(|(k, v)| (k, json!(v))).collect();
+            req.header("content-type", "application/json")
+                .body(Value::Object(obj).to_string().into_bytes())
+        };
+    }
+    for (k, v) in provider.render_params(&call.token_headers, vars)? {
         req = req.header(&k, v);
     }
     Ok(req)
+}
+
+/// Returns the first token request of a `TWO_STEP` provider, see
+/// [`two_step_call_request`].
+///
+/// # Errors
+///
+/// The errors of [`two_step_calls`] and [`two_step_call_request`].
+pub fn two_step_request(provider: &Provider, vars: &Value) -> Result<HttpRequest> {
+    let calls = two_step_calls(provider)?;
+    two_step_call_request(provider, &calls[0], vars)
 }
 
 /// Reads the token and its expiry from a `TWO_STEP` reply.
@@ -172,6 +220,14 @@ pub enum JwtAlg {
     Hs256,
     /// RSA PKCS#1 v1.5 with SHA-256 and a PEM private key.
     Rs256,
+    /// RSA PKCS#1 v1.5 with SHA-384 and a PEM private key.
+    Rs384,
+    /// RSA-PSS with SHA-256 and a PEM private key.
+    Ps256,
+    /// ECDSA with a PEM private key on P-256.
+    Es256,
+    /// ECDSA with a PEM private key on P-384.
+    Es384,
 }
 
 impl JwtAlg {
@@ -179,7 +235,37 @@ impl JwtAlg {
         match self {
             Self::Hs256 => "HS256",
             Self::Rs256 => "RS256",
+            Self::Rs384 => "RS384",
+            Self::Ps256 => "PS256",
+            Self::Es256 => "ES256",
+            Self::Es384 => "ES384",
         }
+    }
+
+    /// Reads the algorithm of a catalog entry: the `alg` of the header, else
+    /// the `protocol` of the signature, else HS256.
+    fn of(alg: Option<&str>, protocol: Option<&str>) -> Result<Self> {
+        const ALL: [JwtAlg; 6] = [
+            JwtAlg::Hs256,
+            JwtAlg::Rs256,
+            JwtAlg::Rs384,
+            JwtAlg::Ps256,
+            JwtAlg::Es256,
+            JwtAlg::Es384,
+        ];
+        if let Some(name) = alg {
+            return ALL.into_iter().find(|a| a.name() == name).ok_or_else(|| {
+                Error::Internal(format!("no support for the JWT algorithm {name}"))
+            });
+        }
+        let is = |p: &str| protocol.is_some_and(|x| x.eq_ignore_ascii_case(p));
+        Ok(if is("RSA") {
+            Self::Rs256
+        } else if is("EC") {
+            Self::Es256
+        } else {
+            Self::Hs256
+        })
     }
 }
 
@@ -204,27 +290,75 @@ pub fn sign_jwt(
         URL_SAFE_NO_PAD.encode(Value::Object(header).to_string()),
         URL_SAFE_NO_PAD.encode(payload.to_string())
     );
-    let signature = match alg {
-        JwtAlg::Hs256 => crate::webhook::hmac_sha256(key.as_bytes(), input.as_bytes()).to_vec(),
-        JwtAlg::Rs256 => rs256(key, input.as_bytes())?,
+    let pem = match alg {
+        JwtAlg::Hs256 => None,
+        JwtAlg::Rs256 => Some(PemAlg::Rs256),
+        JwtAlg::Rs384 => Some(PemAlg::Rs384),
+        JwtAlg::Ps256 => Some(PemAlg::Ps256),
+        JwtAlg::Es256 => Some(PemAlg::Es256),
+        JwtAlg::Es384 => Some(PemAlg::Es384),
+    };
+    let signature = match pem {
+        None => crate::webhook::hmac_sha256(key.as_bytes(), input.as_bytes()).to_vec(),
+        Some(pem) => sig::sign(pem, key, input.as_bytes()).map_err(|_| {
+            Error::Invalid(format!(
+                "the private key is not a valid PEM key for {}",
+                alg.name()
+            ))
+        })?,
     };
     Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)))
 }
 
-/// Signs `message` with RSA PKCS#1 v1.5 and SHA-256. The key is a PEM
-/// private key: PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8 (`PRIVATE KEY`).
-fn rs256(pem: &str, message: &[u8]) -> Result<Vec<u8>> {
-    crate::sig::rs256_sign(pem, message)
-        .map_err(|_| Error::Invalid("the private key is not a valid RSA PEM key".to_owned()))
+/// Renders the claims or the header of a JWT. An empty optional input makes
+/// no claim: an empty `sub` names nobody, and Google refuses it.
+fn render_claims(
+    provider: &Provider,
+    claims: &BTreeMap<String, String>,
+    vars: &Value,
+) -> Result<Map<String, Value>> {
+    let claims = provider.render_params(claims, vars)?;
+    Ok(claims.into_iter().map(|(k, v)| (k, json!(v))).collect())
+}
+
+/// A JWT to sign, from the catalog.
+struct JwtSpec<'a> {
+    key: &'a str,
+    header: &'a BTreeMap<String, String>,
+    payload: &'a BTreeMap<String, String>,
+    ttl_ms: u64,
+}
+
+/// Signs the JWT of `spec`. San Mateo adds `iat` and `exp`.
+fn sign_spec(
+    provider: &Provider,
+    spec: &JwtSpec<'_>,
+    vars: &Value,
+    now: DateTime<Utc>,
+) -> Result<(Secret, DateTime<Utc>)> {
+    let key = template::render(spec.key, vars)?;
+    let header = render_claims(provider, spec.header, vars)?;
+    let alg = JwtAlg::of(
+        header.get("alg").and_then(Value::as_str),
+        provider.signature.as_ref().map(|s| s.protocol.as_str()),
+    )?;
+    let ttl_ms = i64::try_from(spec.ttl_ms).unwrap_or(i64::MAX);
+    let exp = chrono::Duration::try_milliseconds(ttl_ms)
+        .and_then(|ttl| now.checked_add_signed(ttl))
+        .ok_or_else(|| Error::Internal("the JWT life in the catalog is too long".to_owned()))?;
+    let mut payload = render_claims(provider, spec.payload, vars)?;
+    payload.insert("iat".to_owned(), json!(now.timestamp()));
+    payload.insert("exp".to_owned(), json!(exp.timestamp()));
+    let token = sign_jwt(alg, &key, &header, &Value::Object(payload))?;
+    Ok((Secret::new(token), exp))
 }
 
 /// Returns the token of a `JWT` provider and its expiry.
 ///
 /// The provider `token` block gives the signing key template (default
 /// `${credentials.privateKey}`), the header and payload templates and the
-/// life (`expires_in_ms`, default 5 minutes). `signature.protocol: RSA`
-/// (or `alg: RS256`) signs with RS256. Else HS256. San Mateo adds `iat` and
-/// `exp`. A header or claim that reads an empty optional field is left out.
+/// life (`expires_in_ms`, default 5 minutes). The `alg` of the header, or
+/// else `signature.protocol`, gives the algorithm. See [`JwtAlg`].
 ///
 /// # Errors
 ///
@@ -236,34 +370,43 @@ pub fn jwt_token(
     now: DateTime<Utc>,
 ) -> Result<(Secret, DateTime<Utc>)> {
     let cfg = provider.token.clone().unwrap_or_default();
-    let key = template::render(
-        cfg.signing_key
+    let spec = JwtSpec {
+        key: cfg
+            .signing_key
             .as_deref()
             .unwrap_or("${credentials.privateKey}"),
-        vars,
-    )?;
-    let header: Map<String, Value> = provider
-        .render_params(&cfg.header, vars)?
-        .into_iter()
-        .map(|(k, v)| (k, json!(v)))
-        .collect();
-    let rsa = header.get("alg").and_then(Value::as_str) == Some("RS256")
-        || provider
-            .signature
-            .as_ref()
-            .is_some_and(|s| s.protocol.eq_ignore_ascii_case("RSA"));
-    let alg = if rsa { JwtAlg::Rs256 } else { JwtAlg::Hs256 };
-    let ttl_ms = cfg.expires_in_ms.unwrap_or(DEFAULT_JWT_TTL_MS);
-    let exp = now + chrono::Duration::milliseconds(i64::try_from(ttl_ms).unwrap_or(i64::MAX / 4));
-    let mut payload: Map<String, Value> = provider
-        .render_params(&cfg.payload, vars)?
-        .into_iter()
-        .map(|(k, v)| (k, json!(v)))
-        .collect();
-    payload.insert("iat".to_owned(), json!(now.timestamp()));
-    payload.insert("exp".to_owned(), json!(exp.timestamp()));
-    let token = sign_jwt(alg, &key, &header, &Value::Object(payload))?;
-    Ok((Secret::new(token), exp))
+        header: &cfg.header,
+        payload: &cfg.payload,
+        ttl_ms: cfg.expires_in_ms.unwrap_or(DEFAULT_JWT_TTL_MS),
+    };
+    sign_spec(provider, &spec, vars, now)
+}
+
+/// Signs what the token request of a `TWO_STEP` provider reads: `${token}`
+/// from the `token` block, and `${credentials.assertion}` from the
+/// `assertion` block. A provider with neither block leaves `vars` as it is.
+///
+/// # Errors
+///
+/// The errors of [`jwt_token`].
+pub fn sign_two_step(provider: &Provider, vars: &mut Value, now: DateTime<Utc>) -> Result<()> {
+    if provider.token.is_some() {
+        let (token, _) = jwt_token(provider, vars, now)?;
+        vars["token"] = json!(token.expose());
+    }
+    if let Some(a) = provider.signed_assertion() {
+        let spec = JwtSpec {
+            key: a.key.as_deref().unwrap_or("${credentials.privateKey}"),
+            header: &a.header,
+            payload: &a.payload,
+            ttl_ms: a
+                .lifetime_in_seconds
+                .map_or(DEFAULT_JWT_TTL_MS, crate::policy::secs_to_ms),
+        };
+        let (assertion, _) = sign_spec(provider, &spec, vars, now)?;
+        vars["credentials"]["assertion"] = json!(assertion.expose());
+    }
+    Ok(())
 }
 
 /// Returns the JWT that authenticates a GitHub App: RS256, `iss` = the app
@@ -352,9 +495,12 @@ jwt-rsa:
         // `printf hello | openssl dgst -sha256 -sign <key>`, base64url.
         let want = "IeW2DMbou9KxFB4zj5JNVo2hDjYTLsPm3YcUzpElwigckNt77l2vtbIBWkJz94JnqF2xvSS4BWxyS7ZjFN35N1-mzqVpCHLsND1qK5sM21HB1T0K47lR2owDhjmFmZi6Xsrj-MadVQp1vt-XRcABSSbIQNle0lQhVPfqXLZez9pPmXcxwzm77aB-4bbrXok2_tSiE3s40wI56rB_69DxeT1wBne-QyypacH_zLd_J9a6xGtP0UAMljIjkc7YWR_EgwrM-PM-1LHxaBBnXyPUawUuAUmlgbECj1IKN1qBQ8OO3SzADjTQZutHCHpKsBc-WiQpmYJKIgJjlZUNjdYXGA";
         for pem in [PKCS1.as_str(), PKCS8.as_str()] {
-            assert_eq!(URL_SAFE_NO_PAD.encode(rs256(pem, b"hello").unwrap()), want);
+            assert_eq!(
+                URL_SAFE_NO_PAD.encode(sig::rs256_sign(pem, b"hello").unwrap()),
+                want
+            );
         }
-        assert!(rs256("not a key", b"x").is_err());
+        assert!(sig::rs256_sign("not a key", b"x").is_err());
     }
 
     #[test]
@@ -370,6 +516,92 @@ jwt-rsa:
             format!("{}.{}", parts[0], parts[1]).as_bytes(),
         );
         assert_eq!(URL_SAFE_NO_PAD.decode(parts[2]).unwrap(), mac);
+    }
+
+    #[test]
+    fn the_catalog_names_the_algorithm() {
+        for (alg, protocol, want) in [
+            (Some("ES384"), Some("RSA"), JwtAlg::Es384),
+            (Some("HS256"), None, JwtAlg::Hs256),
+            (None, Some("rsa"), JwtAlg::Rs256),
+            (None, Some("EC"), JwtAlg::Es256),
+            (None, Some("HMAC"), JwtAlg::Hs256),
+            (None, None, JwtAlg::Hs256),
+        ] {
+            assert_eq!(JwtAlg::of(alg, protocol).unwrap(), want);
+        }
+        // Never another algorithm than the catalog names.
+        assert!(JwtAlg::of(Some("none"), None).is_err());
+        assert!(JwtAlg::of(Some("RS512"), Some("RSA")).is_err());
+    }
+
+    #[test]
+    fn a_get_call_puts_the_params_in_the_query() {
+        let c = Catalog::from_yaml_str("p:\n  auth_mode: TWO_STEP\n").unwrap();
+        let p = c.get("p").unwrap();
+        let call = TokenStep {
+            token_request_method: Some("get".to_owned()),
+            token_url: "https://a.example.com/t?x=1".to_owned(),
+            token_params: BTreeMap::from([("q".to_owned(), "${step1.v}".to_owned())]),
+            ..TokenStep::default()
+        };
+        let r = two_step_call_request(&p, &call, &json!({"step1": {"v": "a b&c"}})).unwrap();
+        assert_eq!(r.method, "GET");
+        assert_eq!(r.url, "https://a.example.com/t?x=1&q=a+b%26c");
+        assert!(r.body.is_empty());
+        assert!(two_step_call_request(&p, &call, &json!({})).is_err());
+    }
+
+    /// Each provider of the full Nango catalog that needs a signed token gets
+    /// one, when `SAN_MATEO_NANGO_PROVIDERS` names the catalog.
+    #[test]
+    fn signs_for_each_provider_of_the_full_nango_catalog() {
+        use aws_lc_rs::signature as s;
+        let Ok(path) = std::env::var("SAN_MATEO_NANGO_PROVIDERS") else {
+            return;
+        };
+        let ec = |alg| {
+            let doc = s::EcdsaKeyPair::generate_pkcs8(alg, &aws_lc_rs::rand::SystemRandom::new());
+            let b64 = base64::engine::general_purpose::STANDARD.encode(doc.unwrap().as_ref());
+            format!("-----BEGIN PRIVATE KEY-----{b64}-----END PRIVATE KEY-----")
+        };
+        let p256 = ec(&s::ECDSA_P256_SHA256_FIXED_SIGNING);
+        let p384 = ec(&s::ECDSA_P384_SHA384_FIXED_SIGNING);
+        let mut signed = Vec::new();
+        for p in Catalog::from_yaml_file(path).unwrap().iter() {
+            let spec = p.signed_assertion().map(|a| &a.header);
+            let Some(header) = spec.or_else(|| p.token.as_ref().map(|t| &t.header)) else {
+                continue;
+            };
+            if p.auth_mode != AuthMode::TwoStep {
+                continue;
+            }
+            let key = match header.get("alg").map(String::as_str) {
+                Some("ES256") => p256.as_str(),
+                Some("ES384") => p384.as_str(),
+                _ => PKCS8.as_str(),
+            };
+            let inputs = |fields: Vec<&String>| -> Map<String, Value> {
+                let value = |n: &String| if n == "privateKey" { key } else { "v" };
+                fields
+                    .iter()
+                    .map(|n| ((*n).clone(), json!(value(n))))
+                    .collect()
+            };
+            let mut fields = inputs(p.person_fields().map(|(n, _)| n).collect());
+            fields.extend(inputs(p.integration_config.keys().collect()));
+            let mut vars = json!({
+                "connectionConfig": inputs(p.connection_config.keys().collect()),
+                "assertionOption": fields,
+                "credentials": fields,
+                "random": "r",
+            });
+            sign_two_step(p, &mut vars, now()).unwrap_or_else(|e| panic!("{}: {e}", p.name));
+            let request = two_step_request(p, &vars);
+            assert!(request.is_ok(), "{}: {:?}", p.name, request.err());
+            signed.push(p.name.clone());
+        }
+        assert!(signed.len() >= 10, "{signed:?}");
     }
 
     #[test]

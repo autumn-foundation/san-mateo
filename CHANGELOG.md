@@ -8,6 +8,20 @@ version change can break the API.
 
 ### Added
 
+- **Signed token requests.** San Mateo signs the token that some
+  `TWO_STEP` providers of the Nango catalog need: `${token}` (Google
+  service accounts, Salesforce JWT, ServiceNow JWT) and the `assertion`
+  block of type `jwt` (Apple Business Manager, Microsoft with a
+  certificate, NetSuite client credentials, Workday Adaptive Planning,
+  Epic, eClinicalWorks, ModMed). Before, no person could connect them. New
+  algorithms: `RS384`, `PS256`, `ES256` and `ES384`, next to `RS256` and
+  `HS256`. `JWT` providers use them too, so Apple App Store connects. An
+  `alg` that San Mateo does not know is an error now, not HS256. San Mateo
+  also reads `assertion_option`, `integration_config` (the developer sets
+  these values on the integration), `additional_steps`,
+  `token_request_method` and, for `TWO_STEP`, `token_response_metadata`.
+  `tokens::JwtAlg` has new variants. SAML assertions (SAP SuccessFactors)
+  are not signed: the form asks for one. ADR 0012. (#225)
 - **24 providers in the built-in catalog.** OAuth: `gmail`,
   `google-drive`, `google-docs`, `google-sheets`, `outlook`, `sharepoint`,
   `canva`, `cloudflare`, `figma`, `pagerduty-oauth`, `sentry`, `supabase`
