@@ -102,6 +102,16 @@ version change can break the API.
 
 ### Fixed
 
+- **The health report asks for a reconnect when no refresh can help.**
+  `GET /health/connections` gave `expired` and the step `refresh` for an
+  expired token with no refresh token, but no read and no sweep can renew
+  it. Now such a connection has the new state `lapsed` and the step
+  `reconnect`, and it comes before `failing`. `counts` has the new field
+  `lapsed`. A row from before the `refreshable` column shows as `expired`
+  until the refresh sweep corrects it. `HealthState::Lapsed` and
+  `HealthCounts::lapsed` are new, so a `match` or a struct literal needs
+  them. `policy::connection_health` has the new argument `refreshable`,
+  and `HEALTH_EXHAUSTED` is now 5. (#216)
 - **U+0000 in stored text.** Postgres cannot hold the character U+0000 in a
   text, so a value with it gave 500 `store_error` there and worked on
   SQLite. Now each store refuses it: a write gives 400 `invalid_body` with
