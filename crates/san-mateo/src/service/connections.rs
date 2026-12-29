@@ -122,6 +122,7 @@ pub(super) fn refreshable(c: &Credentials) -> bool {
         | Credentials::TwoStep(_)
         | Credentials::Jwt(_)
         | Credentials::App(_) => true,
+        Credentials::AwsSigV4(c) => c.role_arn.is_some(),
         _ => false,
     }
 }
@@ -772,6 +773,13 @@ impl SanMateo {
                     .integration_row(&row.environment, &row.provider_config_key)
                     .await?;
                 self.app_credentials(provider, &integration, &cfg, "refresh_failed")
+                    .await
+            }
+            Credentials::AwsSigV4(old) => {
+                let integration = self
+                    .integration_row(&row.environment, &row.provider_config_key)
+                    .await?;
+                self.aws_refresh(&integration, &row.connection_id, old)
                     .await
             }
             _ => Err(invalid("these credentials do not refresh")),

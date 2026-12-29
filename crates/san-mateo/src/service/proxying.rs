@@ -104,6 +104,7 @@ impl SanMateo {
             | crate::Credentials::TwoStep(_)
             | crate::Credentials::Jwt(_)
             | crate::Credentials::App(_) => true,
+            crate::Credentials::AwsSigV4(c) => c.role_arn.is_some(),
             _ => false,
         }
     }
@@ -230,6 +231,7 @@ impl SanMateo {
                     .push((TXN_TOKEN_HEADER.to_owned(), t.current.token.clone()));
             }
             let send = self.oauth1_sign(&provider, &conn.credentials, client, send)?;
+            let send = self.aws_sign(&provider, &conn, send)?;
             let result = self.inner.transport.send(send).await;
             let step = match &result {
                 Ok(reply) => {

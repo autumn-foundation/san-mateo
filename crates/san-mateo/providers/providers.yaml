@@ -638,3 +638,217 @@ open-meteo:
     proxy:
         base_url: https://api.open-meteo.com
     docs: https://open-meteo.com/en/docs
+
+# ------------------------------------------------------------------ Clouds
+
+# AWS (ADR 0062). An integration with a client id and a client secret (the
+# access key of the owner) assumes the role of the end user. An integration
+# with none takes access keys from the end user.
+aws-sigv4:
+    display_name: AWS
+    auth_mode: AWS_SIGV4
+    categories: [cloud, dev-tools]
+    proxy:
+        base_url: https://${connectionConfig.service}.${connectionConfig.region}.amazonaws.com
+    connection_config:
+        service:
+            type: string
+            title: Service
+            description: The first part of the service endpoint, for example sqs.
+            example: sqs
+            pattern: '^[a-z0-9-]+(\.[a-z0-9-]+)*$'
+        region:
+            type: string
+            title: Region
+            example: us-east-1
+            pattern: '^[a-z0-9-]+$'
+        signing_name:
+            type: string
+            title: Signing name
+            description: Only when it is not the same as the service, for example ses for the endpoint email.
+            example: ses
+            pattern: '^[a-z0-9-]+$'
+            optional: true
+    credentials:
+        role_arn:
+            type: string
+            title: Role ARN
+            description: The IAM role that trusts this app and requires the external ID.
+            example: arn:aws:iam::123456789012:role/SanMateo
+        access_key_id:
+            type: string
+            title: Access key ID
+        secret_access_key:
+            type: string
+            title: Secret access key
+            secret: true
+    docs: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv.html
+
+aws-s3:
+    alias: aws-sigv4
+    display_name: Amazon S3
+    categories: [cloud, storage]
+    aws_sigv4:
+        service: s3
+    proxy:
+        base_url: https://s3.${connectionConfig.region}.amazonaws.com
+    connection_config:
+        region:
+            type: string
+            title: Region
+            example: us-east-1
+            pattern: '^[a-z0-9-]+$'
+    docs: https://docs.aws.amazon.com/AmazonS3/latest/API/Welcome.html
+
+aws-bedrock:
+    alias: aws-sigv4
+    display_name: Amazon Bedrock
+    categories: [cloud, ai]
+    aws_sigv4:
+        service: bedrock
+    proxy:
+        base_url: https://bedrock-runtime.${connectionConfig.region}.amazonaws.com
+    connection_config:
+        region:
+            type: string
+            title: Region
+            example: us-east-1
+            pattern: '^[a-z0-9-]+$'
+    docs: https://docs.aws.amazon.com/bedrock/latest/APIReference/welcome.html
+
+# IAM has one endpoint for all regions. It signs for us-east-1.
+aws-iam-sigv4:
+    alias: aws-sigv4
+    display_name: AWS IAM
+    categories: [cloud, dev-tools]
+    aws_sigv4:
+        service: iam
+        region: us-east-1
+    proxy:
+        base_url: https://iam.amazonaws.com
+    connection_config: {}
+    docs: https://docs.aws.amazon.com/IAM/latest/APIReference/welcome.html
+
+# Each Google Cloud API has its own host below googleapis.com.
+google-cloud:
+    alias: google
+    display_name: Google Cloud
+    categories: [cloud, dev-tools]
+    default_scopes: ['https://www.googleapis.com/auth/cloud-platform']
+    proxy:
+        base_url: https://${connectionConfig.service}.googleapis.com
+        retry:
+            after: [retry-after]
+    connection_config:
+        service:
+            type: string
+            title: Service
+            description: The first part of the service endpoint, for example compute.
+            example: compute
+            pattern: '^[a-z0-9-]+$'
+    docs: https://cloud.google.com/apis/docs/overview
+
+google-cloud-storage:
+    alias: google
+    display_name: Google Cloud Storage
+    categories: [cloud, storage]
+    default_scopes: ['https://www.googleapis.com/auth/devstorage.read_write']
+    proxy:
+        base_url: https://storage.googleapis.com
+        retry:
+            after: [retry-after]
+        paginate:
+            type: cursor
+            cursor_path_in_response: nextPageToken
+            cursor_name_in_request: pageToken
+            limit_name_in_request: maxResults
+            response_path: items
+    docs: https://cloud.google.com/storage/docs/json_api
+
+# An app of Microsoft Entra with its own access (a service principal).
+azure:
+    display_name: Azure
+    auth_mode: OAUTH2_CC
+    categories: [cloud, dev-tools]
+    token_url: https://login.microsoftonline.com/${connectionConfig.tenantId}/oauth2/v2.0/token
+    default_scopes: ['https://management.azure.com/.default']
+    proxy:
+        base_url: https://management.azure.com
+        retry:
+            after: [retry-after]
+        paginate:
+            type: link
+            link_path_in_response_body: nextLink
+            response_path: value
+    connection_config:
+        tenantId:
+            type: string
+            title: Tenant ID
+            description: The directory (tenant) ID in Microsoft Entra.
+            example: 00000000-0000-0000-0000-000000000000
+            pattern: '^[0-9a-fA-F-]{36}$'
+    docs: https://learn.microsoft.com/en-us/rest/api/azure/
+
+# A person signs in, and the app has the access of that person.
+azure-user:
+    alias: microsoft
+    display_name: Azure (user sign-in)
+    categories: [cloud, dev-tools]
+    authorization_url: https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize
+    token_url: https://login.microsoftonline.com/organizations/oauth2/v2.0/token
+    default_scopes: [offline_access, 'https://management.azure.com/user_impersonation']
+    proxy:
+        base_url: https://management.azure.com
+        retry:
+            after: [retry-after]
+        paginate:
+            type: link
+            link_path_in_response_body: nextLink
+            response_path: value
+    docs: https://learn.microsoft.com/en-us/rest/api/azure/
+
+azure-blob-storage:
+    alias: microsoft
+    display_name: Azure Blob Storage (user sign-in)
+    categories: [cloud, storage]
+    authorization_url: https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize
+    token_url: https://login.microsoftonline.com/organizations/oauth2/v2.0/token
+    default_scopes: [offline_access, 'https://storage.azure.com/user_impersonation']
+    proxy:
+        base_url: https://${connectionConfig.accountName}.blob.core.windows.net
+        headers:
+            x-ms-version: '2025-05-05'
+        retry:
+            after: [retry-after]
+    connection_config:
+        accountName:
+            type: string
+            title: Storage account name
+            example: mystorage
+            pattern: '^[a-z0-9]{3,24}$'
+    docs: https://learn.microsoft.com/en-us/rest/api/storageservices/authorize-with-azure-active-directory
+
+azure-blob-storage-cc:
+    alias: azure
+    display_name: Azure Blob Storage
+    categories: [cloud, storage]
+    default_scopes: ['https://storage.azure.com/.default']
+    proxy:
+        base_url: https://${connectionConfig.accountName}.blob.core.windows.net
+        headers:
+            x-ms-version: '2025-05-05'
+        retry:
+            after: [retry-after]
+    connection_config:
+        tenantId:
+            type: string
+            title: Tenant ID
+            description: The directory (tenant) ID in Microsoft Entra.
+            example: 00000000-0000-0000-0000-000000000000
+            pattern: '^[0-9a-fA-F-]{36}$'
+        accountName:
+            type: string
+            title: Storage account name
+            example: mystorage
+            pattern: '^[a-z0-9]{3,24}$'
+    docs: https://learn.microsoft.com/en-us/rest/api/storageservices/authorize-with-azure-active-directory

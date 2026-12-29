@@ -50,6 +50,8 @@ pub enum AuthMode {
     App,
     /// OAuth 1.0a.
     OAuth1,
+    /// AWS Signature Version 4, with a role or with access keys.
+    AwsSigV4,
     /// A mode that San Mateo reads but does not support.
     Other(String),
 }
@@ -74,6 +76,7 @@ impl AuthMode {
             Self::Jwt => "JWT",
             Self::App => "APP",
             Self::OAuth1 => "OAUTH1",
+            Self::AwsSigV4 => "AWS_SIGV4",
             Self::Other(s) => s,
         }
     }
@@ -97,6 +100,7 @@ impl AuthMode {
             "JWT" => Self::Jwt,
             "APP" => Self::App,
             "OAUTH1" => Self::OAuth1,
+            "AWS_SIGV4" => Self::AwsSigV4,
             other => Self::Other(other.to_owned()),
         }
     }
@@ -475,6 +479,26 @@ pub enum OAuth1SignatureMethod {
     Plaintext,
 }
 
+/// How a provider signs its calls with AWS Signature Version 4. It is a San
+/// Mateo extension of the Nango file format. Each value is a template over
+/// `connectionConfig` and `credentials`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwsSigning {
+    /// The signing name of the service. Default
+    /// `${connectionConfig.signing_name} || ${connectionConfig.service}`.
+    #[serde(default)]
+    pub service: Option<String>,
+    /// The region. Default `${connectionConfig.region}`.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// The access key id. Default `${credentials.access_key_id}`.
+    #[serde(default)]
+    pub access_key_id: Option<String>,
+    /// The secret access key. Default `${credentials.secret_access_key}`.
+    #[serde(default)]
+    pub secret_access_key: Option<String>,
+}
+
 /// One provider from the catalog.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provider {
@@ -584,6 +608,10 @@ pub struct Provider {
     /// `OAUTH1`: the signature method. Default `HMAC-SHA1`.
     #[serde(default, deserialize_with = "de_lenient")]
     pub signature_method: Option<OAuth1SignatureMethod>,
+    /// The AWS signature of each call. `AWS_SIGV4` providers can leave it
+    /// out.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub aws_sigv4: Option<AwsSigning>,
 }
 
 impl Provider {
@@ -599,6 +627,24 @@ impl Provider {
                 };
                 m.get(key).map(String::as_str)
             }
+        }
+    }
+
+    /// Moves the Nango header template `${awsSigV4(...)}` to
+    /// [`Provider::aws_sigv4`]. The signature covers the body and the time
+    /// of the send, so no template can make it.
+    fn read_aws_header(&mut self) {
+        let Some(proxy) = &mut self.proxy else { return };
+        let signing = proxy
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .find_map(|(_, v)| crate::aws::from_header_template(v));
+        if signing.is_some() {
+            proxy.headers.retain(|k, _| {
+                !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("x-amz-date")
+            });
+            self.aws_sigv4 = signing;
         }
     }
 
@@ -715,6 +761,7 @@ impl Catalog {
             let mut p: Provider = serde_norway::from_value(merged)
                 .map_err(|e| Error::Invalid(format!("provider {name}: {e}")))?;
             p.name.clone_from(name);
+            p.read_aws_header();
             providers.insert(name.clone(), Arc::new(p));
         }
         Ok(Self { providers })
@@ -1158,6 +1205,7 @@ two-step:
             ("JWT", AuthMode::Jwt, true),
             ("APP", AuthMode::App, true),
             ("OAUTH1", AuthMode::OAuth1, true),
+            ("AWS_SIGV4", AuthMode::AwsSigV4, true),
             ("TBA", AuthMode::Other("TBA".into()), false),
         ] {
             assert_eq!(AuthMode::parse(s), m);

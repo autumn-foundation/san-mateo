@@ -86,6 +86,7 @@ pub use workload::{
     ACCESS_TOKEN_TYPE, DEFAULT_EXCHANGE_TTL_MS, DEFAULT_WORKLOAD_ASSERTION_LIFE_MS, JWT_TOKEN_TYPE,
     MAX_WORKLOAD_ASSERTION_LIFE_MS, TOKEN_EXCHANGE_GRANT, TrustedWorkload,
 };
+mod aws;
 mod modes;
 mod plan;
 pub use plan::{
@@ -93,6 +94,8 @@ pub use plan::{
     ShortConnection,
 };
 
+pub use aws::{AWS_DEFAULT_REGION, AWS_SERVICE, AWS_STS_REGION};
+pub(crate) use aws::{AWS_FIELDS, assumes_role};
 pub use modes::{APP_LINK, OWN_CALLBACK};
 mod health;
 pub use health::{

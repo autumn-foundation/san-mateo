@@ -677,6 +677,36 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "502": { $ref: "#/components/responses/Error" }
+  /auth/aws-sigv4/{key}:
+    post:
+      tags: [Connect]
+      operationId: connectAwsSigV4
+      summary: Makes an AWS_SIGV4 connection.
+      description: >-
+        When the integration has a client id, send `role_arn`. San Mateo
+        assumes the role, and refuses a role that does not require the
+        external ID (`aws_external_id` of `GET /connect/session`). Else send
+        `access_key_id` and `secret_access_key`.
+      security: [{ connectSession: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IntegrationKey"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                role_arn: { type: string }
+                access_key_id: { type: string }
+                secret_access_key: { type: string }
+                session_token: { type: string }
+                connection_config: { type: object }
+      responses:
+        "200": { $ref: "#/components/responses/AuthResult" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
   /auth/jwt/{key}:
     post:
       tags: [Connect]
@@ -3608,7 +3638,7 @@ components:
                         name: { type: string }
                         value: { type: string }
                         source: { type: string, enum: [provider, auth, caller] }
-                  signature: { type: [string, "null"], enum: [oauth1, null] }
+                  signature: { type: [string, "null"], enum: [oauth1, aws-sigv4, null] }
                   refresh_first: { type: boolean, description: "False when a refresh is due but cannot start after a failed refresh." }
                   refresh_on_401: { type: boolean, description: "False when a refresh cannot start after a failed refresh." }
                   idempotent: { type: boolean }
@@ -4092,12 +4122,17 @@ components:
         tags: { $ref: "#/components/schemas/Tags" }
         webhook_url_override: { type: [string, "null"] }
         expires_at: { type: string, format: date-time }
+        aws_external_id:
+          type: string
+          description: >-
+            The external ID that the IAM role of the end user must require.
+            Only when an integration of the session assumes a role.
     Credentials:
       type: object
       required: [type]
       description: Nango-compatible credentials. The fields depend on `type`.
       properties:
-        type: { type: string, enum: [OAUTH2, OAUTH2_CC, API_KEY, BASIC, NONE] }
+        type: { type: string, enum: [OAUTH2, OAUTH2_CC, API_KEY, BASIC, NONE, TWO_STEP, JWT, APP, OAUTH1, AWS_SIGV4] }
       additionalProperties: true
     ConnectionSummary:
       type: object

@@ -389,7 +389,8 @@ fn has_provider_auth_header(provider: &Provider) -> bool {
 /// key. A provider `authorization` header replaces the default header.
 #[must_use]
 pub fn auth_headers(credentials: &Credentials, provider: &Provider) -> Vec<(String, String)> {
-    if has_provider_auth_header(provider) {
+    // An AWS signature is for one request: see [`crate::aws`].
+    if has_provider_auth_header(provider) || provider.aws_sigv4.is_some() {
         return Vec::new();
     }
     let value = match credentials {
@@ -402,8 +403,12 @@ pub fn auth_headers(credentials: &Credentials, provider: &Provider) -> Vec<(Stri
             "Basic {}",
             STANDARD.encode(format!("{username}:{}", password.expose()))
         )),
-        // OAuth 1.0a signs each request: see [`crate::oauth1`].
-        Credentials::ApiKey { .. } | Credentials::Unauthenticated | Credentials::OAuth1(_) => None,
+        // OAuth 1.0a and AWS sign each request: see [`crate::oauth1`] and
+        // [`crate::aws`].
+        Credentials::ApiKey { .. }
+        | Credentials::Unauthenticated
+        | Credentials::OAuth1(_)
+        | Credentials::AwsSigV4(_) => None,
     };
     value
         .map(|v| ("authorization".to_owned(), v))

@@ -83,6 +83,29 @@ pub struct OAuth1Credentials {
     pub raw: Value,
 }
 
+/// AWS keys (`AWS_SIGV4`): the temporary keys of a role, or the access keys
+/// of a user.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwsCredentials {
+    /// The access key id.
+    pub access_key_id: String,
+    /// The secret access key.
+    pub secret_access_key: Secret,
+    /// The session token of temporary keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<Secret>,
+    /// The expiry instant of temporary keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    /// The role that San Mateo assumes to get the next keys. With no role,
+    /// the keys do not refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_arn: Option<String>,
+    /// The external id that the role requires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+}
+
 /// The credentials of one connection.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -123,6 +146,9 @@ pub enum Credentials {
     /// OAuth 1.0a.
     #[serde(rename = "OAUTH1")]
     OAuth1(OAuth1Credentials),
+    /// AWS keys that sign each request.
+    #[serde(rename = "AWS_SIGV4")]
+    AwsSigV4(AwsCredentials),
 }
 
 impl std::fmt::Debug for Credentials {
@@ -137,6 +163,7 @@ impl std::fmt::Debug for Credentials {
             Self::OAuth2(c) => d.field("has_refresh_token", &c.refresh_token.is_some()),
             Self::OAuth2ClientCredentials(c) => d.field("client_id", &c.client_id),
             Self::Basic { username, .. } => d.field("username", username),
+            Self::AwsSigV4(c) => d.field("role_arn", &c.role_arn),
             Self::TwoStep(_) | Self::Jwt(_) | Self::App(_) | Self::OAuth1(_) => {
                 d.field("mode", &self.auth_mode().as_str().to_owned())
             }
@@ -160,6 +187,7 @@ impl Credentials {
             Self::Jwt(_) => AuthMode::Jwt,
             Self::App(_) => AuthMode::App,
             Self::OAuth1(_) => AuthMode::OAuth1,
+            Self::AwsSigV4(_) => AuthMode::AwsSigV4,
         }
     }
 
@@ -171,6 +199,7 @@ impl Credentials {
             Self::OAuth2ClientCredentials(c) => c.expires_at,
             Self::TwoStep(c) | Self::Jwt(c) => c.expires_at,
             Self::App(c) => c.expires_at,
+            Self::AwsSigV4(c) => c.expires_at,
             _ => None,
         }
     }
@@ -232,6 +261,14 @@ impl Credentials {
             }),
             Self::OAuth1(c) => json!({
                 "credentials": {"oauth_token": c.oauth_token.expose(), "raw": c.raw},
+            }),
+            Self::AwsSigV4(c) => json!({
+                "credentials": {
+                    "access_key_id": c.access_key_id,
+                    "secret_access_key": c.secret_access_key.expose(),
+                    "session_token": c.session_token.as_ref().map(Secret::expose),
+                    "role_arn": c.role_arn,
+                },
             }),
         }
     }

@@ -139,6 +139,7 @@ impl SanMateo {
             ));
         }
         super::modes::check_own_callback(&input.custom)?;
+        super::aws::check_custom(&input.custom)?;
         self.catalog().require(&input.provider)?;
         let now = self.now();
         let webhook_secret =
@@ -211,6 +212,7 @@ impl SanMateo {
         }
         if let Some(custom) = patch.custom {
             super::modes::check_own_callback(&custom)?;
+            super::aws::check_custom(&custom)?;
             row.custom = custom;
         }
         if let Some(secret) = patch.webhook_secret {

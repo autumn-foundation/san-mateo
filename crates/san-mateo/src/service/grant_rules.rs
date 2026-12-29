@@ -218,6 +218,26 @@ pub(super) fn overrides_method(request: &ProxyRequest) -> bool {
         .is_ok_and(|url| url.query_pairs().any(|(k, v)| differs(&k, &v)))
 }
 
+/// The headers that name another object to read, in the form of
+/// [`override_name`]: the copy source of S3, Google Cloud Storage and Azure
+/// Blob Storage, and the rename source of Azure Data Lake.
+const COPY_SOURCES: [&str; 4] = [
+    "x_amz_copy_source",
+    "x_goog_copy_source",
+    "x_ms_copy_source",
+    "x_ms_rename_source",
+];
+
+/// Returns `true` when `request` reads another object than its path names.
+/// The path list of a grant does not see that object, so a grant with a
+/// path list refuses the call.
+pub(super) fn reads_other_path(request: &ProxyRequest) -> bool {
+    request
+        .headers
+        .iter()
+        .any(|(name, _)| COPY_SOURCES.contains(&override_name(name).as_str()))
+}
+
 /// Gives each literal segment text one id, from 2 up. The wildcards are
 /// [`SEG_ONE`] and [`SEG_REST`].
 #[derive(Default)]

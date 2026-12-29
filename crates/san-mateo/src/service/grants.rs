@@ -35,7 +35,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::grant_rules::{
-    GrantCall, call_path, checked_rules, narrow_rules, overrides_method, rules_verdict,
+    GrantCall, call_path, checked_rules, narrow_rules, overrides_method, reads_other_path,
+    rules_verdict,
 };
 use super::proxying::PayingGrants;
 use super::transmitter::GrantEnd;
@@ -46,8 +47,8 @@ use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
 use crate::policy::{
     GRANT_ALLOW, GRANT_APPROVAL_DENIED, GRANT_APPROVAL_PENDING, GRANT_EXHAUSTED, GRANT_EXPIRED,
-    GRANT_INVALID_REQUEST, GRANT_METHOD, GRANT_OTHER_END_USER, GRANT_RATE_LIMITED, PDP_DENY,
-    PDP_ERROR, PDP_PERMIT, approval_check, approval_live, approval_needed, grant_check,
+    GRANT_INVALID_REQUEST, GRANT_METHOD, GRANT_OTHER_END_USER, GRANT_PATH, GRANT_RATE_LIMITED,
+    PDP_DENY, PDP_ERROR, PDP_PERMIT, approval_check, approval_live, approval_needed, grant_check,
     grant_narrow_approval, grant_narrow_purpose, policy_hook_verdict, purpose_check,
     rate_window_charge,
 };
@@ -1059,6 +1060,13 @@ impl SanMateo {
         // a method override runs another one (ADR 0047).
         if request.as_deref().is_some_and(overrides_method) {
             return refuse(log, GRANT_METHOD).await;
+        }
+        let has_paths = chain
+            .iter()
+            .flat_map(|g| &g.integrations)
+            .any(|i| i.key == integration && i.paths.is_some());
+        if has_paths && request.as_deref().is_some_and(reads_other_path) {
+            return refuse(log, GRANT_PATH).await;
         }
         let Some(connection) = connection else {
             return refuse(log, GRANT_OTHER_END_USER).await;
