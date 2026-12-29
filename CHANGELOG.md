@@ -17,6 +17,22 @@ version change can break the API.
   in the query and an empty 204 reply. The new sync `GraphSubscription`
   makes a Microsoft Graph subscription for each connection and renews it.
   See "Provider webhooks" in the README. ADR 0063.
+- **24 providers in the built-in catalog.** OAuth: `gmail`,
+  `google-drive`, `google-docs`, `google-sheets`, `outlook`, `sharepoint`,
+  `canva`, `cloudflare`, `figma`, `pagerduty-oauth`, `sentry`, `supabase`
+  and `zoom`. API key: `brave-search`, `exa`, `firecrawl`, `fly-machines`,
+  `gemini`, `mistral`, `openrouter`, `sprites`, `telegram` and `typesafe`.
+  Basic: `jira-scoped`, for a Jira API token with scopes, which does not
+  work with `jira-basic`. The entries come from the provider docs. The
+  tests use a fake transport, not a live account.
+- **Zendesk refresh tokens.** The `zendesk` token request sends
+  `expires_in` and `refresh_token_expires_in`. Without them, a Zendesk
+  OAuth client from before 2026-04-30 gets no refresh token. A connection
+  from before this change has no refresh token: the user must connect
+  again before Zendesk ends the old tokens (at the latest 2027-04-01). An
+  integration with no scopes now asks for `read`.
+- **Pagination ends at `results="false"`.** Link pagination stops at a next
+  link with `results="false"`, which Sentry sends on the last page.
 - **Integration delete impact.** `GET /integrations/{key}/delete-impact`
   (scope `environment:integrations:delete`, MCP tool
   `integrations_delete_impact`, `SanMateo::integration_delete_impact`)
@@ -111,6 +127,31 @@ version change can break the API.
 
 ### Fixed
 
+- **A catalog pattern with a look-ahead checks its values.** Each
+  connection with a value for such a field got 500 `server_error`. In the
+  Nango catalog these are the hostnames of `salesforce`,
+  `salesforce-sandbox` and `salesforce-cc`. Now the patterns run on
+  `fancy-regex`, and a value that costs too many match steps is refused.
+  The catalog load logs a warning with the provider, the field and the
+  pattern for a pattern that is not valid. That Nango pattern permits each
+  domain, so a hostname from an end user also needs `*.salesforce.com` in
+  the allowed hosts (ADR 0004). The host check now skips a URL that does
+  not read the value. Before, the allowed hosts had no effect for a
+  provider whose base URL comes from the token reply. (#245)
+- **An empty optional field does not stop a connection.** A token request,
+  a signed JWT or an authorization URL with a value from an optional
+  catalog field (`optional: true`) failed with `missing value` when the
+  person left the field empty. Now San Mateo leaves out that header,
+  parameter or claim, as the proxy does. A missing value of another kind
+  stays an error. New `Provider::render_params`. (#246)
+- **An empty optional field does not stop a connection.** A browser form
+  sends each empty field. When such a field sets the host of a provider
+  URL, for example "Login host" of Salesforce, the connect flow refused
+  the empty value with 400 `invalid_body`. Now an empty or null value in
+  the connection config of a connect call is the same as a value not sent:
+  the catalog default or the normal host applies, and the connection does
+  not store the empty value. An import with an empty or null host value
+  also works. The host rule for all other values does not change. (#244)
 - **Overlapping calls do not pass the rate window of a grant.** A call
   that other calls overtook, for example while it waited for the policy
   engine, set the window back to one use. Then the grant sent more calls
@@ -215,6 +256,12 @@ version change can break the API.
   `policy::grant_narrow_methods` takes the write access of the child, and
   the Verus spec proves the rule. Method lists are not in a release yet.
   (#198)
+- **HubSpot sign-ins and refreshes work after 2027-02-16.** HubSpot stops
+  its OAuth v1 API on that day, and the built-in entry `hubspot` used the
+  token URL `/oauth/v1/token`. Now it uses `/oauth/2026-03/token`. A
+  refresh reads the URL from the catalog, so a stored connection uses the
+  new URL at its next refresh. Update before that day. A catalog file of
+  your own that has a `hubspot` entry needs the same change.
 
 ### Security
 

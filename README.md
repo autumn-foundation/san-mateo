@@ -510,6 +510,14 @@ A provider catalog file can be TOML or the Nango `providers.yaml` format.
 A `.toml` name gives TOML. Each other name gives YAML, so Nango files work
 with no change. The TOML has the same keys: one table for each provider.
 
+A `pattern` of `connection_config` can have look-around, as in the Nango
+catalog. The load logs a warning for a pattern that is not valid. A
+connection with a value for that field then fails, and the other providers
+work. A pattern that permits each domain does not make a host safe: for the
+hostname of the Nango `salesforce`, `salesforce-sandbox` and `salesforce-cc`
+providers, set the value in the session defaults, or add `*.salesforce.com`
+to `SAN_MATEO_ALLOWED_HOSTS`.
+
 ```toml
 [acme]
 display_name = "Acme"

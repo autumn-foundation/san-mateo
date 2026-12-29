@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 use crate::model::{ConnectionKey, IntegrationDefaults};
 use crate::oauth2;
 use crate::policy::session_live;
-use crate::provider::{AuthMode, Provider};
+use crate::provider::{AuthMode, Provider, compile_pattern};
 use crate::secret::Secret;
 use crate::store::{ConnectSessionRow, ConnectionRow, IntegrationRow, OAuthSessionRow};
 use crate::template;
@@ -53,13 +53,15 @@ const PROBE_HOSTS: &[&str] = &["san-mateo-probe.invalid", "sanmateoprobe"];
 /// probe host, but it accepts `https://san-mateo-probe.invalid`. Thus it
 /// does not fix the domain.
 fn pattern_fixes_domain(pattern: &str, value: &str) -> bool {
-    let Ok(re) = regex::Regex::new(pattern) else {
+    let Ok(re) = compile_pattern(pattern) else {
         return false;
     };
-    if PROBE_HOSTS.iter().any(|h| re.is_match(h)) {
+    // A match that stops at the step limit does not prove a refusal.
+    let accepts = |host: &str| re.is_match(host).unwrap_or(true);
+    if PROBE_HOSTS.iter().any(|h| accepts(h)) {
         return false;
     }
-    domain_probes(value).is_some_and(|probes| !probes.iter().any(|p| re.is_match(p)))
+    domain_probes(value).is_some_and(|probes| !probes.iter().any(|p| accepts(p)))
 }
 
 /// Returns `value` with another domain in it: once with its host replaced
@@ -150,15 +152,17 @@ pub(super) fn secret_url_templates(provider: &Provider) -> Vec<&str> {
 /// Checks one connection config value against its catalog schema.
 fn check_field(name: &str, schema: &crate::provider::FieldSchema, value: &str) -> Result<()> {
     if let Some(pattern) = &schema.pattern {
-        let re = regex::Regex::new(pattern)
+        let re = compile_pattern(pattern)
             .map_err(|_| Error::Internal(format!("the catalog pattern of {name} is not valid")))?;
-        if !re.is_match(value) {
+        // A match that stops at the step limit is a refusal.
+        let fits = |text: &str| re.is_match(text).unwrap_or(false);
+        if !fits(value) {
             // The pattern is hard to read. Give the catalog example too, but
             // only one that passes.
             let example = schema
                 .example
                 .as_deref()
-                .filter(|e| re.is_match(e))
+                .filter(|e| fits(e))
                 .map(|e| format!(" (example: {e})"))
                 .unwrap_or_default();
             return Err(invalid(format!(
@@ -189,6 +193,12 @@ fn bound_key(provider: &Provider, key: &str) -> bool {
             .inbound_webhook
             .as_ref()
             .is_some_and(|w| w.routing.iter().any(|r| r.connection_config == key))
+}
+
+/// Returns `true` for a connection config value that is not given: null or
+/// an empty text. A template reads both as a missing value.
+fn is_blank(value: &Value) -> bool {
+    value.is_null() || value.as_str().is_some_and(str::is_empty)
 }
 
 /// Returns `true` for a valid connection id: 1 to 255 printable chars.
@@ -424,9 +434,12 @@ impl SanMateo {
     pub(super) fn connection_config(
         &self,
         provider: &Provider,
-        user: Map<String, Value>,
+        mut user: Map<String, Value>,
         defaults: &Map<String, Value>,
     ) -> Result<Map<String, Value>> {
+        // A browser form sends each empty field. Remove it before the
+        // checks, so that it gives the same result as a field not sent.
+        user.retain(|_, v| !is_blank(v));
         let user_keys: Vec<String> = user
             .keys()
             .filter(|k| !defaults.contains_key(*k))
@@ -511,7 +524,12 @@ impl SanMateo {
             };
             check_field(name, schema, &value)?;
         }
-        let keys: Vec<String> = cfg.keys().cloned().collect();
+        // A template reads a blank value as missing, so it sets no host.
+        let keys: Vec<String> = cfg
+            .iter()
+            .filter(|(_, v)| !is_blank(v))
+            .map(|(k, _)| k.clone())
+            .collect();
         self.check_hosts(provider, cfg, &keys, &secret_url_templates(provider))
     }
 
@@ -573,16 +591,6 @@ impl SanMateo {
         } else {
             integration.scopes.clone()
         }
-    }
-
-    pub(super) fn render_params(
-        params: &BTreeMap<String, String>,
-        vars: &Value,
-    ) -> Result<BTreeMap<String, String>> {
-        params
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), template::render(v, vars)?)))
-            .collect()
     }
 
     /// The callback route below `server_url`. The browser holds the flow
@@ -719,7 +727,9 @@ impl SanMateo {
             ))
         })?;
         let auth_url = template::render_url(auth_url, &vars)?;
-        let mut params = Self::render_params(&t.provider.authorization_params, &vars)?;
+        let mut params = t
+            .provider
+            .render_params(&t.provider.authorization_params, &vars)?;
         params.extend(options.authorization_params);
         if let Some(us) =
             user_scope.filter(|_| USER_SCOPE_PROVIDERS.contains(&t.provider.name.as_str()))
@@ -1004,7 +1014,7 @@ impl SanMateo {
                 String::from_utf8(bytes).map_err(|_| Error::Crypto)
             })
             .transpose()?;
-        let token_params = Self::render_params(&provider.token_params, &vars)?;
+        let token_params = provider.render_params(&provider.token_params, &vars)?;
         let params = oauth2::code_exchange_params(
             code,
             &row.redirect_uri,
@@ -1378,7 +1388,7 @@ impl SanMateo {
             })?;
         let url = template::render_url(url, &vars)?;
         crate::proxy::check_upstream(&url, None, false, &self.inner.config.proxy)?;
-        let token_params = Self::render_params(&provider.token_params, &vars)?;
+        let token_params = provider.render_params(&provider.token_params, &vars)?;
         let params =
             oauth2::client_credentials_params(scopes, provider.scope_separator(), &token_params);
         let request =
@@ -1597,5 +1607,33 @@ mod tests {
             "acme.my.salesforce.com"
         ));
         assert!(!pattern_fixes_domain("(", "acme.example.com"));
+        assert!(!pattern_fixes_domain(
+            "^(?!bad)[a-z0-9.-]+$",
+            "acme.my.salesforce.com"
+        ));
+    }
+
+    /// A pattern that backtracks past the step limit on a run of `a`.
+    const COSTLY: &str = "^(?:a|a)+(?!b)c$";
+
+    #[test]
+    fn a_value_that_costs_too_many_steps_is_refused() {
+        let schema = crate::provider::FieldSchema {
+            pattern: Some(COSTLY.to_owned()),
+            ..Default::default()
+        };
+        assert!(check_field("team", &schema, "aac").is_ok());
+        let e = check_field("team", &schema, &"a".repeat(64)).unwrap_err();
+        assert!(matches!(e, Error::Invalid(_)), "{e:?}");
+    }
+
+    #[test]
+    fn a_probe_that_costs_too_many_steps_does_not_fix_the_domain() {
+        // The swapped value reaches the limit. That is no proof that the
+        // pattern refuses the other domain.
+        let pattern = r"^(?:a|a)+(?!b)\.crm\.example$";
+        let value = format!("{}.crm.example", "a".repeat(64));
+        assert!(!pattern_fixes_domain(pattern, &value));
+        assert!(pattern_fixes_domain(pattern, "aa.crm.example"));
     }
 }

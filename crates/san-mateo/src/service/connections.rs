@@ -12,6 +12,7 @@
 //! A refresh runs in a task of the service. When the caller goes away, the
 //! task still writes the new tokens.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -719,13 +720,17 @@ impl SanMateo {
                     })?;
                 let url = crate::template::render_url(url, &vars)?;
                 crate::proxy::check_upstream(&url, None, false, &self.inner.config.proxy)?;
-                let render = |m: &std::collections::BTreeMap<String, String>| -> Result<std::collections::BTreeMap<String, String>> {
-                    m.iter().map(|(k, v)| Ok((k.clone(), crate::template::render(v, &vars)?))).collect()
+                // `refresh_params` can render to nothing. The token parameters
+                // do not take their place then.
+                let token_params = if provider.refresh_params.is_empty() {
+                    provider.render_params(&provider.token_params, &vars)?
+                } else {
+                    BTreeMap::new()
                 };
                 let params = crate::oauth2::refresh_params(
                     refresh_token.expose(),
-                    &render(&provider.refresh_params)?,
-                    &render(&provider.token_params)?,
+                    &provider.render_params(&provider.refresh_params, &vars)?,
+                    &token_params,
                 );
                 let client_id = integration.client_id.clone().unwrap_or_default();
                 let client_secret = self.client_secret(&integration)?.unwrap_or_default();
