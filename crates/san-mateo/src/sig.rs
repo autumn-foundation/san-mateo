@@ -14,6 +14,8 @@
 #[cfg(not(any(feature = "aws-lc", feature = "rustcrypto")))]
 compile_error!("san-mateo needs a signature backend: turn on the `aws-lc` or `rustcrypto` feature");
 
+use std::borrow::Cow;
+
 /// The smallest RSA modulus that a check accepts, in bits.
 pub const RSA_MIN_BITS: usize = 2048;
 /// The largest RSA modulus that a check accepts, in bits.
@@ -156,6 +158,38 @@ use aws as backend;
 #[cfg(all(feature = "rustcrypto", not(feature = "aws-lc")))]
 use rc as backend;
 
+/// Gives a PEM key its line breaks back. A one-line input drops them, and
+/// a JSON file shows them as `\n`. Text that is not one PEM block, and an
+/// encrypted block with its own headers, stays as it is: the parser
+/// decides.
+fn with_line_breaks(pem: &str) -> Cow<'_, str> {
+    let parts = || {
+        let text = pem.trim().strip_prefix("-----BEGIN ")?;
+        let (label, text) = text.split_once("-----")?;
+        let (body, _) = text.split_once("-----END ")?;
+        Some((label, body))
+    };
+    let Some((label, body)) = parts().filter(|(_, body)| !body.contains(':')) else {
+        return Cow::Borrowed(pem);
+    };
+    let body: String = body
+        .replace("\\r", "")
+        .replace("\\n", "")
+        .split_whitespace()
+        .collect();
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for (i, c) in body.chars().enumerate() {
+        if i > 0 && i % 64 == 0 {
+            out.push('\n');
+        }
+        out.push(c);
+    }
+    out.push_str("\n-----END ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    Cow::Owned(out)
+}
+
 /// Signs `message` with RSA PKCS#1 v1.5 and SHA-256. The key is a PEM
 /// private key: PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8 (`PRIVATE KEY`).
 ///
@@ -163,7 +197,7 @@ use rc as backend;
 ///
 /// [`BadKey`] for a key that is not an RSA PEM key.
 pub fn rs256_sign(pem: &str, message: &[u8]) -> Result<Vec<u8>, BadKey> {
-    backend::rs256_sign(pem, message)
+    backend::rs256_sign(&with_line_breaks(pem), message)
 }
 
 /// The public key `(n, e)` of a PEM RSA private key, both big-endian with
@@ -173,7 +207,7 @@ pub fn rs256_sign(pem: &str, message: &[u8]) -> Result<Vec<u8>, BadKey> {
 ///
 /// [`BadKey`] for a key that is not an RSA PEM key.
 pub fn rs256_public(pem: &str) -> Result<(Vec<u8>, Vec<u8>), BadKey> {
-    backend::rs256_public(pem)
+    backend::rs256_public(&with_line_breaks(pem))
 }
 
 /// Checks an RS256 signature with the public key `(n, e)`, both big-endian.
@@ -218,6 +252,20 @@ mod tests {
             ),
             Err(BadKey)
         );
+    }
+
+    #[test]
+    fn a_key_that_lost_its_line_breaks_signs() {
+        let pem = crate::jwt::testing::rsa_pem();
+        let want = rs256_sign(&pem, b"m");
+        assert!(want.is_ok());
+        // A one-line input drops the line breaks. A JSON file and many
+        // provider pages show them as `\\n`. A paste can make them spaces.
+        for joint in ["", " ", "\\n", "\\r\\n", "\r\n"] {
+            let pasted = pem.trim().replace('\n', joint);
+            assert!(rs256_sign(&pasted, b"m") == want, "joined with {joint:?}");
+            assert_eq!(rs256_public(&pasted), rs256_public(&pem), "{joint:?}");
+        }
     }
 
     #[test]
