@@ -753,12 +753,19 @@ fn header_purpose(headers: &HeaderMap) -> ApiResult<CallPurpose> {
     )?)
 }
 
+/// The path parameters of [`grant_proxy`]. The route of the root path has no
+/// `path` parameter, and the handler reads the raw path from the URI.
+#[derive(Deserialize)]
+pub(super) struct GrantProxyParams {
+    key: String,
+}
+
 /// `ANY /grant/proxy/{key}/{*path}`: the agent calls the provider for the
 /// end user of its grant. The headers and retries are those of `/proxy`.
 /// A request that this route cannot read is in the call log too.
 pub(super) async fn grant_proxy(
     State(san): State<SanMateo>,
-    Path((key, _path)): Path<(String, String)>,
+    Path(GrantProxyParams { key }): Path<GrantProxyParams>,
     method: Method,
     uri: Uri,
     holder: GrantHolder,

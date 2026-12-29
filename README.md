@@ -573,9 +573,11 @@ Providers in use: 2 egress, 1 breaks, 1 changed, 4 same.
 
 `egress`: a host that gets a secret (token and refresh URLs; each URL
 for `OAUTH1`), the tokens (the proxy base URL) or the end user (the
-authorization URL) is new. `breaks`: the auth mode changes. `gone`: the
-next catalog has no such provider. Each of these blocks. A change of
-another field (`changed`) does not. In Rust, call
+authorization URL) is new. When the text of a new URL does not show for
+certain which host gets the request, as in `https://a.test\@b.test/`, the
+diff shows the full URL as a new host. `breaks`: the auth mode changes.
+`gone`: the next catalog has no such provider. Each of these blocks. A
+change of another field (`changed`) does not. In Rust, call
 `SanMateo::catalog_diff(&next, Some(&settings))`. See
 [ADR 0054](docs/adr/0054-catalog-diff.md).
 

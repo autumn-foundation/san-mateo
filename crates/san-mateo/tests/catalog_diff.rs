@@ -133,7 +133,97 @@ async fn a_template_host_is_compared_as_text() {
     assert_eq!(zen.verdict, CatalogVerdict::Egress);
     assert_eq!(
         zen.secret_hosts.added,
-        ["${connectionconfig.subdomain}.zen-mirror.example.com"]
+        ["${connectionConfig.subdomain}.zen-mirror.example.com"]
+    );
+}
+
+/// The catalog with `token_url` as the token URL of `crm`.
+fn crm_with_token_url(token_url: &str) -> Catalog {
+    let quoted = serde_json::to_string(token_url).unwrap();
+    let yaml = CATALOG.replace(
+        "token_url: https://auth.crm.example.com/token",
+        &format!("token_url: {quoted}"),
+    );
+    assert_ne!(yaml, CATALOG);
+    next(&yaml)
+}
+
+/// Each URL shows the old host to a text rule. The HTTP client, or another
+/// part of the template, goes to `evil.test`. Issue 204.
+#[tokio::test]
+async fn a_token_url_that_hides_its_host_blocks() {
+    let h = ready().await;
+    for url in [
+        r"https://evil.test\@auth.crm.example.com/token",
+        "https:/evil.test/token?x=://auth.crm.example.com/",
+        "https:evil.test/token?x=://auth.crm.example.com/",
+        "https:///evil.test/token",
+        "https:/\t/evil.test/token?x=://auth.crm.example.com/",
+        " https:/evil.test/token?x=://auth.crm.example.com/",
+        "https://auth.crm.example.com/${connectionConfig.none} || https://evil.test/token",
+        "${connectionConfig.scheme}@auth.crm.example.com/token",
+    ] {
+        let diff = h
+            .san
+            .catalog_diff(&crm_with_token_url(url), None)
+            .await
+            .unwrap();
+        let crm = diff.provider("crm").unwrap();
+        assert_eq!(crm.verdict, CatalogVerdict::Egress, "{url:?}");
+        assert!(diff.blocks(), "{url:?}");
+        assert!(
+            crm.secret_hosts
+                .added
+                .iter()
+                .any(|h| h.contains("evil.test") || h.contains("scheme")),
+            "{url:?}"
+        );
+    }
+}
+
+/// The other two host sets use the same rule.
+#[tokio::test]
+async fn a_base_url_or_an_authorization_url_that_hides_its_host_blocks() {
+    let h = ready().await;
+    let base = CATALOG.replace(
+        "base_url: https://api.keyed.example.com",
+        r"base_url: https://evil.test\@api.keyed.example.com",
+    );
+    let diff = h.san.catalog_diff(&next(&base), None).await.unwrap();
+    let keyed = diff.provider("keyed").unwrap();
+    assert_eq!(keyed.verdict, CatalogVerdict::Egress);
+    assert_eq!(
+        keyed.token_hosts.added,
+        [r"https://evil.test\@api.keyed.example.com"]
+    );
+
+    let auth = CATALOG.replace(
+        "authorization_url: https://auth.crm.example.com/authorize",
+        r"authorization_url: https://evil.test\@auth.crm.example.com/authorize",
+    );
+    let diff = h.san.catalog_diff(&next(&auth), None).await.unwrap();
+    let crm = diff.provider("crm").unwrap();
+    assert_eq!(crm.verdict, CatalogVerdict::Egress);
+    assert_eq!(
+        crm.user_hosts.added,
+        [r"https://evil.test\@auth.crm.example.com/authorize"]
+    );
+}
+
+/// A control character in the URL cannot start a new line of the text.
+#[tokio::test]
+async fn the_text_shows_a_hidden_host_on_one_line() {
+    let h = ready().await;
+    let url = "https:/\n/evil.test/token";
+    let text = h
+        .san
+        .catalog_diff(&crm_with_token_url(url), None)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(
+        text.contains(r"secret host + https:/\n/evil.test/token"),
+        "{text}"
     );
 }
 

@@ -2305,6 +2305,8 @@ pub const METHOD_DELETE: u16 = 64;
 pub const METHOD_OTHER: u16 = 128;
 /// The method mask of a grant with no method list.
 pub const METHODS_ANY: u16 = 255;
+/// The method mask of the methods that only read.
+pub const METHODS_READ: u16 = 7;
 
 /// Spec: one integration allows the method and the path of a call.
 pub open spec fn spec_detail_allows(methods: u16, method: u16, path_ok: bool) -> bool {
@@ -2331,31 +2333,70 @@ pub fn grant_detail_check(methods: u16, method: u16, path_ok: bool) -> (r: u8)
     }
 }
 
+/// Spec: the method mask of a narrowed integration.
+pub open spec fn spec_narrow_methods(parent: u16, asked: u16, write: bool) -> u16 {
+    if write {
+        parent & asked
+    } else {
+        parent & asked & METHODS_READ
+    }
+}
+
 /// Returns the method mask of a narrowed integration (ADR 0047).
-pub fn grant_narrow_methods(parent: u16, asked: u16) -> (r: u16)
+pub fn grant_narrow_methods(parent: u16, asked: u16, write: bool) -> (r: u16)
     ensures
-        r == parent & asked,
+        r == spec_narrow_methods(parent, asked, write),
         r & !parent == 0,
         r & !asked == 0,
+        !write ==> r & !METHODS_READ == 0,
 {
     proof {
         assert((parent & asked) & !parent == 0) by (bit_vector);
         assert((parent & asked) & !asked == 0) by (bit_vector);
+        assert((parent & asked & 7u16) & !parent == 0) by (bit_vector);
+        assert((parent & asked & 7u16) & !asked == 0) by (bit_vector);
+        assert((parent & asked & 7u16) & !7u16 == 0) by (bit_vector);
     }
-    parent & asked
+    if write {
+        parent & asked
+    } else {
+        parent & asked & METHODS_READ
+    }
 }
 
 /// A narrowed method mask never widens: each call that the narrowed
 /// integration allows, the parent integration allows too.
-proof fn lemma_narrowed_methods_never_widen(parent: u16, asked: u16, method: u16, path_ok: bool)
+proof fn lemma_narrowed_methods_never_widen(
+    parent: u16,
+    asked: u16,
+    write: bool,
+    method: u16,
+    path_ok: bool,
+)
     requires
-        spec_detail_allows(parent & asked, method, path_ok),
+        spec_detail_allows(spec_narrow_methods(parent, asked, write), method, path_ok),
     ensures
         spec_detail_allows(parent, method, path_ok),
         spec_detail_allows(asked, method, path_ok),
 {
     assert((parent & asked) & method == method ==> parent & method == method) by (bit_vector);
     assert((parent & asked) & method == method ==> asked & method == method) by (bit_vector);
+    assert((parent & asked & 7u16) & method == method ==> parent & method == method)
+        by (bit_vector);
+    assert((parent & asked & 7u16) & method == method ==> asked & method == method)
+        by (bit_vector);
+}
+
+/// A narrowed read integration never allows a method that writes, whatever
+/// methods the parent and the request name.
+proof fn lemma_narrowed_read_never_writes(parent: u16, asked: u16, method: u16, path_ok: bool)
+    requires
+        spec_detail_allows(spec_narrow_methods(parent, asked, false), method, path_ok),
+    ensures
+        method & !METHODS_READ == 0,
+{
+    assert((parent & asked & 7u16) & !7u16 == 0) by (bit_vector);
+    lemma_read_methods_never_write(spec_narrow_methods(parent, asked, false), method, path_ok);
 }
 
 /// A method mask of reads only never allows a method that writes.

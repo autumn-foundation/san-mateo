@@ -96,6 +96,9 @@ const TOOLS_CALL: &str = "environment:tools:call";
 const FULL: &str = crate::scopes::FULL_ACCESS;
 
 /// All routes of the API.
+///
+/// `{*path}` does not match an empty path. So each proxy route has a second
+/// entry for `/`, the root path of the provider, with the same scope.
 pub const ROUTES: &[RouteSpec] = &[
     open("GET", "/health"),
     open("GET", "/openapi.yaml"),
@@ -145,7 +148,9 @@ pub const ROUTES: &[RouteSpec] = &[
     r("GET", "/connection", CONNECTIONS_LIST),
     r("GET", "/connection/{id}", CONNECTIONS_READ_CREDENTIALS),
     r("DELETE", "/connection/{id}", CONNECTIONS_DELETE),
+    r("ANY", "/proxy/", "environment:proxy"),
     r("ANY", "/proxy/{*path}", "environment:proxy"),
+    r("ANY", "/explain/proxy/", "environment:proxy"),
     r("ANY", "/explain/proxy/{*path}", "environment:proxy"),
     r("GET", "/records", RECORDS_READ),
     r("PATCH", "/records/prune", "environment:records:write"),
@@ -214,6 +219,7 @@ pub const ROUTES: &[RouteSpec] = &[
         "environment:grant_approvals:write",
     ),
     open("POST", "/grants/narrow"),
+    open("ANY", "/grant/proxy/{key}/"),
     open("ANY", "/grant/proxy/{key}/{*path}"),
     open("POST", "/grant/tools/{key}/{name}"),
     open("GET", "/grant"),
@@ -291,10 +297,13 @@ fn health_routes() -> Router<SanMateo> {
         .route("/health/connections", get(connection_health))
 }
 
-/// The proxy routes: the call and its explain (ADR 0034).
+/// The proxy routes: the call and its explain (ADR 0034). `{*path}` does
+/// not match the root path of the provider, so `/` has its own route.
 fn proxy_routes() -> Router<SanMateo> {
     Router::new()
+        .route("/proxy/", any(proxy))
         .route("/proxy/{*path}", any(proxy))
+        .route("/explain/proxy/", any(explain_proxy))
         .route("/explain/proxy/{*path}", any(explain_proxy))
 }
 
@@ -325,6 +334,7 @@ fn grant_owner_routes() -> Router<SanMateo> {
 /// the tool route).
 fn grant_holder_routes() -> Router<SanMateo> {
     Router::new()
+        .route("/grant/proxy/{key}/", any(grants::grant_proxy))
         .route("/grant/proxy/{key}/{*path}", any(grants::grant_proxy))
         .route("/grant/tools/{key}/{name}", post(grants::grant_tool))
         .route("/grant", get(grants::view_grant))

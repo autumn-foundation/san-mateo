@@ -89,8 +89,8 @@ fn reply_message(body: &[u8]) -> Option<String> {
 }
 
 /// Checks the inputs of the end user against the provider `credentials`
-/// fields.
-fn check_fields(provider: &Provider, fields: &Map<String, Value>) -> Result<()> {
+/// fields. An empty field gets its catalog default.
+fn check_fields(provider: &Provider, mut fields: Map<String, Value>) -> Result<Map<String, Value>> {
     if let Some(k) = fields
         .keys()
         .find(|k| RESERVED_FIELDS.contains(&k.as_str()))
@@ -103,11 +103,16 @@ fn check_fields(provider: &Provider, fields: &Map<String, Value>) -> Result<()> 
             Some(Value::String(s)) => !s.is_empty(),
             Some(_) => true,
         };
-        if !present && !schema.optional.unwrap_or(false) {
+        if present {
+            continue;
+        }
+        if let Some(d) = &schema.default_value {
+            fields.insert(name.clone(), json!(d));
+        } else if !schema.can_be_empty() {
             return Err(Error::MissingField(name.clone()));
         }
     }
-    Ok(())
+    Ok(fields)
 }
 
 impl SanMateo {
@@ -222,7 +227,7 @@ impl SanMateo {
         let t = self
             .target(token, integration, std::slice::from_ref(&mode))
             .await?;
-        check_fields(&t.provider, &fields)?;
+        let fields = check_fields(&t.provider, fields)?;
         let cfg = self.connection_config(
             &t.provider,
             options.connection_config,
@@ -604,13 +609,13 @@ mod tests {
         .unwrap();
         let p = c.get("p").unwrap();
         let m = |v: Value| v.as_object().cloned().unwrap();
-        assert!(check_fields(&p, &m(json!({"username": "u"}))).is_ok());
+        assert!(check_fields(&p, m(json!({"username": "u"}))).is_ok());
         assert!(matches!(
-            check_fields(&p, &m(json!({"username": ""}))),
+            check_fields(&p, m(json!({"username": ""}))),
             Err(Error::MissingField(f)) if f == "username"
         ));
         assert!(matches!(
-            check_fields(&p, &m(json!({"username": "u", "type": "x"}))),
+            check_fields(&p, m(json!({"username": "u", "type": "x"}))),
             Err(Error::Invalid(_))
         ));
         assert_eq!(oauth1_state("t"), "oauth1:t");
