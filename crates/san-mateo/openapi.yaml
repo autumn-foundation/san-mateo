@@ -4103,7 +4103,9 @@ components:
         connection_id: { type: [string, "null"] }
         method: { type: string }
         path: { type: string }
-        status: { type: [integer, "null"] }
+        status:
+          type: [integer, "null"]
+          description: The status of the provider. Null when San Mateo did not see the final reply. The call did not go out, it failed on the network, or the caller hung up first. In the last two cases the provider possibly did the call.
         verdict:
           type: string
           enum: [allow, revoked, expired, other_end_user, no_integration, read_only, exhausted, no_purpose, policy_denied, policy_unavailable, method, path, tool, rate_limited, approval_pending, approval_denied, invalid_request]
