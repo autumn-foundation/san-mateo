@@ -236,6 +236,10 @@ pub struct FieldSchema {
     /// `true` when San Mateo fills the field (for example from the token reply).
     #[serde(default, deserialize_with = "de_opt_bool")]
     pub automated: Option<bool>,
+    /// `true` when the connect page does not show the field. A hidden field
+    /// that nothing else fills is shown, see [`FieldSchema::on_form`].
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub hidden: Option<bool>,
     /// The allowed values.
     #[serde(default, rename = "enum", deserialize_with = "de_string_vec")]
     pub allowed: Vec<String>,
@@ -245,6 +249,23 @@ pub struct FieldSchema {
     /// Text to show after the input.
     #[serde(default, deserialize_with = "de_opt_string")]
     pub suffix: Option<String>,
+}
+
+impl FieldSchema {
+    /// `true` when a person can leave the field empty: the field is
+    /// optional, or its default fills it.
+    #[must_use]
+    pub fn can_be_empty(&self) -> bool {
+        self.optional.unwrap_or(false) || self.default_value.is_some()
+    }
+
+    /// `true` when the connect page shows the field. A hidden field that
+    /// needs a value and has no default is shown: only the person can fill
+    /// it.
+    #[must_use]
+    pub fn on_form(&self) -> bool {
+        !self.hidden.unwrap_or(false) || !self.can_be_empty()
+    }
 }
 
 /// Provider headers that tell when to retry.
