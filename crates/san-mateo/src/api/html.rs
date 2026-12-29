@@ -463,8 +463,12 @@ fn field_inputs(
         .map(|(name, label)| Field {
             name: (*name).to_owned(),
             label,
-            schema: provider.credentials.get(*name).unwrap_or(&no_rules),
-            masked: ["password", "secret", "apiKey"]
+            schema: provider
+                .credentials
+                .get(*name)
+                .or_else(|| provider.assertion_option.get(*name))
+                .unwrap_or(&no_rules),
+            masked: ["password", "secret", "apiKey", "privateKey"]
                 .iter()
                 .any(|n| name.contains(n)),
         })
@@ -511,9 +515,8 @@ fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provid
                 "auth/two-step"
             },
             provider
-                .credentials
-                .keys()
-                .map(|k| (k.as_str(), k.as_str()))
+                .person_fields()
+                .map(|(k, _)| (k.as_str(), k.as_str()))
                 .collect(),
         ),
         AuthMode::OAuth2 | AuthMode::McpOAuth2 | AuthMode::AtprotoOAuth2 => {
