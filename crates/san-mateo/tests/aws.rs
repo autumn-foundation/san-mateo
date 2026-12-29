@@ -1,5 +1,5 @@
 //! The `AWS_SIGV4` mode and the cloud entries of the built-in catalog
-//! (ADR 0063).
+//! (ADR 0064).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

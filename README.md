@@ -1095,7 +1095,7 @@ also needs its own entry.
 
 The method and path rules of a grant do not see an AWS action in the body or
 in `x-amz-target` (SQS, IAM, DynamoDB). Limit those with the permissions of
-the role. See [ADR 0063](docs/adr/0063-aws-signatures-and-clouds.md).
+the role. See [ADR 0064](docs/adr/0064-aws-signatures-and-clouds.md).
 
 ## Grants for agents
 

@@ -19,7 +19,7 @@ version change can break the API.
   `azure-blob-storage-cc`. The Nango header template `awsSigV4(...)` works
   too. A grant with a path list refuses a copy source header, such as
   `x-amz-copy-source`. `AuthMode`, `Credentials` and `Provider` have a new
-  variant or field. ADR 0063.
+  variant or field. ADR 0064.
 - **Signed token requests.** San Mateo signs the token that some
   `TWO_STEP` providers of the Nango catalog need: `${token}` (Google
   service accounts, Salesforce JWT, ServiceNow JWT) and the `assertion`

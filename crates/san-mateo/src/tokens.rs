@@ -57,8 +57,8 @@ pub fn two_step_calls(provider: &Provider) -> Result<Vec<TokenStep>> {
 /// `stepN` (the earlier replies).
 ///
 /// The body is `token_params` as JSON, or as a form with
-/// `body_format: form`. A `GET` has no body: they go into the query.
-/// A header or parameter that reads an empty optional field is left out.
+/// `body_format: form`. A `GET` has no body: they go into the query. A
+/// header or parameter that reads an empty optional field is left out.
 ///
 /// # Errors
 ///
@@ -310,9 +310,8 @@ pub fn sign_jwt(
     Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)))
 }
 
-/// Renders the claims or the header of a JWT. A claim that reads an empty
-/// optional input is left out: an empty `sub` names nobody, and Google
-/// refuses it.
+/// Renders the claims or the header of a JWT. An empty optional input makes
+/// no claim: an empty `sub` names nobody, and Google refuses it.
 fn render_claims(
     provider: &Provider,
     claims: &BTreeMap<String, String>,
@@ -538,7 +537,8 @@ jwt-rsa:
 
     #[test]
     fn a_get_call_puts_the_params_in_the_query() {
-        let p = Catalog::from_yaml_str(CATALOG).unwrap().get("two").unwrap();
+        let c = Catalog::from_yaml_str("p:\n  auth_mode: TWO_STEP\n").unwrap();
+        let p = c.get("p").unwrap();
         let call = TokenStep {
             token_request_method: Some("get".to_owned()),
             token_url: "https://a.example.com/t?x=1".to_owned(),

@@ -151,7 +151,7 @@ paths and the rate window.
   one row, and the chain of a child can add a tighter window.
 - A copy source header (`x-amz-copy-source` and the same headers of Google
   Cloud Storage and Azure) names a second path. A grant with a path list
-  refuses such a call with `grant_path` (ADR 0063).
+  refuses such a call with `grant_path` (ADR 0064).
 - The method list has no way to name a method outside the seven. Such a
   call needs a grant with no method list.
 

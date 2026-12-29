@@ -641,7 +641,7 @@ open-meteo:
 
 # ------------------------------------------------------------------ Clouds
 
-# AWS (ADR 0063). An integration with a client id and a client secret (the
+# AWS (ADR 0064). An integration with a client id and a client secret (the
 # access key of the owner) assumes the role of the end user. An integration
 # with none takes access keys from the end user.
 aws-sigv4:
