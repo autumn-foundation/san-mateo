@@ -51,7 +51,8 @@ did the call. A `POST` can then occur two times. Nango also accepts any
   full URL, such as `^https://.*$`, does not fix the domain. A host that is
   not in the text of the value (numeric, percent-encoded or non-ASCII), or
   a host with no dot, does not pass with a pattern. Values from the session defaults come from the developer.
-  They need no check. Callback values (`redirect_uri_metadata`) get the same
+  They need no check. An empty or null value sets no host, so it is a value
+  not given: a browser form sends each empty field. Callback values (`redirect_uri_metadata`) get the same
   check before the token URL renders.
 - An import (`POST /connections`) checks each connection config value
   against its catalog schema. A value that changes the host of a token or
