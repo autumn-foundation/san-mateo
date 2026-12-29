@@ -10,13 +10,37 @@ version change can break the API.
 
 - **Webhooks from Notion, Linear, Sentry, Zendesk, Stripe, Telegram,
   Discord and Microsoft Graph.** The built-in providers check the webhook
-  signature, answer the URL check, and find the connection and the event type. The
-  `inbound_webhook` block takes Ed25519 signatures, a header with the send
+  signature, answer the URL check, and find the connection and the event
+  type. The `inbound_webhook` block takes Ed25519 signatures, a header with the send
   time and many signatures, a send time in the body, in milliseconds or in
   RFC 3339, a secret for each connection, a secret in the body, a URL check
   in the query and an empty 204 reply. The new sync `GraphSubscription`
   makes a Microsoft Graph subscription for each connection and renews it.
   See "Provider webhooks" in the README. ADR 0063.
+- **Sign-in with an AT Protocol account.** New auth mode `ATPROTO_OAUTH2` and
+  built-in providers `bluesky` and `atproto`. The end user gives a handle, a
+  DID or a server URL. San Mateo finds the server of the account, signs the
+  end user in with PAR, PKCE and DPoP, keeps the session and refreshes it. It
+  publishes its client document at `/oauth/client/{env}/{key}`, so there is
+  no client to register. The proxy sends each call to the server of the
+  account with a DPoP proof. The enums `AuthMode` and `Credentials` have the
+  new variant `AtprotoOAuth2`: a `match` on them needs a new arm. New module
+  `atproto`, `SanMateo::oauth_start_flow` (the URL and the browser binding of
+  a flow), `DpopKey::from_p256` and `DpopKey::proof_with` (ES256 and nonces),
+  and `policy::atproto_session_check` (proved with Verus). ADR 0066.
+- **Sign-in to remote MCP servers.** New auth mode `MCP_OAUTH2` and built-in
+  provider `mcp-generic`. San Mateo discovers the authorization server of an
+  MCP server, signs the end user in with PKCE and `resource`, keeps the token
+  and refreshes it. The client is the one of the integration (pinned with
+  `custom.mcp_issuer`), else a client document that San Mateo publishes at
+  `/oauth/client/{env}/{key}/{issuer_tag}`, else a dynamic registration when
+  `custom.mcp_dynamic_registration` is `"true"` (default off). Each
+  authorization server has its own callback,
+  `/oauth/callback/{key}/{issuer_tag}`. In this mode `/proxy/` sends to the
+  exact server URL. The enums `AuthMode` and `Credentials` have the new
+  variant `McpOAuth2`: a `match` on them needs a new arm. New module
+  `discovery`, `oauth2::client_request`, `policy::iss_accepted` and
+  `policy::oauth_client_choice` (proved with Verus). ADR 0064.
 - **Signed token requests.** San Mateo signs the token that some
   `TWO_STEP` providers of the Nango catalog need: `${token}` (Google
   service accounts, Salesforce JWT, ServiceNow JWT) and the `assertion`

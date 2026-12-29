@@ -38,8 +38,11 @@ pub use audit::{
     ActChain, AuditPage, MAX_AUDIT_PAGE, OCSF_API_ACTIVITY, OCSF_VERSION, ocsf_event,
     ocsf_event_in_chain, verdict_name,
 };
+mod atproto_connect;
+pub use atproto_connect::{ATPROTO_CLIENT_NAME, ATPROTO_DNS_URL, ATPROTO_PLC_URL};
 mod connect;
 mod connections;
+mod discovery;
 mod functions;
 mod grant_rules;
 pub use grant_rules::{
@@ -64,6 +67,8 @@ pub use id_jag::{
 };
 mod integrations;
 mod mcp_auth;
+mod mcp_connect;
+pub use mcp_connect::{MCP_CLIENT_NAME, MCP_DYNAMIC_REGISTRATION, MCP_ISSUER};
 mod signals;
 mod transmitter;
 mod workload;
@@ -409,6 +414,16 @@ pub struct ConnectSessionInput {
     pub tags: Tags,
     /// A webhook URL for the new connection.
     pub webhook_url_override: Option<String>,
+}
+
+/// A started browser flow. See [`SanMateo::oauth_start_flow`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthStart {
+    /// The URL for the browser.
+    pub url: String,
+    /// The browser binding of the flow: the value that
+    /// [`SanMateo::oauth_browser_binding`] gives for its callback.
+    pub browser_binding: Option<String>,
 }
 
 /// A new connect session.
@@ -991,6 +1006,9 @@ impl SanMateoBuilder {
                 sweep_after: std::sync::Mutex::new(None),
                 client_docs: std::sync::Mutex::new(HashMap::new()),
                 key_sets: std::sync::Mutex::new(HashMap::new()),
+                auth_servers: std::sync::Mutex::new(HashMap::new()),
+                dynamic_clients: std::sync::Mutex::new(HashMap::new()),
+                dpop_nonces: std::sync::Mutex::new(HashMap::new()),
                 tasks: TaskTracker::new(),
                 owner,
                 policy,
@@ -1027,6 +1045,12 @@ pub(crate) struct Inner {
     pub(crate) client_docs: mcp_auth::ClientCache,
     /// Fetched key sets of ID-JAG issuers and clients, by URL.
     pub(crate) key_sets: id_jag::KeySetCache,
+    /// The metadata of discovered authorization servers.
+    pub(crate) auth_servers: discovery::ServerCache,
+    /// The clients of dynamic registrations.
+    pub(crate) dynamic_clients: discovery::DynamicClientCache,
+    /// The DPoP nonces of AT Protocol servers.
+    pub(crate) dpop_nonces: discovery::NonceCache,
     /// Background tasks: webhooks, refreshes, triggered syncs and grant
     /// calls.
     pub(crate) tasks: TaskTracker,

@@ -1103,6 +1103,65 @@ twilio:
             endpoints: [/2010-04-01/Accounts.json]
     docs: https://www.twilio.com/docs/usage/api#authenticate-with-http
 
+# -------------------------------------------------------------- MCP_OAUTH2
+
+mcp-generic:
+    display_name: MCP server
+    auth_mode: MCP_OAUTH2
+    categories: [mcp]
+    connection_config:
+        mcp_server_url:
+            type: string
+            title: MCP server URL
+            description: The full URL of the MCP server, from its documentation.
+            example: https://mcp.example.com/mcp
+            pattern: '^https?://\S+$'
+    proxy:
+        base_url: ${connectionConfig.mcp_server_url}
+    docs: https://modelcontextprotocol.io/specification/latest/basic/authorization
+
+# ---------------------------------------------------------- ATPROTO_OAUTH2
+
+bluesky:
+    display_name: Bluesky
+    auth_mode: ATPROTO_OAUTH2
+    categories: [social]
+    default_scopes: [atproto, transition:generic]
+    connection_config:
+        handle:
+            type: string
+            title: Handle
+            description: Your handle. A DID or the URL of your server also works.
+            example: alice.bsky.social
+        did:
+            type: string
+            title: DID
+            description: The permanent id of the account. San Mateo sets it.
+            automated: true
+    proxy:
+        base_url: ${credentials.pds_url}
+    docs: https://docs.bsky.app/docs/advanced-guides/oauth-client
+
+atproto:
+    display_name: AT Protocol
+    auth_mode: ATPROTO_OAUTH2
+    categories: [social]
+    default_scopes: [atproto]
+    connection_config:
+        handle:
+            type: string
+            title: Handle
+            description: Your handle. A DID or the URL of your server also works.
+            example: alice.bsky.social
+        did:
+            type: string
+            title: DID
+            description: The permanent id of the account. San Mateo sets it.
+            automated: true
+    proxy:
+        base_url: ${credentials.pds_url}
+    docs: https://atproto.com/specs/oauth
+
 # -------------------------------------------------------------------- NONE
 
 hacker-news:

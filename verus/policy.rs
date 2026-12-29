@@ -4570,4 +4570,228 @@ proof fn lemma_catalog_blocks_exactly_the_dangerous_facts(
 {
 }
 
+/// OAuth client choice: no way to get a client. The developer must act.
+pub const OAUTH_CLIENT_NONE: u8 = 0;
+/// OAuth client choice: the client of the integration.
+pub const OAUTH_CLIENT_REGISTERED: u8 = 1;
+/// OAuth client choice: refused. The client of the integration belongs to
+/// another authorization server.
+pub const OAUTH_CLIENT_WRONG_ISSUER: u8 = 2;
+/// OAuth client choice: the published client document.
+pub const OAUTH_CLIENT_DOCUMENT: u8 = 3;
+/// OAuth client choice: dynamic client registration.
+pub const OAUTH_CLIENT_DYNAMIC: u8 = 4;
+
+/// The `iss` rule of RFC 9207: a value must be the issuer of the flow, and
+/// a server that says it sends one must send one.
+pub open spec fn spec_iss_accepted(supported: bool, present: bool, equal: bool) -> bool {
+    (present ==> equal) && (supported ==> present)
+}
+
+pub fn iss_accepted(supported: bool, present: bool, equal: bool) -> (r: bool)
+    ensures
+        r == spec_iss_accepted(supported, present, equal),
+{
+    if present {
+        equal
+    } else {
+        !supported
+    }
+}
+
+/// The client choice of a flow with a discovered authorization server.
+pub open spec fn spec_oauth_client_choice(
+    registered: bool,
+    issuer_match: bool,
+    document: bool,
+    dynamic_on: bool,
+    dynamic_offered: bool,
+) -> u8 {
+    if registered {
+        if issuer_match {
+            OAUTH_CLIENT_REGISTERED
+        } else {
+            OAUTH_CLIENT_WRONG_ISSUER
+        }
+    } else if document {
+        OAUTH_CLIENT_DOCUMENT
+    } else if dynamic_on && dynamic_offered {
+        OAUTH_CLIENT_DYNAMIC
+    } else {
+        OAUTH_CLIENT_NONE
+    }
+}
+
+pub fn oauth_client_choice(
+    registered: bool,
+    issuer_match: bool,
+    document: bool,
+    dynamic_on: bool,
+    dynamic_offered: bool,
+) -> (r: u8)
+    ensures
+        r == spec_oauth_client_choice(
+            registered,
+            issuer_match,
+            document,
+            dynamic_on,
+            dynamic_offered,
+        ),
+        r <= OAUTH_CLIENT_DYNAMIC,
+{
+    if registered {
+        if issuer_match {
+            OAUTH_CLIENT_REGISTERED
+        } else {
+            OAUTH_CLIENT_WRONG_ISSUER
+        }
+    } else if document {
+        OAUTH_CLIENT_DOCUMENT
+    } else if dynamic_on && dynamic_offered {
+        OAUTH_CLIENT_DYNAMIC
+    } else {
+        OAUTH_CLIENT_NONE
+    }
+}
+
+/// A callback that names another issuer never ends a flow, whatever the
+/// server says about `iss`.
+proof fn lemma_wrong_iss_is_refused(supported: bool)
+    ensures
+        !spec_iss_accepted(supported, true, false),
+{
+}
+
+/// A server that promises `iss` cannot lose it: an attacker who removes it
+/// from the callback gains nothing.
+proof fn lemma_missing_iss_is_refused_when_promised(equal: bool)
+    ensures
+        !spec_iss_accepted(true, false, equal),
+{
+}
+
+/// San Mateo never registers a client dynamically with the setting off.
+proof fn lemma_no_dynamic_client_when_off(
+    registered: bool,
+    issuer_match: bool,
+    document: bool,
+    dynamic_offered: bool,
+)
+    ensures
+        spec_oauth_client_choice(registered, issuer_match, document, false, dynamic_offered)
+            != OAUTH_CLIENT_DYNAMIC,
+{
+}
+
+/// The client of the integration goes only to its own authorization server,
+/// and a wrong server never falls back to another client.
+proof fn lemma_registered_client_stays_with_its_issuer(
+    document: bool,
+    dynamic_on: bool,
+    dynamic_offered: bool,
+)
+    ensures
+        spec_oauth_client_choice(true, false, document, dynamic_on, dynamic_offered)
+            == OAUTH_CLIENT_WRONG_ISSUER,
+        spec_oauth_client_choice(true, true, document, dynamic_on, dynamic_offered)
+            == OAUTH_CLIENT_REGISTERED,
+{
+}
+
+/// AT Protocol session: accepted.
+pub const ATPROTO_ACCEPT: u8 = 0;
+/// AT Protocol session: refused. The token is not bound to a key.
+pub const ATPROTO_NOT_DPOP: u8 = 1;
+/// AT Protocol session: refused. The token has no `atproto` scope, so its
+/// account id has no meaning.
+pub const ATPROTO_NO_SCOPE: u8 = 2;
+/// AT Protocol session: refused. The token is for another account than the
+/// one that the flow or the connection is for.
+pub const ATPROTO_WRONG_ACCOUNT: u8 = 3;
+/// AT Protocol session: refused. The server that gave the token is not the
+/// server of the account.
+pub const ATPROTO_WRONG_SERVER: u8 = 4;
+
+/// The verdict on a token reply of an AT Protocol server.
+pub open spec fn spec_atproto_session_check(
+    dpop: bool,
+    scope: bool,
+    expected: bool,
+    same_account: bool,
+    own_server: bool,
+) -> u8 {
+    if !dpop {
+        ATPROTO_NOT_DPOP
+    } else if !scope {
+        ATPROTO_NO_SCOPE
+    } else if expected && !same_account {
+        ATPROTO_WRONG_ACCOUNT
+    } else if !own_server {
+        ATPROTO_WRONG_SERVER
+    } else {
+        ATPROTO_ACCEPT
+    }
+}
+
+pub fn atproto_session_check(
+    dpop: bool,
+    scope: bool,
+    expected: bool,
+    same_account: bool,
+    own_server: bool,
+) -> (r: u8)
+    ensures
+        r == spec_atproto_session_check(dpop, scope, expected, same_account, own_server),
+        r <= ATPROTO_WRONG_SERVER,
+{
+    if !dpop {
+        ATPROTO_NOT_DPOP
+    } else if !scope {
+        ATPROTO_NO_SCOPE
+    } else if expected && !same_account {
+        ATPROTO_WRONG_ACCOUNT
+    } else if !own_server {
+        ATPROTO_WRONG_SERVER
+    } else {
+        ATPROTO_ACCEPT
+    }
+}
+
+/// An accepted token is bound to the key, has the `atproto` scope, comes from
+/// the server of its account, and is for the expected account when there is
+/// one. No other token is accepted, and each such token is.
+proof fn lemma_atproto_accepts_exactly_the_account_of_the_server(
+    dpop: bool,
+    scope: bool,
+    expected: bool,
+    same_account: bool,
+    own_server: bool,
+)
+    ensures
+        spec_atproto_session_check(dpop, scope, expected, same_account, own_server)
+            == ATPROTO_ACCEPT <==> dpop && scope && own_server && (expected ==> same_account),
+{
+}
+
+/// A server that signs in the account of another server never makes a
+/// connection, also when the flow started at that server and expects no
+/// account.
+proof fn lemma_atproto_foreign_server_is_refused(
+    dpop: bool,
+    scope: bool,
+    expected: bool,
+    same_account: bool,
+)
+    ensures
+        spec_atproto_session_check(dpop, scope, expected, same_account, false) != ATPROTO_ACCEPT,
+{
+}
+
+/// A connection never changes its account: a refresh expects the stored one.
+proof fn lemma_atproto_account_is_stable(dpop: bool, scope: bool, own_server: bool)
+    ensures
+        spec_atproto_session_check(dpop, scope, true, false, own_server) != ATPROTO_ACCEPT,
+{
+}
+
 } // verus!

@@ -210,6 +210,21 @@ fn join_url_parsed(base: &str, endpoint: &str) -> Result<(String, url::Url)> {
     Ok((joined, parsed))
 }
 
+/// Returns the URL of an MCP server for the root endpoint: `base` with no
+/// added `/`, and with the query of the endpoint. `None` for another
+/// endpoint.
+///
+/// Many MCP servers do not answer at the URL with one more `/`.
+pub(crate) fn mcp_root_url(base: &str, endpoint: &str) -> Option<String> {
+    let rest = endpoint.trim_start_matches('/');
+    if rest.is_empty() {
+        return Some(base.to_owned());
+    }
+    let query = rest.strip_prefix('?')?;
+    let sep = if base.contains('?') { '&' } else { '?' };
+    Some(format!("{base}{sep}{query}"))
+}
+
 /// Adds query parameters to a URL.
 ///
 /// # Errors
@@ -397,7 +412,10 @@ pub fn auth_headers(credentials: &Credentials, provider: &Provider) -> Vec<(Stri
         | Credentials::OAuth2ClientCredentials(_)
         | Credentials::TwoStep(_)
         | Credentials::Jwt(_)
-        | Credentials::App(_) => credentials.bearer_token().map(|t| format!("Bearer {t}")),
+        | Credentials::App(_)
+        | Credentials::McpOAuth2(_) => credentials.bearer_token().map(|t| format!("Bearer {t}")),
+        // The proxy adds the proof to each send.
+        Credentials::AtprotoOAuth2(c) => Some(format!("DPoP {}", c.access_token.expose())),
         Credentials::Basic { username, password } => Some(format!(
             "Basic {}",
             STANDARD.encode(format!("{username}:{}", password.expose()))
