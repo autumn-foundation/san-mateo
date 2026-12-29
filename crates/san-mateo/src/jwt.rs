@@ -12,6 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
+use crate::secret::Secret;
 
 /// The largest JWT that San Mateo parses: 16 KiB.
 pub const MAX_JWT_BYTES: usize = 16 * 1024;
@@ -315,6 +316,89 @@ impl PublicJwk {
             && self
                 .key
                 .verify(jwt.signing_input.as_bytes(), &jwt.signature)
+    }
+}
+
+/// A P-256 private key that signs JWTs with ES256.
+#[derive(Clone)]
+pub(crate) struct Es256Key {
+    d: Secret,
+    jwk: Value,
+    thumbprint: String,
+}
+
+impl std::fmt::Debug for Es256Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Es256Key")
+            .field("thumbprint", &self.thumbprint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Es256Key {
+    /// Makes a key from its private scalar. `None` for bytes that are not a
+    /// scalar of P-256.
+    pub(crate) fn from_bytes(d: &[u8; 32]) -> Option<Self> {
+        let point = crate::sig::es256_public(d).ok()?;
+        let jwk = serde_json::json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "x": URL_SAFE_NO_PAD.encode(point.get(1..33)?),
+            "y": URL_SAFE_NO_PAD.encode(point.get(33..65)?),
+        });
+        let thumbprint = PublicJwk::from_value(&jwk)?.thumbprint().to_owned();
+        Some(Self {
+            d: Secret::new(URL_SAFE_NO_PAD.encode(d)),
+            jwk,
+            thumbprint,
+        })
+    }
+
+    /// Reads the text of [`Self::secret`].
+    pub(crate) fn from_secret(d: &Secret) -> Option<Self> {
+        let bytes = URL_SAFE_NO_PAD.decode(d.expose()).ok()?;
+        Self::from_bytes(&bytes.try_into().ok()?)
+    }
+
+    /// Takes the first of eight values of `next` that is a scalar. About one
+    /// of 2^32 random values is not, so only a broken source fails.
+    pub(crate) fn first(mut next: impl FnMut(u8) -> [u8; 32]) -> Result<Self> {
+        (0..8)
+            .find_map(|i| Self::from_bytes(&next(i)))
+            .ok_or_else(|| Error::Internal("the random source gives no P-256 key".to_owned()))
+    }
+
+    /// The private scalar as base64url: the `d` of a JWK.
+    pub(crate) const fn secret(&self) -> &Secret {
+        &self.d
+    }
+
+    /// The public JWK, with the required members only.
+    pub(crate) const fn jwk(&self) -> &Value {
+        &self.jwk
+    }
+
+    /// The JWK SHA-256 thumbprint (RFC 7638).
+    pub(crate) fn thumbprint(&self) -> &str {
+        &self.thumbprint
+    }
+
+    /// Signs a JWT. `header` gets `alg`.
+    pub(crate) fn sign(&self, mut header: Value, claims: &Value) -> Result<String> {
+        let bad = || Error::Internal("the P-256 key does not sign".to_owned());
+        header["alg"] = "ES256".into();
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header.to_string()),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let d = URL_SAFE_NO_PAD
+            .decode(self.d.expose())
+            .ok()
+            .and_then(|d| <[u8; 32]>::try_from(d).ok())
+            .ok_or_else(bad)?;
+        let sig = crate::sig::es256_sign(&d, input.as_bytes()).map_err(|_| bad())?;
+        Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig)))
     }
 }
 

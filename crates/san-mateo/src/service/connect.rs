@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     CONNECT_TOKEN_PREFIX, ConnectOptions, ConnectSession, ConnectSessionCreated,
-    ConnectSessionInput, Connection, ImportConnection, OWN_CALLBACK, SanMateo, invalid,
+    ConnectSessionInput, Connection, ImportConnection, OAuthStart, OWN_CALLBACK, SanMateo, invalid,
 };
 use crate::credentials::{ClientCredentials, Credentials, OAuth2Credentials};
 use crate::error::{Error, Result};
@@ -20,7 +20,7 @@ use crate::provider::{AuthMode, Provider};
 use crate::secret::Secret;
 use crate::store::{ConnectSessionRow, ConnectionRow, IntegrationRow, OAuthSessionRow};
 use crate::template;
-use crate::transport::HttpRequest;
+use crate::transport::{HttpRequest, HttpResponse};
 use crate::webhook::{AuthEvent, AuthOperation, ErrorPayload, WebhookEvent};
 
 /// The largest length of a connection id.
@@ -109,8 +109,15 @@ fn domain_probes(value: &str) -> Option<Vec<String>> {
 /// `MCP_OAUTH2` has none here: the end user can give any public MCP server.
 /// Its token goes only to that server, and the client secret of the
 /// integration goes only to the pinned issuer (ADR 0064).
+///
+/// `ATPROTO_OAUTH2` has none too: the server of an account is where its DID
+/// document says. A client assertion is good only for the server that gets
+/// it, and a token only with the key of its connection (ADR 0066).
 fn url_templates(provider: &Provider) -> Vec<&str> {
-    if provider.auth_mode == AuthMode::McpOAuth2 {
+    if matches!(
+        provider.auth_mode,
+        AuthMode::McpOAuth2 | AuthMode::AtprotoOAuth2
+    ) {
         return Vec::new();
     }
     let mut out: Vec<&str> = Vec::new();
@@ -712,13 +719,31 @@ impl SanMateo {
     /// [`Error::MissingField`], [`Error::Template`]. [`Error::Invalid`] for a
     /// reserved authorization parameter, or for an end-user host value that
     /// fails the host check. [`Error::Provider`] when the discovery of an
-    /// MCP server or the registration of a client fails.
+    /// MCP server or of an AT Protocol account fails, or when a server
+    /// refuses the client.
     pub async fn oauth_start(
         &self,
         token: &str,
         integration: &str,
         options: ConnectOptions,
     ) -> Result<String> {
+        let started = self.oauth_start_flow(token, integration, options).await?;
+        Ok(started.url)
+    }
+
+    /// Starts a flow as [`Self::oauth_start`], and gives its browser binding
+    /// too. The provider URL of an `ATPROTO_OAUTH2` flow has no state, so
+    /// [`Self::oauth_browser_binding`] cannot read the binding from it.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::oauth_start`].
+    pub async fn oauth_start_flow(
+        &self,
+        token: &str,
+        integration: &str,
+        options: ConnectOptions,
+    ) -> Result<OAuthStart> {
         let t = self
             .target(
                 token,
@@ -728,6 +753,7 @@ impl SanMateo {
                     AuthMode::App,
                     AuthMode::OAuth1,
                     AuthMode::McpOAuth2,
+                    AuthMode::AtprotoOAuth2,
                 ],
             )
             .await?;
@@ -751,17 +777,41 @@ impl SanMateo {
             cfg.insert("user_scope".to_owned(), json!(us));
         }
         match t.provider.auth_mode {
-            AuthMode::App => return self.app_start(&t, cfg).await,
+            AuthMode::App => {
+                return self.app_start(&t, cfg).await.map(|url| self.started(url));
+            }
             AuthMode::OAuth1 => {
                 return self
                     .oauth1_start(&t, cfg, options.authorization_params)
-                    .await;
+                    .await
+                    .map(|url| self.started(url));
             }
             AuthMode::McpOAuth2 => {
-                return self.mcp_start(&t, cfg, options.authorization_params).await;
+                return self
+                    .mcp_start(&t, cfg, options.authorization_params)
+                    .await
+                    .map(|url| self.started(url));
+            }
+            AuthMode::AtprotoOAuth2 => {
+                return self
+                    .atproto_start(&t, cfg, options.authorization_params)
+                    .await;
             }
             _ => {}
         }
+        self.oauth2_start(&t, cfg, options.authorization_params, user_scope)
+            .await
+            .map(|url| self.started(url))
+    }
+
+    /// Starts an `OAUTH2` flow. Returns the URL for the browser.
+    async fn oauth2_start(
+        &self,
+        t: &Target,
+        cfg: Map<String, Value>,
+        user_params: BTreeMap<String, String>,
+        user_scope: Option<String>,
+    ) -> Result<String> {
         let vars = json!({ "connectionConfig": cfg });
         let auth_url = t.provider.authorization_url.as_deref().ok_or_else(|| {
             Error::Internal(format!(
@@ -773,7 +823,7 @@ impl SanMateo {
         let mut params = t
             .provider
             .render_params(&t.provider.authorization_params, &vars)?;
-        params.extend(options.authorization_params);
+        params.extend(user_params);
         if let Some(us) =
             user_scope.filter(|_| USER_SCOPE_PROVIDERS.contains(&t.provider.name.as_str()))
         {
@@ -808,9 +858,20 @@ impl SanMateo {
                     .seal(v.as_bytes(), &crate::crypto::aad(&["oauth", &state_hash]))
             })
             .transpose()?;
-        self.insert_flow(&t, state_hash, code_verifier, cfg, redirect_uri)
+        self.insert_flow(t, state_hash, code_verifier, cfg, redirect_uri)
             .await?;
         Ok(url)
+    }
+
+    /// Adds the browser binding to a provider URL with a state.
+    fn started(&self, url: String) -> OAuthStart {
+        let browser_binding = url::Url::parse(&url)
+            .ok()
+            .and_then(|u| self.oauth_browser_binding(&u.query_pairs().into_owned().collect()));
+        OAuthStart {
+            url,
+            browser_binding,
+        }
     }
 
     /// Stores the state of a browser flow. The flow ends with its connect
@@ -878,7 +939,8 @@ impl SanMateo {
     ///
     /// `query` is the query of the provider URL that
     /// [`Self::oauth_start`] gives, or the query of the callback. Both give
-    /// the same value for one flow. The router keeps it in a cookie of the
+    /// the same value for one flow. The URL of an `ATPROTO_OAUTH2` flow has
+    /// none: see [`Self::oauth_start_flow`]. The router keeps it in a cookie of the
     /// browser that starts the flow, and the callback requires that cookie
     /// (RFC 9700, section 4.7.1). So a provider URL that an end user sends
     /// to another person cannot connect the account of that person to the
@@ -1011,6 +1073,10 @@ impl SanMateo {
                 self.mcp_callback(&row, &integration, &provider, query, s)
                     .await
             }
+            AuthMode::AtprotoOAuth2 => {
+                self.atproto_callback(&row, &integration, &provider, query, s)
+                    .await
+            }
             _ => {
                 self.exchange_code(&row, &integration, &provider, query, s)
                     .await
@@ -1129,6 +1195,16 @@ impl SanMateo {
                 status: None,
                 message: e.to_string(),
             })?;
+        self.token_reply(&reply, provider, code)
+    }
+
+    /// Parses the reply of a token request.
+    pub(super) fn token_reply(
+        &self,
+        reply: &HttpResponse,
+        provider: &Provider,
+        code: &'static str,
+    ) -> Result<oauth2::TokenReply> {
         if !(200..300).contains(&reply.status) {
             return Err(Error::Provider {
                 code,

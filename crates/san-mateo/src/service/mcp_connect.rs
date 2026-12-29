@@ -343,7 +343,7 @@ impl SanMateo {
 
     /// `true` when another server can read the client document at
     /// `server_url`.
-    fn has_public_url(&self) -> bool {
+    pub(super) fn has_public_url(&self) -> bool {
         let url = &self.inner.config.server_url;
         url.starts_with("https://")
             && crate::proxy::check_upstream(url, None, false, &self.inner.config.proxy).is_ok()

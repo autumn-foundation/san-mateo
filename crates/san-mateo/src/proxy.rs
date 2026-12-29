@@ -414,6 +414,8 @@ pub fn auth_headers(credentials: &Credentials, provider: &Provider) -> Vec<(Stri
         | Credentials::Jwt(_)
         | Credentials::App(_)
         | Credentials::McpOAuth2(_) => credentials.bearer_token().map(|t| format!("Bearer {t}")),
+        // The proxy adds the proof to each send.
+        Credentials::AtprotoOAuth2(c) => Some(format!("DPoP {}", c.access_token.expose())),
         Credentials::Basic { username, password } => Some(format!(
             "Basic {}",
             STANDARD.encode(format!("{username}:{}", password.expose()))

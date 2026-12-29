@@ -516,7 +516,7 @@ fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provid
                 .map(|k| (k.as_str(), k.as_str()))
                 .collect(),
         ),
-        AuthMode::OAuth2 | AuthMode::McpOAuth2 => {
+        AuthMode::OAuth2 | AuthMode::McpOAuth2 | AuthMode::AtprotoOAuth2 => {
             if config_fields(provider).next().is_none() {
                 return format!(
                     "<section>{title}<a class=\"button\" href=\"{server}/oauth/connect/{}?{token_q}\">Connect</a></section>",

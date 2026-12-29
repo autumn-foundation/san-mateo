@@ -214,7 +214,11 @@ paths:
                     `client_id` belongs to, `mcp_dynamic_registration`
                     (`"true"` or `"false"`, the default) permits dynamic
                     client registration, and `mcp_client_name` is the name
-                    that the authorization server shows.
+                    that the authorization server shows. For
+                    `ATPROTO_OAUTH2`: `atproto_client_name` is the name that
+                    the sign-in server shows, `atproto_dns_url` is the
+                    DNS-over-HTTPS resolver of the handles, and
+                    `atproto_plc_url` is the directory of `did:plc`.
                   additionalProperties: { type: string }
                 allow_unverified_webhooks: { type: boolean, description: Forward provider webhooks that San Mateo cannot check. }
       responses:
@@ -280,7 +284,11 @@ paths:
                     `client_id` belongs to, `mcp_dynamic_registration`
                     (`"true"` or `"false"`, the default) permits dynamic
                     client registration, and `mcp_client_name` is the name
-                    that the authorization server shows.
+                    that the authorization server shows. For
+                    `ATPROTO_OAUTH2`: `atproto_client_name` is the name that
+                    the sign-in server shows, `atproto_dns_url` is the
+                    DNS-over-HTTPS resolver of the handles, and
+                    `atproto_plc_url` is the directory of `did:plc`.
                   additionalProperties: { type: string }
                 allow_unverified_webhooks: { type: boolean, description: Forward provider webhooks that San Mateo cannot check. }
       responses:
@@ -485,7 +493,7 @@ paths:
     get:
       tags: [Connect]
       operationId: oauthConnect
-      summary: Starts an OAUTH2, MCP_OAUTH2, OAUTH1 or APP (GitHub App install) flow. Replies 302 to the provider.
+      summary: Starts an OAUTH2, MCP_OAUTH2, ATPROTO_OAUTH2, OAUTH1 or APP (GitHub App install) flow. Replies 302 to the provider.
       security: []
       parameters:
         - $ref: "#/components/parameters/IntegrationKey"
@@ -509,7 +517,10 @@ paths:
             `/oauth/callback`). The callback requires the cookie. For
             `MCP_OAUTH2`, San Mateo first discovers the authorization server.
             A failure gives 502 `discovery_failed` or
-            `client_registration_failed`.
+            `client_registration_failed`. For `ATPROTO_OAUTH2`,
+            `params[handle]` is a handle, a DID or the URL of a server. A
+            failure gives 502 `discovery_failed`, or `authorization_failed`
+            when the server refuses the pushed request.
           headers:
             Set-Cookie: { schema: { type: string } }
         "400": { $ref: "#/components/responses/BrowserError" }
@@ -643,6 +654,45 @@ paths:
         "403": { $ref: "#/components/responses/ResultPageError" }
         "404": { $ref: "#/components/responses/ResultPageError" }
         "502": { $ref: "#/components/responses/ResultPageError" }
+  /oauth/client/{env}/{key}:
+    get:
+      tags: [Connect]
+      operationId: oauthAtprotoClientDocument
+      summary: The OAuth client metadata document of an ATPROTO_OAUTH2 integration.
+      description: >-
+        The sign-in server of an AT Protocol account gets the client of San
+        Mateo here. The URL is the `client_id`. The document has the public
+        key of the client and no secret.
+      security: []
+      parameters:
+        - name: env
+          in: path
+          required: true
+          description: The environment name.
+          schema: { type: string }
+        - $ref: "#/components/parameters/IntegrationKey"
+      responses:
+        "200":
+          description: The client metadata.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [client_id, client_name, redirect_uris, scope, jwks, dpop_bound_access_tokens]
+                properties:
+                  client_id: { type: string, format: uri }
+                  client_name: { type: string }
+                  client_uri: { type: string }
+                  application_type: { type: string, enum: [web, native] }
+                  redirect_uris: { type: array, items: { type: string } }
+                  grant_types: { type: array, items: { type: string } }
+                  response_types: { type: array, items: { type: string } }
+                  scope: { type: string }
+                  token_endpoint_auth_method: { type: string, enum: [private_key_jwt] }
+                  token_endpoint_auth_signing_alg: { type: string, enum: [ES256] }
+                  dpop_bound_access_tokens: { type: boolean }
+                  jwks: { type: object }
+        "404": { $ref: "#/components/responses/Error" }
   /oauth/client/{env}/{key}/{issuer_tag}:
     get:
       tags: [Connect]
@@ -4191,7 +4241,7 @@ components:
       required: [type]
       description: Nango-compatible credentials. The fields depend on `type`.
       properties:
-        type: { type: string, enum: [OAUTH2, OAUTH2_CC, API_KEY, BASIC, NONE, TWO_STEP, JWT, APP, OAUTH1, MCP_OAUTH2] }
+        type: { type: string, enum: [OAUTH2, OAUTH2_CC, API_KEY, BASIC, NONE, TWO_STEP, JWT, APP, OAUTH1, MCP_OAUTH2, ATPROTO_OAUTH2] }
       additionalProperties: true
     ConnectionSummary:
       type: object

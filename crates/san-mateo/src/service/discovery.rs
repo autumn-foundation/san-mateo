@@ -19,7 +19,7 @@ use crate::secret::Secret;
 use crate::transport::{HttpRequest, HttpResponse, TransportError};
 
 /// The largest metadata document or registration reply.
-const MAX_DOC_BYTES: usize = 64 * 1024;
+pub(super) const MAX_DOC_BYTES: usize = 64 * 1024;
 /// How long the metadata of a server stays in memory.
 const SERVER_TTL_MS: i64 = 5 * 60 * 1000;
 /// How long a dynamic client stays in memory for the next connections.
@@ -33,6 +33,8 @@ type Cache<T> = Mutex<HashMap<String, (DateTime<Utc>, T)>>;
 pub(crate) type ServerCache = Cache<Arc<AuthServer>>;
 /// The clients of dynamic registrations.
 pub(crate) type DynamicClientCache = Cache<DynamicClient>;
+/// The last DPoP nonce of each server, by origin.
+pub(crate) type NonceCache = Cache<String>;
 
 /// The metadata of an authorization server that passed the checks.
 #[derive(Debug)]
@@ -67,7 +69,7 @@ fn registration_error(status: Option<u16>, message: impl Into<String>) -> Error 
     }
 }
 
-fn cache_get<T: Clone>(cache: &Cache<T>, key: &str, now: DateTime<Utc>) -> Option<T> {
+pub(super) fn cache_get<T: Clone>(cache: &Cache<T>, key: &str, now: DateTime<Utc>) -> Option<T> {
     cache
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -76,7 +78,7 @@ fn cache_get<T: Clone>(cache: &Cache<T>, key: &str, now: DateTime<Utc>) -> Optio
         .map(|(_, v)| v.clone())
 }
 
-fn cache_put<T>(cache: &Cache<T>, key: String, until: DateTime<Utc>, value: T) {
+pub(super) fn cache_put<T>(cache: &Cache<T>, key: String, until: DateTime<Utc>, value: T) {
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
     if cache.len() >= MAX_CACHED {
         cache.clear();
@@ -87,7 +89,7 @@ fn cache_put<T>(cache: &Cache<T>, key: String, until: DateTime<Utc>, value: T) {
 impl SanMateo {
     /// Checks a URL that another party gave: the scheme, a public host, and
     /// no fragment.
-    fn check_discovered(&self, url: &str) -> Result<()> {
+    pub(super) fn check_discovered(&self, url: &str) -> Result<()> {
         if Url::parse(url).is_ok_and(|u| u.fragment().is_some()) {
             return Err(Error::Invalid("the URL has a fragment".to_owned()));
         }
@@ -109,7 +111,7 @@ impl SanMateo {
     /// no URL does. A URL that is not permitted, a network failure, a status
     /// other than 200 and a document that does not parse go on to the next
     /// URL.
-    async fn first_document<T: DeserializeOwned>(&self, urls: &[String]) -> Option<T> {
+    pub(super) async fn first_document<T: DeserializeOwned>(&self, urls: &[String]) -> Option<T> {
         for url in urls {
             let request = HttpRequest::new("GET", url).header("accept", "application/json");
             let Ok(Ok(reply)) = self.send_discovery(request).await else {
@@ -268,7 +270,11 @@ impl SanMateo {
         let made: RegisteredClient = Some(&reply.body)
             .filter(|b| b.len() <= MAX_DOC_BYTES)
             .and_then(|b| serde_json::from_slice(b).ok())
-            .filter(|c: &RegisteredClient| !c.client_id.is_empty())
+            // San Mateo registers no key, so it cannot sign for this client.
+            .filter(|c: &RegisteredClient| {
+                !c.client_id.is_empty()
+                    && c.token_endpoint_auth_method != Some(ClientAuthMethod::PrivateKeyJwt)
+            })
             .ok_or_else(|| {
                 registration_error(
                     Some(reply.status),

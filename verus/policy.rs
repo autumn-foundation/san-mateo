@@ -4698,4 +4698,100 @@ proof fn lemma_registered_client_stays_with_its_issuer(
 {
 }
 
+/// AT Protocol session: accepted.
+pub const ATPROTO_ACCEPT: u8 = 0;
+/// AT Protocol session: refused. The token is not bound to a key.
+pub const ATPROTO_NOT_DPOP: u8 = 1;
+/// AT Protocol session: refused. The token has no `atproto` scope, so its
+/// account id has no meaning.
+pub const ATPROTO_NO_SCOPE: u8 = 2;
+/// AT Protocol session: refused. The token is for another account than the
+/// one that the flow or the connection is for.
+pub const ATPROTO_WRONG_ACCOUNT: u8 = 3;
+/// AT Protocol session: refused. The server that gave the token is not the
+/// server of the account.
+pub const ATPROTO_WRONG_SERVER: u8 = 4;
+
+/// The verdict on a token reply of an AT Protocol server.
+pub open spec fn spec_atproto_session_check(
+    dpop: bool,
+    scope: bool,
+    expected: bool,
+    same_account: bool,
+    own_server: bool,
+) -> u8 {
+    if !dpop {
+        ATPROTO_NOT_DPOP
+    } else if !scope {
+        ATPROTO_NO_SCOPE
+    } else if expected && !same_account {
+        ATPROTO_WRONG_ACCOUNT
+    } else if !own_server {
+        ATPROTO_WRONG_SERVER
+    } else {
+        ATPROTO_ACCEPT
+    }
+}
+
+pub fn atproto_session_check(
+    dpop: bool,
+    scope: bool,
+    expected: bool,
+    same_account: bool,
+    own_server: bool,
+) -> (r: u8)
+    ensures
+        r == spec_atproto_session_check(dpop, scope, expected, same_account, own_server),
+        r <= ATPROTO_WRONG_SERVER,
+{
+    if !dpop {
+        ATPROTO_NOT_DPOP
+    } else if !scope {
+        ATPROTO_NO_SCOPE
+    } else if expected && !same_account {
+        ATPROTO_WRONG_ACCOUNT
+    } else if !own_server {
+        ATPROTO_WRONG_SERVER
+    } else {
+        ATPROTO_ACCEPT
+    }
+}
+
+/// An accepted token is bound to the key, has the `atproto` scope, comes from
+/// the server of its account, and is for the expected account when there is
+/// one. No other token is accepted, and each such token is.
+proof fn lemma_atproto_accepts_exactly_the_account_of_the_server(
+    dpop: bool,
+    scope: bool,
+    expected: bool,
+    same_account: bool,
+    own_server: bool,
+)
+    ensures
+        spec_atproto_session_check(dpop, scope, expected, same_account, own_server)
+            == ATPROTO_ACCEPT <==> dpop && scope && own_server && (expected ==> same_account),
+{
+}
+
+/// A server that signs in the account of another server never makes a
+/// connection, also when the flow started at that server and expects no
+/// account.
+proof fn lemma_atproto_foreign_server_is_refused(
+    dpop: bool,
+    scope: bool,
+    expected: bool,
+    same_account: bool,
+)
+    ensures
+        spec_atproto_session_check(dpop, scope, expected, same_account, false) != ATPROTO_ACCEPT,
+{
+}
+
+/// A connection never changes its account: a refresh expects the stored one.
+proof fn lemma_atproto_account_is_stable(dpop: bool, scope: bool, own_server: bool)
+    ensures
+        spec_atproto_session_check(dpop, scope, true, false, own_server) != ATPROTO_ACCEPT,
+{
+}
+
 } // verus!

@@ -556,6 +556,49 @@ make a reconnect session with more scopes: set them in
 `integrations_config_defaults.<key>.authorization_params.scope`. See
 [ADR 0064](docs/adr/0064-mcp-sign-in-to-remote-servers.md).
 
+### Connect a Bluesky or AT Protocol account
+
+With the auth mode `ATPROTO_OAUTH2`, an end user signs in with an AT Protocol
+account, and San Mateo keeps and refreshes the session. The built-in provider
+`bluesky` asks for the scopes `atproto transition:generic`. The provider
+`atproto` asks only for `atproto`: set the scopes of your app on the
+integration.
+
+You register no client. San Mateo publishes the client document at
+`/oauth/client/<environment>/<integration key>`, so `server_url` must be a
+public `https` URL with a host name and no port. To develop, use
+`http://127.0.0.1:<port>`, not `localhost`.
+
+Add the integration with no client id, and use a connect session. The end user
+gives a handle (`alice.bsky.social`), a DID or the URL of a server. The proxy
+then sends each call to the server of that account, also after the account
+moves:
+
+```sh
+curl -X POST "$SAN_MATEO_URL/proxy/xrpc/com.atproto.repo.createRecord" \
+  -H "Authorization: Bearer $SAN_MATEO_SECRET_KEY" \
+  -H "Provider-Config-Key: bluesky" -H "Connection-Id: $CONNECTION_ID" \
+  -H "Content-Type: application/json" \
+  -d '{"repo":"'"$DID"'","collection":"app.bsky.feed.post","record":{"$type":"app.bsky.feed.post","text":"Hello","createdAt":"2026-12-29T12:00:00Z"}}'
+```
+
+`connection_config.did` of the connection is the DID for `repo`. To read
+timelines and profiles (`app.bsky.*`), send the header
+`San-Mateo-Proxy-Atproto-Proxy: did:web:api.bsky.app#bsky_appview`: the server
+of the account then forwards the call.
+
+These `custom` values of the integration are optional:
+
+| Value | Default |
+|---|---|
+| `atproto_client_name`: the name that the end user sees | `San Mateo` |
+| `atproto_dns_url`: the DNS-over-HTTPS resolver for handles, with JSON replies | `https://cloudflare-dns.com/dns-query` |
+| `atproto_plc_url`: the directory of `did:plc` | `https://plc.directory` |
+
+A change of `server_url`, of the integration key or of the lookup key makes a
+new client. The end users must then connect again. See
+[ADR 0066](docs/adr/0066-at-protocol-sign-in.md).
+
 ### See the plan before you apply
 
 `plan_integrations` takes the same arguments as `apply_integrations` and
@@ -1028,8 +1071,10 @@ items are different:
   In-process syncs are not durable. Use `san-mateo-harvest` for durable syncs.
 - **Auth modes.** San Mateo supports `OAUTH2`, `OAUTH2_CC`, `API_KEY`,
   `BASIC`, `NONE`, `TWO_STEP`, `JWT` (HS256 and RS256), `APP` (GitHub App
-  installations), `OAUTH1` (OAuth 1.0a, `HMAC-SHA1` or `PLAINTEXT`) and
-  `MCP_OAUTH2` (see [Connect a remote MCP server](#connect-a-remote-mcp-server)).
+  installations), `OAUTH1` (OAuth 1.0a, `HMAC-SHA1` or `PLAINTEXT`),
+  `MCP_OAUTH2` (see [Connect a remote MCP server](#connect-a-remote-mcp-server))
+  and `ATPROTO_OAUTH2` (see
+  [Connect a Bluesky or AT Protocol account](#connect-a-bluesky-or-at-protocol-account)).
   The catalog reads all other modes. The service rejects them with
   `unsupported_auth_mode`. `TWO_STEP` and `JWT` keep the fields of the end
   user (sealed) to get or sign the next token. For `APP`, the integration

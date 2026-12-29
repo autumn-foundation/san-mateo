@@ -1,7 +1,7 @@
-//! Public key signatures: RS256 signing and its public key, and RS256 and
-//! ES256 checks.
+//! Public key signatures: RS256 and ES256 signing and their public keys, and
+//! RS256 and ES256 checks.
 //!
-//! Two backends give the same four functions (ADR 0028):
+//! Two backends give the same six functions (ADR 0028):
 //!
 //! - `aws-lc`: aws-lc-rs, a C library. Servers and desktop apps use it.
 //! - `rustcrypto`: `rsa` 0.10 and `p256`, pure Rust. A WebAssembly host,
@@ -21,7 +21,7 @@ pub const RSA_MIN_BITS: usize = 2048;
 /// The largest RSA modulus that a check accepts, in bits.
 pub const RSA_MAX_BITS: usize = 8192;
 
-/// The private key is not a valid RSA PEM key.
+/// The private key is not a valid RSA PEM key, or not a valid P-256 scalar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BadKey;
 
@@ -45,8 +45,8 @@ mod aws {
     use aws_lc_rs::rsa::KeyPair;
     use aws_lc_rs::signature::KeyPair as _;
     use aws_lc_rs::signature::{
-        ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256,
-        RsaPublicKeyComponents, UnparsedPublicKey,
+        ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair,
+        RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256, RsaPublicKeyComponents, UnparsedPublicKey,
     };
     use rustls_pki_types::PrivateKeyDer;
     use rustls_pki_types::pem::PemObject as _;
@@ -84,6 +84,31 @@ mod aws {
         RsaPublicKeyComponents { n, e }
             .verify(&RSA_PKCS1_2048_8192_SHA256, message, signature)
             .is_ok()
+    }
+
+    /// The start of an RFC 5915 `ECPrivateKey`: version 1, then a 32-byte
+    /// octet string.
+    const EC_KEY_HEAD: [u8; 7] = [0x30, 0x31, 0x02, 0x01, 0x01, 0x04, 0x20];
+    /// Its end: the curve P-256. With no public key, the library computes it.
+    const EC_KEY_TAIL: [u8; 12] = [
+        0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+    ];
+
+    fn ec_key(d: &[u8; 32]) -> Result<EcdsaKeyPair, BadKey> {
+        let der = [&EC_KEY_HEAD[..], d, &EC_KEY_TAIL].concat();
+        EcdsaKeyPair::from_private_key_der(&ECDSA_P256_SHA256_FIXED_SIGNING, &der)
+            .map_err(|_| BadKey)
+    }
+
+    pub fn es256_public(d: &[u8; 32]) -> Result<Vec<u8>, BadKey> {
+        Ok(ec_key(d)?.public_key().as_ref().to_vec())
+    }
+
+    pub fn es256_sign(d: &[u8; 32], message: &[u8]) -> Result<Vec<u8>, BadKey> {
+        let sig = ec_key(d)?
+            .sign(&SystemRandom::new(), message)
+            .map_err(|_| BadKey)?;
+        Ok(sig.as_ref().to_vec())
     }
 
     pub fn es256_verify(point: &[u8], message: &[u8], signature: &[u8]) -> bool {
@@ -140,6 +165,18 @@ mod rc {
             return false;
         };
         rsa::signature::Verifier::verify(&VerifyingKey::<Sha256>::new(key), message, &sig).is_ok()
+    }
+
+    pub fn es256_public(d: &[u8; 32]) -> Result<Vec<u8>, BadKey> {
+        let key = p256::ecdsa::SigningKey::from_slice(d).map_err(|_| BadKey)?;
+        Ok(key.verifying_key().to_sec1_point(false).as_bytes().to_vec())
+    }
+
+    pub fn es256_sign(d: &[u8; 32], message: &[u8]) -> Result<Vec<u8>, BadKey> {
+        let key = p256::ecdsa::SigningKey::from_slice(d).map_err(|_| BadKey)?;
+        let sig: p256::ecdsa::Signature =
+            p256::ecdsa::signature::Signer::try_sign(&key, message).map_err(|_| BadKey)?;
+        Ok(sig.to_bytes().to_vec())
     }
 
     pub fn es256_verify(point: &[u8], message: &[u8], signature: &[u8]) -> bool {
@@ -217,6 +254,26 @@ pub fn rs256_verify(n: &[u8], e: &[u8], message: &[u8], signature: &[u8]) -> boo
     rsa_size_ok(n) && backend::rs256_verify(n, e, message, signature)
 }
 
+/// Signs `message` with ECDSA on P-256 and SHA-256. The key is the 32-byte
+/// private scalar. The signature is `r || s`, 64 bytes.
+///
+/// # Errors
+///
+/// [`BadKey`] for a scalar that is zero or not below the order of the curve.
+pub fn es256_sign(d: &[u8; 32], message: &[u8]) -> Result<Vec<u8>, BadKey> {
+    backend::es256_sign(d, message)
+}
+
+/// The public key of a P-256 private scalar, as an uncompressed SEC1 point
+/// (65 bytes).
+///
+/// # Errors
+///
+/// [`BadKey`] for a scalar that is zero or not below the order of the curve.
+pub fn es256_public(d: &[u8; 32]) -> Result<Vec<u8>, BadKey> {
+    backend::es256_public(d)
+}
+
 /// Checks an ES256 signature (`r || s`, 64 bytes) with an uncompressed
 /// SEC1 point on P-256.
 #[must_use]
@@ -274,6 +331,25 @@ mod tests {
         assert!(!rs256_verify(&[0xff; 128], &[1, 0, 1], b"m", &[0; 128]));
         assert!(!es256_verify(&[4; 65], b"m", &[0; 64]));
         assert!(!es256_verify(&[], b"m", &[]));
+    }
+
+    #[test]
+    fn es256_signs_with_a_known_key() {
+        // The key and the public point of RFC 6979, appendix A.2.5.
+        let mut lines = include_str!("../tests/data/rfc6979-p256.txt").lines();
+        let mut next = || hex::decode(lines.next().unwrap()).unwrap();
+        let d: [u8; 32] = next().try_into().unwrap();
+        let point = es256_public(&d).unwrap();
+        assert_eq!(point, next());
+        let sig = es256_sign(&d, b"m").unwrap();
+        assert_eq!(sig.len(), 64);
+        assert!(es256_verify(&point, b"m", &sig));
+        assert!(!es256_verify(&point, b"n", &sig));
+        // Zero and a value above the order are not keys.
+        for bad in [[0; 32], [0xff; 32]] {
+            assert_eq!(es256_public(&bad), Err(BadKey));
+            assert_eq!(es256_sign(&bad, b"m"), Err(BadKey));
+        }
     }
 
     /// Both backends on: they must agree byte for byte.
@@ -357,6 +433,19 @@ mod tests {
                 assert!(aws::es256_verify(&point, &message, sig.as_ref()));
                 assert!(rc::es256_verify(&point, &message, sig.as_ref()), "{i}");
                 assert!(!rc::es256_verify(&point, b"other", sig.as_ref()));
+            }
+        }
+
+        #[test]
+        fn es256_keys_are_the_same_in_both_backends() {
+            for _ in 0..32 {
+                let d: [u8; 32] = rand::random();
+                let point = aws::es256_public(&d).unwrap();
+                assert_eq!(rc::es256_public(&d).unwrap(), point);
+                let a = aws::es256_sign(&d, b"m").unwrap();
+                let r = rc::es256_sign(&d, b"m").unwrap();
+                assert!(rc::es256_verify(&point, b"m", &a));
+                assert!(aws::es256_verify(&point, b"m", &r));
             }
         }
 

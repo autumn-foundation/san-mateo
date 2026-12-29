@@ -380,6 +380,7 @@ impl SanMateo {
             let raw = match self.open_credentials(row)? {
                 Credentials::OAuth2(c) => c.raw,
                 Credentials::McpOAuth2(c) => c.raw,
+                Credentials::AtprotoOAuth2(c) => c.raw,
                 _ => continue,
             };
             let Some(granted) = raw.get("scope").and_then(|v| v.as_str()) else {

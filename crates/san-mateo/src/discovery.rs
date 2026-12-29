@@ -124,6 +124,25 @@ pub fn bearer_challenge(headers: &[(String, String)]) -> Option<BearerChallenge>
         })
 }
 
+/// Returns the `error` of the first challenge with `scheme` (in lower case)
+/// that has one.
+#[must_use]
+pub fn challenge_error(headers: &[(String, String)], scheme: &str) -> Option<String> {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("www-authenticate"))
+        .find_map(|(_, v)| {
+            let mut inside = false;
+            parts(v).into_iter().find_map(|part| match part {
+                Part::Scheme(s) => {
+                    inside = s == scheme;
+                    None
+                }
+                Part::Param(name, v) => (inside && name == "error").then_some(v),
+            })
+        })
+}
+
 /// Returns `url` with `path` and no fragment and no query.
 fn at_path(url: &Url, path: &str) -> String {
     let mut out = url.clone();
@@ -235,6 +254,15 @@ pub struct ServerMetadata {
     /// `true` when each authorization response has `iss` (RFC 9207).
     #[serde(default)]
     pub authorization_response_iss_parameter_supported: Option<bool>,
+    /// The pushed authorization request endpoint (RFC 9126).
+    #[serde(default)]
+    pub pushed_authorization_request_endpoint: Option<String>,
+    /// The algorithms of DPoP proofs (RFC 9449).
+    #[serde(default)]
+    pub dpop_signing_alg_values_supported: Option<Vec<String>>,
+    /// The algorithms of client assertions.
+    #[serde(default)]
+    pub token_endpoint_auth_signing_alg_values_supported: Option<Vec<String>>,
 }
 
 impl ServerMetadata {
@@ -276,6 +304,9 @@ pub enum ClientAuthMethod {
     ClientSecretBasic,
     /// The client id and the secret in the body.
     ClientSecretPost,
+    /// A JWT that the client signs (RFC 7523). Only a client document of
+    /// `ATPROTO_OAUTH2` has it.
+    PrivateKeyJwt,
 }
 
 impl ClientAuthMethod {
@@ -286,6 +317,7 @@ impl ClientAuthMethod {
             Self::None => "none",
             Self::ClientSecretBasic => "client_secret_basic",
             Self::ClientSecretPost => "client_secret_post",
+            Self::PrivateKeyJwt => "private_key_jwt",
         }
     }
 }
@@ -348,6 +380,15 @@ pub struct ClientMetadata {
     /// The scopes that the client can ask for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// The algorithm of the client assertions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_auth_signing_alg: Option<&'static str>,
+    /// `true` when each token of the client is bound to a DPoP key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dpop_bound_access_tokens: Option<bool>,
+    /// The public keys of the client assertions, as a JWK Set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jwks: Option<serde_json::Value>,
 }
 
 impl ClientMetadata {
@@ -371,6 +412,9 @@ impl ClientMetadata {
             response_types: vec!["code"],
             token_endpoint_auth_method: ClientAuthMethod::None,
             scope: None,
+            token_endpoint_auth_signing_alg: None,
+            dpop_bound_access_tokens: None,
+            jwks: None,
         }
     }
 }
@@ -402,6 +446,21 @@ mod tests {
 
     fn challenge(v: &str) -> Option<BearerChallenge> {
         bearer_challenge(&[("WWW-Authenticate".to_owned(), v.to_owned())])
+    }
+
+    #[test]
+    fn a_challenge_error_is_of_its_scheme() {
+        let error =
+            |v: &str| challenge_error(&[("WWW-Authenticate".to_owned(), v.to_owned())], "dpop");
+        let want = Some("use_dpop_nonce".to_owned());
+        assert_eq!(error(r#"DPoP error="use_dpop_nonce""#), want);
+        assert_eq!(
+            error(r#"Bearer error="x", DPoP algs="ES256", error="use_dpop_nonce""#),
+            want
+        );
+        for none in ["", "DPoP", r#"DPoP algs="ES256", Bearer error="x""#] {
+            assert_eq!(error(none), None, "{none}");
+        }
     }
 
     #[test]

@@ -205,6 +205,11 @@ fn masked_vars(
     ));
     let hide = |v: Option<&str>| v.filter(|s| !s.is_empty()).map(|_| REDACTED);
     crate::credentials::add_client_vars(&mut vars, hide(client.0), hide(client.1));
+    if let Credentials::AtprotoOAuth2(c) = &conn.credentials {
+        // Public values: the server is the host of the call.
+        vars["credentials"]["pds_url"] = c.pds_url.clone().into();
+        vars["credentials"]["did"] = c.did.as_str().into();
+    }
     if let Value::Object(m) = &mut vars {
         m.insert("metadata".to_owned(), Value::Object(conn.metadata.clone()));
     }
@@ -249,7 +254,7 @@ fn shown_headers(
             (name, if secret { REDACTED.to_owned() } else { value })
         })
         .collect();
-    let auth: Vec<(String, String)> = px::auth_headers(creds, provider)
+    let mut auth: Vec<(String, String)> = px::auth_headers(creds, provider)
         .into_iter()
         .map(|(name, value)| {
             let shown = value
@@ -258,7 +263,12 @@ fn shown_headers(
             (name, shown)
         })
         .collect();
-    let caller = request.headers.clone();
+    let mut caller = request.headers.clone();
+    if matches!(creds, Credentials::AtprotoOAuth2(_)) {
+        // The proof of the proxy replaces a header of the caller.
+        caller.retain(|(name, _)| !name.eq_ignore_ascii_case(crate::dpop::DPOP_HEADER));
+        auth.push(("dpop".to_owned(), REDACTED.to_owned()));
+    }
     let has = |list: &[(String, String)], name: &str| {
         list.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
     };

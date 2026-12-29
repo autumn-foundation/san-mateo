@@ -8,6 +8,17 @@ version change can break the API.
 
 ### Added
 
+- **Sign-in with an AT Protocol account.** New auth mode `ATPROTO_OAUTH2` and
+  built-in providers `bluesky` and `atproto`. The end user gives a handle, a
+  DID or a server URL. San Mateo finds the server of the account, signs the
+  end user in with PAR, PKCE and DPoP, keeps the session and refreshes it. It
+  publishes its client document at `/oauth/client/{env}/{key}`, so there is
+  no client to register. The proxy sends each call to the server of the
+  account with a DPoP proof. The enums `AuthMode` and `Credentials` have the
+  new variant `AtprotoOAuth2`: a `match` on them needs a new arm. New module
+  `atproto`, `SanMateo::oauth_start_flow` (the URL and the browser binding of
+  a flow), `DpopKey::from_p256` and `DpopKey::proof_with` (ES256 and nonces),
+  and `policy::atproto_session_check` (proved with Verus). ADR 0066.
 - **Sign-in to remote MCP servers.** New auth mode `MCP_OAUTH2` and built-in
   provider `mcp-generic`. San Mateo discovers the authorization server of an
   MCP server, signs the end user in with PKCE and `resource`, keeps the token

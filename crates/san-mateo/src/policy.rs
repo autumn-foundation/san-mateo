@@ -1727,6 +1727,53 @@ pub const fn iss_accepted(supported: bool, present: bool, equal: bool) -> bool {
     if present { equal } else { !supported }
 }
 
+/// AT Protocol session: accepted.
+pub const ATPROTO_ACCEPT: u8 = 0;
+/// AT Protocol session: refused. The token is not bound to a key.
+pub const ATPROTO_NOT_DPOP: u8 = 1;
+/// AT Protocol session: refused. The token has no `atproto` scope, so its
+/// account id has no meaning.
+pub const ATPROTO_NO_SCOPE: u8 = 2;
+/// AT Protocol session: refused. The token is for another account than the
+/// one that the flow or the connection is for.
+pub const ATPROTO_WRONG_ACCOUNT: u8 = 3;
+/// AT Protocol session: refused. The server that gave the token is not the
+/// server of the account.
+pub const ATPROTO_WRONG_SERVER: u8 = 4;
+
+/// Checks a token reply of an AT Protocol server, and returns an
+/// `ATPROTO_*` verdict (ADR 0066).
+///
+/// `dpop`: the token is bound to the key of the connection. `scope`: the
+/// token has the `atproto` scope. `expected`: the flow or the connection has
+/// an account already. `same_account`: the token is for that account.
+/// `own_server`: the identity of the account names this server.
+#[must_use]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    clippy::if_not_else,
+    reason = "the Verus spec states the check over plain values; the body must match it"
+)]
+pub const fn atproto_session_check(
+    dpop: bool,
+    scope: bool,
+    expected: bool,
+    same_account: bool,
+    own_server: bool,
+) -> u8 {
+    if !dpop {
+        ATPROTO_NOT_DPOP
+    } else if !scope {
+        ATPROTO_NO_SCOPE
+    } else if expected && !same_account {
+        ATPROTO_WRONG_ACCOUNT
+    } else if !own_server {
+        ATPROTO_WRONG_SERVER
+    } else {
+        ATPROTO_ACCEPT
+    }
+}
+
 /// Chooses the client of a flow with an authorization server that San Mateo
 /// discovered, and returns an `OAUTH_CLIENT_*` value (ADR 0064).
 ///
@@ -2154,6 +2201,22 @@ mod tests {
     }
 
     #[test]
+    fn atproto_session_check_accepts_only_the_right_account_of_its_server() {
+        for bits in 0..32_u8 {
+            let b = |i: u8| bits & (1 << i) != 0;
+            let (dpop, scope, expected, same, own) = (b(0), b(1), b(2), b(3), b(4));
+            let verdict = atproto_session_check(dpop, scope, expected, same, own);
+            let good = dpop && scope && own && (same || !expected);
+            assert_eq!(verdict == ATPROTO_ACCEPT, good, "{bits:05b}");
+        }
+        let c = atproto_session_check;
+        assert_eq!(c(false, false, true, false, false), ATPROTO_NOT_DPOP);
+        assert_eq!(c(true, false, true, false, false), ATPROTO_NO_SCOPE);
+        assert_eq!(c(true, true, true, false, false), ATPROTO_WRONG_ACCOUNT);
+        assert_eq!(c(true, true, false, false, false), ATPROTO_WRONG_SERVER);
+    }
+
+    #[test]
     fn oauth_client_choice_cases() {
         let c = oauth_client_choice;
         assert_eq!(c(true, true, true, true, true), OAUTH_CLIENT_REGISTERED);
@@ -2573,6 +2636,7 @@ mod tests {
             "key_state",
             "iss_accepted",
             "oauth_client_choice",
+            "atproto_session_check",
             "catalog_change",
             "catalog_blocks",
         ] {

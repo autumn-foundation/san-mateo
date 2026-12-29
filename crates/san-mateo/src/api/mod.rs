@@ -132,6 +132,7 @@ pub const ROUTES: &[RouteSpec] = &[
     open("GET", "/oauth/callback"),
     open("GET", "/oauth/callback/{key}"),
     open("GET", "/oauth/callback/{key}/{issuer_tag}"),
+    open("GET", "/oauth/client/{env}/{key}"),
     open("GET", "/oauth/client/{env}/{key}/{issuer_tag}"),
     open("POST", "/oauth2/auth/{key}"),
     open("POST", "/api-auth/api-key/{key}"),
@@ -368,6 +369,7 @@ pub fn router(san: SanMateo) -> Router {
             "/oauth/callback/{key}/{issuer_tag}",
             get(html::oauth_callback_of_issuer),
         )
+        .route("/oauth/client/{env}/{key}", get(atproto_client_document))
         .route(
             "/oauth/client/{env}/{key}/{issuer_tag}",
             get(client_document),
@@ -1491,6 +1493,15 @@ async fn client_document(
     Ok(axum::Json(san.client_document(&env, &key, &tag).await?))
 }
 
+/// `GET /oauth/client/{env}/{key}`: the client document of an
+/// `ATPROTO_OAUTH2` integration (ADR 0066). It has the public key only.
+async fn atproto_client_document(
+    State(san): State<SanMateo>,
+    Path((env, key)): Path<(String, String)>,
+) -> ApiResult<axum::Json<crate::discovery::ClientMetadata>> {
+    Ok(axum::Json(san.atproto_client_document(&env, &key).await?))
+}
+
 /// Starts the OAuth flow and gives the 302 to the provider. The cookie binds
 /// the flow to this browser: the callback requires it.
 async fn oauth_redirect(
@@ -1499,19 +1510,16 @@ async fn oauth_redirect(
     key: &str,
     q: Option<&str>,
 ) -> crate::error::Result<Response> {
-    let url = san
-        .oauth_start(token, key, connect_options(&query_pairs(q)))
+    let started = san
+        .oauth_start_flow(token, key, connect_options(&query_pairs(q)))
         .await?;
-    let query: std::collections::BTreeMap<String, String> = url::Url::parse(&url)
-        .map(|u| u.query_pairs().into_owned().collect())
-        .unwrap_or_default();
-    let binding = san
-        .oauth_browser_binding(&query)
+    let binding = started
+        .browser_binding
         .ok_or_else(|| Error::Internal("the provider URL has no state".to_owned()))?;
     Ok((
         StatusCode::FOUND,
         [
-            (header::LOCATION, url),
+            (header::LOCATION, started.url),
             (header::SET_COOKIE, html::flow_cookie(san, &binding)),
         ],
     )
@@ -1737,6 +1745,10 @@ async fn get_connection(
             .and_then(Value::as_object_mut)
         {
             client.remove("client_secret");
+        }
+        // With this key, a copy of the access token works at any place.
+        if let Some(creds) = body.get_mut("credentials").and_then(Value::as_object_mut) {
+            creds.remove("dpop_key");
         }
     }
     Ok(axum::Json(body))
