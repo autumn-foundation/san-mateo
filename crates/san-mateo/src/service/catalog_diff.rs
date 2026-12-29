@@ -20,6 +20,7 @@ use crate::error::Result;
 use crate::policy;
 use crate::provider::{Catalog, Provider};
 use crate::settings::Settings;
+use crate::template::url_hosts;
 
 /// The verdict of a new catalog for one provider in use, from the best to
 /// the worst.
@@ -86,6 +87,12 @@ impl CatalogVerdict {
 /// A host is the text between `://` and the first `/`, `?` or `#`, with
 /// no user part and no port, in lower case. A host that a template sets,
 /// for example `${connectionConfig.subdomain}.example.com`, stays as text.
+/// Each `||` part of a template gives a host.
+///
+/// When the text does not show for certain which host the HTTP client uses,
+/// the entry is the full text of the URL. For example, the client reads
+/// `https://a.test\@b.test/` as the host `a.test`. Thus a new URL of this
+/// kind is always a new host.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostChange {
     /// The hosts that only the new entry has.
@@ -162,21 +169,9 @@ impl CatalogDiff {
     }
 }
 
-/// The hosts of a URL template. See [`HostChange`].
-fn template_host(url: &str) -> Option<String> {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..end];
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = match host.rsplit_once(':') {
-        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
-        _ => host,
-    };
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
-}
-
+/// The hosts of the URL templates. See [`HostChange`].
 fn hosts<'a>(urls: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
-    urls.into_iter().filter_map(template_host).collect()
+    urls.into_iter().flat_map(url_hosts).collect()
 }
 
 /// The three host sets of an entry: secret, token and user hosts. A
@@ -323,12 +318,26 @@ fn plural(n: usize, word: &str) -> String {
     }
 }
 
+/// `text` with each control character escaped, so that a URL cannot add a
+/// line to the text of the diff.
+fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn write_hosts(f: &mut fmt::Formatter<'_>, kind: &str, change: &HostChange) -> fmt::Result {
     for h in &change.added {
-        writeln!(f, "    {kind} host + {h}")?;
+        writeln!(f, "    {kind} host + {}", one_line(h))?;
     }
     for h in &change.removed {
-        writeln!(f, "    {kind} host - {h}")?;
+        writeln!(f, "    {kind} host - {}", one_line(h))?;
     }
     Ok(())
 }
@@ -390,31 +399,6 @@ impl fmt::Display for CatalogDiff {
 mod tests {
     use super::*;
     use crate::provider::AuthMode;
-
-    #[test]
-    fn template_hosts() {
-        assert_eq!(
-            template_host("https://a.example.com/x?y#z").as_deref(),
-            Some("a.example.com")
-        );
-        assert_eq!(
-            template_host("https://u:p@A.Example.com:8443").as_deref(),
-            Some("a.example.com")
-        );
-        assert_eq!(
-            template_host("https://${connectionConfig.host}/token").as_deref(),
-            Some("${connectionconfig.host}")
-        );
-        assert_eq!(
-            template_host("${connectionConfig.instance_url}/services").as_deref(),
-            Some("${connectionconfig.instance_url}")
-        );
-        assert_eq!(
-            template_host("https://[::1]:80/x").as_deref(),
-            Some("[::1]")
-        );
-        assert_eq!(template_host("https:///x"), None);
-    }
 
     #[test]
     fn verdict_codes_round_trip() {

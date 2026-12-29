@@ -109,6 +109,23 @@ version change can break the API.
   (`policy::rate_window_charge`, proved with Verus), and the charge reads
   the time after the policy engine replies. `rate` is not in a release
   yet. (#196)
+- **The connect form asks only for what the provider needs.** The form
+  marked each credential field as required and ignored the field rules of
+  the catalog. A person with one API key could not submit the form of a
+  `BASIC` provider that takes the key as the user name (Stripe,
+  Greenhouse, Freshdesk and others), and a provider with an empty user name
+  (Affinity, Azure DevOps, Lemlist) could not connect at all. Now the form
+  leaves out a `hidden` field that has a default or is optional, uses the
+  catalog title, does not require a field that can be empty, and masks a
+  `secret` field. It also leaves out a connection config field that
+  `integrations_config_defaults` of the session sets. The connect calls
+  fill an empty credential field with its `default_value`. The form also
+  shows the catalog `description` as help text, a closed set of values
+  (`enum`) as a list, and the `prefix` and `suffix` around the input. An
+  RSA private key that lost its line breaks in a one-line input, or has
+  them as `\n` text, signs again. `FieldSchema`
+  has the new field `hidden`: add it to a struct literal that names each
+  field. (#225)
 - **A header value that is not ASCII goes through the proxy with `http`
   1.6.** `http` 1.6.0 refuses such text in `HeaderValue::from_str`. After
   a `cargo update`, `ReqwestTransport` refused a call with such a header
@@ -134,12 +151,27 @@ version change can break the API.
   URIs. Thus a CAEP `session-revoked` next to an event whose URI sorts
   before it got 202 and revoked nothing. Now a SET revokes when any of its
   events revokes. The receiver is not in a release yet. (#146)
+- **The root path of a provider goes through a hosted proxy.** `/proxy/`,
+  `/explain/proxy/` and `/grant/proxy/{key}/` gave 404 `unknown_route`, so
+  a call to `/` worked with an embedded San Mateo and failed with a hosted
+  one, also when `/grant/check` allowed it. Now they take `/`, with the
+  same scope, grant rules and call log as another path. `api::ROUTES` has
+  the three new routes. (#205)
 
 - **The audit export reads the grants of a page together.** `GET
   /audit/ocsf` read each grant of a page, and each grant above it, with
   its own statement: up to some hundred for one page. Now it sends one
   statement for each level of the longest grant chain. The events do not
   change. New `Store::get_grants`, with a default for a store of your own.
+- **A read child of a grant names only the read methods.** A child grant
+  or an exchanged grant with read access kept `POST` in `methods` when its
+  parent had it. `POST /grants/narrow` then refused the
+  `authorization_details` of that child with `invalid_body`. The proxy
+  always refused the `POST` call, so no access changes. Now the child keeps
+  only `GET`, `HEAD` and `OPTIONS` of the list.
+  `policy::grant_narrow_methods` takes the write access of the child, and
+  the Verus spec proves the rule. Method lists are not in a release yet.
+  (#198)
 
 ### Security
 
@@ -361,7 +393,9 @@ version change can break the API.
   gets a new host, so a deploy step can stop. It writes nothing.
   `SanMateo::catalog_diff`, `CatalogDiff` and `CatalogVerdict` in Rust.
   `policy::catalog_change` and `policy::catalog_blocks`, proved in Verus
-  never to hide a new host. ADR 0054.
+  never to hide a new host. A URL whose text does not show for certain
+  which host the HTTP client uses, for example one with a `\` before an
+  `@`, is a new host (issue #204). ADR 0054.
 - **Camel steps through a grant.** `SanMateoComponent::with_caller` takes a
   `ProviderCaller` in place of a `SanMateo`, so a `san-mateo:` step calls
   through a grant, in the same process or against a hosted San Mateo. The

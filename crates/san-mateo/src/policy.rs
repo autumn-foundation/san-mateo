@@ -645,6 +645,9 @@ pub const METHOD_DELETE: u16 = 64;
 pub const METHOD_OTHER: u16 = 128;
 /// The method mask of a grant with no method list: each method.
 pub const METHODS_ANY: u16 = 255;
+/// The method mask of the methods that only read: `GET`, `HEAD` and
+/// `OPTIONS`.
+pub const METHODS_READ: u16 = 7;
 
 /// Checks the method and the path of one call against one integration of
 /// a grant, and returns a `GRANT_*` verdict (ADR 0047).
@@ -666,11 +669,18 @@ pub const fn grant_detail_check(methods: u16, method: u16, path_ok: bool) -> u8 
 }
 
 /// Returns the method mask of a narrowed integration: the methods that
-/// both masks allow. The Verus spec proves that the result allows no
-/// method that the parent refuses.
+/// both masks allow, and only the read methods when `write` is false.
+///
+/// `write` is the write access of the narrowed integration. The Verus spec
+/// proves that the result allows no method that the parent refuses, and
+/// that a read integration names no method that writes.
 #[must_use]
-pub const fn grant_narrow_methods(parent: u16, asked: u16) -> u16 {
-    parent & asked
+pub const fn grant_narrow_methods(parent: u16, asked: u16, write: bool) -> u16 {
+    if write {
+        parent & asked
+    } else {
+        parent & asked & METHODS_READ
+    }
 }
 
 /// Path pattern segment: `*`, one segment of any text.

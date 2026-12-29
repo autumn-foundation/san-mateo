@@ -87,9 +87,10 @@ verdicts: `GRANT_METHOD` (403 `grant_method`), `GRANT_PATH` (403
 ### Narrowing
 
 A rule that a narrowing request omits keeps the rule of the parent. The
-child gets the methods that both allow (`grant_narrow_methods`), each
-asked pattern that a pattern of the parent covers (`path_glob_covers`),
-the tools that both name, and the fewer calls in the longer window. The
+child gets the methods that both allow, and only the read methods of
+those when it has no write access (`grant_narrow_methods`), each asked
+pattern that a pattern of the parent covers (`path_glob_covers`), the
+tools that both name, and the fewer calls in the longer window. The
 proxy checks each grant of the chain at each call, so the rules of the
 parent bind the child whatever the child stores.
 
@@ -118,9 +119,10 @@ paths and the rate window.
 
 - `grant_detail_check`: an allowed call has its method bit in the mask
   and a matched path.
-- `lemma_narrowed_methods_never_widen`, `lemma_read_methods_never_write`:
-  a narrowed mask allows no method that the parent refuses, and a read
-  mask allows no method that writes.
+- `lemma_narrowed_methods_never_widen`, `lemma_read_methods_never_write`,
+  `lemma_narrowed_read_never_writes`: a narrowed mask allows no method
+  that the parent refuses, a read mask allows no method that writes, and
+  the narrowed mask of a read integration is a read mask.
 - `path_glob_matches` and `path_glob_covers` equal their recursive specs.
   `lemma_glob_cover_is_sound`: when a pattern covers another, it matches
   each path that the other matches. `lemma_narrowed_paths_never_widen`
