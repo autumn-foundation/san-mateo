@@ -289,14 +289,13 @@ fn exchanged_integrations(
                     .find(|i| i.key == key)
                     .cloned()
                     .unwrap_or_else(|| GrantIntegration::new(key, true));
-                let mut out = match actor.and_then(|a| a.integrations.iter().find(|i| i.key == key))
-                {
+                let held = match actor.and_then(|a| a.integrations.iter().find(|i| i.key == key)) {
                     Some(rules) => narrow_rules(&base, rules),
                     None => base,
                 };
-                key.clone_into(&mut out.key);
-                out.write = class == FIT_WRITE;
-                out
+                // The class can be lower than the access of both, because
+                // the request can ask for less.
+                narrow_rules(&held, &GrantIntegration::new(key, class == FIT_WRITE))
             })
         })
         .collect()
@@ -923,6 +922,34 @@ mod tests {
         assert!(t.subject_ok("spiffe://example.org/agent"));
         assert!(!t.subject_ok("spiffe://example.org/agent/sub"));
         assert!(!t.subject_ok("spiffe://example.org/agen"));
+    }
+
+    #[test]
+    fn a_read_exchange_drops_the_methods_that_write() {
+        let methods = |m: &[&str]| Some(m.iter().map(|m| (*m).to_owned()).collect());
+        let parent = vec![GrantIntegration {
+            methods: methods(&["GET", "POST"]),
+            ..gi("github", true)
+        }];
+        let read = vec![GrantIntegration {
+            methods: methods(&["GET"]),
+            ..gi("github", false)
+        }];
+        // The scope asks for read access.
+        let asked = [gi("github", false)];
+        assert_eq!(
+            exchanged_integrations(&parent, None, Some(&asked)),
+            read,
+            "no actor"
+        );
+        let mut actor = spire();
+        assert_eq!(
+            exchanged_integrations(&parent, Some(&actor), Some(&asked)),
+            read
+        );
+        // The trust of the actor gives read access.
+        actor.integrations = vec![gi("github", false)];
+        assert_eq!(exchanged_integrations(&parent, Some(&actor), None), read);
     }
 
     #[test]

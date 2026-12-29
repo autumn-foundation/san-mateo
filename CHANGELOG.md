@@ -156,6 +156,15 @@ version change can break the API.
   its own statement: up to some hundred for one page. Now it sends one
   statement for each level of the longest grant chain. The events do not
   change. New `Store::get_grants`, with a default for a store of your own.
+- **A read child of a grant names only the read methods.** A child grant
+  or an exchanged grant with read access kept `POST` in `methods` when its
+  parent had it. `POST /grants/narrow` then refused the
+  `authorization_details` of that child with `invalid_body`. The proxy
+  always refused the `POST` call, so no access changes. Now the child keeps
+  only `GET`, `HEAD` and `OPTIONS` of the list.
+  `policy::grant_narrow_methods` takes the write access of the child, and
+  the Verus spec proves the rule. Method lists are not in a release yet.
+  (#198)
 
 ### Security
 
