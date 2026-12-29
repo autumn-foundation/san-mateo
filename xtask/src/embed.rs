@@ -380,4 +380,16 @@ mod tests {
         assert!(!plan(&moved, &AUTUMN).unwrap().config.unwrap().named);
         assert_eq!(plan(DOC, &EMBED).unwrap().config, None);
     }
+
+    #[test]
+    fn the_readme_installs_the_plugin_names_its_config_and_asks_it() {
+        let readme = fs::read_string(crate::repo_root().join("README.md")).unwrap();
+        let mut plan = plan(&readme, &AUTUMN).unwrap();
+        assert_eq!(
+            local_install(&mut plan.steps, Path::new("/r"), AUTUMN.krate),
+            1
+        );
+        assert!(plan.config.is_some_and(|c| c.named));
+        assert!(matches!(plan.steps.last(), Some(Step::Requests(_))));
+    }
 }
