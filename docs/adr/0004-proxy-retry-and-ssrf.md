@@ -42,7 +42,8 @@ did the call. A `POST` can then occur two times. Nango also accepts any
 - An end-user value that changes the host of a provider URL needs one of:
   an `allowed` list in the catalog, a `pattern` that fixes the domain, or a
   host in `proxy.allowed_hosts`. The check renders the URL with two probe
-  values and compares the last two host labels. The probe goes where the
+  values and compares the last two host labels. A URL that does not read the
+  value needs no check, also when it does not render yet. The probe goes where the
   template reads the value: in a key with dots (`tenant.host`), or in each
   value of an object (`tenant`). A pattern fixes the domain
   when it rejects the probe hosts `san-mateo-probe.invalid` and
@@ -50,7 +51,12 @@ did the call. A `POST` can then occur two times. Nango also accepts any
   two labels of its host, replaced by a probe host. Thus a pattern for a
   full URL, such as `^https://.*$`, does not fix the domain. A host that is
   not in the text of the value (numeric, percent-encoded or non-ASCII), or
-  a host with no dot, does not pass with a pattern. Values from the session defaults come from the developer.
+  a host with no dot, does not pass with a pattern. A pattern can have
+  look-around, as in the Nango catalog. A match that stops at the step limit
+  of the engine proves nothing, so the pattern does not fix the domain. The
+  Nango hostname pattern of `salesforce`, `salesforce-sandbox` and
+  `salesforce-cc` permits each domain but the Lightning domains. Thus an
+  end user needs `*.salesforce.com` in the allowed hosts. Values from the session defaults come from the developer.
   They need no check. An empty or null value sets no host, so it is a value
   not given: a browser form sends each empty field. Callback values (`redirect_uri_metadata`) get the same
   check before the token URL renders.

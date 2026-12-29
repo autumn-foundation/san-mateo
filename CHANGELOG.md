@@ -118,6 +118,17 @@ version change can break the API.
 
 ### Fixed
 
+- **A catalog pattern with a look-ahead checks its values.** Each
+  connection with a value for such a field got 500 `server_error`. In the
+  Nango catalog these are the hostnames of `salesforce`,
+  `salesforce-sandbox` and `salesforce-cc`. Now the patterns run on
+  `fancy-regex`, and a value that costs too many match steps is refused.
+  The catalog load logs a warning with the provider, the field and the
+  pattern for a pattern that is not valid. That Nango pattern permits each
+  domain, so a hostname from an end user also needs `*.salesforce.com` in
+  the allowed hosts (ADR 0004). The host check now skips a URL that does
+  not read the value. Before, the allowed hosts had no effect for a
+  provider whose base URL comes from the token reply. (#245)
 - **An empty optional field does not stop a connection.** A token request,
   a signed JWT or an authorization URL with a value from an optional
   catalog field (`optional: true`) failed with `missing value` when the
