@@ -40,6 +40,7 @@ pub use audit::{
 };
 mod connect;
 mod connections;
+mod discovery;
 mod functions;
 mod grant_rules;
 pub use grant_rules::{
@@ -64,6 +65,8 @@ pub use id_jag::{
 };
 mod integrations;
 mod mcp_auth;
+mod mcp_connect;
+pub use mcp_connect::{MCP_CLIENT_NAME, MCP_DYNAMIC_REGISTRATION, MCP_ISSUER};
 mod signals;
 mod transmitter;
 mod workload;
@@ -989,6 +992,8 @@ impl SanMateoBuilder {
                 sweep_after: std::sync::Mutex::new(None),
                 client_docs: std::sync::Mutex::new(HashMap::new()),
                 key_sets: std::sync::Mutex::new(HashMap::new()),
+                auth_servers: std::sync::Mutex::new(HashMap::new()),
+                dynamic_clients: std::sync::Mutex::new(HashMap::new()),
                 tasks: TaskTracker::new(),
                 owner,
                 policy,
@@ -1025,6 +1030,10 @@ pub(crate) struct Inner {
     pub(crate) client_docs: mcp_auth::ClientCache,
     /// Fetched key sets of ID-JAG issuers and clients, by URL.
     pub(crate) key_sets: id_jag::KeySetCache,
+    /// The metadata of discovered authorization servers.
+    pub(crate) auth_servers: discovery::ServerCache,
+    /// The clients of dynamic registrations.
+    pub(crate) dynamic_clients: discovery::DynamicClientCache,
     /// Background tasks: webhooks, refreshes, triggered syncs and grant
     /// calls.
     pub(crate) tasks: TaskTracker,

@@ -621,6 +621,23 @@ twilio:
             endpoints: [/2010-04-01/Accounts.json]
     docs: https://www.twilio.com/docs/usage/api#authenticate-with-http
 
+# -------------------------------------------------------------- MCP_OAUTH2
+
+mcp-generic:
+    display_name: MCP server
+    auth_mode: MCP_OAUTH2
+    categories: [mcp]
+    connection_config:
+        mcp_server_url:
+            type: string
+            title: MCP server URL
+            description: The full URL of the MCP server, from its documentation.
+            example: https://mcp.example.com/mcp
+            pattern: '^https?://\S+$'
+    proxy:
+        base_url: ${connectionConfig.mcp_server_url}
+    docs: https://modelcontextprotocol.io/specification/latest/basic/authorization
+
 # -------------------------------------------------------------------- NONE
 
 hacker-news:

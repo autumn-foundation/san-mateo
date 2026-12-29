@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::discovery::ClientAuthMethod;
 use crate::provider::AuthMode;
 use crate::secret::Secret;
 
@@ -83,6 +84,57 @@ pub struct OAuth1Credentials {
     pub raw: Value,
 }
 
+/// Where the client of an `MCP_OAUTH2` connection comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRegistration {
+    /// The client of the integration. Its secret stays in the integration.
+    Registered,
+    /// The client document that San Mateo publishes.
+    Document,
+    /// A dynamic client registration.
+    Dynamic,
+}
+
+/// The OAuth client of an `MCP_OAUTH2` connection. A refresh needs it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpClient {
+    /// Where the client comes from.
+    pub registration: ClientRegistration,
+    /// The issuer of the authorization server.
+    pub issuer: String,
+    /// The `resource` of the tokens (RFC 8707).
+    pub resource: String,
+    /// The client id.
+    pub client_id: String,
+    /// The client secret of a dynamic registration. It is never the secret
+    /// of the integration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<Secret>,
+    /// The client auth method of a dynamic registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<ClientAuthMethod>,
+}
+
+/// Credentials of a remote MCP server (`MCP_OAUTH2`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuth2Credentials {
+    /// The access token.
+    pub access_token: Secret,
+    /// The refresh token, if the server gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<Secret>,
+    /// The expiry instant, if the server gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    /// The token reply as it came from the server.
+    #[serde(default)]
+    pub raw: Value,
+    /// The client of the tokens. An import with no client does not refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<McpClient>,
+}
+
 /// The credentials of one connection.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -123,6 +175,9 @@ pub enum Credentials {
     /// OAuth 1.0a.
     #[serde(rename = "OAUTH1")]
     OAuth1(OAuth1Credentials),
+    /// A token of a remote MCP server.
+    #[serde(rename = "MCP_OAUTH2")]
+    McpOAuth2(McpOAuth2Credentials),
 }
 
 impl std::fmt::Debug for Credentials {
@@ -135,6 +190,7 @@ impl std::fmt::Debug for Credentials {
         }
         match self {
             Self::OAuth2(c) => d.field("has_refresh_token", &c.refresh_token.is_some()),
+            Self::McpOAuth2(c) => d.field("has_refresh_token", &c.refresh_token.is_some()),
             Self::OAuth2ClientCredentials(c) => d.field("client_id", &c.client_id),
             Self::Basic { username, .. } => d.field("username", username),
             Self::TwoStep(_) | Self::Jwt(_) | Self::App(_) | Self::OAuth1(_) => {
@@ -160,6 +216,7 @@ impl Credentials {
             Self::Jwt(_) => AuthMode::Jwt,
             Self::App(_) => AuthMode::App,
             Self::OAuth1(_) => AuthMode::OAuth1,
+            Self::McpOAuth2(_) => AuthMode::McpOAuth2,
         }
     }
 
@@ -171,12 +228,13 @@ impl Credentials {
             Self::OAuth2ClientCredentials(c) => c.expires_at,
             Self::TwoStep(c) | Self::Jwt(c) => c.expires_at,
             Self::App(c) => c.expires_at,
+            Self::McpOAuth2(c) => c.expires_at,
             _ => None,
         }
     }
 
     /// Returns the bearer token for the token modes: `OAuth2`, client
-    /// credentials, `TWO_STEP`, `JWT` and `APP`.
+    /// credentials, `TWO_STEP`, `JWT`, `APP` and `MCP_OAUTH2`.
     #[must_use]
     pub fn bearer_token(&self) -> Option<&str> {
         match self {
@@ -184,6 +242,7 @@ impl Credentials {
             Self::OAuth2ClientCredentials(c) => Some(c.token.expose()),
             Self::TwoStep(c) | Self::Jwt(c) => Some(c.token.expose()),
             Self::App(c) => Some(c.access_token.expose()),
+            Self::McpOAuth2(c) => Some(c.access_token.expose()),
             _ => None,
         }
     }
@@ -193,6 +252,7 @@ impl Credentials {
     pub fn refresh_token(&self) -> Option<&str> {
         match self {
             Self::OAuth2(c) => c.refresh_token.as_ref().map(Secret::expose),
+            Self::McpOAuth2(c) => c.refresh_token.as_ref().map(Secret::expose),
             _ => None,
         }
     }
@@ -227,6 +287,10 @@ impl Credentials {
                 json!({"accessToken": c.token.expose(), "credentials": creds})
             }
             Self::App(c) => json!({
+                "accessToken": c.access_token.expose(),
+                "credentials": {"access_token": c.access_token.expose(), "raw": c.raw},
+            }),
+            Self::McpOAuth2(c) => json!({
                 "accessToken": c.access_token.expose(),
                 "credentials": {"access_token": c.access_token.expose(), "raw": c.raw},
             }),

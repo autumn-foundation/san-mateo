@@ -1705,6 +1705,62 @@ pub const fn catalog_blocks(verdict: u8) -> bool {
     verdict >= CATALOG_BREAKS
 }
 
+/// OAuth client choice: no way to get a client. The developer must act.
+pub const OAUTH_CLIENT_NONE: u8 = 0;
+/// OAuth client choice: the client of the integration.
+pub const OAUTH_CLIENT_REGISTERED: u8 = 1;
+/// OAuth client choice: refused. The client of the integration belongs to
+/// another authorization server.
+pub const OAUTH_CLIENT_WRONG_ISSUER: u8 = 2;
+/// OAuth client choice: the published client document.
+pub const OAUTH_CLIENT_DOCUMENT: u8 = 3;
+/// OAuth client choice: dynamic client registration.
+pub const OAUTH_CLIENT_DYNAMIC: u8 = 4;
+
+/// Returns `true` when a callback comes from the authorization server of
+/// its flow, as far as `iss` tells (RFC 9207, ADR 0064).
+///
+/// `supported`: the server says that it always sends `iss`. `present`: the
+/// callback has one. `equal`: it is the issuer of the flow.
+#[must_use]
+pub const fn iss_accepted(supported: bool, present: bool, equal: bool) -> bool {
+    if present { equal } else { !supported }
+}
+
+/// Chooses the client of a flow with an authorization server that San Mateo
+/// discovered, and returns an `OAUTH_CLIENT_*` value (ADR 0064).
+///
+/// `registered`: the integration has a client. `issuer_match`: that client
+/// belongs to this server. `document`: the server reads client documents
+/// and San Mateo can publish one. `dynamic_on`: the integration permits
+/// dynamic registration. `dynamic_offered`: the server has it.
+#[must_use]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the Verus spec states the choice over plain values; the body must match it"
+)]
+pub const fn oauth_client_choice(
+    registered: bool,
+    issuer_match: bool,
+    document: bool,
+    dynamic_on: bool,
+    dynamic_offered: bool,
+) -> u8 {
+    if registered {
+        if issuer_match {
+            OAUTH_CLIENT_REGISTERED
+        } else {
+            OAUTH_CLIENT_WRONG_ISSUER
+        }
+    } else if document {
+        OAUTH_CLIENT_DOCUMENT
+    } else if dynamic_on && dynamic_offered {
+        OAUTH_CLIENT_DYNAMIC
+    } else {
+        OAUTH_CLIENT_NONE
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2085,6 +2141,27 @@ mod tests {
             u64::MAX - 1,
             "a finite forecast never reads as no end"
         );
+    }
+
+    #[test]
+    fn iss_is_required_only_from_a_server_that_sends_it() {
+        assert!(iss_accepted(true, true, true));
+        assert!(!iss_accepted(true, true, false));
+        assert!(!iss_accepted(true, false, false));
+        assert!(iss_accepted(false, false, false));
+        assert!(iss_accepted(false, true, true));
+        assert!(!iss_accepted(false, true, false));
+    }
+
+    #[test]
+    fn oauth_client_choice_cases() {
+        let c = oauth_client_choice;
+        assert_eq!(c(true, true, true, true, true), OAUTH_CLIENT_REGISTERED);
+        assert_eq!(c(true, false, true, true, true), OAUTH_CLIENT_WRONG_ISSUER);
+        assert_eq!(c(false, false, true, true, true), OAUTH_CLIENT_DOCUMENT);
+        assert_eq!(c(false, false, false, true, true), OAUTH_CLIENT_DYNAMIC);
+        assert_eq!(c(false, false, false, false, true), OAUTH_CLIENT_NONE);
+        assert_eq!(c(false, false, false, true, false), OAUTH_CLIENT_NONE);
     }
 
     #[test]
@@ -2494,6 +2571,8 @@ mod tests {
             "agent_access",
             "rehearsal_call",
             "key_state",
+            "iss_accepted",
+            "oauth_client_choice",
             "catalog_change",
             "catalog_blocks",
         ] {

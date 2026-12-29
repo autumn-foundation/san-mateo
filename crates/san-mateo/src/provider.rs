@@ -51,6 +51,9 @@ pub enum AuthMode {
     App,
     /// OAuth 1.0a.
     OAuth1,
+    /// Sign-in to a remote MCP server. San Mateo discovers the OAuth server
+    /// (ADR 0064).
+    McpOAuth2,
     /// A mode that San Mateo reads but does not support.
     Other(String),
 }
@@ -75,6 +78,7 @@ impl AuthMode {
             Self::Jwt => "JWT",
             Self::App => "APP",
             Self::OAuth1 => "OAUTH1",
+            Self::McpOAuth2 => "MCP_OAUTH2",
             Self::Other(s) => s,
         }
     }
@@ -98,6 +102,7 @@ impl AuthMode {
             "JWT" => Self::Jwt,
             "APP" => Self::App,
             "OAUTH1" => Self::OAuth1,
+            "MCP_OAUTH2" => Self::McpOAuth2,
             other => Self::Other(other.to_owned()),
         }
     }
@@ -1202,6 +1207,7 @@ two-step:
             ("JWT", AuthMode::Jwt, true),
             ("APP", AuthMode::App, true),
             ("OAUTH1", AuthMode::OAuth1, true),
+            ("MCP_OAUTH2", AuthMode::McpOAuth2, true),
             ("TBA", AuthMode::Other("TBA".into()), false),
         ] {
             assert_eq!(AuthMode::parse(s), m);
@@ -1246,6 +1252,7 @@ two-step:
             AuthMode::ApiKey,
             AuthMode::Basic,
             AuthMode::None,
+            AuthMode::McpOAuth2,
         ] {
             assert!(c.iter().any(|p| p.auth_mode == mode), "{mode:?}");
         }

@@ -41,6 +41,7 @@ pub mod caller;
 pub mod clock;
 pub mod credentials;
 pub mod crypto;
+pub mod discovery;
 pub mod dpop;
 pub mod error;
 pub mod functions;

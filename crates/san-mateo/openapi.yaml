@@ -209,7 +209,12 @@ paths:
                     of a GitHub App. `own_callback`: `"true"` gives the
                     integration its own OAuth callback URL,
                     `/oauth/callback/{key}`. Another value than `"true"` or
-                    `"false"` gives 400.
+                    `"false"` gives 400. For `MCP_OAUTH2`: `mcp_issuer` is
+                    the issuer of the authorization server that the
+                    `client_id` belongs to, `mcp_dynamic_registration`
+                    (`"true"` or `"false"`, the default) permits dynamic
+                    client registration, and `mcp_client_name` is the name
+                    that the authorization server shows.
                   additionalProperties: { type: string }
                 allow_unverified_webhooks: { type: boolean, description: Forward provider webhooks that San Mateo cannot check. }
       responses:
@@ -270,7 +275,12 @@ paths:
                     of a GitHub App. `own_callback`: `"true"` gives the
                     integration its own OAuth callback URL,
                     `/oauth/callback/{key}`. Another value than `"true"` or
-                    `"false"` gives 400.
+                    `"false"` gives 400. For `MCP_OAUTH2`: `mcp_issuer` is
+                    the issuer of the authorization server that the
+                    `client_id` belongs to, `mcp_dynamic_registration`
+                    (`"true"` or `"false"`, the default) permits dynamic
+                    client registration, and `mcp_client_name` is the name
+                    that the authorization server shows.
                   additionalProperties: { type: string }
                 allow_unverified_webhooks: { type: boolean, description: Forward provider webhooks that San Mateo cannot check. }
       responses:
@@ -475,7 +485,7 @@ paths:
     get:
       tags: [Connect]
       operationId: oauthConnect
-      summary: Starts an OAUTH2, OAUTH1 or APP (GitHub App install) flow. Replies 302 to the provider.
+      summary: Starts an OAUTH2, MCP_OAUTH2, OAUTH1 or APP (GitHub App install) flow. Replies 302 to the provider.
       security: []
       parameters:
         - $ref: "#/components/parameters/IntegrationKey"
@@ -496,7 +506,10 @@ paths:
           description: >-
             Redirect to the provider. The `Set-Cookie` header binds the flow
             to this browser (`HttpOnly`, `SameSite=Lax`, path
-            `/oauth/callback`). The callback requires the cookie.
+            `/oauth/callback`). The callback requires the cookie. For
+            `MCP_OAUTH2`, San Mateo first discovers the authorization server.
+            A failure gives 502 `discovery_failed` or
+            `client_registration_failed`.
           headers:
             Set-Cookie: { schema: { type: string } }
         "400": { $ref: "#/components/responses/BrowserError" }
@@ -589,6 +602,87 @@ paths:
         "403": { $ref: "#/components/responses/ResultPageError" }
         "404": { $ref: "#/components/responses/ResultPageError" }
         "502": { $ref: "#/components/responses/ResultPageError" }
+  /oauth/callback/{key}/{issuer_tag}:
+    get:
+      tags: [Connect]
+      operationId: oauthCallbackOfIssuer
+      summary: The OAuth redirect of one authorization server of an MCP_OAUTH2 integration.
+      description: >-
+        The same as `GET /oauth/callback`, for one authorization server. An
+        `MCP_OAUTH2` flow with the published client document or with a
+        dynamic client ends here. It ends only a flow with that issuer, so a
+        hostile server does not get a code of another one (ADR 0064).
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/IntegrationKey"
+        - name: issuer_tag
+          in: path
+          required: true
+          description: The first 32 hex characters of the SHA-256 of the issuer.
+          schema: { type: string, pattern: "^[0-9a-f]{32}$" }
+        - { name: code, in: query, schema: { type: string } }
+        - { name: iss, in: query, description: The issuer (RFC 9207)., schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+        - { name: error, in: query, schema: { type: string } }
+        - name: sm_returned
+          in: query
+          description: Set by the redirect to the server URL. It stops a second redirect.
+          schema: { type: string }
+      responses:
+        "200":
+          description: The result page.
+          content:
+            text/html:
+              schema: { type: string }
+        "302":
+          description: >-
+            Redirect to the callback of the server URL, with the same query
+            and `sm_returned=1`.
+        "400": { $ref: "#/components/responses/ResultPageError" }
+        "401": { $ref: "#/components/responses/ResultPageError" }
+        "403": { $ref: "#/components/responses/ResultPageError" }
+        "404": { $ref: "#/components/responses/ResultPageError" }
+        "502": { $ref: "#/components/responses/ResultPageError" }
+  /oauth/client/{env}/{key}/{issuer_tag}:
+    get:
+      tags: [Connect]
+      operationId: oauthClientDocument
+      summary: The OAuth client metadata document of an MCP_OAUTH2 integration.
+      description: >-
+        An authorization server that reads client metadata documents gets the
+        client of San Mateo here. The URL is the `client_id`. The document
+        has no secret.
+      security: []
+      parameters:
+        - name: env
+          in: path
+          required: true
+          description: The environment name.
+          schema: { type: string }
+        - $ref: "#/components/parameters/IntegrationKey"
+        - name: issuer_tag
+          in: path
+          required: true
+          description: The first 32 hex characters of the SHA-256 of the issuer.
+          schema: { type: string, pattern: "^[0-9a-f]{32}$" }
+      responses:
+        "200":
+          description: The client metadata.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [client_id, client_name, redirect_uris]
+                properties:
+                  client_id: { type: string, format: uri }
+                  client_name: { type: string }
+                  client_uri: { type: string }
+                  application_type: { type: string, enum: [web, native] }
+                  redirect_uris: { type: array, items: { type: string } }
+                  grant_types: { type: array, items: { type: string } }
+                  response_types: { type: array, items: { type: string } }
+                  token_endpoint_auth_method: { type: string }
+        "404": { $ref: "#/components/responses/Error" }
   /oauth2/auth/{key}:
     post:
       tags: [Connect]
@@ -4097,7 +4191,7 @@ components:
       required: [type]
       description: Nango-compatible credentials. The fields depend on `type`.
       properties:
-        type: { type: string, enum: [OAUTH2, OAUTH2_CC, API_KEY, BASIC, NONE] }
+        type: { type: string, enum: [OAUTH2, OAUTH2_CC, API_KEY, BASIC, NONE, TWO_STEP, JWT, APP, OAUTH1, MCP_OAUTH2] }
       additionalProperties: true
     ConnectionSummary:
       type: object

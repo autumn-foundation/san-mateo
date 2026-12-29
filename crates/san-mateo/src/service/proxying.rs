@@ -14,7 +14,7 @@ use crate::functions::PaginateOptions;
 use crate::model::ConnectionKey;
 use crate::paginate::Paginator;
 use crate::policy::{self, Outcome, RetryRule, Step};
-use crate::provider::Provider;
+use crate::provider::{AuthMode, Provider};
 use crate::proxy::{self as px, ProxyRequest, ProxyResponse};
 use crate::store::{GrantCharge, GrantRow};
 use crate::transport::{HttpRequest, HttpResponse, TransportError};
@@ -81,14 +81,23 @@ impl SanMateo {
         };
         let mut query = px::provider_query(provider, &vars)?;
         query.extend(request.params.iter().cloned());
-        let url = px::upstream_url(
-            &base,
-            &request.endpoint,
-            &query,
-            provider_base.ok().flatten().as_deref(),
-            is_override,
-            &self.inner.config.proxy,
-        )?;
+        let root = (provider.auth_mode == AuthMode::McpOAuth2 && !is_override)
+            .then(|| px::mcp_root_url(&base, &request.endpoint))
+            .flatten();
+        let url = if let Some(root) = root {
+            let url = px::add_query(&root, &query)?;
+            px::check_upstream(&url, None, false, &self.inner.config.proxy)?;
+            url
+        } else {
+            px::upstream_url(
+                &base,
+                &request.endpoint,
+                &query,
+                provider_base.ok().flatten().as_deref(),
+                is_override,
+                &self.inner.config.proxy,
+            )?
+        };
         let headers = px::merge_headers(
             px::provider_headers(provider, &vars)?,
             px::auth_headers(&conn.credentials, provider),
@@ -100,6 +109,7 @@ impl SanMateo {
     pub(super) const fn can_refresh(conn: &Connection) -> bool {
         match &conn.credentials {
             crate::Credentials::OAuth2(o) => o.refresh_token.is_some(),
+            crate::Credentials::McpOAuth2(m) => m.refresh_token.is_some() && m.client.is_some(),
             crate::Credentials::OAuth2ClientCredentials(_)
             | crate::Credentials::TwoStep(_)
             | crate::Credentials::Jwt(_)

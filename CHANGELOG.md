@@ -8,6 +8,19 @@ version change can break the API.
 
 ### Added
 
+- **Sign-in to remote MCP servers.** New auth mode `MCP_OAUTH2` and built-in
+  provider `mcp-generic`. San Mateo discovers the authorization server of an
+  MCP server, signs the end user in with PKCE and `resource`, keeps the token
+  and refreshes it. The client is the one of the integration (pinned with
+  `custom.mcp_issuer`), else a client document that San Mateo publishes at
+  `/oauth/client/{env}/{key}/{issuer_tag}`, else a dynamic registration when
+  `custom.mcp_dynamic_registration` is `"true"` (default off). Each
+  authorization server has its own callback,
+  `/oauth/callback/{key}/{issuer_tag}`. In this mode `/proxy/` sends to the
+  exact server URL. The enums `AuthMode` and `Credentials` have the new
+  variant `McpOAuth2`: a `match` on them needs a new arm. New module
+  `discovery`, `oauth2::client_request`, `policy::iss_accepted` and
+  `policy::oauth_client_choice` (proved with Verus). ADR 0064.
 - **Integration delete impact.** `GET /integrations/{key}/delete-impact`
   (scope `environment:integrations:delete`, MCP tool
   `integrations_delete_impact`, `SanMateo::integration_delete_impact`)

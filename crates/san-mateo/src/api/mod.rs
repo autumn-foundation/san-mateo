@@ -131,6 +131,8 @@ pub const ROUTES: &[RouteSpec] = &[
     open("GET", "/oauth/connect/{key}"),
     open("GET", "/oauth/callback"),
     open("GET", "/oauth/callback/{key}"),
+    open("GET", "/oauth/callback/{key}/{issuer_tag}"),
+    open("GET", "/oauth/client/{env}/{key}/{issuer_tag}"),
     open("POST", "/oauth2/auth/{key}"),
     open("POST", "/api-auth/api-key/{key}"),
     open("POST", "/api-auth/basic/{key}"),
@@ -362,6 +364,14 @@ pub fn router(san: SanMateo) -> Router {
         .route("/oauth/connect/{key}", get(oauth_connect))
         .route("/oauth/callback", get(html::oauth_callback))
         .route("/oauth/callback/{key}", get(html::oauth_callback_of))
+        .route(
+            "/oauth/callback/{key}/{issuer_tag}",
+            get(html::oauth_callback_of_issuer),
+        )
+        .route(
+            "/oauth/client/{env}/{key}/{issuer_tag}",
+            get(client_document),
+        )
         .route("/oauth2/auth/{key}", post(connect_client_credentials))
         .route("/api-auth/api-key/{key}", post(connect_api_key))
         .route("/api-auth/basic/{key}", post(connect_basic))
@@ -1472,6 +1482,15 @@ async fn oauth_connect(
     }
 }
 
+/// `GET /oauth/client/{env}/{key}/{issuer_tag}`: the client document that an
+/// authorization server reads (ADR 0064). It has no secret.
+async fn client_document(
+    State(san): State<SanMateo>,
+    Path((env, key, tag)): Path<(String, String, String)>,
+) -> ApiResult<axum::Json<crate::discovery::ClientMetadata>> {
+    Ok(axum::Json(san.client_document(&env, &key, &tag).await?))
+}
+
 /// Starts the OAuth flow and gives the 302 to the provider. The cookie binds
 /// the flow to this browser: the callback requires it.
 async fn oauth_redirect(
@@ -1711,6 +1730,13 @@ async fn get_connection(
             if let Some(v) = body.get_mut(field) {
                 strip_refresh_tokens(v);
             }
+        }
+        // The secret of a dynamic client only helps to refresh.
+        if let Some(client) = body
+            .pointer_mut("/credentials/client")
+            .and_then(Value::as_object_mut)
+        {
+            client.remove("client_secret");
         }
     }
     Ok(axum::Json(body))
