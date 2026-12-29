@@ -75,6 +75,16 @@ proofs:
   When the grant expires before the first send, the call is refused as
   `grant_expired`. A revocation between the admission and the first send
   does not stop that send: a check there costs a store read for each call.
+- Each grant call runs in a tracked task (issue 190), as a token refresh
+  does. The log entry comes after the reply of the provider, and the
+  server drops a request when its client hangs up. Without the task, an
+  agent could write and keep the call out of the log. A hang-up now means:
+  the first send goes out and gets its entry, with the status of the
+  provider. A retry does not go out, a wait before a retry ends, and the
+  entry has the last reply. A tool call runs to its end. A shutdown waits
+  for these tasks, for the drain time at most. A process that stops
+  before then, for example on SIGKILL, still loses the entry. Then `uses`
+  is higher than the number of entries.
 - A child grant does not store the integrations of its chain again. The
   proxy reads the chain at each call. `MAX_GRANT_DEPTH` (8) bounds that
   read.

@@ -152,6 +152,14 @@ version change can break the API.
   (`bad header value`), and the proxy routes dropped such a header of the
   provider, for example a `Content-Disposition` with `résumé.pdf`. Now both
   accept it with each `http` 1.x release.
+- **A grant call whose client hangs up is in the call log.** The entry came
+  after the reply of the provider, in the task of the request, and the
+  server drops that task when the client goes away. Thus the write of an
+  agent with a short time-out reached the provider, but `GET
+  /grants/{id}/calls` and `GET /audit/ocsf` did not show it. Now
+  `SanMateo::grant_proxy` and `SanMateo::grant_tool` run each call in a
+  task that `SanMateo::flush` waits for. After a hang-up, the first send
+  still goes out and a retry does not. A tool runs to its end. (#190)
 - **A callback URL on another host or path connects again.** In an
   environment whose OAuth callback URL (`SAN_MATEO_<ENV>_CALLBACK_URL`,
   `callback_url`) is not below the server URL, each `OAUTH2`, `OAUTH1` and

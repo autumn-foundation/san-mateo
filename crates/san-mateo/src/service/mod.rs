@@ -1025,7 +1025,8 @@ pub(crate) struct Inner {
     pub(crate) client_docs: mcp_auth::ClientCache,
     /// Fetched key sets of ID-JAG issuers and clients, by URL.
     pub(crate) key_sets: id_jag::KeySetCache,
-    /// Background tasks: webhooks, refreshes and triggered syncs.
+    /// Background tasks: webhooks, refreshes, triggered syncs and grant
+    /// calls.
     pub(crate) tasks: TaskTracker,
     /// The lease owner id of this process.
     pub(crate) owner: String,
@@ -1148,7 +1149,8 @@ impl SanMateo {
             .is_ok()
     }
 
-    /// Waits for background tasks (webhooks, refreshes and syncs) to end.
+    /// Waits for background tasks (webhooks, refreshes, syncs and grant
+    /// calls) to end.
     pub async fn flush(&self) {
         /// Opens the tracker again, also when the wait stops early.
         struct Reopen<'a>(&'a TaskTracker);
