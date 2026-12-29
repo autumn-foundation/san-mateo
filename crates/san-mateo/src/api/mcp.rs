@@ -192,6 +192,20 @@ pub const TOOLS: &[Tool] = &[
         },
     },
     Tool {
+        name: "connections_check",
+        description: "Asks the provider if it still accepts the credentials of a connection. The verdict is accepted, rejected, forbidden, unknown or unsupported.",
+        route: Some(("POST", "/connections/{id}/check")),
+        schema: || {
+            obj(
+                &json!({
+                    "integration_id": {"type": "string"},
+                    "connection_id": {"type": "string"},
+                }),
+                &["integration_id", "connection_id"],
+            )
+        },
+    },
+    Tool {
         name: "connections_get",
         description: "Gets a connection with its credentials. Refresh tokens are not in the reply.",
         route: Some(("GET", "/connections/{id}")),
@@ -549,7 +563,7 @@ fn connection_headers(args: &Map<String, Value>) -> Result<Vec<(String, String)>
     ])
 }
 
-/// The plans of the tools that run functions, syncs and the proxy.
+/// The plans of the tools that run functions, syncs, checks and the proxy.
 fn plan_run(name: &str, args: &Map<String, Value>) -> Result<Call, RpcError> {
     Ok(match name {
         "actions_trigger" => Call {
@@ -611,6 +625,19 @@ fn plan_run(name: &str, args: &Map<String, Value>) -> Result<Call, RpcError> {
                 ..Call::new("POST", "/sync/rehearse")
             }
         }
+        "connections_check" => Call {
+            query: vec![(
+                "provider_config_key".to_owned(),
+                str_arg(args, "integration_id")?.to_owned(),
+            )],
+            ..Call::new(
+                "POST",
+                format!(
+                    "/connections/{}/check",
+                    seg(str_arg(args, "connection_id")?)
+                ),
+            )
+        },
         "proxy_request" => proxy_call(args, connection_headers(args)?, "/proxy")?,
         "proxy_explain" => proxy_call(args, connection_headers(args)?, "/explain/proxy")?,
         "webhook_explain" => webhook_call(args)?,
