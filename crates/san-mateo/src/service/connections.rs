@@ -119,6 +119,10 @@ fn list_metadata(v: Value) -> Map<String, Value> {
 pub(super) fn refreshable(c: &Credentials) -> bool {
     match c {
         Credentials::OAuth2(o) => o.refresh_token.as_ref().is_some_and(|t| !t.is_empty()),
+        Credentials::McpOAuth2(m) => {
+            m.client.is_some() && m.refresh_token.as_ref().is_some_and(|t| !t.is_empty())
+        }
+        Credentials::AtprotoOAuth2(a) => a.refresh_token.as_ref().is_some_and(|t| !t.is_empty()),
         Credentials::OAuth2ClientCredentials(_)
         | Credentials::TwoStep(_)
         | Credentials::Jwt(_)
@@ -749,6 +753,10 @@ impl SanMateo {
                     expires_at: reply.expires_at,
                     raw: reply.raw,
                 }))
+            }
+            Credentials::McpOAuth2(old) => self.mcp_refresh_credentials(row, provider, old).await,
+            Credentials::AtprotoOAuth2(old) => {
+                self.atproto_refresh_credentials(row, provider, old).await
             }
             Credentials::OAuth2ClientCredentials(old) => {
                 let integration = self
