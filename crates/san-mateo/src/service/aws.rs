@@ -1,4 +1,4 @@
-//! The `AWS_SIGV4` mode (ADR 0064): the keys of a role in the account of the
+//! The `AWS_SIGV4` mode (ADR 0065): the keys of a role in the account of the
 //! end user, or access keys that the end user gives.
 //!
 //! The integration selects the form. With a client id and a client secret

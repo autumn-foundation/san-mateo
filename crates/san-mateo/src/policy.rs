@@ -1705,6 +1705,109 @@ pub const fn catalog_blocks(verdict: u8) -> bool {
     verdict >= CATALOG_BREAKS
 }
 
+/// OAuth client choice: no way to get a client. The developer must act.
+pub const OAUTH_CLIENT_NONE: u8 = 0;
+/// OAuth client choice: the client of the integration.
+pub const OAUTH_CLIENT_REGISTERED: u8 = 1;
+/// OAuth client choice: refused. The client of the integration belongs to
+/// another authorization server.
+pub const OAUTH_CLIENT_WRONG_ISSUER: u8 = 2;
+/// OAuth client choice: the published client document.
+pub const OAUTH_CLIENT_DOCUMENT: u8 = 3;
+/// OAuth client choice: dynamic client registration.
+pub const OAUTH_CLIENT_DYNAMIC: u8 = 4;
+
+/// Returns `true` when a callback comes from the authorization server of
+/// its flow, as far as `iss` tells (RFC 9207, ADR 0064).
+///
+/// `supported`: the server says that it always sends `iss`. `present`: the
+/// callback has one. `equal`: it is the issuer of the flow.
+#[must_use]
+pub const fn iss_accepted(supported: bool, present: bool, equal: bool) -> bool {
+    if present { equal } else { !supported }
+}
+
+/// AT Protocol session: accepted.
+pub const ATPROTO_ACCEPT: u8 = 0;
+/// AT Protocol session: refused. The token is not bound to a key.
+pub const ATPROTO_NOT_DPOP: u8 = 1;
+/// AT Protocol session: refused. The token has no `atproto` scope, so its
+/// account id has no meaning.
+pub const ATPROTO_NO_SCOPE: u8 = 2;
+/// AT Protocol session: refused. The token is for another account than the
+/// one that the flow or the connection is for.
+pub const ATPROTO_WRONG_ACCOUNT: u8 = 3;
+/// AT Protocol session: refused. The server that gave the token is not the
+/// server of the account.
+pub const ATPROTO_WRONG_SERVER: u8 = 4;
+
+/// Checks a token reply of an AT Protocol server, and returns an
+/// `ATPROTO_*` verdict (ADR 0066).
+///
+/// `dpop`: the token is bound to the key of the connection. `scope`: the
+/// token has the `atproto` scope. `expected`: the flow or the connection has
+/// an account already. `same_account`: the token is for that account.
+/// `own_server`: the identity of the account names this server.
+#[must_use]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    clippy::if_not_else,
+    reason = "the Verus spec states the check over plain values; the body must match it"
+)]
+pub const fn atproto_session_check(
+    dpop: bool,
+    scope: bool,
+    expected: bool,
+    same_account: bool,
+    own_server: bool,
+) -> u8 {
+    if !dpop {
+        ATPROTO_NOT_DPOP
+    } else if !scope {
+        ATPROTO_NO_SCOPE
+    } else if expected && !same_account {
+        ATPROTO_WRONG_ACCOUNT
+    } else if !own_server {
+        ATPROTO_WRONG_SERVER
+    } else {
+        ATPROTO_ACCEPT
+    }
+}
+
+/// Chooses the client of a flow with an authorization server that San Mateo
+/// discovered, and returns an `OAUTH_CLIENT_*` value (ADR 0064).
+///
+/// `registered`: the integration has a client. `issuer_match`: that client
+/// belongs to this server. `document`: the server reads client documents
+/// and San Mateo can publish one. `dynamic_on`: the integration permits
+/// dynamic registration. `dynamic_offered`: the server has it.
+#[must_use]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the Verus spec states the choice over plain values; the body must match it"
+)]
+pub const fn oauth_client_choice(
+    registered: bool,
+    issuer_match: bool,
+    document: bool,
+    dynamic_on: bool,
+    dynamic_offered: bool,
+) -> u8 {
+    if registered {
+        if issuer_match {
+            OAUTH_CLIENT_REGISTERED
+        } else {
+            OAUTH_CLIENT_WRONG_ISSUER
+        }
+    } else if document {
+        OAUTH_CLIENT_DOCUMENT
+    } else if dynamic_on && dynamic_offered {
+        OAUTH_CLIENT_DYNAMIC
+    } else {
+        OAUTH_CLIENT_NONE
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2085,6 +2188,43 @@ mod tests {
             u64::MAX - 1,
             "a finite forecast never reads as no end"
         );
+    }
+
+    #[test]
+    fn iss_is_required_only_from_a_server_that_sends_it() {
+        assert!(iss_accepted(true, true, true));
+        assert!(!iss_accepted(true, true, false));
+        assert!(!iss_accepted(true, false, false));
+        assert!(iss_accepted(false, false, false));
+        assert!(iss_accepted(false, true, true));
+        assert!(!iss_accepted(false, true, false));
+    }
+
+    #[test]
+    fn atproto_session_check_accepts_only_the_right_account_of_its_server() {
+        for bits in 0..32_u8 {
+            let b = |i: u8| bits & (1 << i) != 0;
+            let (dpop, scope, expected, same, own) = (b(0), b(1), b(2), b(3), b(4));
+            let verdict = atproto_session_check(dpop, scope, expected, same, own);
+            let good = dpop && scope && own && (same || !expected);
+            assert_eq!(verdict == ATPROTO_ACCEPT, good, "{bits:05b}");
+        }
+        let c = atproto_session_check;
+        assert_eq!(c(false, false, true, false, false), ATPROTO_NOT_DPOP);
+        assert_eq!(c(true, false, true, false, false), ATPROTO_NO_SCOPE);
+        assert_eq!(c(true, true, true, false, false), ATPROTO_WRONG_ACCOUNT);
+        assert_eq!(c(true, true, false, false, false), ATPROTO_WRONG_SERVER);
+    }
+
+    #[test]
+    fn oauth_client_choice_cases() {
+        let c = oauth_client_choice;
+        assert_eq!(c(true, true, true, true, true), OAUTH_CLIENT_REGISTERED);
+        assert_eq!(c(true, false, true, true, true), OAUTH_CLIENT_WRONG_ISSUER);
+        assert_eq!(c(false, false, true, true, true), OAUTH_CLIENT_DOCUMENT);
+        assert_eq!(c(false, false, false, true, true), OAUTH_CLIENT_DYNAMIC);
+        assert_eq!(c(false, false, false, false, true), OAUTH_CLIENT_NONE);
+        assert_eq!(c(false, false, false, true, false), OAUTH_CLIENT_NONE);
     }
 
     #[test]
@@ -2494,6 +2634,9 @@ mod tests {
             "agent_access",
             "rehearsal_call",
             "key_state",
+            "iss_accepted",
+            "oauth_client_choice",
+            "atproto_session_check",
             "catalog_change",
             "catalog_blocks",
         ] {

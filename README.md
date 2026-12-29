@@ -175,7 +175,7 @@ The server reads these variables:
 | `SAN_MATEO_LOOKUP_KEY_ID` | Key id for lookup hashes. Default: the active key. Required with old keys. |
 | `SAN_MATEO_ENVIRONMENTS` | Environment ids, comma separated. Default `dev`. |
 | `SAN_MATEO_<ENV>_SECRET_KEY` | Secret key of each environment. Required. |
-| `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. Default: `<server URL>/oauth/callback`. Another host or path must get to that route, through a proxy or a redirect. The browser then goes to the default URL to end the flow. An integration with `custom.own_callback` adds `/<integration key>` to the path: send that path to `/oauth/callback/<integration key>`. |
+| `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. Default: `<server URL>/oauth/callback`. Another host or path must get to that route, through a proxy or a redirect. The browser then goes to the default URL to end the flow. An integration with `custom.own_callback` adds `/<integration key>` to the path: send that path to `/oauth/callback/<integration key>`. An `MCP_OAUTH2` integration adds `/<integration key>/<issuer tag>`: send each path below the callback to the same path below `/oauth/callback`. |
 | `SAN_MATEO_<ENV>_WEBHOOK_URL`, `..._WEBHOOK_URL_SECONDARY` | Webhook URLs. |
 | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. See [Grants for agents](#grants-for-agents). |
 | `SAN_MATEO_<ENV>_GRANT_APPROVAL_URL` | The page of the app where a person approves a held grant call. See [Approval-gated grants](#approval-gated-grants). |
@@ -511,6 +511,101 @@ fn main() -> san_mateo::Result<()> {
 `Catalog::from_file` chooses by the name. `from_toml_file` and
 `from_yaml_file` read one format. See
 [ADR 0043](docs/adr/0043-providers-in-toml.md).
+
+### Connect a remote MCP server
+
+With the auth mode `MCP_OAUTH2`, an end user signs in to a remote MCP server,
+and San Mateo keeps and refreshes the token. You give no OAuth URL: San Mateo
+asks the server. The built-in provider `mcp-generic` asks the end user for the
+server URL. For one server, add a provider with its URL:
+
+```toml
+[acme-mcp]
+display_name = "Acme MCP"
+auth_mode = "MCP_OAUTH2"
+docs = "https://acme.example/docs/mcp"
+proxy = { base_url = "https://mcp.acme.example/mcp" }
+```
+
+Add the integration with no client id, and use a connect session as for an
+`OAUTH2` provider. San Mateo gets its OAuth client in this order:
+
+1. **Your client.** Set the `client_id` and the `client_secret` of the
+   integration, and set `custom.mcp_issuer` to the authorization server that
+   they are from. San Mateo refuses to use them at another one.
+2. **The published client document.** San Mateo serves it at
+   `/oauth/client/...`, and that URL is the client id. The authorization server
+   must support such documents, and `server_url` must be a public `https` URL.
+   `custom.mcp_client_name` sets the name that the end user sees.
+3. **Dynamic client registration.** It is off. The MCP spec deprecates it, and
+   each registration stays at the other server. Set
+   `custom.mcp_dynamic_registration` to `"true"` to permit it.
+
+With 2 and 3, the callback URL is
+`/oauth/callback/<integration key>/<issuer tag>`: one for each authorization
+server, so a hostile MCP server cannot get a code of another one.
+
+Send MCP messages with the proxy. The path `/proxy/` is the exact server URL.
+The proxy sends only the headers with the prefix, so add it to the MCP headers:
+
+```sh
+curl -X POST "$SAN_MATEO_URL/proxy/" \
+  -H "Authorization: Bearer $SAN_MATEO_SECRET_KEY" \
+  -H "Provider-Config-Key: acme-mcp" -H "Connection-Id: $CONNECTION_ID" \
+  -H "Content-Type: application/json" \
+  -H "San-Mateo-Proxy-Accept: application/json, text/event-stream" \
+  -H "San-Mateo-Proxy-MCP-Protocol-Version: 2025-06-18" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+The proxy reads the full reply before it answers, so it does not fit a
+long-lived event stream. When a server answers 403 with `insufficient_scope`,
+make a reconnect session with more scopes: set them in
+`integrations_config_defaults.<key>.authorization_params.scope`. See
+[ADR 0064](docs/adr/0064-mcp-sign-in-to-remote-servers.md).
+
+### Connect a Bluesky or AT Protocol account
+
+With the auth mode `ATPROTO_OAUTH2`, an end user signs in with an AT Protocol
+account, and San Mateo keeps and refreshes the session. The built-in provider
+`bluesky` asks for the scopes `atproto transition:generic`. The provider
+`atproto` asks only for `atproto`: set the scopes of your app on the
+integration.
+
+You register no client. San Mateo publishes the client document at
+`/oauth/client/<environment>/<integration key>`, so `server_url` must be a
+public `https` URL with a host name and no port. To develop, use
+`http://127.0.0.1:<port>`, not `localhost`.
+
+Add the integration with no client id, and use a connect session. The end user
+gives a handle (`alice.bsky.social`), a DID or the URL of a server. The proxy
+then sends each call to the server of that account, also after the account
+moves:
+
+```sh
+curl -X POST "$SAN_MATEO_URL/proxy/xrpc/com.atproto.repo.createRecord" \
+  -H "Authorization: Bearer $SAN_MATEO_SECRET_KEY" \
+  -H "Provider-Config-Key: bluesky" -H "Connection-Id: $CONNECTION_ID" \
+  -H "Content-Type: application/json" \
+  -d '{"repo":"'"$DID"'","collection":"app.bsky.feed.post","record":{"$type":"app.bsky.feed.post","text":"Hello","createdAt":"2026-12-29T12:00:00Z"}}'
+```
+
+`connection_config.did` of the connection is the DID for `repo`. To read
+timelines and profiles (`app.bsky.*`), send the header
+`San-Mateo-Proxy-Atproto-Proxy: did:web:api.bsky.app#bsky_appview`: the server
+of the account then forwards the call.
+
+These `custom` values of the integration are optional:
+
+| Value | Default |
+|---|---|
+| `atproto_client_name`: the name that the end user sees | `San Mateo` |
+| `atproto_dns_url`: the DNS-over-HTTPS resolver for handles, with JSON replies | `https://cloudflare-dns.com/dns-query` |
+| `atproto_plc_url`: the directory of `did:plc` | `https://plc.directory` |
+
+A change of `server_url`, of the integration key or of the lookup key makes a
+new client. The end users must then connect again. See
+[ADR 0066](docs/adr/0066-at-protocol-sign-in.md).
 
 ### See the plan before you apply
 
@@ -984,8 +1079,11 @@ items are different:
   In-process syncs are not durable. Use `san-mateo-harvest` for durable syncs.
 - **Auth modes.** San Mateo supports `OAUTH2`, `OAUTH2_CC`, `API_KEY`,
   `BASIC`, `NONE`, `TWO_STEP`, `JWT` (HS256, RS256, RS384, PS256, ES256 and ES384), `APP` (GitHub App
-  installations), `OAUTH1` (OAuth 1.0a, `HMAC-SHA1` or `PLAINTEXT`) and
-  `AWS_SIGV4` (see [Clouds](#clouds)).
+  installations), `OAUTH1` (OAuth 1.0a, `HMAC-SHA1` or `PLAINTEXT`),
+  `AWS_SIGV4` (see [Clouds](#clouds)),
+  `MCP_OAUTH2` (see [Connect a remote MCP server](#connect-a-remote-mcp-server))
+  and `ATPROTO_OAUTH2` (see
+  [Connect a Bluesky or AT Protocol account](#connect-a-bluesky-or-at-protocol-account)).
   The catalog reads all other modes. The service rejects them with
   `unsupported_auth_mode`. `TWO_STEP` and `JWT` keep the fields of the end
   user (sealed) to get or sign the next token. For a `TWO_STEP` provider
@@ -1103,7 +1201,7 @@ also needs its own entry.
 
 The method and path rules of a grant do not see an AWS action in the body or
 in `x-amz-target` (SQS, IAM, DynamoDB). Limit those with the permissions of
-the role. See [ADR 0064](docs/adr/0064-aws-signatures-and-clouds.md).
+the role. See [ADR 0065](docs/adr/0065-aws-signatures-and-clouds.md).
 
 ## Grants for agents
 

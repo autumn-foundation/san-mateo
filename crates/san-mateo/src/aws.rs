@@ -1,5 +1,5 @@
 //! AWS Signature Version 4 and the STS calls of the `AWS_SIGV4` mode
-//! (ADR 0064). Pure functions: the service sends the requests.
+//! (ADR 0065). Pure functions: the service sends the requests.
 //!
 //! AWS has no bearer token. The secret key signs each request, and the
 //! signature covers the host, the path, the query, the body and the time. The

@@ -4,6 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::atproto::Did;
+use crate::discovery::ClientAuthMethod;
 use crate::provider::AuthMode;
 use crate::secret::Secret;
 
@@ -106,6 +108,83 @@ pub struct AwsCredentials {
     pub external_id: Option<String>,
 }
 
+/// Where the client of an `MCP_OAUTH2` connection comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRegistration {
+    /// The client of the integration. Its secret stays in the integration.
+    Registered,
+    /// The client document that San Mateo publishes.
+    Document,
+    /// A dynamic client registration.
+    Dynamic,
+}
+
+/// The OAuth client of an `MCP_OAUTH2` connection. A refresh needs it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpClient {
+    /// Where the client comes from.
+    pub registration: ClientRegistration,
+    /// The issuer of the authorization server.
+    pub issuer: String,
+    /// The `resource` of the tokens (RFC 8707).
+    pub resource: String,
+    /// The client id.
+    pub client_id: String,
+    /// The client secret of a dynamic registration. It is never the secret
+    /// of the integration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<Secret>,
+    /// The client auth method of a dynamic registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<ClientAuthMethod>,
+}
+
+/// Credentials of a remote MCP server (`MCP_OAUTH2`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuth2Credentials {
+    /// The access token.
+    pub access_token: Secret,
+    /// The refresh token, if the server gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<Secret>,
+    /// The expiry instant, if the server gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    /// The token reply as it came from the server.
+    #[serde(default)]
+    pub raw: Value,
+    /// The client of the tokens. An import with no client does not refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<McpClient>,
+}
+
+/// Credentials of an AT Protocol account (`ATPROTO_OAUTH2`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AtprotoCredentials {
+    /// The access token. It is good only with a proof of `dpop_key`.
+    pub access_token: Secret,
+    /// The refresh token. A server takes it one time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<Secret>,
+    /// The expiry instant, if the server gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    /// The token reply as it came from the server.
+    #[serde(default)]
+    pub raw: Value,
+    /// The DID: the permanent id of the account.
+    pub did: Did,
+    /// The origin of the server of the account (its PDS).
+    pub pds_url: String,
+    /// The issuer of the tokens.
+    pub issuer: String,
+    /// The OAuth client of the tokens.
+    pub client_id: String,
+    /// The P-256 private key of the DPoP proofs, as base64url.
+    pub dpop_key: Secret,
+}
+
 /// The credentials of one connection.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -149,6 +228,12 @@ pub enum Credentials {
     /// AWS keys that sign each request.
     #[serde(rename = "AWS_SIGV4")]
     AwsSigV4(AwsCredentials),
+    /// A token of a remote MCP server.
+    #[serde(rename = "MCP_OAUTH2")]
+    McpOAuth2(McpOAuth2Credentials),
+    /// A token of an AT Protocol account.
+    #[serde(rename = "ATPROTO_OAUTH2")]
+    AtprotoOAuth2(AtprotoCredentials),
 }
 
 impl std::fmt::Debug for Credentials {
@@ -161,6 +246,10 @@ impl std::fmt::Debug for Credentials {
         }
         match self {
             Self::OAuth2(c) => d.field("has_refresh_token", &c.refresh_token.is_some()),
+            Self::McpOAuth2(c) => d.field("has_refresh_token", &c.refresh_token.is_some()),
+            Self::AtprotoOAuth2(c) => d
+                .field("did", &c.did)
+                .field("has_refresh_token", &c.refresh_token.is_some()),
             Self::OAuth2ClientCredentials(c) => d.field("client_id", &c.client_id),
             Self::Basic { username, .. } => d.field("username", username),
             Self::AwsSigV4(c) => d.field("role_arn", &c.role_arn),
@@ -188,6 +277,8 @@ impl Credentials {
             Self::App(_) => AuthMode::App,
             Self::OAuth1(_) => AuthMode::OAuth1,
             Self::AwsSigV4(_) => AuthMode::AwsSigV4,
+            Self::McpOAuth2(_) => AuthMode::McpOAuth2,
+            Self::AtprotoOAuth2(_) => AuthMode::AtprotoOAuth2,
         }
     }
 
@@ -200,12 +291,15 @@ impl Credentials {
             Self::TwoStep(c) | Self::Jwt(c) => c.expires_at,
             Self::App(c) => c.expires_at,
             Self::AwsSigV4(c) => c.expires_at,
+            Self::McpOAuth2(c) => c.expires_at,
+            Self::AtprotoOAuth2(c) => c.expires_at,
             _ => None,
         }
     }
 
     /// Returns the bearer token for the token modes: `OAuth2`, client
-    /// credentials, `TWO_STEP`, `JWT` and `APP`.
+    /// credentials, `TWO_STEP`, `JWT`, `APP` and `MCP_OAUTH2`. The token of
+    /// `ATPROTO_OAUTH2` is not a bearer token: it needs a proof.
     #[must_use]
     pub fn bearer_token(&self) -> Option<&str> {
         match self {
@@ -213,6 +307,7 @@ impl Credentials {
             Self::OAuth2ClientCredentials(c) => Some(c.token.expose()),
             Self::TwoStep(c) | Self::Jwt(c) => Some(c.token.expose()),
             Self::App(c) => Some(c.access_token.expose()),
+            Self::McpOAuth2(c) => Some(c.access_token.expose()),
             _ => None,
         }
     }
@@ -222,6 +317,8 @@ impl Credentials {
     pub fn refresh_token(&self) -> Option<&str> {
         match self {
             Self::OAuth2(c) => c.refresh_token.as_ref().map(Secret::expose),
+            Self::McpOAuth2(c) => c.refresh_token.as_ref().map(Secret::expose),
+            Self::AtprotoOAuth2(c) => c.refresh_token.as_ref().map(Secret::expose),
             _ => None,
         }
     }
@@ -258,6 +355,19 @@ impl Credentials {
             Self::App(c) => json!({
                 "accessToken": c.access_token.expose(),
                 "credentials": {"access_token": c.access_token.expose(), "raw": c.raw},
+            }),
+            Self::McpOAuth2(c) => json!({
+                "accessToken": c.access_token.expose(),
+                "credentials": {"access_token": c.access_token.expose(), "raw": c.raw},
+            }),
+            Self::AtprotoOAuth2(c) => json!({
+                "accessToken": c.access_token.expose(),
+                "credentials": {
+                    "access_token": c.access_token.expose(),
+                    "did": c.did,
+                    "pds_url": c.pds_url,
+                    "raw": c.raw,
+                },
             }),
             Self::OAuth1(c) => json!({
                 "credentials": {"oauth_token": c.oauth_token.expose(), "raw": c.raw},
@@ -391,6 +501,29 @@ mod tests {
                 assert!(!d.contains(s), "{d}");
             }
         }
+    }
+
+    #[test]
+    fn atproto_credentials_hide_the_key() {
+        let v = json!({
+            "type": "ATPROTO_OAUTH2", "access_token": "at-secret", "refresh_token": "rt-secret",
+            "expires_at": "2023-11-14T22:13:20Z", "raw": {"scope": "atproto"},
+            "did": "did:web:alice.example.com", "pds_url": "https://pds.example.com",
+            "issuer": "https://entry.example.com", "client_id": "https://sm.example.com/c",
+            "dpop_key": "key-secret",
+        });
+        let c: Credentials = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(c.auth_mode(), AuthMode::AtprotoOAuth2);
+        assert_eq!(serde_json::to_value(&c).unwrap(), v);
+        assert!(c.expires_at().is_some());
+        assert_eq!(c.refresh_token(), Some("rt-secret"));
+        // The token needs a proof, so it is not a bearer token.
+        assert_eq!(c.bearer_token(), None);
+        let vars = c.template_vars();
+        assert_eq!(vars["credentials"]["pds_url"], "https://pds.example.com");
+        assert!(vars["credentials"].get("dpop_key").is_none());
+        let shown = format!("{c:?}");
+        assert!(shown.contains("did:web:alice.example.com") && !shown.contains("secret"));
     }
 
     #[test]

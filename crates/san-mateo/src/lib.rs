@@ -36,12 +36,14 @@
 //! builder. See ADR 0028.
 
 pub mod api;
+pub mod atproto;
 pub mod aws;
 pub mod call_policy;
 pub mod caller;
 pub mod clock;
 pub mod credentials;
 pub mod crypto;
+pub mod discovery;
 pub mod dpop;
 pub mod error;
 pub mod functions;
@@ -100,12 +102,12 @@ pub use service::{
     KeyUse, MAX_BLOCKED_CALLS, MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS,
     MAX_IMPACT_GRANTS, MAX_REHEARSED_CHANGES, McpApproval, McpAuthorizeOutcome,
     McpAuthorizeRequest, McpEndpoint, McpSignIn, McpSignInStatus, McpToken, McpTokenError,
-    McpTokenRequest, ModelCounts, NarrowSpec, NewIntegration, PlanAction, Principal, ProxyExplain,
-    PruneOutcome, RecordChange, RecordPage, RecordsRequest, RefreshReport, RehearsedChange,
-    ResealReport, RoutedBy, SanMateo, SanMateoBuilder, ScopeGaps, SecretPlan, ShortConnection,
-    SignatureExplain, SignatureMode, SyncRehearsal, SyncRehearsalOptions, SyncRunReport,
-    SyncStatusEntry, TXN_TOKEN_HEADER, TargetExplain, TokenPresentation, TriggerOptions,
-    TxnTokenAudience, TxnTokenConfig, WebhookExplain, WebhookOutcome,
+    McpTokenRequest, ModelCounts, NarrowSpec, NewIntegration, OAuthStart, PlanAction, Principal,
+    ProxyExplain, PruneOutcome, RecordChange, RecordPage, RecordsRequest, RefreshReport,
+    RehearsedChange, ResealReport, RoutedBy, SanMateo, SanMateoBuilder, ScopeGaps, SecretPlan,
+    ShortConnection, SignatureExplain, SignatureMode, SyncRehearsal, SyncRehearsalOptions,
+    SyncRunReport, SyncStatusEntry, TXN_TOKEN_HEADER, TargetExplain, TokenPresentation,
+    TriggerOptions, TxnTokenAudience, TxnTokenConfig, WebhookExplain, WebhookOutcome,
 };
 pub use settings::{Applied, IntegrationSettings, RemoteSettings, Settings};
 pub use store::{MemoryStore, Store};

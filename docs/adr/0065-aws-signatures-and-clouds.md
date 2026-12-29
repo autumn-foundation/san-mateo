@@ -1,4 +1,4 @@
-# ADR 0064: AWS signatures and the cloud providers
+# ADR 0065: AWS signatures and the cloud providers
 
 - Status: Accepted
 - Date: 2026-12-29

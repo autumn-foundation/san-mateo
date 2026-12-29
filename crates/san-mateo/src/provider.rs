@@ -53,6 +53,11 @@ pub enum AuthMode {
     OAuth1,
     /// AWS Signature Version 4, with a role or with access keys.
     AwsSigV4,
+    /// Sign-in to a remote MCP server. San Mateo discovers the OAuth server
+    /// (ADR 0064).
+    McpOAuth2,
+    /// Sign-in with an AT Protocol account, for example Bluesky (ADR 0066).
+    AtprotoOAuth2,
     /// A mode that San Mateo reads but does not support.
     Other(String),
 }
@@ -78,6 +83,8 @@ impl AuthMode {
             Self::App => "APP",
             Self::OAuth1 => "OAUTH1",
             Self::AwsSigV4 => "AWS_SIGV4",
+            Self::McpOAuth2 => "MCP_OAUTH2",
+            Self::AtprotoOAuth2 => "ATPROTO_OAUTH2",
             Self::Other(s) => s,
         }
     }
@@ -102,6 +109,8 @@ impl AuthMode {
             "APP" => Self::App,
             "OAUTH1" => Self::OAuth1,
             "AWS_SIGV4" => Self::AwsSigV4,
+            "MCP_OAUTH2" => Self::McpOAuth2,
+            "ATPROTO_OAUTH2" => Self::AtprotoOAuth2,
             other => Self::Other(other.to_owned()),
         }
     }
@@ -1367,6 +1376,8 @@ two-step:
             ("APP", AuthMode::App, true),
             ("OAUTH1", AuthMode::OAuth1, true),
             ("AWS_SIGV4", AuthMode::AwsSigV4, true),
+            ("MCP_OAUTH2", AuthMode::McpOAuth2, true),
+            ("ATPROTO_OAUTH2", AuthMode::AtprotoOAuth2, true),
             ("TBA", AuthMode::Other("TBA".into()), false),
         ] {
             assert_eq!(AuthMode::parse(s), m);
@@ -1411,6 +1422,8 @@ two-step:
             AuthMode::ApiKey,
             AuthMode::Basic,
             AuthMode::None,
+            AuthMode::McpOAuth2,
+            AuthMode::AtprotoOAuth2,
         ] {
             assert!(c.iter().any(|p| p.auth_mode == mode), "{mode:?}");
         }
