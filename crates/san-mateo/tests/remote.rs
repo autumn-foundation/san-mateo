@@ -126,6 +126,15 @@ async fn same_answers(h: &Harness, caller: &dyn ProviderCaller) {
             .contains(&("authorization".into(), "Bearer at-1".into()))
     );
 
+    // The root path of the provider is a path too.
+    h.http.reply(
+        "GET",
+        "https://api.crm.example.com/",
+        HttpResponse::json(200, &json!({"root": true})),
+    );
+    let reply = caller.call("crm", ProxyRequest::get("/")).await.unwrap();
+    assert_eq!(reply.status, 200);
+
     // A provider error is a reply, not an error.
     h.http.reply(
         "GET",

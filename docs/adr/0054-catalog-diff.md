@@ -44,9 +44,19 @@ settings of the server.
   and refresh URLs, the same list as the token URL host check; each URL
   for `OAUTH1`), token hosts (the proxy base URL and the verification
   base URL) and user hosts (the authorization URL). A host is the text
-  between `://` and the first `/`, `?` or `#`, with no user part and no
-  port, in lower case. A host that a template sets stays as text, so a
-  change of the template is a change of the host.
+  between `http://` or `https://` and the first `/`, `?` or `#`, with no
+  user part and no port, in lower case. A host that a template sets stays
+  as text, with its case, so a change of the template is a change of the
+  host. Each `||` part of a template gives a host.
+- **Unclear hosts.** The HTTP client reads some URLs in another way than
+  their text shows. It reads `\` as `/`, so `https://a.test\@b.test/`
+  goes to `a.test`. It removes tabs, line breaks and a space at the end,
+  and it accepts `https:/a.test` and `https:///a.test`. A template host
+  does not parse as a URL, so the diff cannot ask the parser. When the text does not
+  show the host for certain, the full text of the URL is the host. A new
+  URL of this kind is then always `egress`, and a URL that does not
+  change stays `same`. A property test compares the rule with the `url`
+  crate, which the client uses (issue #204).
 - **Fields.** The top-level fields that are not the same, from the
   serde form of the entry.
 - **Verdict.** `policy::catalog_change(gone, egress, mode, changed)`
@@ -67,6 +77,9 @@ settings of the server.
   switch.
 
 ### What the Verus spec proves
+
+The spec starts from the facts, for example "a host is new". The property
+test of `template::url_hosts` covers the step from a URL to its host.
 
 `verus/policy.rs` has `spec_catalog_change`, `spec_catalog_blocks` and
 three lemmas:

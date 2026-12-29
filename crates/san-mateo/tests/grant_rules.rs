@@ -335,6 +335,51 @@ async fn a_child_keeps_no_more_than_its_parent() {
     assert!(r["data"]["integrations"][0].get("tools").is_none(), "{r}");
 }
 
+/// A read child of a grant that can write names only the read methods. So
+/// the rules of each reply are a valid request for the next grant.
+#[tokio::test]
+async fn a_read_child_drops_the_methods_that_write() {
+    let h = ready().await;
+    connect_crm(&h, "at-1", None, None).await;
+    stub(&h);
+    let narrow = async |token: &str, body: Value| {
+        let auth = format!("Bearer {token}");
+        let headers = [("authorization", auth.as_str())];
+        call(&h, "POST", "/grants/narrow", &headers, Some(body)).await
+    };
+    for (methods, read) in [
+        (json!(["GET", "POST"]), json!(["GET"])),
+        // No method is left. The child allows no proxy call.
+        (json!(["POST"]), json!([])),
+    ] {
+        let (_, token, _) = new_grant(
+            &h,
+            json!([{"key": "crm", "write": true, "methods": methods}]),
+        )
+        .await;
+        let (status, r) = narrow(
+            &token,
+            json!({"integrations": [{"key": "crm", "write": false}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        let child = &r["data"];
+        assert_eq!(
+            child["integrations"][0],
+            json!({"key": "crm", "write": false, "methods": read})
+        );
+        let child_token = child["token"].as_str().unwrap();
+        let (status, _) = proxy(&h, child_token, "POST", "/v3/notes").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        for rules in ["authorization_details", "integrations"] {
+            let (status, r) = narrow(child_token, json!({ rules: child[rules] })).await;
+            assert_eq!(status, StatusCode::OK, "{rules}: {r}");
+            assert_eq!(r["data"][rules], child[rules]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_tool_call_needs_a_named_tool_and_write_access() {
     let h = ready_with(Registry::new().action(Echo)).await;

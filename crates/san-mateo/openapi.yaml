@@ -896,7 +896,7 @@ paths:
       - name: path
         in: path
         required: true
-        description: The upstream path. San Mateo adds the provider base URL.
+        description: The upstream path. San Mateo adds the provider base URL. It can be empty, for the root path of the provider.
         schema: { type: string }
       - $ref: "#/components/parameters/ConnectionIdHeader"
       - $ref: "#/components/parameters/ProviderConfigKeyHeader"
@@ -1004,7 +1004,7 @@ paths:
       - name: path
         in: path
         required: true
-        description: The upstream path, as for `/proxy/{path}`.
+        description: The upstream path, as for `/proxy/{path}`. It can be empty.
         schema: { type: string }
       - $ref: "#/components/parameters/ConnectionIdHeader"
       - $ref: "#/components/parameters/ProviderConfigKeyHeader"
@@ -2829,7 +2829,7 @@ paths:
       - name: path
         in: path
         required: true
-        description: The upstream path. San Mateo adds the provider base URL.
+        description: The upstream path. San Mateo adds the provider base URL. It can be empty, for the root path of the provider.
         schema: { type: string }
       - name: Retries
         in: header
