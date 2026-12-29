@@ -54,3 +54,28 @@ APIs need more modes:
 - Bad: San Mateo keeps the inputs of the end user for `TWO_STEP` and
   `JWT`, for example a password or a private key. They are sealed, but a
   leak of the encryption key exposes them.
+
+## Amendment: signed token requests (2026-12-29)
+
+Ten `TWO_STEP` providers of the Nango catalog need a JWT in the token
+request (issue #225). The end user cannot make one.
+
+- `tokens::sign_two_step` signs it before each token request, so each
+  request has a new `jti`, `iat` and `exp`. The connection stores the
+  inputs, never the signed token.
+- `sig::sign` adds RS384, PS256, ES256 and ES384 in both backends (ADR
+  0028). The pure Rust backend needs `p384` for ES384.
+- `integration_config` names the values of the developer. They map to the
+  fields that an integration has: the client id, the sealed client secret
+  (the secret value, as for `APP`), `custom` and the scopes. No new sealed
+  column is needed. They win over a value of the end user, and the
+  connection does not store them. A new key of the integration thus works
+  at the next refresh.
+- An `alg` that is not in the list is an error. Before, San Mateo signed
+  with HS256 and the PEM text as the secret.
+- A host of the end user in a token URL needs the same rule as before
+  (`check_user_hosts`), also in `additional_steps`. A URL that starts with
+  a value of an earlier reply goes only through the SSRF check: the
+  provider names that host, as with `token_response_metadata`.
+- SAML is out. An assertion needs XML signatures, and only SAP
+  SuccessFactors uses it. The connect form asks the person for one.

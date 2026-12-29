@@ -114,6 +114,7 @@ fn url_templates(provider: &Provider) -> Vec<&str> {
         None => {}
     }
     out.extend(provider.refresh_url.as_deref());
+    out.extend(step_url_templates(provider));
     out.extend(provider.request_url.as_deref());
     out.extend(provider.base_url());
     if let Some(v) = provider
@@ -124,6 +125,15 @@ fn url_templates(provider: &Provider) -> Vec<&str> {
         out.extend(v.base_url_override.as_deref());
     }
     out
+}
+
+/// The URL templates of the additional token calls. A URL that starts with a
+/// value of an earlier reply is not here: the provider sets its host.
+fn step_url_templates(provider: &Provider) -> impl Iterator<Item = &str> {
+    let steps = provider.additional_steps.iter();
+    steps
+        .map(|s| s.token_url.as_str())
+        .filter(|u| !u.starts_with("${step"))
 }
 
 /// Returns the URL templates that get a secret of the integration: the
@@ -144,6 +154,7 @@ pub(super) fn secret_url_templates(provider: &Provider) -> Vec<&str> {
         None => {}
     }
     out.extend(provider.refresh_url.as_deref());
+    out.extend(step_url_templates(provider));
     out
 }
 
