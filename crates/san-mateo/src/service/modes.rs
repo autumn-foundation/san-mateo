@@ -212,7 +212,7 @@ impl SanMateo {
         let mut raw = Value::Null;
         let mut metadata = Map::new();
         for (i, call) in tokens::two_step_calls(provider)?.iter().enumerate() {
-            let request = tokens::two_step_call_request(call, &vars)?;
+            let request = tokens::two_step_call_request(provider, call, &vars)?;
             raw = self.token_json(request, code).await?;
             metadata.extend(crate::oauth2::extract_metadata(
                 &raw,
@@ -533,7 +533,8 @@ impl SanMateo {
         })?;
         let request_url = crate::proxy::add_query(
             &template::render_url(request_url, &vars)?,
-            &Self::render_params(&t.provider.request_params, &vars)?
+            &t.provider
+                .render_params(&t.provider.request_params, &vars)?
                 .into_iter()
                 .collect::<Vec<_>>(),
         )?;
@@ -566,7 +567,9 @@ impl SanMateo {
             .map_err(|_| invalid("the authorization URL is not valid"))?;
         {
             let mut q = url.query_pairs_mut();
-            for (k, v) in Self::render_params(&t.provider.authorization_params, &vars)?
+            for (k, v) in t
+                .provider
+                .render_params(&t.provider.authorization_params, &vars)?
                 .into_iter()
                 .chain(extra)
                 .chain(t.defaults.authorization_params.clone())
