@@ -31,12 +31,6 @@ fn provider_error(code: &'static str, message: impl Into<String>) -> Error {
     }
 }
 
-fn render_map(m: &BTreeMap<String, String>, vars: &Value) -> Result<Vec<(String, String)>> {
-    m.iter()
-        .map(|(k, v)| Ok((k.clone(), template::render(v, vars)?)))
-        .collect()
-}
-
 /// The token calls of a `TWO_STEP` provider, in order.
 ///
 /// # Errors
@@ -64,13 +58,18 @@ pub fn two_step_calls(provider: &Provider) -> Result<Vec<TokenStep>> {
 ///
 /// The body is `token_params` as JSON, or as a form with
 /// `body_format: form`. A `GET` has no body: they go into the query.
+/// A header or parameter that reads an empty optional field is left out.
 ///
 /// # Errors
 ///
 /// [`Error::Template`] for a missing value.
-pub fn two_step_call_request(call: &TokenStep, vars: &Value) -> Result<HttpRequest> {
+pub fn two_step_call_request(
+    provider: &Provider,
+    call: &TokenStep,
+    vars: &Value,
+) -> Result<HttpRequest> {
     let mut url = template::render_url(&call.token_url, vars)?;
-    let params = render_map(&call.token_params, vars)?;
+    let params = provider.render_params(&call.token_params, vars)?;
     let form = || {
         url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(params.iter())
@@ -97,7 +96,7 @@ pub fn two_step_call_request(call: &TokenStep, vars: &Value) -> Result<HttpReque
                 .body(Value::Object(obj).to_string().into_bytes())
         };
     }
-    for (k, v) in render_map(&call.token_headers, vars)? {
+    for (k, v) in provider.render_params(&call.token_headers, vars)? {
         req = req.header(&k, v);
     }
     Ok(req)
@@ -111,7 +110,7 @@ pub fn two_step_call_request(call: &TokenStep, vars: &Value) -> Result<HttpReque
 /// The errors of [`two_step_calls`] and [`two_step_call_request`].
 pub fn two_step_request(provider: &Provider, vars: &Value) -> Result<HttpRequest> {
     let calls = two_step_calls(provider)?;
-    two_step_call_request(&calls[0], vars)
+    two_step_call_request(provider, &calls[0], vars)
 }
 
 /// Reads the token and its expiry from a `TWO_STEP` reply.
@@ -311,35 +310,16 @@ pub fn sign_jwt(
     Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)))
 }
 
-/// Renders the claims or the header of a JWT.
-///
-/// A claim that reads an empty optional input is left out: an empty `sub`
-/// names nobody, and Google refuses it.
+/// Renders the claims or the header of a JWT. A claim that reads an empty
+/// optional input is left out: an empty `sub` names nobody, and Google
+/// refuses it.
 fn render_claims(
     provider: &Provider,
     claims: &BTreeMap<String, String>,
     vars: &Value,
 ) -> Result<Map<String, Value>> {
-    let empty_option = |path: &String| {
-        let Some((group, name)) = path.split_once('.') else {
-            return false;
-        };
-        let schema = match group {
-            "credentials" => provider.credentials.get(name),
-            "assertionOption" => provider.assertion_option.get(name),
-            _ => None,
-        };
-        let value = template::lookup(vars, path).and_then(Value::as_str);
-        schema.is_some_and(crate::provider::FieldSchema::can_be_empty)
-            && value.is_none_or(str::is_empty)
-    };
-    let mut out = Map::new();
-    for (name, value) in claims {
-        if !template::paths(value)?.iter().any(empty_option) {
-            out.insert(name.clone(), json!(template::render(value, vars)?));
-        }
-    }
-    Ok(out)
+    let claims = provider.render_params(claims, vars)?;
+    Ok(claims.into_iter().map(|(k, v)| (k, json!(v))).collect())
 }
 
 /// A JWT to sign, from the catalog.
@@ -558,17 +538,18 @@ jwt-rsa:
 
     #[test]
     fn a_get_call_puts_the_params_in_the_query() {
+        let p = Catalog::from_yaml_str(CATALOG).unwrap().get("two").unwrap();
         let call = TokenStep {
             token_request_method: Some("get".to_owned()),
             token_url: "https://a.example.com/t?x=1".to_owned(),
             token_params: BTreeMap::from([("q".to_owned(), "${step1.v}".to_owned())]),
             ..TokenStep::default()
         };
-        let r = two_step_call_request(&call, &json!({"step1": {"v": "a b&c"}})).unwrap();
+        let r = two_step_call_request(&p, &call, &json!({"step1": {"v": "a b&c"}})).unwrap();
         assert_eq!(r.method, "GET");
         assert_eq!(r.url, "https://a.example.com/t?x=1&q=a+b%26c");
         assert!(r.body.is_empty());
-        assert!(two_step_call_request(&call, &json!({})).is_err());
+        assert!(two_step_call_request(&p, &call, &json!({})).is_err());
     }
 
     /// Each provider of the full Nango catalog that needs a signed token gets
