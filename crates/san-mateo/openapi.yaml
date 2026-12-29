@@ -1978,7 +1978,7 @@ paths:
               properties:
                 integration: { type: string }
                 method: { type: string, default: GET }
-                path: { type: string, description: "The provider path. Omitted: the path rules are not checked." }
+                path: { type: string, description: "The provider path, with or without its query string. The path rules do not read the query. Omitted: the path rules are not checked." }
                 tool: { type: string, description: "A tool name. Not with path." }
                 goal: { type: string, maxLength: 500 }
                 intent: { type: string, maxLength: 255 }

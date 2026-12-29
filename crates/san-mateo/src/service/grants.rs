@@ -1164,7 +1164,8 @@ impl SanMateo {
 
     /// Tells the holder of `token` whether `call` to `integration` with
     /// `purpose` would go through now: a proxy call with its method and,
-    /// when given, its path, or a tool call. The preflight of
+    /// when given, its path, or a tool call. The path can have a query
+    /// string, as the endpoint of the call has. The preflight of
     /// [`SanMateo::grant_proxy`] and [`SanMateo::grant_tool`], with the
     /// rules of [`SanMateo::grant_preflight`].
     ///
@@ -1184,6 +1185,24 @@ impl SanMateo {
         let connection = self.grant_connection(&grant, integration).await?;
         let windows = self.chain_windows(&chain, integration).await?;
         let now = self.now();
+        // The rules and the hook get the path in the form of the proxy. The
+        // query can ask for another method, which the proxy refuses.
+        let path;
+        let (call, overrides) = match call {
+            GrantCall::Proxy {
+                method,
+                path: Some(endpoint),
+            } => {
+                path = call_path(endpoint);
+                let call = GrantCall::Proxy {
+                    method,
+                    path: Some(&path),
+                };
+                let request = ProxyRequest::new(method, endpoint);
+                (call, overrides_method(&request))
+            }
+            other => (other, false),
+        };
         let mut verdict = chain_verdict(
             &chain,
             now,
@@ -1193,6 +1212,9 @@ impl SanMateo {
             (purpose.goal.is_some(), purpose.intent.is_some()),
             &windows,
         );
+        if verdict == GRANT_ALLOW && overrides {
+            verdict = GRANT_METHOD;
+        }
         if verdict == GRANT_ALLOW && connection.is_none() {
             verdict = GRANT_OTHER_END_USER;
         }
@@ -1222,7 +1244,7 @@ impl SanMateo {
                         GrantCall::Tool { .. } => TOOL_CALL_METHOD.to_owned(),
                     },
                     path: match call {
-                        GrantCall::Proxy { path, .. } => path.map(|p| call_path(p).into_owned()),
+                        GrantCall::Proxy { path, .. } => path.map(str::to_owned),
                         GrantCall::Tool { name } => Some(name.to_owned()),
                     },
                     write: call.needs_write(),
