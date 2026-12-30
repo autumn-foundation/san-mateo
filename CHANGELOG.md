@@ -177,6 +177,13 @@ version change can break the API.
 
 ### Fixed
 
+- **An empty refresh token is no refresh token for the proxy too.** An
+  import can store an `OAUTH2`, `MCP_OAUTH2` or `ATPROTO_OAUTH2` connection
+  whose `refresh_token` is the empty text. After a 401 of the provider, the proxy sent that empty token
+  to the token URL, stored a refresh failure and sent a failed `refresh`
+  webhook. `refresh_on_401` of the proxy explain was `true`. Now the proxy
+  uses the rule of the refresh sweep (ADR 0059): it starts no refresh and
+  gives the 401 back.
 - **A catalog pattern with a look-ahead checks its values.** Each
   connection with a value for such a field got 500 `server_error`. In the
   Nango catalog these are the hostnames of `salesforce`,
