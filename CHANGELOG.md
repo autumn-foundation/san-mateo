@@ -952,6 +952,12 @@ version change can break the API.
   builds the index again, with a short lock on `sm_connections`. Stored
   rows start as refreshable, and the sweep corrects at most 100 a tick.
   ADR 0059.
+- **`san-mateo keys` reads only the start of each sealed value on
+  Postgres.** The count of the values of a key read all of each large
+  record to find the key id in its first characters. In the ledger profile
+  at 8,000 connections, with records of 0.3 to 100 KB, the command goes
+  from 50,039 to 22,809 buffers. `san-mateo reseal` ends with the same
+  count. No schema change.
 - **A small record prune no longer scans the records table on Postgres.**
   `PATCH /records/prune` joined its due records again to `sm_records`, with
   a scan of the records of all connections. `PgStore` now updates the rows
