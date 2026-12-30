@@ -1,8 +1,9 @@
 # ADR 0036: Keep two copies of the SQLite store SQL (deferred)
 
-- Status: Deferred (reviewed 2026-12-21, see the review at the end)
+- Status: Closed on 2026-12-28. The two stores compile one body (see the
+  review of 2026-12-28 at the end). Deferred before that.
 - Date: 2026-12-14
-- Review: 2027-03-21, or earlier at a trigger of the review
+- Review: 2027-03-28
 
 ## Question
 
@@ -136,3 +137,82 @@ the floor.
   Durable Object or of `rusqlite`.
 - A bug that comes from a difference between the two copies.
 - A third store on the SQLite dialect.
+
+## Review of 2026-12-28 (`main` at 486445c)
+
+The first trigger of the last review fired, so this change does the
+share. The two stores now have one body.
+
+### Evidence (repository record)
+
+- #137, #138, #139 and #142 are merged. No open pull request changes a
+  SQLite store.
+- From 2026-12-22 to 2026-12-27, 12 commits changed `src/` of
+  `san-mateo-sqlite`. 11 of them (92 %) made the change again in
+  `san-mateo-workers`: 545 changed lines. The trigger is 3 commits in 30
+  days.
+- Drift: 0. `sql_parity` and `body_parity` pass at 486445c.
+
+### Do nothing
+
+The rate went from 5 paired commits in a week to 11. With 10 to 15
+minutes for each second copy, that is about 2 to 3 hours each week, or 3
+engineer-weeks in 12 months.
+
+### Correction: the share needs no trait
+
+The last review estimated 2 to 3 engineer-weeks, for a trait over
+`rusqlite` with two implementations. A spike showed that the trait is not
+necessary. The `sql` module already has the shape of the part of
+`rusqlite` that the store uses. So the same source file compiles against
+each of the two, and the compiler checks the shape. In the body, one
+expression changed: `[]` is `params![]` in `migrate`. The full change took
+less than one day.
+
+### Decision
+
+- `crates/san-mateo-sqlite/src/store.rs` (with `rows.rs`) is the body:
+  each statement, each row read and `impl Store`. The crate compiles it
+  two times, with `#[path]`:
+  - `sqlite_store.rs` (feature `store`): `SqliteStore`. It opens and holds
+    the `rusqlite` connections.
+  - `do_store.rs` (new feature `exec`): `DoStore`, on the `Exec` trait. It
+    has no `rusqlite` and no Tokio.
+- The parent module gives the body the four parts that are different:
+  `sql`, `Db` (with `read` and `write`), `us` and `write_tx`.
+- The `sql` module and `DoStore` moved to `san-mateo-sqlite`, because a
+  published crate cannot compile a file of another crate.
+  `san-mateo-workers` exports them again, so its public paths do not
+  change.
+- Two-way door. To undo it, copy the body back into `san-mateo-workers`:
+  about 1 engineer-day.
+
+### Alternatives
+
+- Keep the two copies: the cost above, and it grows with each store method.
+- A trait over `rusqlite`: more code, and the same result.
+- A macro that holds the body: the same result, but rustfmt and the
+  editor do not see the code of a macro.
+
+### Failure scenarios
+
+- A statement uses a part of `rusqlite` that the `exec` module does not
+  have. The build of `DoStore` fails. Add the part to `exec.rs`.
+- A change is correct on `rusqlite` but not on a Durable Object, for
+  example an integer past 2^53 - 1. The host conformance test of
+  `DoStore` and `cargo xtask workers` find it, as before.
+- A person adds a second copy again. The test
+  `crates/san-mateo-workers/tests/one_store_body.rs` fails. It replaces
+  `sql_parity` and `body_parity`.
+
+### Success metric
+
+Commits that make the same store change in the two crates: 11 of 12 in
+the week before this change. The target is 0 at the review on 2027-03-28:
+
+```sh
+git log --no-merges --since=2026-12-28 --format=%h -- crates/san-mateo-sqlite/src/store.rs
+```
+
+None of these commits must also change a statement in
+`crates/san-mateo-workers/src`.

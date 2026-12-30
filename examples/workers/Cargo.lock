@@ -1223,21 +1223,25 @@ dependencies = [
 [[package]]
 name = "san-mateo-sqlite"
 version = "0.5.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "san-mateo",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
 
 [[package]]
 name = "san-mateo-workers"
 version = "0.3.1"
 dependencies = [
  "async-trait",
- "chrono",
  "futures",
  "js-sys",
  "san-mateo",
  "san-mateo-sqlite",
- "serde",
- "serde_json",
- "thiserror",
- "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "worker",
