@@ -3251,8 +3251,9 @@ paths:
       description: |
         `client_id` is the https URL of a client metadata document. San
         Mateo fetches it with the SSRF checks of the proxy and no redirect.
-        The document must name the same `client_id` and list `redirect_uri`.
-        A bad client or redirect URI gives 400. Another bad parameter sends
+        The document must name the same `client_id` and list `redirect_uri`,
+        which must be an `https` URL or an `http` URL of `localhost` or a
+        loopback address. A bad client or redirect URI gives 400. Another bad parameter sends
         the browser back to the client with `error`, `state` and `iss`. A
         good request goes to the login page of the app with `request_id`.
       parameters:

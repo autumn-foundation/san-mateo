@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::SanMateo;
-use super::connections::RefreshMode;
+use super::connections::{RefreshMode, refreshable};
 use crate::credentials::Credentials;
 use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
@@ -162,7 +162,7 @@ impl SanMateo {
                 crate::aws::signing(&provider).map(|_| "aws-sigv4")
             },
             refresh_first: refresh_due && gate_open,
-            refresh_on_401: gate_open && Self::can_refresh(&conn),
+            refresh_on_401: gate_open && refreshable(&conn.credentials),
             idempotent: px::is_idempotent(&request.method),
             max_attempts: request.retries.saturating_add(1).min(policy::MAX_ATTEMPTS),
             retry_on: request.retry_on.clone(),

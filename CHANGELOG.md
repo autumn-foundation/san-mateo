@@ -177,6 +177,13 @@ version change can break the API.
 
 ### Fixed
 
+- **An empty refresh token is no refresh token for the proxy too.** An
+  import can store an `OAUTH2`, `MCP_OAUTH2` or `ATPROTO_OAUTH2` connection
+  whose `refresh_token` is the empty text. After a 401 of the provider, the proxy sent that empty token
+  to the token URL, stored a refresh failure and sent a failed `refresh`
+  webhook. `refresh_on_401` of the proxy explain was `true`. Now the proxy
+  uses the rule of the refresh sweep (ADR 0059): it starts no refresh and
+  gives the 401 back.
 - **A catalog pattern with a look-ahead checks its values.** Each
   connection with a value for such a field got 500 `server_error`. In the
   Nango catalog these are the hostnames of `salesforce`,
@@ -374,6 +381,15 @@ version change can break the API.
   call whose grant expires before the first send gets `grant_expired`. A
   grant with transaction tokens (ADR 0045) had the expiry check, but not
   the check for a revocation.
+- **An end user cannot read a secret of the session defaults.** The connect
+  link has the token of the connect session, and `GET /connect/session` gave
+  the holder of that token each value of `integrations_config_defaults`.
+  Some fields of a Nango catalog are a secret of the developer that only
+  the session defaults can set, such as `developer_token` of `google-ads`.
+  Thus an end user could read it. Now a `connection_config` value is
+  `REDACTED` when the catalog marks its field `secret` or `automated`, or
+  does not have the field. The connect flow and the proxy use the real
+  value. The built-in catalog has no such secret field.
 - **An import cannot send the client secret to a host of the caller.**
   `POST /connections` and `SanMateo::import_connection` now check the
   connection config as the connect flow does. Each value must fit its
@@ -446,22 +462,22 @@ version change can break the API.
   finds the value where the template reads it. This needs a custom catalog
   entry: the built-in catalog has no such URL, and the Nango catalog has one
   only as a proxy base URL (`teamwork`).
-- **An end user cannot read a secret of the session defaults.** The connect
-  link has the token of the connect session, and `GET /connect/session` gave
-  the holder of that token each value of `integrations_config_defaults`.
-  Some fields of a Nango catalog are a secret of the developer that only
-  the session defaults can set, such as `developer_token` of `google-ads`.
-  Thus an end user could read it. Now a `connection_config` value is
-  `REDACTED` when the catalog marks its field `secret` or `automated`, or
-  does not have the field. The connect flow and the proxy use the real
-  value. The built-in catalog has no such secret field.
+- **An MCP client cannot run a script in the login page of the app.** Any
+  person can be an MCP client: the client is a URL with a metadata
+  document. San Mateo took each redirect URI in that document, also a
+  `javascript:` URI, and gave it to the app as `redirect_to` after an
+  approval or a denial. An app that opens `redirect_to` from a script or a
+  link then ran the script of the client in its own page, with the session
+  of the person. An app that sends an HTTP redirect was safe: browsers do
+  not run a script from a `Location` header. Now a redirect URI must be an
+  `https` URL, or an `http` URL of `localhost` or a loopback address, as
+  MCP 2026-07-28 says. ADR 0018.
 
 ### Upgrade
 
-- A frontend that reads `integrations_config_defaults` from
-  `GET /connect/session` gets `REDACTED` for the values above. The keys do
-  not change. If an end user had a connect link with a secret in its
-  defaults, replace that secret at the provider.
+- An MCP client with a redirect URI of its own scheme (`agent://...`), or
+  of `http` on another host, now gets 400 at `/oauth2/{env}/authorize`. The
+  client must list an `https` or a loopback URI in its metadata document.
 - The built-in `notion`, `linear`, `zendesk`, `stripe` and `discord`
   providers now check the signature of the provider. They no longer take the
   `webhookSecret` of the connection in `X-Nango-Webhook-Secret`, in
@@ -480,6 +496,10 @@ version change can break the API.
   the provider. While the shared URL stays registered there, the attack
   still works. `PATCH /integrations/{key}` replaces all of `custom`: send
   the other keys too.
+- A frontend that reads `integrations_config_defaults` from
+  `GET /connect/session` gets `REDACTED` for the values above. The keys do
+  not change. If an end user had a connect link with a secret in its
+  defaults, replace that secret at the provider.
 - A URL host that comes from a path with dots now needs what each other
   host value needs: an `allowed` list or a pattern that fixes the domain in
   the catalog, a value in the session defaults, or a host in the allowed
