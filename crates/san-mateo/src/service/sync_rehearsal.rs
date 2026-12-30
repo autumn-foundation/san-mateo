@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::panic::AssertUnwindSafe;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
 use futures::FutureExt as _;
@@ -23,6 +23,7 @@ use crate::error::{Error, Result};
 use crate::functions::SyncContext;
 use crate::model::ConnectionKey;
 use crate::policy::{REHEARSE_LIMIT, REHEARSE_SEND, rehearsal_call};
+use crate::provider::Provider;
 use crate::proxy::ProxyRequest;
 use crate::records::{self, BatchOutcome, Change, RecordQuery, RecordState};
 use crate::store::RecordRow;
@@ -139,6 +140,8 @@ pub struct RecordChange {
 pub(crate) struct Rehearsing {
     max_calls: u32,
     reset: bool,
+    /// The catalog entry of the connection.
+    provider: Option<Arc<Provider>>,
     seen: Mutex<Seen>,
 }
 
@@ -175,6 +178,7 @@ impl Rehearsing {
         Ok(Self {
             max_calls,
             reset: options.reset,
+            provider: None,
             seen: Mutex::default(),
         })
     }
@@ -185,7 +189,8 @@ impl Rehearsing {
 
     /// Counts a provider call, or refuses it.
     pub(crate) fn admit(&self, request: &ProxyRequest) -> Result<()> {
-        let writes = method_needs_write(&request.method) || overrides_method(request);
+        let writes = method_needs_write(&request.method)
+            || overrides_method(request, self.provider.as_deref());
         let mut seen = self.seen();
         let refusal = match rehearsal_call(writes, seen.calls, self.max_calls) {
             REHEARSE_SEND => {
@@ -328,10 +333,11 @@ impl SanMateo {
         sync_name: &str,
         options: SyncRehearsalOptions,
     ) -> Result<SyncRehearsal> {
-        let rehearsal = Rehearsing::new(options)?;
+        let mut rehearsal = Rehearsing::new(options)?;
         let max_calls = rehearsal.max_calls;
         let sync = self.sync_fn(&key.provider_config_key, sync_name)?;
         let conn = self.connection_row(env, key).await?;
+        rehearsal.provider = self.catalog().get(&conn.provider);
         let last_sync_date = if options.reset {
             None
         } else {

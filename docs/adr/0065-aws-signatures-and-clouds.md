@@ -40,6 +40,15 @@ signature covers the host, path, query, body and time.
   is then a grant for one service.
 - A grant with a path list refuses `x-amz-copy-source` and the same headers
   of Google and Azure. They read an object that the path list does not see.
+- The Query API of AWS (IAM, STS, SQS, SNS, EC2) names the call in the
+  `Action` parameter and takes a `GET` for each action. So a grant refuses a
+  read method with an `Action` that is not a read, with `grant_method`, as
+  for a method override (ADR 0047). Else a read grant runs
+  `GET /?Action=DeleteUser`, and the approval step does not see a write. A
+  read starts with `Get`, `List` or `Describe`, and gives no credentials
+  (`GetSessionToken`). Another action goes as a `POST`, with write access. A
+  sync rehearsal has the same rule (ADR 0061). The check does not read the
+  body.
 
 ## Results
 

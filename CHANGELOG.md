@@ -65,7 +65,9 @@ version change can break the API.
   `azure-user`, `azure-certificate`, `azure-blob-storage` and
   `azure-blob-storage-cc`. The Nango header template `awsSigV4(...)` works
   too. A grant with a path list refuses a copy source header, such as
-  `x-amz-copy-source`. `AuthMode`, `Credentials` and `Provider` have a new
+  `x-amz-copy-source`. AWS runs a `GET` for each `Action`, so a grant and a
+  sync rehearsal refuse a `GET` with an `Action` that is not a read, such as
+  `DeleteUser`: send it as a `POST`. `AuthMode`, `Credentials` and `Provider` have a new
   variant or field. ADR 0065.
 - **24 providers in the built-in catalog.** OAuth: `gmail`,
   `google-drive`, `google-docs`, `google-sheets`, `outlook`, `sharepoint`,
