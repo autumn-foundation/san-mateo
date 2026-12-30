@@ -55,6 +55,18 @@ version change can break the API.
   `token_request_method` and, for `TWO_STEP`, `token_response_metadata`.
   `tokens::JwtAlg` has new variants. SAML assertions (SAP SuccessFactors)
   are not signed: the form asks for one. ADR 0012. (#225)
+- **AWS, Google Cloud and Azure.** New auth mode `AWS_SIGV4`: San Mateo
+  assumes an IAM role of the end user, or takes access keys, and signs each
+  proxy call (`POST /auth/aws-sigv4/{key}`, `SanMateo::connect_aws_sigv4`,
+  `aws::Signer`). A role must require the external ID that the connect page
+  shows. New providers: `aws-sigv4`, `aws-s3`, `aws-bedrock`,
+  `aws-iam-sigv4`, `google-cloud`, `google-cloud-storage`,
+  `google-service-account`, `google-cloud-service-account`, `azure`,
+  `azure-user`, `azure-certificate`, `azure-blob-storage` and
+  `azure-blob-storage-cc`. The Nango header template `awsSigV4(...)` works
+  too. A grant with a path list refuses a copy source header, such as
+  `x-amz-copy-source`. `AuthMode`, `Credentials` and `Provider` have a new
+  variant or field. ADR 0065.
 - **24 providers in the built-in catalog.** OAuth: `gmail`,
   `google-drive`, `google-docs`, `google-sheets`, `outlook`, `sharepoint`,
   `canva`, `cloudflare`, `figma`, `pagerduty-oauth`, `sentry`, `supabase`
@@ -244,10 +256,11 @@ version change can break the API.
   after the reply of the provider, in the task of the request, and the
   server drops that task when the client goes away. Thus the write of an
   agent with a short time-out reached the provider, but `GET
-  /grants/{id}/calls` and `GET /audit/ocsf` did not show it. Now
-  `SanMateo::grant_proxy` and `SanMateo::grant_tool` run each call in a
-  task that `SanMateo::flush` waits for. After a hang-up, the first send
-  still goes out and a retry does not. A tool runs to its end. (#190)
+  /grants/{id}/calls` and `GET /audit/ocsf` did not show it. Now a task
+  that `SanMateo::flush` waits for writes the entry when the call ends or
+  its caller drops it. A hang-up still stops the call to the provider, and
+  no retry goes out. The entry then has the verdict and a null `status`: the
+  provider possibly did the call. A tool runs to its end. (#190)
 - **A callback URL on another host or path connects again.** In an
   environment whose OAuth callback URL (`SAN_MATEO_<ENV>_CALLBACK_URL`,
   `callback_url`) is not below the server URL, each `OAUTH2`, `OAUTH1` and
@@ -854,6 +867,13 @@ version change can break the API.
   `proxy` tool call with a 4 KiB reply uses 37.1 % fewer instructions and
   52.0 % fewer heap blocks. The replies do not change. See
   `docs/perf/grant_mcp/`.
+- **`tools/list` of the two MCP servers builds no JSON tree.** The names,
+  descriptions and schemas of the tools are constants, but each request of
+  `POST /mcp` and `POST /grant/mcp` built them again. Now each server makes
+  the JSON text of its tools one time. `POST /mcp` still shows only the
+  tools that the key can call. The start of an MCP session on both servers
+  uses 54.3 % fewer instructions and 72.1 % fewer heap blocks. The replies
+  do not change. See `docs/perf/mcp_session/`.
 - **The connect pages tell the person what to do next.** Each error page
   and each form error has a next step, such as "Go back to the app to get
   a new link". A provider error shows no developer text, and the code has
@@ -953,6 +973,12 @@ version change can break the API.
   builds the index again, with a short lock on `sm_connections`. Stored
   rows start as refreshable, and the sweep corrects at most 100 a tick.
   ADR 0059.
+- **`san-mateo keys` reads only the start of each sealed value on
+  Postgres.** The count of the values of a key read all of each large
+  record to find the key id in its first characters. In the ledger profile
+  at 8,000 connections, with records of 0.3 to 100 KB, the command goes
+  from 50,039 to 22,809 buffers. `san-mateo reseal` ends with the same
+  count. No schema change.
 - **A small record prune no longer scans the records table on Postgres.**
   `PATCH /records/prune` joined its due records again to `sm_records`, with
   a scan of the records of all connections. `PgStore` now updates the rows

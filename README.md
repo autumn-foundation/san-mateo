@@ -8,7 +8,7 @@ San Mateo does these tasks for the users of your product:
 - It keeps OAuth tokens, API keys and passwords. It seals them with
   AES-256-GCM.
 - It connects users with OAuth 2.0, OAuth 1.0a, GitHub Apps, JWTs,
-  two-step token requests, API keys and Basic auth.
+  two-step token requests, AWS signatures, API keys and Basic auth.
 - It refreshes tokens before they expire.
 - It sends authorized calls to provider APIs through a proxy.
 - It runs syncs and actions that you write in Rust. It keeps the records
@@ -921,6 +921,18 @@ See [the package README](crates/san-mateo-python/README.md) and
 
 ### autumn-web
 
+In your autumn-web app, or in a new cargo project, add the plugin and make
+two secrets. An app that has `autumn-web` does not need the second line:
+
+```sh
+cargo add autumn-plugin-san-mateo
+cargo add autumn-web --no-default-features
+export SAN_MATEO_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+export SAN_MATEO_DEV_SECRET_KEY="sk_dev_$(openssl rand -hex 16)"
+```
+
+This is a full `src/main.rs`. autumn needs one or more routes of the app:
+
 ```rust,no_run
 use autumn_plugin_san_mateo::SanMateoPlugin;
 use autumn_web::prelude::*;
@@ -940,28 +952,50 @@ async fn main() {
 }
 ```
 
-autumn needs one or more routes of the app. The
-[`autumn_app`](crates/autumn-plugin-san-mateo/examples/autumn_app/main.rs)
-example is a full app that you can run.
+Put the config in `autumn.toml`, next to `Cargo.toml`. It holds env var
+names, never secrets:
 
 ```toml
 [san_mateo]
-server_url = "https://app.example.com"
+server_url = "http://localhost:3000"
 encryption_key_env = "SAN_MATEO_ENCRYPTION_KEY"
 
-[san_mateo.environments.prod]
-secret_key_env = "SM_PROD_SK"
+[san_mateo.environments.dev]
+secret_key_env = "SAN_MATEO_DEV_SECRET_KEY"
 
+# San Mateo clients send a key, not a cookie. The prod profile has CSRF on.
 [security.csrf]
 exempt_paths = ["/san-mateo"]
+
+# The connect page has a script, and the autumn CSP needs its nonce.
+[security.headers.csp_nonce]
+enabled = true
 ```
 
-- The config holds env var names, never secrets.
-- Handlers and jobs get the service with `SanMateoService`.
+Start it with `cargo run`. Then ask it, from a second terminal with the
+same `SAN_MATEO_DEV_SECRET_KEY`:
+
+```sh
+curl -s localhost:3000/san-mateo/integrations \
+  -H "Authorization: Bearer $SAN_MATEO_DEV_SECRET_KEY"
+```
+
+The reply is `{"data":[]}`. Go on from step 4 of
+[Quick start: the server](#quick-start-the-server), with
+`localhost:3000/san-mateo` in place of `localhost:3003`.
+
+- In production, set `server_url` to the public URL of the app, for example
+  `https://app.example.com`. The plugin adds the prefix.
+- Data stays in memory. To keep it, give the plugin a store with
+  `.store(..)`, for example the `open_store` of
+  [Embed the core](#embed-the-core).
+- Handlers and jobs get the service with `SanMateoService`. The
+  [`autumn_app`](crates/autumn-plugin-san-mateo/examples/autumn_app/main.rs)
+  example shows a route that uses it.
 - The plugin adds a `san_mateo` health indicator. It stops the loops and
   waits for webhooks at shutdown.
-- See [`autumn-plugin-san-mateo`](crates/autumn-plugin-san-mateo) for the
-  CSRF, CSP and root-prefix notes.
+- See the [docs of the plugin](crates/autumn-plugin-san-mateo/src/lib.rs)
+  for the CSRF, CSP and root-prefix notes.
 
 ### autumn-harvest
 
@@ -1129,6 +1163,7 @@ items are different:
 - **Auth modes.** San Mateo supports `OAUTH2`, `OAUTH2_CC`, `API_KEY`,
   `BASIC`, `NONE`, `TWO_STEP`, `JWT` (HS256, RS256, RS384, PS256, ES256 and ES384), `APP` (GitHub App
   installations), `OAUTH1` (OAuth 1.0a, `HMAC-SHA1` or `PLAINTEXT`),
+  `AWS_SIGV4` (see [Clouds](#clouds)),
   `MCP_OAUTH2` (see [Connect a remote MCP server](#connect-a-remote-mcp-server))
   and `ATPROTO_OAUTH2` (see
   [Connect a Bluesky or AT Protocol account](#connect-a-bluesky-or-at-protocol-account)).
@@ -1204,8 +1239,53 @@ items are different:
   `on_webhook`. Only a verified webhook starts a sync handler. `POST /explain/webhook/{key}` shows the decisions for a
   webhook and forwards nothing (ADR 0035).
 - **Not included:** the other auth modes above (for example `TBA`,
-  `CUSTOM`, `SIGNATURE`, `AWS_SIGV4`), TypeScript deploy, billing and
+  `CUSTOM`, `SIGNATURE`), TypeScript deploy, billing and
   KMS-wrapped keys.
+
+## Clouds
+
+The built-in catalog has these cloud providers:
+
+| Cloud | Provider | The end user gives |
+|---|---|---|
+| AWS | `aws-s3`, `aws-bedrock`, `aws-iam-sigv4`, `aws-sigv4` (any other service) | A role ARN, or access keys |
+| Google Cloud | `google-cloud`, `google-cloud-storage` | A Google sign-in |
+| Google Cloud | `google-cloud-service-account`, `google-service-account` | The key of a service account |
+| Azure | `azure`, `azure-blob-storage-cc` | The client id and secret of an Entra app |
+| Azure | `azure-certificate` | The client id and certificate key of an Entra app |
+| Azure | `azure-user`, `azure-blob-storage` | A Microsoft sign-in |
+
+**AWS with a role (recommended).** Set the access key of an IAM user of your
+account as the client id and the client secret of the integration. That user
+needs only `sts:AssumeRole`. The end user makes a role that trusts your
+account and requires the external ID that the connect page shows
+(`aws_external_id` in `GET /connect/session`):
+
+```json
+{
+  "Effect": "Allow",
+  "Principal": { "AWS": "arn:aws:iam::<your account>:root" },
+  "Action": "sts:AssumeRole",
+  "Condition": { "StringEquals": { "sts:ExternalId": "<external ID>" } }
+}
+```
+
+The external ID is the same for each session of one end user, so set
+`end_user` in the session. San Mateo refuses a role that opens with no
+external ID. It gets new one-hour keys before the old ones expire.
+
+**AWS with access keys.** Make the integration with no client id. The connect
+page then asks for an access key, and San Mateo checks it with STS.
+
+San Mateo signs each proxy call for the service and region of the connection.
+The secret key never goes upstream. For another S3-compatible store, add a
+provider with `auth_mode: AWS_SIGV4`, its `base_url` and an `aws_sigv4` block
+with `service` and `region`. A provider with the China or GovCloud partition
+also needs its own entry.
+
+The method and path rules of a grant do not see an AWS action in the body or
+in `x-amz-target` (SQS, IAM, DynamoDB). Limit those with the permissions of
+the role. See [ADR 0065](docs/adr/0065-aws-signatures-and-clouds.md).
 
 ## Grants for agents
 
@@ -1346,7 +1426,7 @@ A refusal of San Mateo has the error code in `error.code` and in the
 | 401 | `grant_expired` | This grant or a grant above it is past its expiry. | Stop. Only a new grant helps. |
 | 403 | `grant_read_only` | The grant has read access, and the call can write. | Get a grant with `write: true`. |
 | 403 | `grant_method` | The rules do not allow the method, or the request asks the provider for another method. | Use an allowed method. |
-| 403 | `grant_path` | The rules do not allow the path, or the URL parser changes the path (for example `..`). | Use an allowed path. |
+| 403 | `grant_path` | The rules do not allow the path, or the URL parser changes the path (for example `..`). Or the rules have a path list and the call has a copy source header (`x-amz-copy-source`). | Use an allowed path. |
 | 403 | `grant_tool` | The integration of the grant does not name the tool. | Use a named tool. |
 | 403 | `grant_policy_denied` | The [policy engine](#an-outside-policy-engine) refused the call. | Do not retry. |
 | 403 | `approval_pending` | A person must [approve](#approval-gated-grants) the call. | Wait for the decision, then send the same call again. |
@@ -1843,8 +1923,9 @@ GET /audit/ocsf?limit=500&cursor=<next_cursor>
   start of a call, so it can go back. A slow call comes after the calls
   that ended before it, and a collector that keeps its cursor gets it.
 - A client that hangs up before the reply does not keep its call out of
-  the log. The entry comes when the provider replies. A retry that did not
-  go out yet does not go out then.
+  the log. The call to the provider stops and no retry goes out. The event
+  is `Failure` with severity `Low` and no provider status: the provider
+  possibly did the call. A tool call runs to its end.
 - A cursor of a call that is not in the log, for example after a restore of
   an old backup, gives 400. Start again with no cursor.
 - `actor.user.uid` is the end user, `actor.session.uid` the grant, and

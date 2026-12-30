@@ -6,6 +6,8 @@
 //! with the principal of the caller. Thus a tool needs the same scope as its
 //! REST route, and `tools/list` shows only the tools that the key can call.
 
+use std::sync::LazyLock;
+
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, Method, Request, header};
@@ -827,6 +829,9 @@ pub(super) fn tool_result(status: u16, value: Value) -> Value {
     r
 }
 
+/// The name of the server.
+const SERVER: &str = "san-mateo";
+
 const INSTRUCTIONS: &str = "Manage the San Mateo integrations, connections, syncs and tools of one environment. Each tool needs the scope of its REST route.";
 
 fn initialize(params: &Value) -> Value {
@@ -837,18 +842,32 @@ fn initialize(params: &Value) -> Value {
     json!({
         "protocolVersion": version,
         "capabilities": {"tools": {"listChanged": false}},
-        "serverInfo": {"name": "san-mateo", "version": env!("CARGO_PKG_VERSION")},
+        "serverInfo": {"name": SERVER, "version": env!("CARGO_PKG_VERSION")},
         "instructions": INSTRUCTIONS,
     })
 }
 
-fn list_tools(principal: &Principal) -> Value {
-    let tools: Vec<Value> = TOOLS
+/// The scope and the JSON text of each tool in `tools/list`. The tools are
+/// constants, so the text is made one time.
+static LISTED: LazyLock<Vec<(&'static str, String)>> = LazyLock::new(|| {
+    TOOLS
         .iter()
-        .filter(|t| principal.scopes.require(tool_scope(t)).is_ok())
-        .map(|t| json!({"name": t.name, "description": t.description, "inputSchema": (t.schema)()}))
+        .map(|t| {
+            let tool =
+                json!({"name": t.name, "description": t.description, "inputSchema": (t.schema)()});
+            (tool_scope(t), tool.to_string())
+        })
+        .collect()
+});
+
+/// The JSON array of the tools that the principal can call.
+fn list_tools(principal: &Principal) -> String {
+    let tools: Vec<&str> = LISTED
+        .iter()
+        .filter(|(scope, _)| principal.scopes.require(scope).is_ok())
+        .map(|(_, text)| text.as_str())
         .collect();
-    list_reply("tools", tools)
+    format!("[{}]", tools.join(","))
 }
 
 /// Checks the `Origin` header, as the MCP spec tells. A browser request from
@@ -889,11 +908,14 @@ pub(super) async fn post_mcp(
         ("initialize", false) => Ok(initialize(&env.params)),
         ("ping", false) => Ok(json!({})),
         ("server/discover", _) => Ok(mcp_protocol::discover(INSTRUCTIONS)),
-        ("tools/list", _) => Ok(list_tools(&principal)),
+        ("tools/list", _) => {
+            let tools = list_tools(&principal);
+            return Ok(mcp_protocol::finish_tools(&env, SERVER, &tools));
+        }
         ("tools/call", _) => call_tool(&san, &tools, &principal, &env.params).await,
         (other, _) => Err(mcp_protocol::unknown_method(other)),
     };
-    Ok(mcp_protocol::finish(&env, "san-mateo", result))
+    Ok(mcp_protocol::finish(&env, SERVER, result))
 }
 
 #[cfg(test)]

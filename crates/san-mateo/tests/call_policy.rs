@@ -23,6 +23,7 @@ use san_mateo::store::{ApprovalMode, GrantIntegration, RateWindow};
 use san_mateo::transport::{HttpResponse, HttpTransport, MemoryTransport};
 use san_mateo::{CallPurpose, Error, MemoryStore, ProxyRequest, policy};
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use tower::ServiceExt as _;
 
 const PDP: &str = "https://pdp.example.com/access/v1/evaluation";
@@ -723,5 +724,56 @@ async fn an_overtaken_call_does_not_open_the_rate_window_again() {
             "gap {gap_secs} s"
         );
         assert_eq!(uses(&h, created.grant.id).await, 2);
+    }
+}
+
+/// A policy engine that is slow and then gives `decision`.
+struct SlowEngine {
+    asked: Arc<Semaphore>,
+    go: Arc<Semaphore>,
+    decision: PolicyDecision,
+}
+
+#[async_trait]
+impl CallPolicy for SlowEngine {
+    async fn decide(&self, _call: &PolicyCall) -> Result<PolicyDecision, PolicyError> {
+        self.asked.add_permits(1);
+        self.go.acquire().await.unwrap().forget();
+        Ok(self.decision)
+    }
+}
+
+/// The agent hangs up while the hook decides (issue 190). The checks go on,
+/// so the call log has the real verdict, also of a refused call. The call
+/// does not go out.
+#[tokio::test]
+async fn a_hang_up_during_the_checks_logs_the_verdict_and_sends_nothing() {
+    for (decision, verdict, uses) in [
+        (PolicyDecision::Permit, policy::GRANT_ALLOW, 1),
+        (PolicyDecision::Deny, policy::GRANT_POLICY_DENIED, 0),
+    ] {
+        let (asked, go) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let engine = Arc::new(SlowEngine {
+            asked: asked.clone(),
+            go: go.clone(),
+            decision,
+        });
+        let h = hooked(move |b| b.call_policy(engine)).await;
+        let (_, token) = grant(&h, true).await;
+        tokio::select! {
+            r = h.san.grant_proxy(&token, "crm", ProxyRequest::new("POST", "/v3/notes")) => {
+                panic!("the call ended: {}", r.is_ok())
+            }
+            asked = asked.acquire() => asked.unwrap().forget(),
+        }
+        go.add_permits(1);
+        h.san.flush().await;
+
+        let row = h.san.grant_by_token(&token).await.unwrap();
+        let calls = h.san.grant_calls("dev", row.id, 10).await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!((calls[0].verdict, calls[0].status), (verdict, None));
+        assert_eq!(row.uses, uses);
+        assert!(h.http.requests_to(NOTES).is_empty());
     }
 }

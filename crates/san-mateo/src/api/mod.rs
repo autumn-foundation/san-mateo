@@ -139,6 +139,7 @@ pub const ROUTES: &[RouteSpec] = &[
     open("POST", "/api-auth/basic/{key}"),
     open("POST", "/auth/unauthenticated/{key}"),
     open("POST", "/auth/two-step/{key}"),
+    open("POST", "/auth/aws-sigv4/{key}"),
     open("POST", "/auth/jwt/{key}"),
     r("GET", "/connections", CONNECTIONS_LIST),
     r("GET", "/health/connections", CONNECTIONS_LIST),
@@ -379,6 +380,7 @@ pub fn router(san: SanMateo) -> Router {
         .route("/api-auth/basic/{key}", post(connect_basic))
         .route("/auth/unauthenticated/{key}", post(connect_unauthenticated))
         .route("/auth/two-step/{key}", post(connect_two_step))
+        .route("/auth/aws-sigv4/{key}", post(connect_aws_sigv4))
         .route("/auth/jwt/{key}", post(connect_jwt))
         .route(
             "/connections",
@@ -1435,7 +1437,11 @@ async fn get_session(
     SessionToken(token): SessionToken,
 ) -> ApiResult<axum::Json<Value>> {
     let s = san.connect_session_for_holder(&token).await?;
-    Ok(axum::Json(json!({ "data": session_json(&s) })))
+    let mut data = session_json(&s);
+    if let Some(id) = san.shown_external_id(&s).await? {
+        data["aws_external_id"] = json!(id);
+    }
+    Ok(axum::Json(json!({ "data": data })))
 }
 
 async fn delete_session(
@@ -1608,6 +1614,25 @@ async fn connect_two_step(
     let b: Map<String, Value> = body_json::<Option<Map<String, Value>>>(&body)?.unwrap_or_default();
     let c = san
         .connect_two_step(
+            &token,
+            &key,
+            body_fields(&b),
+            body_options(q.as_deref(), &b),
+        )
+        .await?;
+    Ok(auth_result(&c))
+}
+
+async fn connect_aws_sigv4(
+    State(san): State<SanMateo>,
+    SessionToken(token): SessionToken,
+    Path(key): Path<String>,
+    RawQuery(q): RawQuery,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let b: Map<String, Value> = body_json::<Option<Map<String, Value>>>(&body)?.unwrap_or_default();
+    let c = san
+        .connect_aws_sigv4(
             &token,
             &key,
             body_fields(&b),

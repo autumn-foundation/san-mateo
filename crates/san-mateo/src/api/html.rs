@@ -14,7 +14,7 @@ use super::{query_get, query_pairs};
 use crate::crypto::constant_time_eq;
 use crate::error::Error;
 use crate::provider::{AuthMode, FieldSchema, Provider};
-use crate::service::SanMateo;
+use crate::service::{AWS_FIELDS, SanMateo, assumes_role};
 
 /// Escapes text for HTML content and attribute values.
 pub(crate) fn escape(s: &str) -> String {
@@ -547,6 +547,13 @@ fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provid
                 ("client_secret", "Client secret"),
             ],
         ),
+        AuthMode::AwsSigV4 => (
+            "auth/aws-sigv4",
+            AWS_FIELDS
+                .into_iter()
+                .filter(|(name, _)| provider.credentials.contains_key(*name))
+                .collect(),
+        ),
         AuthMode::None => ("auth/unauthenticated", vec![]),
         AuthMode::Other(_) => return String::new(),
     };
@@ -560,6 +567,21 @@ fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provid
         escape(&result_id),
         action = format_args!("{server}/{path}/{}?{token_q}", escape(key)),
     )
+}
+
+/// Keeps the AWS fields that the integration uses: the role, or the access
+/// keys. Each one is then necessary.
+fn aws_fields(provider: &mut Provider, role: bool) {
+    let mut fields = BTreeMap::new();
+    for (name, _) in AWS_FIELDS {
+        if (name == "role_arn") == role {
+            let mut schema = provider.credentials.remove(name).unwrap_or_default();
+            schema.optional = None;
+            schema.secret = Some(name == "secret_access_key");
+            fields.insert(name.to_owned(), schema);
+        }
+    }
+    provider.credentials = fields;
 }
 
 /// Opens each `.sm-oauth` form as a link. Posts each `.sm-json` form as JSON
@@ -653,8 +675,22 @@ pub(crate) async fn connect_page(State(san): State<SanMateo>, RawQuery(q): RawQu
                     .connection_config
                     .retain(|name, _| !d.connection_config.contains_key(name));
             }
+            if shown.auth_mode == AuthMode::AwsSigV4 {
+                aws_fields(&mut shown, assumes_role(i.client_id.as_deref()));
+            }
             sections.push_str(&integration_section(&san, &token, &i.unique_key, &shown));
         }
+    }
+    match san.shown_external_id(&session).await {
+        Ok(Some(id)) => sections.insert_str(
+            0,
+            &format!(
+                "<p>AWS: the trust policy of your role must require this external ID: <code>{}</code></p>",
+                escape(&id)
+            ),
+        ),
+        Ok(None) => {}
+        Err(e) => return error_page(&san, &e, ErrorPlace::Result),
     }
     if sections.is_empty() {
         sections.push_str("<p>No integration is available for this session.</p>");

@@ -2442,9 +2442,12 @@ impl Store for PgStore {
     async fn count_sealed(&self, column: SealedColumn) -> Result<Vec<(String, u64)>> {
         let SealedSql { table, value, .. } = sealed_sql(column);
         let mut c = self.conn().await?;
+        // `sm1.` has 4 characters, and a key id has at most 32. Postgres
+        // keeps a large value in chunks outside the row: `left` reads only
+        // the first one. One expression, so it reads each value one time.
         let rows: Vec<SealedCount> = diesel::sql_query(format!(
-            "SELECT CASE WHEN left({value}, 4) = 'sm1.' THEN split_part({value}, '.', 2) \
-             ELSE '' END AS key_id, COUNT(*) AS n FROM {table} WHERE {value} <> '' GROUP BY 1"
+            "SELECT coalesce(substring(left({value}, 37) from '^sm1[.]([^.]*)'), '') \
+             AS key_id, COUNT(*) AS n FROM {table} WHERE {value} <> '' GROUP BY 1"
         ))
         .load(&mut c)
         .await

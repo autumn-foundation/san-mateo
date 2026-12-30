@@ -746,7 +746,9 @@ pub struct GrantCallRow {
     pub method: String,
     /// The path, without the query string.
     pub path: String,
-    /// The HTTP status of the provider. `None` when the call did not go out.
+    /// The HTTP status of the provider. `None` when San Mateo did not see
+    /// the final reply: the call did not go out, it failed on the network,
+    /// or its caller went away first.
     pub status: Option<u16>,
     /// The `GRANT_*` verdict of [`crate::policy::grant_check`].
     pub verdict: u8,

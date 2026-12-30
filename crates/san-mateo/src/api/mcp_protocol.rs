@@ -222,9 +222,42 @@ pub fn discover(instructions: &str) -> Value {
     })
 }
 
+/// The identity of `server` in the `_meta` of a modern result.
+fn server_info(server: &str) -> Value {
+    json!({"name": server, "version": env!("CARGO_PKG_VERSION")})
+}
+
+/// Writes the `tools/list` reply. `tools` is the JSON text of the array of
+/// tools. The text goes into the reply as it is, so a list that does not
+/// change needs no JSON tree. The reply has the fields of [`finish`], in the
+/// order of their names.
+#[must_use]
+pub fn finish_tools(env: &Envelope, server: &str, tools: &str) -> Response {
+    let (before, after) = if env.modern {
+        (
+            format!(
+                r#""_meta":{},"cacheScope":"private","resultType":"complete","#,
+                json!({META_SERVER_INFO: server_info(server)})
+            ),
+            format!(r#","ttlMs":{CATALOG_TTL_MS}"#),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    let body = format!(
+        r#"{{"id":{},"jsonrpc":"2.0","result":{{{before}"tools":{tools}{after}}}}}"#,
+        env.id
+    );
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
 /// Writes the reply. A modern result gets `resultType`, the server
-/// identity, and cache hints on `server/discover` and `tools/list`. A
-/// modern unknown method gets 404.
+/// identity, and cache hints on `server/discover`. A modern unknown method
+/// gets 404. [`finish_tools`] writes the reply of `tools/list`.
 #[must_use]
 pub fn finish(env: &Envelope, server: &str, result: Result<Value, RpcError>) -> Response {
     match result {
@@ -241,15 +274,14 @@ pub fn finish(env: &Envelope, server: &str, result: Result<Value, RpcError>) -> 
                 if r.get("resultType").is_none() {
                     r["resultType"] = json!("complete");
                 }
-                if matches!(env.method.as_str(), "server/discover" | "tools/list") {
+                if env.method == "server/discover" {
                     r["ttlMs"] = json!(CATALOG_TTL_MS);
                     r["cacheScope"] = json!("private");
                 }
                 if !r.get("_meta").is_some_and(Value::is_object) {
                     r["_meta"] = json!({});
                 }
-                r["_meta"][META_SERVER_INFO] =
-                    json!({"name": server, "version": env!("CARGO_PKG_VERSION")});
+                r["_meta"][META_SERVER_INFO] = server_info(server);
             }
             (
                 StatusCode::OK,

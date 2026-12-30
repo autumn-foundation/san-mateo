@@ -75,16 +75,30 @@ proofs:
   When the grant expires before the first send, the call is refused as
   `grant_expired`. A revocation between the admission and the first send
   does not stop that send: a check there costs a store read for each call.
-- Each grant call runs in a tracked task (issue 190), as a token refresh
-  does. The log entry comes after the reply of the provider, and the
-  server drops a request when its client hangs up. Without the task, an
-  agent could write and keep the call out of the log. A hang-up now means:
-  the first send goes out and gets its entry, with the status of the
-  provider. A retry does not go out, a wait before a retry ends, and the
-  entry has the last reply. A tool call runs to its end. A shutdown waits
-  for these tasks, for the drain time at most. A process that stops
-  before then, for example on SIGKILL, still loses the entry. Then `uses`
-  is higher than the number of entries.
+- A client that hangs up stops its proxy call, and the call still has its
+  log entry (issue 190). The server drops a request when its client hangs
+  up, so without more an agent could write and keep the call out of the
+  log. A tracked task does the checks and the charge. Then the request
+  sends the call, and the task waits for its end and writes the entry. The
+  task is the one writer, so each call has one entry. A hang-up now means:
+  - The call to the provider stops and no retry goes out. The entry has the
+    verdict `allow` and no status: nobody saw the final reply. The provider
+    possibly did the call. A call that failed on the network has the same
+    entry.
+  - A hang-up during the checks does not stop them. The entry has their
+    verdict. An allowed call is charged, and can use an approval, but it
+    does not go out.
+  - A tool call runs to its end, and its entry has the result. A tool is
+    code of the app: a stop between two of its writes would leave half a
+    change. So a tool can call the provider after its client left.
+  - A process that stops with no shutdown, for example on SIGKILL, still
+    loses the entries of the calls in progress. Then `uses` is higher than
+    the number of entries.
+
+  Two other designs are possible. A task that also sends the call gives the
+  entry the real status, but each call stays open at the provider after its
+  client left. An entry before the send survives SIGKILL, but it cost 29 %
+  to 35 % of the proxy throughput.
 - A child grant does not store the integrations of its chain again. The
   proxy reads the chain at each call. `MAX_GRANT_DEPTH` (8) bounds that
   read.
