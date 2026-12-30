@@ -155,6 +155,11 @@ harness = false
 name = "grant_mcp"
 harness = false
 
+# A workload for a profiler, not a clock benchmark. `cargo xtask bench mcp_session`.
+[[bench]]
+name = "mcp_session"
+harness = false
+
 # A workload for a profiler, not a clock benchmark. `cargo xtask bench sync_run`.
 [[bench]]
 name = "sync_run"
