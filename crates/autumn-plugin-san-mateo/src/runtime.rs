@@ -94,8 +94,8 @@ impl Runtime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Stops the routes and the background loops. Then waits for webhooks and
-    /// syncs, up to the drain time.
+    /// Stops the routes and the background loops. Then waits for webhooks,
+    /// syncs and grant calls, up to the drain time.
     pub(crate) async fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let loops = self.loops().take();
@@ -106,7 +106,9 @@ impl Runtime {
             .await
             .is_err()
         {
-            tracing::warn!("san mateo: webhooks or syncs still run after the drain time");
+            tracing::warn!(
+                "san mateo: webhooks, syncs or grant calls still run after the drain time"
+            );
         }
     }
 }

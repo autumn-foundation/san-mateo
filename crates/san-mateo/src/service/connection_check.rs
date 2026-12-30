@@ -16,7 +16,7 @@ use crate::credentials::Credentials;
 use crate::error::{Error, Result};
 use crate::model::ConnectionKey;
 use crate::policy;
-use crate::provider::{Provider, Verification};
+use crate::provider::{AuthMode, Provider, Verification};
 use crate::proxy as px;
 use crate::template;
 use crate::transport::HttpRequest;
@@ -105,6 +105,13 @@ pub(super) fn verification_of(provider: &Provider) -> Option<(&Verification, &st
     Some((check, base))
 }
 
+/// Returns `true` when the proxy signs each call with AWS Signature V4 or a
+/// `DPoP` proof. A check has no such signature, so the provider would refuse
+/// credentials that are good.
+fn signs_each_call(provider: &Provider) -> bool {
+    provider.auth_mode == AuthMode::AtprotoOAuth2 || crate::aws::signing(provider).is_some()
+}
+
 /// Returns `true` for a 2xx status.
 const fn accepted(status: u16) -> bool {
     policy::check_verdict(policy::CHECK_UNSUPPORTED, status) == policy::CHECK_ACCEPTED
@@ -188,6 +195,7 @@ impl SanMateo {
         credentials: &Credentials,
         cfg: &Map<String, Value>,
     ) -> Result<()> {
+        self.verify_aws_keys(provider, credentials, cfg).await?;
         let vars = Self::vars_for(credentials, cfg, &Map::new());
         let calls = self
             .send_verification(provider, credentials, &vars, (None, None))
@@ -227,7 +235,10 @@ impl SanMateo {
         // The rules for an imported connection config guard the hosts that
         // get the client secret of an OAuth2 integration, and the check host
         // is not one of them. So the secret does not go into a check.
-        if verification_of(&provider).is_none() || px::reads_client(&provider) {
+        if verification_of(&provider).is_none()
+            || px::reads_client(&provider)
+            || signs_each_call(&provider)
+        {
             return Ok(self.check_result(row.provider, Vec::new()));
         }
         let creds = self.open_credentials(&row)?;

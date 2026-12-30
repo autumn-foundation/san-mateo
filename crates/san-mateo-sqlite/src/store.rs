@@ -19,7 +19,7 @@ use san_mateo::store::{
     EnvironmentStateRow, GrantActor, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow,
     GrantWindowRow, IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow,
     McpRefreshRotation, OAuthSessionRow, RecordRow, RecordWrite, SealedChange, SealedColumn,
-    SealedValue, Store, SyncStateRow, Upserted, charge_window, unknown_grant_call,
+    SealedValue, Store, SyncStateRow, Upserted, charge_window, check_records, unknown_grant_call,
 };
 use san_mateo::{Error, Result};
 use uuid::Uuid;
@@ -884,6 +884,7 @@ fn write_sync_state(c: &Connection, row: &SyncStateRow, update: &str) -> rusqlit
 #[async_trait]
 impl Store for SqliteStore {
     async fn insert_integration(&self, row: IntegrationRow) -> Result<()> {
+        row.check_text()?;
         let (scopes, custom) = (rows::json(&row.scopes)?, rows::json(&row.custom)?);
         let key = row.unique_key.clone();
         let n = self
@@ -918,6 +919,7 @@ impl Store for SqliteStore {
     }
 
     async fn update_integration(&self, row: IntegrationRow) -> Result<bool> {
+        row.check_text()?;
         let (scopes, custom) = (rows::json(&row.scopes)?, rows::json(&row.custom)?);
         let n = self
             .write(move |c| {
@@ -1001,6 +1003,7 @@ impl Store for SqliteStore {
     }
 
     async fn upsert_connection(&self, row: ConnectionRow) -> Result<Upserted> {
+        row.check_text()?;
         let new = ConnectionDb::from_row(&row)?;
         self.write(move |c| {
             let tx = write_tx(c)?;
@@ -1113,6 +1116,7 @@ impl Store for SqliteStore {
     }
 
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>> {
+        row.check_text()?;
         let new = ConnectionDb::from_row(row)?;
         self.write(move |c| {
             // `?21` is the version that the caller read. Parameters `?14`
@@ -1235,6 +1239,7 @@ impl Store for SqliteStore {
     }
 
     async fn insert_connect_session(&self, row: ConnectSessionRow) -> Result<()> {
+        row.check_text()?;
         let data = rows::json(&SessionData::of(&row))?;
         self.write(move |c| {
             c.execute(
@@ -1294,6 +1299,7 @@ impl Store for SqliteStore {
     }
 
     async fn insert_oauth_session(&self, row: OAuthSessionRow) -> Result<()> {
+        row.check_text()?;
         let config = rows::json(&row.connection_config)?;
         self.write(move |c| {
             c.execute(
@@ -1335,6 +1341,7 @@ impl Store for SqliteStore {
     }
 
     async fn insert_mcp_auth_request(&self, row: McpAuthRequestRow) -> Result<()> {
+        row.check_text()?;
         let approval = row.approval.as_ref().map(rows::json).transpose()?;
         let n = self
             .write(move |c| {
@@ -1395,6 +1402,7 @@ impl Store for SqliteStore {
         decision: McpAuthDecision,
         at: DateTime<Utc>,
     ) -> Result<bool> {
+        decision.check_text()?;
         let env = env.to_owned();
         let approval = decision.approval.as_ref().map(rows::json).transpose()?;
         let n = self
@@ -1444,6 +1452,7 @@ impl Store for SqliteStore {
         row: McpRefreshFamilyRow,
         token_hash: &str,
     ) -> Result<()> {
+        row.check_text()?;
         let approval = rows::json(&row.approval)?;
         let hash = token_hash.to_owned();
         let done = self
@@ -1655,6 +1664,7 @@ impl Store for SqliteStore {
         rows: Vec<RecordWrite>,
         now: DateTime<Utc>,
     ) -> Result<Vec<(String, Change)>> {
+        check_records(model, &rows)?;
         let model = model.to_owned();
         self.write(move |c| {
             let tx = write_tx(c)?;
@@ -1809,6 +1819,7 @@ impl Store for SqliteStore {
     }
 
     async fn put_sync_state(&self, row: SyncStateRow) -> Result<()> {
+        row.check_text()?;
         let id = row.connection;
         let written = self
             .write(move |c| {
@@ -1825,6 +1836,7 @@ impl Store for SqliteStore {
     }
 
     async fn set_sync_paused(&self, row: SyncStateRow) -> Result<()> {
+        row.check_text()?;
         let id = row.connection;
         let written = self
             .write(move |c| write_sync_state(c, &row, SYNC_STATE_PAUSED))
@@ -1837,6 +1849,7 @@ impl Store for SqliteStore {
     }
 
     async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
+        row.check_text()?;
         let id = row.connection;
         let written = self
             .write(move |c| write_sync_state(c, &row, SYNC_STATE_FREQUENCY))
@@ -1849,6 +1862,7 @@ impl Store for SqliteStore {
     }
 
     async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()> {
+        row.check_text()?;
         let id = row.connection;
         let written = self
             .write(move |c| write_sync_state(c, &row, SYNC_STATE_CHECKPOINT))
@@ -1919,6 +1933,7 @@ impl Store for SqliteStore {
         .await
     }
     async fn insert_api_key(&self, row: ApiKeyRow) -> Result<()> {
+        row.check_text()?;
         let scopes = rows::json(&row.scopes)?;
         let name = row.display_name.clone();
         let n = self
@@ -1998,6 +2013,7 @@ impl Store for SqliteStore {
     }
 
     async fn insert_grant(&self, row: GrantRow) -> Result<()> {
+        row.check_text()?;
         let integrations = rows::json(&row.integrations)?;
         let id = row.id;
         let parent = row.parent_id;
@@ -2244,6 +2260,7 @@ impl Store for SqliteStore {
     }
 
     async fn park_grant_approval(&self, row: GrantApprovalRow) -> Result<GrantApprovalRow> {
+        row.check_text()?;
         self.write(move |c| {
             let tx = write_tx(c)?;
             let found: Option<i64> = tx
@@ -2410,6 +2427,7 @@ impl Store for SqliteStore {
     }
 
     async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {
+        row.check_text()?;
         // SQLite has one writer at a time, so the rows commit in the order
         // of `seq`. No code deletes a row, so `MAX(seq)` never goes back.
         self.write(move |c| {

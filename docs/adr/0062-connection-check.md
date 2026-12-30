@@ -40,7 +40,10 @@ connects.
 - The scope is `environment:proxy`: a key with it can already send this
   call. `environment:connections:list` is not sufficient, because a check
   uses the credentials.
-- An `OAUTH1` check is signed, as a proxy call.
+- An `OAUTH1` check is signed, as a proxy call. A provider with AWS
+  signatures (ADR 0065) or `ATPROTO_OAUTH2` (ADR 0066) gives `unsupported`:
+  the check does not sign for them, and an unsigned call gets 401 for good
+  credentials.
 - A provider whose proxy templates read the integration client gives
   `unsupported`. The import rules guard only the hosts that get the client
   secret in a token call, and the check host is not one of them.

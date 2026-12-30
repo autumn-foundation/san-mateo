@@ -131,11 +131,15 @@ pub const ROUTES: &[RouteSpec] = &[
     open("GET", "/oauth/connect/{key}"),
     open("GET", "/oauth/callback"),
     open("GET", "/oauth/callback/{key}"),
+    open("GET", "/oauth/callback/{key}/{issuer_tag}"),
+    open("GET", "/oauth/client/{env}/{key}"),
+    open("GET", "/oauth/client/{env}/{key}/{issuer_tag}"),
     open("POST", "/oauth2/auth/{key}"),
     open("POST", "/api-auth/api-key/{key}"),
     open("POST", "/api-auth/basic/{key}"),
     open("POST", "/auth/unauthenticated/{key}"),
     open("POST", "/auth/two-step/{key}"),
+    open("POST", "/auth/aws-sigv4/{key}"),
     open("POST", "/auth/jwt/{key}"),
     r("GET", "/connections", CONNECTIONS_LIST),
     r("GET", "/health/connections", CONNECTIONS_LIST),
@@ -365,11 +369,21 @@ pub fn router(san: SanMateo) -> Router {
         .route("/oauth/connect/{key}", get(oauth_connect))
         .route("/oauth/callback", get(html::oauth_callback))
         .route("/oauth/callback/{key}", get(html::oauth_callback_of))
+        .route(
+            "/oauth/callback/{key}/{issuer_tag}",
+            get(html::oauth_callback_of_issuer),
+        )
+        .route("/oauth/client/{env}/{key}", get(atproto_client_document))
+        .route(
+            "/oauth/client/{env}/{key}/{issuer_tag}",
+            get(client_document),
+        )
         .route("/oauth2/auth/{key}", post(connect_client_credentials))
         .route("/api-auth/api-key/{key}", post(connect_api_key))
         .route("/api-auth/basic/{key}", post(connect_basic))
         .route("/auth/unauthenticated/{key}", post(connect_unauthenticated))
         .route("/auth/two-step/{key}", post(connect_two_step))
+        .route("/auth/aws-sigv4/{key}", post(connect_aws_sigv4))
         .route("/auth/jwt/{key}", post(connect_jwt))
         .route(
             "/connections",
@@ -820,9 +834,18 @@ async fn receive_webhook(
 ) -> ApiResult<Response> {
     let request = inbound_request(q.as_deref(), &headers, &body, &[])?;
     Ok(match san.receive_webhook(&env, &key, request).await? {
-        InboundReply::Challenge(text) => {
-            ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
-        }
+        InboundReply::Challenge(text) if text.is_empty() => StatusCode::NO_CONTENT.into_response(),
+        // The text can come from the query of a request with no auth. A
+        // browser must not guess that it is HTML.
+        InboundReply::Challenge(text) => (
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            text,
+        )
+            .into_response(),
+        InboundReply::Accepted(r) if r.empty_reply => StatusCode::NO_CONTENT.into_response(),
         InboundReply::Accepted(_) => axum::Json(json!({"success": true})).into_response(),
     })
 }
@@ -1265,6 +1288,7 @@ async fn connection_health(
             "idle": c.idle,
             "expired": c.expired,
             "failing": c.failing,
+            "lapsed": c.lapsed,
             "exhausted": c.exhausted,
         },
         "attention": attention,
@@ -1437,7 +1461,11 @@ async fn get_session(
     SessionToken(token): SessionToken,
 ) -> ApiResult<axum::Json<Value>> {
     let s = san.connect_session(&token).await?;
-    Ok(axum::Json(json!({ "data": session_json(&s) })))
+    let mut data = session_json(&s);
+    if let Some(id) = san.shown_external_id(&s).await? {
+        data["aws_external_id"] = json!(id);
+    }
+    Ok(axum::Json(json!({ "data": data })))
 }
 
 async fn delete_session(
@@ -1495,6 +1523,24 @@ async fn oauth_connect(
     }
 }
 
+/// `GET /oauth/client/{env}/{key}/{issuer_tag}`: the client document that an
+/// authorization server reads (ADR 0064). It has no secret.
+async fn client_document(
+    State(san): State<SanMateo>,
+    Path((env, key, tag)): Path<(String, String, String)>,
+) -> ApiResult<axum::Json<crate::discovery::ClientMetadata>> {
+    Ok(axum::Json(san.client_document(&env, &key, &tag).await?))
+}
+
+/// `GET /oauth/client/{env}/{key}`: the client document of an
+/// `ATPROTO_OAUTH2` integration (ADR 0066). It has the public key only.
+async fn atproto_client_document(
+    State(san): State<SanMateo>,
+    Path((env, key)): Path<(String, String)>,
+) -> ApiResult<axum::Json<crate::discovery::ClientMetadata>> {
+    Ok(axum::Json(san.atproto_client_document(&env, &key).await?))
+}
+
 /// Starts the OAuth flow and gives the 302 to the provider. The cookie binds
 /// the flow to this browser: the callback requires it.
 async fn oauth_redirect(
@@ -1503,19 +1549,16 @@ async fn oauth_redirect(
     key: &str,
     q: Option<&str>,
 ) -> crate::error::Result<Response> {
-    let url = san
-        .oauth_start(token, key, connect_options(&query_pairs(q)))
+    let started = san
+        .oauth_start_flow(token, key, connect_options(&query_pairs(q)))
         .await?;
-    let query: std::collections::BTreeMap<String, String> = url::Url::parse(&url)
-        .map(|u| u.query_pairs().into_owned().collect())
-        .unwrap_or_default();
-    let binding = san
-        .oauth_browser_binding(&query)
+    let binding = started
+        .browser_binding
         .ok_or_else(|| Error::Internal("the provider URL has no state".to_owned()))?;
     Ok((
         StatusCode::FOUND,
         [
-            (header::LOCATION, url),
+            (header::LOCATION, started.url),
             (header::SET_COOKIE, html::flow_cookie(san, &binding)),
         ],
     )
@@ -1595,6 +1638,25 @@ async fn connect_two_step(
     let b: Map<String, Value> = body_json::<Option<Map<String, Value>>>(&body)?.unwrap_or_default();
     let c = san
         .connect_two_step(
+            &token,
+            &key,
+            body_fields(&b),
+            body_options(q.as_deref(), &b),
+        )
+        .await?;
+    Ok(auth_result(&c))
+}
+
+async fn connect_aws_sigv4(
+    State(san): State<SanMateo>,
+    SessionToken(token): SessionToken,
+    Path(key): Path<String>,
+    RawQuery(q): RawQuery,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let b: Map<String, Value> = body_json::<Option<Map<String, Value>>>(&body)?.unwrap_or_default();
+    let c = san
+        .connect_aws_sigv4(
             &token,
             &key,
             body_fields(&b),
@@ -1734,6 +1796,17 @@ async fn get_connection(
             if let Some(v) = body.get_mut(field) {
                 strip_refresh_tokens(v);
             }
+        }
+        // The secret of a dynamic client only helps to refresh.
+        if let Some(client) = body
+            .pointer_mut("/credentials/client")
+            .and_then(Value::as_object_mut)
+        {
+            client.remove("client_secret");
+        }
+        // With this key, a copy of the access token works at any place.
+        if let Some(creds) = body.get_mut("credentials").and_then(Value::as_object_mut) {
+            creds.remove("dpop_key");
         }
     }
     Ok(axum::Json(body))

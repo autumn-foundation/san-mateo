@@ -67,6 +67,20 @@ client:
         verification:
             base_url_override: https://${connectionConfig.host}
             endpoints: [/me]
+cloud:
+    display_name: Cloud
+    auth_mode: AWS_SIGV4
+    proxy:
+        base_url: https://api.cloud.example.com
+        verification:
+            endpoints: [/me]
+proto:
+    display_name: Proto
+    auth_mode: ATPROTO_OAUTH2
+    proxy:
+        base_url: https://api.proto.example.com
+        verification:
+            endpoints: [/me]
 ";
 
 async fn setup() -> Harness {
@@ -239,6 +253,24 @@ async fn a_provider_with_no_check_sends_nothing() {
     }
     let sent = h.http.requests();
     assert!(sent.iter().all(|r| r.url == HOOK));
+}
+
+/// The proxy signs each call of these providers, and a check does not. Each
+/// one would refuse it, and the verdict would ask for a needless reconnect.
+#[tokio::test]
+async fn a_provider_with_signed_calls_has_no_check() {
+    let h = setup().await;
+    let key = import(&h, "keyed", api_key("k-1")).await;
+    for provider in ["cloud", "proto"] {
+        let row = h.store.get_connection("dev", "keyed", "c1").await.unwrap();
+        let mut row = row.unwrap();
+        row.provider = provider.to_owned();
+        h.store.update_connection(&row).await.unwrap().unwrap();
+        let c = h.san.check_connection("dev", &key).await.unwrap();
+        assert_eq!(c.verdict, CredentialVerdict::Unsupported, "{provider}");
+        let url = format!("https://api.{provider}.example.com/me");
+        assert!(h.http.requests_to(&url).is_empty());
+    }
 }
 
 #[tokio::test]

@@ -16,7 +16,7 @@ use super::{
     EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow, GrantWindowRow,
     IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation,
     OAuthSessionRow, RecordRow, RecordWrite, SealedChange, SealedColumn, SealedValue, Store,
-    SyncStateRow, Upserted, charge_window, unknown_grant_call,
+    SyncStateRow, Upserted, charge_window, check_records, unknown_grant_call,
 };
 use crate::error::{Error, Result};
 use crate::records::{
@@ -174,6 +174,7 @@ fn record_matches(row: &RecordRow, query: &RecordQuery) -> bool {
 #[async_trait]
 impl Store for MemoryStore {
     async fn insert_integration(&self, row: IntegrationRow) -> Result<()> {
+        row.check_text()?;
         let mut g = self.lock();
         let key = (row.environment.clone(), row.unique_key.clone());
         if g.integrations.contains_key(&key) {
@@ -187,6 +188,7 @@ impl Store for MemoryStore {
     }
 
     async fn update_integration(&self, row: IntegrationRow) -> Result<bool> {
+        row.check_text()?;
         let mut g = self.lock();
         let key = (row.environment.clone(), row.unique_key.clone());
         Ok(g.integrations.get_mut(&key).is_some_and(|slot| {
@@ -234,6 +236,7 @@ impl Store for MemoryStore {
     }
 
     async fn upsert_connection(&self, mut row: ConnectionRow) -> Result<Upserted> {
+        row.check_text()?;
         let mut g = self.lock();
         let key = key_of(&row);
         let existing = g
@@ -307,6 +310,7 @@ impl Store for MemoryStore {
     }
 
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>> {
+        row.check_text()?;
         let mut g = self.lock();
         let Some(stored) = g.connections.get(&row.id) else {
             return Ok(None);
@@ -400,6 +404,7 @@ impl Store for MemoryStore {
     }
 
     async fn insert_connect_session(&self, row: ConnectSessionRow) -> Result<()> {
+        row.check_text()?;
         self.lock().connect_sessions.insert(row.id, row);
         Ok(())
     }
@@ -422,6 +427,7 @@ impl Store for MemoryStore {
     }
 
     async fn insert_oauth_session(&self, row: OAuthSessionRow) -> Result<()> {
+        row.check_text()?;
         self.lock()
             .oauth_sessions
             .insert(row.state_hash.clone(), row);
@@ -433,6 +439,7 @@ impl Store for MemoryStore {
     }
 
     async fn insert_mcp_auth_request(&self, row: McpAuthRequestRow) -> Result<()> {
+        row.check_text()?;
         let mut g = self.lock();
         if g.mcp_auth_requests.contains_key(&row.id) {
             return Err(Error::Conflict(format!("sign-in {} exists", row.id)));
@@ -457,6 +464,7 @@ impl Store for MemoryStore {
         decision: McpAuthDecision,
         at: DateTime<Utc>,
     ) -> Result<bool> {
+        decision.check_text()?;
         let mut g = self.lock();
         match g
             .mcp_auth_requests
@@ -496,6 +504,7 @@ impl Store for MemoryStore {
         row: McpRefreshFamilyRow,
         token_hash: &str,
     ) -> Result<()> {
+        row.check_text()?;
         let mut g = self.lock();
         if g.mcp_refresh_families.contains_key(&row.id)
             || g.mcp_refresh_tokens.contains_key(token_hash)
@@ -627,6 +636,7 @@ impl Store for MemoryStore {
         rows: Vec<RecordWrite>,
         now: DateTime<Utc>,
     ) -> Result<Vec<(String, Change)>> {
+        check_records(model, &rows)?;
         let mut g = self.lock();
         g.require_connection(connection)?;
         let now = g.write_time(connection, model, now);
@@ -765,6 +775,7 @@ impl Store for MemoryStore {
     }
 
     async fn put_sync_state(&self, mut row: SyncStateRow) -> Result<()> {
+        row.check_text()?;
         let mut g = self.lock();
         g.require_connection(row.connection)?;
         let key = (row.connection, row.sync_name.clone());
@@ -778,6 +789,7 @@ impl Store for MemoryStore {
     }
 
     async fn set_sync_paused(&self, row: SyncStateRow) -> Result<()> {
+        row.check_text()?;
         let mut g = self.lock();
         g.require_connection(row.connection)?;
         let paused = row.paused;
@@ -789,6 +801,7 @@ impl Store for MemoryStore {
     }
 
     async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
+        row.check_text()?;
         let mut g = self.lock();
         g.require_connection(row.connection)?;
         let f = row.frequency_override_ms;
@@ -800,6 +813,7 @@ impl Store for MemoryStore {
     }
 
     async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()> {
+        row.check_text()?;
         let mut g = self.lock();
         g.require_connection(row.connection)?;
         let cp = row.checkpoint.clone();
@@ -847,6 +861,7 @@ impl Store for MemoryStore {
     }
 
     async fn insert_api_key(&self, row: ApiKeyRow) -> Result<()> {
+        row.check_text()?;
         let mut g = self.lock();
         if g.api_keys.values().any(|k| {
             k.key_hash == row.key_hash
@@ -900,6 +915,7 @@ impl Store for MemoryStore {
     }
 
     async fn insert_grant(&self, row: GrantRow) -> Result<()> {
+        row.check_text()?;
         let mut g = self.lock();
         if g.grants.values().any(|k| k.token_hash == row.token_hash) {
             return Err(Error::Conflict(format!("grant {} exists", row.id)));
@@ -1019,6 +1035,7 @@ impl Store for MemoryStore {
     }
 
     async fn park_grant_approval(&self, row: GrantApprovalRow) -> Result<GrantApprovalRow> {
+        row.check_text()?;
         let mut g = self.lock();
         if g.grants
             .get(&row.grant_id)
@@ -1133,6 +1150,7 @@ impl Store for MemoryStore {
     }
 
     async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {
+        row.check_text()?;
         self.lock().grant_calls.push(row);
         Ok(())
     }

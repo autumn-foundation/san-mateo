@@ -88,6 +88,22 @@ shop:
         shop: {type: string, title: Shop, pattern: '^[a-z]+$'}
         kind: {type: string, title: '', hidden: true, default_value: seller}
     proxy: {base_url: https://api.example.com}
+login_host:
+    display_name: Login Host
+    auth_mode: OAUTH2
+    authorization_url: https://${connectionConfig.host}/authorize || https://login.example.com/authorize
+    token_url: https://${connectionConfig.host}/token || https://login.example.com/token
+    connection_config:
+        host: {type: string, title: Host, optional: true}
+    proxy: {base_url: https://api.example.com}
+default_host:
+    display_name: Default Host
+    auth_mode: OAUTH2
+    authorization_url: https://${connectionConfig.host}/authorize
+    token_url: https://${connectionConfig.host}/token
+    connection_config:
+        host: {type: string, title: Host, default_value: login.example.com}
+    proxy: {base_url: https://api.example.com}
 guided:
     display_name: Guided
     auth_mode: API_KEY
@@ -112,9 +128,11 @@ async fn ready() -> Harness {
         "machine",
         "twostep",
         "shop",
+        "login_host",
+        "default_host",
         "guided",
     ] {
-        let oauth = key == "shop";
+        let oauth = ["shop", "login_host", "default_host"].contains(&key);
         let new = NewIntegration {
             unique_key: key.to_owned(),
             provider: key.to_owned(),
@@ -368,4 +386,60 @@ async fn a_form_shows_the_help_the_choices_and_the_fixed_text() {
     ] {
         assert!(html.contains(want), "no {want} in {html}");
     }
+}
+
+/// Submits the connect form of an `OAUTH2` provider as a browser does: an
+/// empty field is in the query. Gives the status and the redirect.
+async fn submit(h: &Harness, key: &str, query: &str) -> (u16, String) {
+    let token = session(h, key, json!({})).await;
+    let uri = format!("/oauth/connect/{key}?connect_session_token={token}{query}");
+    let res = san_mateo::api::router(h.san.clone())
+        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let to = res.headers().get("location");
+    let to = to.map_or("", |v| v.to_str().unwrap()).to_owned();
+    (res.status().as_u16(), to)
+}
+
+/// Issue #244: an empty field that sets a URL host is a field with no value.
+#[tokio::test]
+async fn an_empty_host_field_connects_as_a_field_not_sent() {
+    let h = ready().await;
+    for key in ["login_host", "default_host"] {
+        for query in ["", "&params%5Bhost%5D="] {
+            let (status, to) = submit(&h, key, query).await;
+            assert_eq!(status, 302, "{key} {query:?}");
+            assert!(
+                to.starts_with("https://login.example.com/authorize?"),
+                "{key} {query:?}: wrong host"
+            );
+        }
+        // The host rule still applies to each value that the person types.
+        for typed in ["attacker.example.org", "%20", "login.example.com.evil.org"] {
+            let (status, _) = submit(&h, key, &format!("&params%5Bhost%5D={typed}")).await;
+            assert_eq!(status, 400, "{key} {typed}");
+        }
+    }
+    // A required field still needs a value.
+    let (status, _) = submit(&h, "shop", "&params%5Bshop%5D=").await;
+    assert_eq!(status, 400);
+}
+
+/// Issue #244, with the built-in catalog: "Leave it empty to use
+/// login.salesforce.com."
+#[tokio::test]
+async fn an_empty_salesforce_login_host_uses_the_normal_host() {
+    let h = harness_with_catalog(Registry::new(), include_str!("../providers/providers.yaml"));
+    let new = NewIntegration {
+        unique_key: "salesforce".to_owned(),
+        provider: "salesforce".to_owned(),
+        client_id: Some("client".to_owned()),
+        client_secret: Some(Secret::new(common::random_secret())),
+        ..NewIntegration::default()
+    };
+    h.san.create_integration("dev", new).await.unwrap();
+    let (status, to) = submit(&h, "salesforce", "&params%5Bhostname%5D=").await;
+    assert_eq!(status, 302);
+    assert!(to.starts_with("https://login.salesforce.com/services/oauth2/authorize?"));
 }

@@ -56,7 +56,7 @@ No GitHub issue exists for this work. Section 9 gives the acceptance criteria.
 9. **Use it in camel.** A route sends `to("san-mateo:hubspot?connectionId=c1&path=/crm/v3/contacts")`.
 10. **Run it alone.** One binary runs the API with Postgres or in memory.
 11. **Move from Nango.** A Nango SDK client points to San Mateo and works for the core endpoints.
-12. **Later (not in scope):** TBA, CUSTOM, SIGNATURE, AWS_SIGV4 and the other modes. (OAuth 1.0a, JWT, GitHub App and TWO_STEP are in AC6a.) A React Connect UI. A dashboard. Deploy of TypeScript functions. Provider webhook routing scripts. MCP OAuth and agent sessions (the management MCP server with API keys is AC17b). Multi-account billing.
+12. **Later (not in scope):** TBA, CUSTOM, SIGNATURE and the other modes. (OAuth 1.0a, JWT, GitHub App and TWO_STEP are in AC6a, AWS_SIGV4 is in AC6d.) A React Connect UI. A dashboard. Deploy of TypeScript functions. Provider webhook routing scripts. MCP OAuth and agent sessions (the management MCP server with API keys is AC17b). Multi-account billing.
 
 Selected scope: items 1 to 11.
 
@@ -78,6 +78,7 @@ Selected scope: items 1 to 11.
 | Leak the token on an HTTP redirect. | The transport never follows redirects. |
 | Record TLS traffic now and decrypt it later with a quantum computer. | The transport offers the hybrid ML-KEM group `X25519MLKEM768` first. Strict values refuse an upstream without ML-KEM. See ADR 0009. |
 | Two refreshes at the same time. One rotated refresh token is lost. | Single flight in the process. A store lease across processes (120 s; a token call stops before the lease ends). Version check (CAS) on write. The write keeps the result only when the stored credentials did not change. The refresh runs in a tracked task, so a caller that goes away does not lose the new tokens. |
+| An agent hangs up before the provider replies. The call is not in the audit log. | A tracked task waits for the end of each grant call and writes its entry. A hang-up stops the call to the provider, and the entry has no status (ADR 0014). |
 | Lose the refresh token when the provider omits it. | Keep the old refresh token. |
 | Refresh in a loop against a broken provider. | 30 s cooldown after a failure. Exhausted after 4 days with failures. |
 | Do a `POST` two times after a 5xx. | Retry 5xx and network errors only for idempotent methods. A caller can opt in with `Retry-On`. |
@@ -203,7 +204,7 @@ flowchart LR
 3. Add provider headers and query (interpolated), auth headers, and caller `San-Mateo-Proxy-*` / `Nango-Proxy-*` headers.
 4. Send with no redirect.
 5. `policy::decide` gives done, retry with a wait, or give up.
-6. On a 401 for a mode that refreshes (OAuth2 with a refresh token, client credentials, TWO_STEP, JWT, APP), refresh one time (with the cooldown and the exhaustion gate) and send again. An OAUTH1 call gets a new signature for each send.
+6. On a 401 for a mode that refreshes (OAuth2 with a refresh token, client credentials, TWO_STEP, JWT, APP, MCP_OAUTH2 or ATPROTO_OAUTH2 with a refresh token), refresh one time (with the cooldown and the exhaustion gate) and send again. An OAUTH1 call gets a new signature for each send. An ATPROTO_OAUTH2 call gets a new DPoP proof for each send, and one more send when the server asks for a nonce.
 7. Return status, safe headers and body.
 
 ### 6.6 Data flow: inbound provider webhook
@@ -232,7 +233,7 @@ flowchart LR
 
 San Mateo uses the same paths and JSON shapes as the Nango public API for:
 `/connect/sessions`, `/connect/sessions/reconnect`, `/connect/session`,
-`/oauth/connect/:key`, `/oauth/callback`, `/oauth/callback/:key`, `/oauth2/auth/:key`,
+`/oauth/connect/:key`, `/oauth/callback`, `/oauth/callback/:key`, `/oauth/callback/:key/:issuer_tag`, `/oauth/client/:env/:key`, `/oauth2/auth/:key`,
 `/api-auth/api-key/:key`, `/api-auth/basic/:key`,
 `/auth/unauthenticated/:key`, `/connections`, `/connections/:id`,
 `/connections/metadata`, `/connection`, `/connection/:id`,
@@ -240,7 +241,7 @@ San Mateo uses the same paths and JSON shapes as the Nango public API for:
 `/proxy/*`, `/records`, `/sync/trigger`, `/sync/pause`, `/sync/start`,
 `/sync/status`, `/sync/update-connection-frequency`, `/records/prune`,
 `/action/trigger`, `/connections/:id/tools/:name/calls`,
-`/auth/two-step/:key`, `/auth/jwt/:key`, `/webhook/:env/:key`,
+`/auth/two-step/:key`, `/auth/aws-sigv4/:key`, `/auth/jwt/:key`, `/webhook/:env/:key`,
 `/environment/webhook-signing-key/rotate`, `/environments/:env/api-keys`,
 `/environments/:env/api-keys/:id`, `/mcp`.
 San Mateo adds `/environments/:env/api-keys/reach` and
@@ -281,12 +282,15 @@ connect page `/connect`. `api::ROUTES` lists all routes. Differences are in
 ## 9. Acceptance criteria
 
 - **AC1 Catalog.** San Mateo reads the Nango `providers.yaml` format, with aliases. It ignores unknown fields. A built-in catalog of 25 or more providers, written from public provider docs, covers each supported auth mode. A test parses the full Nango file when one is available. `GET /providers` and `GET /providers/:name` work.
-- **AC2 Templates.** Interpolation supports `${a.b}`, `||` fallback, and `base64(...)`. A missing value gives an error. URL templates percent-encode values. Values with URL delimiters are rejected in host positions.
+- **AC2 Templates.** Interpolation supports `${a.b}`, `||` fallback, and `base64(...)`. A missing value gives an error. A header, parameter or claim of an authorization or token request is left out when each missing value is an optional field of the catalog. URL templates percent-encode values. Values with URL delimiters are rejected in host positions.
 - **AC3 Integrations.** Create, read, update, list and delete integrations for each environment. The client secret is sealed at rest and never returned. The provider must exist in the catalog.
 - **AC4 Connect sessions.** `POST /connect/sessions` takes end user, organization, allowed integrations, config defaults, tags and webhook override. The webhook override must use HTTPS and a public host. The token is `smcs_` plus 64 hex chars. The store keeps only its keyed hash. The TTL is 30 min. `GET` and `DELETE /connect/session` work. An expired or unknown token gives 401.
 - **AC5 OAuth2 authorization code.** `/oauth/connect/:key` gives 302 with `state` (256 bits, single use, 15 min) and PKCE S256 (unless disabled). It sends interpolated authorization params. It rejects reserved params (`client_id`, `client_secret`, `redirect_uri`, `state`, `scope`, `response_type`, PKCE) from the end user. `scope` holds the integration scopes, or the provider `default_scopes` when the integration has none, joined with the provider separator. Session `user_scopes` go in `connection_config.user_scope`, and for Slack also in `user_scope`. They never replace `scope`. `/oauth/callback` exchanges the code (form or JSON body, Basic or body client auth). It parses the reply (alternate path, `expires_in` or `expires_at`, milliseconds unit, metadata). It stores the connection, sends the `auth` webhook, and shows a result page.
 - **AC6 Other auth modes.** `OAUTH2_CC`, `API_KEY`, `BASIC` and `NONE` make connections. When the provider has `proxy.verification`, San Mateo checks the credentials first. A failed check gives 400 `connection_test_failed` and no connection.
-- **AC6a Token-making auth modes.** `TWO_STEP`: `POST /auth/two-step/:key` sends the provider token request (`token_headers` and `token_params` templates over `credentials` and `connectionConfig`, JSON or form body) and reads `token_response` (`expireIn` or `expireAt`). `JWT`: `POST /auth/jwt/:key` signs HS256 or RS256 (`signature.protocol`) with the `token` block claims, `iat` and `exp`. Both keep the end-user fields sealed and make the next token at refresh. `APP`: `/oauth/connect/:key` sends the end user to `<app_link>/installations/new` with `state`; the callback takes `installation_id` (digits only) and gets an installation token with an RS256 app JWT (`iss` = app id, `iat` 60 s back, `exp` 9 min); refresh gets a new one. `OAUTH1`: request token, authorize with `oauth_token`, access token with `oauth_verifier` (RFC 5849, `HMAC-SHA1` or `PLAINTEXT`); the temporary secret is sealed in the flow row; each proxy call is signed. The built-in `github-app` provider uses `APP`.
+- **AC6a Token-making auth modes.** `TWO_STEP`: `POST /auth/two-step/:key` sends the provider token request (`token_headers` and `token_params` templates over `credentials` and `connectionConfig`, JSON or form body) and reads `token_response` (`expireIn` or `expireAt`). `JWT`: `POST /auth/jwt/:key` signs HS256 or RS256 (`signature.protocol`) with the `token` block claims, `iat` and `exp`. A `TWO_STEP` provider with a `token` block gets a signed `${token}`, and one with an `assertion` block of type `jwt` a signed `${credentials.assertion}`, new for each token request (RS256, RS384, PS256, ES256, ES384). `additional_steps` run in order and read the earlier replies as `${stepN}`. Both keep the end-user fields sealed and make the next token at refresh. `APP`: `/oauth/connect/:key` sends the end user to `<app_link>/installations/new` with `state`; the callback takes `installation_id` (digits only) and gets an installation token with an RS256 app JWT (`iss` = app id, `iat` 60 s back, `exp` 9 min); refresh gets a new one. `OAUTH1`: request token, authorize with `oauth_token`, access token with `oauth_verifier` (RFC 5849, `HMAC-SHA1` or `PLAINTEXT`); the temporary secret is sealed in the flow row; each proxy call is signed. The built-in `github-app` provider uses `APP`.
+- **AC6b Sign-in to remote MCP servers.** `MCP_OAUTH2` (ADR 0064): the rendered `proxy.base_url` is the MCP server URL. San Mateo discovers the authorization server (RFC 9728, RFC 8414, OpenID Connect discovery), requires PKCE S256, sends `resource`, checks `iss` (RFC 9207), and ends a flow only at the callback of its issuer (`/oauth/callback/:key/:issuer_tag`). The client is the one of the integration (pinned to `custom.mcp_issuer`), else the document at `/oauth/client/:env/:key/:issuer_tag`, else a dynamic registration when `custom.mcp_dynamic_registration` is `"true"` (default off). `policy::oauth_client_choice` and `policy::iss_accepted` with Verus proofs. The built-in `mcp-generic` provider takes the server URL from the end user. `/proxy/` sends to the exact server URL.
+- **AC6c AT Protocol sign-in.** `ATPROTO_OAUTH2` (ADR 0066): the end user gives a handle, a DID or a server URL in `connection_config.handle`. San Mateo finds the DID (DNS-over-HTTPS, then HTTPS), checks that the DID document names the handle, and discovers the PDS and its authorization server. The flow uses PAR, PKCE S256, a client assertion (ES256) and DPoP (ES256) with server nonces. The client document is at `/oauth/client/:env/:key`. `policy::atproto_session_check` with a Verus proof accepts only a DPoP token with the `atproto` scope, for the account of the flow, from the server that the identity names. A refresh reads the identity again before it uses the refresh token. The proxy signs each send and answers a nonce request with one more send. The built-in providers are `bluesky` and `atproto`.
+- **AC6d AWS signatures.** `AWS_SIGV4`: `POST /auth/aws-sigv4/:key`. With a client id on the integration, San Mateo assumes `role_arn` with an external ID that is fixed for one end user, and refuses a role that opens with no external ID. An import of a role gets the same check. Refresh assumes the role again. With no client id, it takes access keys and checks them with `GetCallerIdentity`. Each proxy call is signed (Signature Version 4), and a caller cannot set the signature headers. ADR 0065.
 - **AC7 Encryption.** AES-256-GCM, random 96-bit nonce, AAD bound to the row identity. Key ring with key ids. Rotation keeps old data readable. The key report shows what each key still seals, and the re-seal moves the values of old keys to the active key (ADR 0052). No plaintext secret goes to the store, logs or `Debug` output.
 - **AC8 Connections API.** List connections (filter by integration and end user). Get one with credentials: San Mateo refreshes when needed or with `force_refresh`. The reply hides refresh tokens unless `refresh_token=true`. Delete gives 200 `{"success":true}` and sends a `deletion` webhook. Set and update metadata. Patch tags, end user and webhook override. `POST /connections` imports a connection. To replace a connection that exists, the key must also have `environment:connections:update`.
 - **AC9 Refresh.** Expired when `expires_at - now < buffer` (default 15 min, provider `token_expiration_buffer`). Single flight in the process. A store lease across processes. The old refresh token stays when the reply has none. 30 s cooldown after a failure. Exhausted after 4 days with failures. A refresh failure sends an `auth` webhook with `operation: refresh` and `success: false`. The first success after a failure sends one with `success: true`. A background sweep refreshes tokens that expire soon. It does not read connections that no refresh can renew (ADR 0059).
@@ -328,7 +332,7 @@ and spec, or docs and STE. `docs/ac-evidence.md` lists the findings and the fixe
 
 ## 12. Out of scope
 
-TBA, CUSTOM, BILL, SIGNATURE, AWS_SIGV4 and MCP auth modes (the catalog
+TBA, CUSTOM, BILL and SIGNATURE auth modes (the catalog
 parses them and the service rejects them with `unsupported_auth_mode`). A React Connect UI. A dashboard. TypeScript
 function deploy. Provider webhook routing scripts (San Mateo uses routing rules
 in the provider file). Multi-account billing.

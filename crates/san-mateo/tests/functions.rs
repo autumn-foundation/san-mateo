@@ -956,3 +956,74 @@ fn frequencies_parse_in_the_vercel_ms_notation() {
         assert!(p(bad).is_err(), "{bad}");
     }
 }
+
+/// Fails with the text of the provider, or saves the records of `batch`.
+struct NulSync {
+    batch: Vec<Value>,
+    error: Option<&'static str>,
+}
+
+#[async_trait]
+impl SyncFunction for NulSync {
+    fn spec(&self) -> SyncSpec {
+        SyncSpec {
+            name: "nul".into(),
+            integration: "crm".into(),
+            models: vec!["Contact".into()],
+            frequency: Duration::from_secs(3_600),
+            auto_start: false,
+        }
+    }
+
+    async fn run(&self, ctx: &SyncContext) -> Result<()> {
+        if let Some(e) = self.error {
+            return Err(Error::Function(e.to_owned()));
+        }
+        ctx.batch_save("Contact", self.batch.clone()).await?;
+        Ok(())
+    }
+}
+
+async fn run_nul_sync(sync: NulSync) -> (Harness, san_mateo::SyncRunReport) {
+    let h = ready_with(Registry::new().sync(sync)).await;
+    let key = connect_crm(&h, "at", None, None).await.key();
+    let report = h.san.run_sync("dev", &key, "nul").await.unwrap();
+    (h, report)
+}
+
+/// The sync error names the record, so the author can find it (issue 222).
+#[tokio::test]
+async fn a_record_id_with_nul_fails_the_batch_and_names_the_record() {
+    let batch = vec![json!({"id": "good"}), json!({"id": "b\u{0}"})];
+    let (_, report) = run_nul_sync(NulSync { batch, error: None }).await;
+    assert!(!report.success);
+    let error = report.error.unwrap();
+    assert!(error.contains("U+0000"), "{error}");
+    assert!(error.contains(r#""b\0""#), "{error}");
+}
+
+/// Record data is sealed, so U+0000 in another field is good.
+#[tokio::test]
+async fn a_record_field_can_have_nul() {
+    let batch = vec![json!({"id": "1", "note": "a\u{0}"})];
+    let (_, report) = run_nul_sync(NulSync { batch, error: None }).await;
+    assert!(report.success, "{:?}", report.error);
+}
+
+/// The state write must not fail on the text of the error. Then the sync
+/// would stay `RUNNING`.
+#[tokio::test]
+async fn a_sync_error_with_nul_is_stored() {
+    let (h, report) = run_nul_sync(NulSync {
+        batch: vec![],
+        error: Some("bad\u{0}reply"),
+    })
+    .await;
+    assert!(!report.success);
+    let filter = san_mateo::store::ConnectionFilter::default();
+    let conns = h.store.list_connections("dev", &filter).await.unwrap();
+    let states = h.store.list_sync_states(conns[0].id).await.unwrap();
+    assert_eq!(states[0].status, SyncStatus::Error);
+    let error = states[0].last_error.as_deref().unwrap();
+    assert!(error.contains("bad\u{fffd}reply"), "{error:?}");
+}

@@ -210,6 +210,21 @@ fn join_url_parsed(base: &str, endpoint: &str) -> Result<(String, url::Url)> {
     Ok((joined, parsed))
 }
 
+/// Returns the URL of an MCP server for the root endpoint: `base` with no
+/// added `/`, and with the query of the endpoint. `None` for another
+/// endpoint.
+///
+/// Many MCP servers do not answer at the URL with one more `/`.
+pub(crate) fn mcp_root_url(base: &str, endpoint: &str) -> Option<String> {
+    let rest = endpoint.trim_start_matches('/');
+    if rest.is_empty() {
+        return Some(base.to_owned());
+    }
+    let query = rest.strip_prefix('?')?;
+    let sep = if base.contains('?') { '&' } else { '?' };
+    Some(format!("{base}{sep}{query}"))
+}
+
 /// Adds query parameters to a URL.
 ///
 /// # Errors
@@ -389,7 +404,8 @@ fn has_provider_auth_header(provider: &Provider) -> bool {
 /// key. A provider `authorization` header replaces the default header.
 #[must_use]
 pub fn auth_headers(credentials: &Credentials, provider: &Provider) -> Vec<(String, String)> {
-    if has_provider_auth_header(provider) {
+    // An AWS signature is for one request: see [`crate::aws`].
+    if has_provider_auth_header(provider) || provider.aws_sigv4.is_some() {
         return Vec::new();
     }
     let value = match credentials {
@@ -397,34 +413,25 @@ pub fn auth_headers(credentials: &Credentials, provider: &Provider) -> Vec<(Stri
         | Credentials::OAuth2ClientCredentials(_)
         | Credentials::TwoStep(_)
         | Credentials::Jwt(_)
-        | Credentials::App(_) => credentials.bearer_token().map(|t| format!("Bearer {t}")),
+        | Credentials::App(_)
+        | Credentials::McpOAuth2(_) => credentials.bearer_token().map(|t| format!("Bearer {t}")),
+        // The proxy adds the proof to each send.
+        Credentials::AtprotoOAuth2(c) => Some(format!("DPoP {}", c.access_token.expose())),
         Credentials::Basic { username, password } => Some(format!(
             "Basic {}",
             STANDARD.encode(format!("{username}:{}", password.expose()))
         )),
-        // OAuth 1.0a signs each request: see [`crate::oauth1`].
-        Credentials::ApiKey { .. } | Credentials::Unauthenticated | Credentials::OAuth1(_) => None,
+        // OAuth 1.0a and AWS sign each request: see [`crate::oauth1`] and
+        // [`crate::aws`].
+        Credentials::ApiKey { .. }
+        | Credentials::Unauthenticated
+        | Credentials::OAuth1(_)
+        | Credentials::AwsSigV4(_) => None,
     };
     value
         .map(|v| ("authorization".to_owned(), v))
         .into_iter()
         .collect()
-}
-
-/// Returns `true` when `template` reads a value that is not in `vars`, is
-/// `null` or is empty.
-///
-/// # Errors
-///
-/// [`Error::Template`] when the syntax is wrong.
-fn lacks_value(template: &str, vars: &Value) -> Result<bool> {
-    Ok(crate::template::paths(template)?
-        .iter()
-        .any(|p| match crate::template::lookup(vars, p) {
-            None | Some(Value::Null) => true,
-            Some(Value::String(s)) => s.is_empty(),
-            Some(_) => false,
-        }))
 }
 
 /// Renders each template of `map`. As in Nango, it skips an entry with a
@@ -440,7 +447,7 @@ fn render_map(
             Ok(value) if lower => out.push((k.to_ascii_lowercase(), value)),
             Ok(value) => out.push((k.clone(), value)),
             Err(e) => {
-                if !lacks_value(v, vars)? {
+                if crate::template::missing_paths(v, vars)?.is_empty() {
                     return Err(e);
                 }
             }

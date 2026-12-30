@@ -431,6 +431,34 @@ async fn a_tool_call_needs_a_named_tool_and_write_access() {
     assert_eq!(fit["data"]["change"], "narrow");
 }
 
+/// An agent can try keys and tool names with U+0000. The owner sees each
+/// refused call in the log (issue 241).
+#[tokio::test]
+async fn a_refused_call_with_an_encoded_nul_is_in_the_log() {
+    let h = ready_with(Registry::new().action(Echo)).await;
+    connect_crm(&h, "at-1", None, None).await;
+    let (id, token, _) = new_grant(&h, json!([{"key": "crm", "write": true}])).await;
+    let (status, r) = tool(&h, &token, "zz%00", json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(r["error"]["code"], "grant_tool");
+    let auth = format!("Bearer {token}");
+    let headers = [("authorization", auth.as_str())];
+    let (status, r) = call(&h, "GET", "/grant/proxy/zz%00/a", &headers, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(r["error"]["code"], "unknown_provider_config");
+
+    let (_, calls) = call(&h, "GET", &format!("/grants/{id}/calls"), &[AUTH], None).await;
+    let calls = calls["data"].as_array().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let logged = |integration: &str, path: &str| {
+        calls
+            .iter()
+            .any(|c| c["integration"] == integration && c["path"] == path)
+    };
+    assert!(logged("crm", "zz\u{fffd}"), "{calls:?}");
+    assert!(logged("zz\u{fffd}", "/a"), "{calls:?}");
+}
+
 #[tokio::test]
 async fn the_fit_keeps_the_methods_of_past_calls() {
     let h = ready().await;
@@ -513,5 +541,57 @@ async fn authorization_details_make_a_grant() {
     ] {
         let (status, r) = call(&h, "POST", "/grants", &[AUTH], Some(body(bad.clone()))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {r}");
+    }
+}
+
+/// The preflight gives the verdict of the proxy for a path with a query
+/// string. The rules see the path only, and a query that asks for another
+/// method is refused.
+#[tokio::test]
+async fn the_check_and_the_proxy_agree_on_a_path_with_a_query() {
+    let h = ready().await;
+    connect_crm(&h, "at-1", None, None).await;
+    stub(&h);
+    let listed = json!([{"key": "crm", "write": true, "paths": ["/v3/notes", "/v3/*/7"]}]);
+    let open = json!([{"key": "crm", "write": true}]);
+    for query in [
+        "",
+        "?",
+        "?state=open",
+        "?x=/b",
+        "?x=/../b",
+        "?a=1?b=2",
+        "?_method=GET",
+    ] {
+        h.http.reply(
+            "GET",
+            &format!("{NOTES}{query}"),
+            HttpResponse::json(200, &json!([])),
+        );
+    }
+    for (rules, path, refusal) in [
+        (&listed, "/v3/notes", None),
+        (&listed, "/v3/notes?", None),
+        (&listed, "/v3/notes?state=open", None),
+        (&listed, "/v3/notes?x=/b", None),
+        (&listed, "/v3/notes?x=/../b", None),
+        (&listed, "/v3/notes?a=1?b=2", None),
+        (&listed, "/v3/notes?_method=GET", None),
+        (&listed, "/v3/notes?_method=DELETE", Some("grant_method")),
+        (&listed, "/v3/contacts?x=/v3/notes", Some("grant_path")),
+        (&listed, "/v3/contacts?_method=DELETE", Some("grant_path")),
+        (&listed, "/v3/deals/8?x=/7", Some("grant_path")),
+        (&open, "/v3/notes?state=open", None),
+        (&open, "/v3/notes?_method=DELETE", Some("grant_method")),
+    ] {
+        let (_, token, _) = new_grant(&h, rules.clone()).await;
+        let c = check(&h, &token, json!({"integration": "crm", "path": path})).await;
+        assert_eq!(c["refusal"], json!(refusal), "check {path}");
+        assert_eq!(c["allowed"], refusal.is_none(), "check {path}");
+        let (status, r) = proxy(&h, &token, "GET", path).await;
+        match refusal {
+            None => assert_eq!(status, StatusCode::OK, "proxy {path}: {r}"),
+            Some(code) => assert_eq!(r["error"]["code"], code, "proxy {path}"),
+        }
     }
 }
