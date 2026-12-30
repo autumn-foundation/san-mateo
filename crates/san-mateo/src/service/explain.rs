@@ -156,7 +156,11 @@ impl SanMateo {
             allowed: refusal.is_none(),
             refusal,
             headers: shown_headers(&conn.credentials, &provider, request, &masked),
-            signature: matches!(conn.credentials, Credentials::OAuth1(_)).then_some("oauth1"),
+            signature: if matches!(conn.credentials, Credentials::OAuth1(_)) {
+                Some("oauth1")
+            } else {
+                crate::aws::signing(&provider).map(|_| "aws-sigv4")
+            },
             refresh_first: refresh_due && gate_open,
             refresh_on_401: gate_open && Self::can_refresh(&conn),
             idempotent: px::is_idempotent(&request.method),

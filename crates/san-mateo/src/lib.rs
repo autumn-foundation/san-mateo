@@ -2,7 +2,7 @@
 //!
 //! San Mateo keeps OAuth tokens and API keys for the users of a product. It
 //! connects users with OAuth 2.0, OAuth 1.0a, GitHub Apps, JWTs, two-step
-//! token requests, API keys and Basic auth, and it refreshes tokens. It
+//! token requests, AWS signatures, API keys and Basic auth, and it refreshes tokens. It
 //! sends authorized calls to provider APIs through a proxy. It runs Rust
 //! syncs and actions, and it keeps the records that syncs make. It checks
 //! webhooks from providers and forwards them. Scoped API keys and a
@@ -37,6 +37,7 @@
 
 pub mod api;
 pub mod atproto;
+pub mod aws;
 pub mod call_policy;
 pub mod caller;
 pub mod clock;

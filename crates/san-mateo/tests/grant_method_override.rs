@@ -261,3 +261,29 @@ async fn a_call_that_names_its_own_method_still_goes_out() {
     }
     assert_eq!(sent(&h), 4);
 }
+
+#[tokio::test]
+async fn a_copy_source_does_not_pass_a_path_rule() {
+    let h = ready().await;
+    let (_, token) = grant(
+        &h,
+        json!({"key": "crm", "write": true, "paths": ["/v3/notes/*"]}),
+        "none",
+    )
+    .await;
+    // The control: the rules allow the call with no such header.
+    let (status, r) = proxy(&h, &token, "POST", "", None).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    let before = sent(&h);
+    for name in [
+        "san-mateo-proxy-x-amz-copy-source",
+        "san-mateo-proxy-x-goog-copy-source",
+        "nango-proxy-x-ms-copy-source",
+        "san-mateo-proxy-x-ms-rename-source",
+    ] {
+        let (status, r) = proxy(&h, &token, "POST", "", Some((name, "/private/1"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {r}");
+        assert_eq!(r["error"]["code"], "grant_path", "{name}");
+    }
+    assert_eq!(sent(&h), before);
+}

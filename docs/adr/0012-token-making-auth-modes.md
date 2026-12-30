@@ -49,8 +49,8 @@ APIs need more modes:
 - Good: GitHub Apps, JWT APIs, two-step APIs and OAuth 1.0a APIs work.
 - Good: the built-in `github-app` provider routes inbound webhooks by
   `installation_id` (ADR 0010).
-- Bad: `TBA`, `CUSTOM`, `SIGNATURE`, `BILL` and `AWS_SIGV4` are still
-  rejected with `unsupported_auth_mode`.
+- Bad: `TBA`, `CUSTOM`, `SIGNATURE` and `BILL` are still rejected with
+  `unsupported_auth_mode`. ADR 0065 adds `AWS_SIGV4`.
 - Bad: San Mateo keeps the inputs of the end user for `TWO_STEP` and
   `JWT`, for example a password or a private key. They are sealed, but a
   leak of the encryption key exposes them.

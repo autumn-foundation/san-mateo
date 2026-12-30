@@ -1352,6 +1352,7 @@ impl SanMateo {
         credentials: &Credentials,
         cfg: &Map<String, Value>,
     ) -> Result<()> {
+        self.verify_aws_keys(provider, credentials, cfg).await?;
         let Some(check) = provider
             .proxy
             .as_ref()
@@ -1673,11 +1674,14 @@ impl SanMateo {
                 "the connection exists: to replace it, the API key must have the scope environment:connections:update".to_owned(),
             ));
         }
+        let credentials = self
+            .import_aws_role(&integration, &key.connection_id, input.credentials.clone())
+            .await?;
         self.save_connection(
             env,
             &key,
             &provider,
-            input.credentials.clone(),
+            credentials,
             input.connection_config.clone(),
             None,
             Some(&input),

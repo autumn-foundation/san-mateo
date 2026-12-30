@@ -55,6 +55,18 @@ version change can break the API.
   `token_request_method` and, for `TWO_STEP`, `token_response_metadata`.
   `tokens::JwtAlg` has new variants. SAML assertions (SAP SuccessFactors)
   are not signed: the form asks for one. ADR 0012. (#225)
+- **AWS, Google Cloud and Azure.** New auth mode `AWS_SIGV4`: San Mateo
+  assumes an IAM role of the end user, or takes access keys, and signs each
+  proxy call (`POST /auth/aws-sigv4/{key}`, `SanMateo::connect_aws_sigv4`,
+  `aws::Signer`). A role must require the external ID that the connect page
+  shows. New providers: `aws-sigv4`, `aws-s3`, `aws-bedrock`,
+  `aws-iam-sigv4`, `google-cloud`, `google-cloud-storage`,
+  `google-service-account`, `google-cloud-service-account`, `azure`,
+  `azure-user`, `azure-certificate`, `azure-blob-storage` and
+  `azure-blob-storage-cc`. The Nango header template `awsSigV4(...)` works
+  too. A grant with a path list refuses a copy source header, such as
+  `x-amz-copy-source`. `AuthMode`, `Credentials` and `Provider` have a new
+  variant or field. ADR 0065.
 - **24 providers in the built-in catalog.** OAuth: `gmail`,
   `google-drive`, `google-docs`, `google-sheets`, `outlook`, `sharepoint`,
   `canva`, `cloudflare`, `figma`, `pagerduty-oauth`, `sentry`, `supabase`
