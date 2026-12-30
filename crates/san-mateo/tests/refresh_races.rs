@@ -1,5 +1,6 @@
 //! Concurrency. Token refresh: leases, fences, lost callers, store errors,
-//! the sweep, 401 storms and short tokens. Approvals: equal held calls.
+//! the sweep, 401 storms and short tokens. Approvals: equal held calls. The
+//! call log: a caller that goes away during the write of its entry.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
@@ -14,10 +15,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use common::*;
 use san_mateo::caller::{GrantCaller, ProviderCaller};
-use san_mateo::clock::OsEntropy;
+use san_mateo::clock::{ManualClock, OsEntropy, SeqEntropy};
 use san_mateo::credentials::OAuth2Credentials;
 use san_mateo::records::{Change, RecordQuery};
-use san_mateo::service::GrantSpec;
+use san_mateo::service::{GrantCall, GrantSpec, SignalStream, SignalTransmitter};
 use san_mateo::store::{
     ApiKeyRow, ApprovalMode, ApprovalState, ConnectSessionRow, ConnectionFilter, ConnectionRow,
     EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantCharge, GrantIntegration, GrantRow,
@@ -27,8 +28,9 @@ use san_mateo::store::{
 };
 use san_mateo::transport::{HttpRequest, HttpResponse, TransportError};
 use san_mateo::{
-    Credentials, Error, GetOptions, HttpTransport, ImportConnection, MemoryStore, MemoryTransport,
-    ProxyRequest, ProxyResponse, Registry, Result, SanMateo, Secret, Store, policy,
+    CallPurpose, Catalog, Credentials, EnvironmentConfig, Error, GetOptions, HttpTransport,
+    ImportConnection, MemoryStore, MemoryTransport, ProxyRequest, ProxyResponse, Registry, Result,
+    SanMateo, Secret, Store, policy,
 };
 use serde_json::json;
 use tokio::sync::{Notify, Semaphore};
@@ -137,6 +139,10 @@ struct Flaky {
     fail_updates: AtomicUsize,
     /// The number of the next approval lookups to hold after their read.
     hold_lookups: AtomicUsize,
+    /// Hold each new call log entry before its write.
+    hold_entries: AtomicBool,
+    /// Hold each charge after its write.
+    hold_charges: AtomicBool,
     held: Semaphore,
     go: Semaphore,
     /// Each read gives metadata with U+0000, as a row that an older
@@ -150,6 +156,8 @@ impl Flaky {
             inner,
             fail_updates: AtomicUsize::new(0),
             hold_lookups: AtomicUsize::new(0),
+            hold_entries: AtomicBool::new(false),
+            hold_charges: AtomicBool::new(false),
             held: Semaphore::new(0),
             go: Semaphore::new(0),
             old_nul: AtomicBool::new(false),
@@ -160,8 +168,8 @@ impl Flaky {
         self.hold_lookups.store(n, Ordering::SeqCst);
     }
 
-    /// Waits until `n` lookups are held.
-    async fn lookups_held(&self, n: u32) {
+    /// Waits until `n` lookups, charges or entries are held.
+    async fn holds(&self, n: u32) {
         self.held.acquire_many(n).await.unwrap().forget();
     }
 
@@ -446,7 +454,12 @@ impl Store for Flaky {
         self.inner.bind_grant_key(env, id, jkt).await
     }
     async fn charge_grants(&self, charges: &[GrantCharge], at: DateTime<Utc>) -> Result<bool> {
-        self.inner.charge_grants(charges, at).await
+        let done = self.inner.charge_grants(charges, at).await;
+        if self.hold_charges.load(Ordering::SeqCst) {
+            self.held.add_permits(1);
+            self.go.acquire().await.unwrap().forget();
+        }
+        done
     }
     async fn list_grant_windows(&self, ids: &[Uuid]) -> Result<Vec<GrantWindowRow>> {
         self.inner.list_grant_windows(ids).await
@@ -502,6 +515,10 @@ impl Store for Flaky {
         self.inner.use_grant_approval(env, id, at).await
     }
     async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {
+        if self.hold_entries.load(Ordering::SeqCst) {
+            self.held.add_permits(1);
+            self.go.acquire().await.unwrap().forget();
+        }
         self.inner.insert_grant_call(row).await
     }
     async fn list_grant_calls(
@@ -1186,6 +1203,11 @@ const NOTES: &str = "https://api.crm.example.com/v3/notes";
 /// A harness on a [`Flaky`] store, and the token of a grant that holds
 /// each write.
 async fn approval_harness() -> (Harness, Arc<Flaky>, Secret) {
+    flaky_harness(ApprovalMode::Writes).await
+}
+
+/// A harness on a [`Flaky`] store, and the token of a write grant.
+async fn flaky_harness(approval: ApprovalMode) -> (Harness, Arc<Flaky>, Secret) {
     let mut flaky = None;
     let h = harness_on(
         Registry::new(),
@@ -1202,23 +1224,25 @@ async fn approval_harness() -> (Harness, Arc<Flaky>, Secret) {
         .reply("POST", NOTES, HttpResponse::json(201, &json!({"id": 1})));
     let created = h
         .san
-        .create_grant(
-            "dev",
-            GrantSpec {
-                display_name: "agent".to_owned(),
-                end_user_id: "user-1".to_owned(),
-                integrations: vec![GrantIntegration::new("crm", true)],
-                expires_in_ms: 86_400_000,
-                max_uses: None,
-                require_purpose: false,
-                approval: ApprovalMode::Writes,
-                require_dpop: false,
-                dpop_jkt: None,
-            },
-        )
+        .create_grant("dev", write_grant(approval))
         .await
         .unwrap();
     (h, flaky.unwrap(), created.token)
+}
+
+/// The rights of a write grant for one day.
+fn write_grant(approval: ApprovalMode) -> GrantSpec {
+    GrantSpec {
+        display_name: "agent".to_owned(),
+        end_user_id: "user-1".to_owned(),
+        integrations: vec![GrantIntegration::new("crm", true)],
+        expires_in_ms: 86_400_000,
+        max_uses: None,
+        require_purpose: false,
+        approval,
+        require_dpop: false,
+        dpop_jkt: None,
+    }
 }
 
 /// Starts one write through the grant. Each call of it is the same call.
@@ -1244,7 +1268,7 @@ async fn equal_held_calls_at_once_share_one_approval() {
     flaky.hold_next_lookups(2);
     let (a, b) = (send_note(&h, &token), send_note(&h, &token));
     // Both calls read that no request exists. Then both go on.
-    flaky.lookups_held(2).await;
+    flaky.holds(2).await;
     flaky.go.add_permits(2);
     let (a, b) = (pending_id(a.await.unwrap()), pending_id(b.await.unwrap()));
     assert_eq!(a, b, "one person sees one request");
@@ -1264,7 +1288,7 @@ async fn a_late_call_obeys_the_decision_on_its_equal_call() {
         let (h, flaky, token) = approval_harness().await;
         flaky.hold_next_lookups(1);
         let late = send_note(&h, &token);
-        flaky.lookups_held(1).await;
+        flaky.holds(1).await;
         // A person decides the equal call before the late call goes on.
         let id = pending_id(send_note(&h, &token).await.unwrap());
         h.san
@@ -1294,7 +1318,7 @@ async fn equal_calls_that_race_for_one_approval_send_one_call() {
     h.san.decide_grant_approval("dev", id, true).await.unwrap();
     flaky.hold_next_lookups(3);
     let calls = [(); 3].map(|()| send_note(&h, &token));
-    flaky.lookups_held(3).await;
+    flaky.holds(3).await;
     flaky.go.add_permits(3);
     let mut sent = 0;
     let mut waiting = Vec::new();
@@ -1309,4 +1333,124 @@ async fn equal_calls_that_race_for_one_approval_send_one_call() {
     assert_eq!(waiting[0], waiting[1], "the losers share the new request");
     assert_ne!(waiting[0], id);
     assert_eq!(h.http.requests_to(NOTES).len(), 1);
+}
+
+// ---------------------------------- a hang-up during the log write (#190)
+
+/// The caller goes away while the store writes the entry of its call. The
+/// log has one entry, with the facts of the call. A second write of the
+/// entry would give two rows here, and a false warning on a database.
+#[tokio::test]
+async fn a_caller_that_goes_away_during_the_log_write_leaves_one_entry() {
+    let sent = ProxyRequest::new("POST", "/v3/notes");
+    let refused = ProxyRequest::new("POST", "/v3/../notes");
+    let mut bad = sent.clone();
+    bad.purpose.goal = Some("a\u{7}".to_owned());
+    for (request, status, verdict) in [
+        (sent, Some(201), policy::GRANT_ALLOW),
+        (refused, None, policy::GRANT_PATH),
+        (bad, None, policy::GRANT_INVALID_REQUEST),
+    ] {
+        let (h, flaky, token) = flaky_harness(ApprovalMode::None).await;
+        flaky.hold_entries.store(true, Ordering::SeqCst);
+        let caller = GrantCaller::new(h.san.clone(), token.clone());
+        tokio::select! {
+            r = caller.call("crm", request) => panic!("the call did not wait for its entry: {r:?}"),
+            () = flaky.holds(1) => {}
+        }
+        flaky.go.add_permits(10);
+        h.san.flush().await;
+
+        let grant = h.san.grant_by_token(token.expose()).await.unwrap();
+        let calls = h.san.grant_calls("dev", grant.id, 10).await.unwrap();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!((calls[0].status, calls[0].verdict), (status, verdict));
+    }
+}
+
+/// The caller goes away just after a retry used the last call of the grant.
+/// The receivers of the revocation signals still learn that the grant ended.
+#[tokio::test]
+async fn a_caller_that_goes_away_during_the_charge_of_a_retry_keeps_the_signal() {
+    const RP: &str = "https://rp.example.com/ssf/push";
+    let pem = include_str!("data/test-only-rsa-pkcs8.pem");
+    let mut dev = EnvironmentConfig::new("dev", SECRET);
+    let mut signals = SignalTransmitter::new(pem, "ssf-1");
+    signals.streams = vec![SignalStream::new(RP)];
+    dev.signal_transmitter = Some(signals);
+    let http = MemoryTransport::new();
+    http.reply("POST", RP, HttpResponse::new(202, ""));
+    http.reply("GET", NOTES, HttpResponse::new(429, ""));
+    let (clock, store) = (
+        Arc::new(ManualClock::new(start())),
+        Arc::new(MemoryStore::new()),
+    );
+    let flaky = Arc::new(Flaky::new(store.clone()));
+    let san = SanMateo::builder()
+        .server_url(SERVER)
+        .environment(dev)
+        .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
+        .store(flaky.clone())
+        .key_ring(keys())
+        .transport(Arc::new(http.clone()))
+        .clock(clock.clone())
+        .entropy(Arc::new(SeqEntropy::default()))
+        .build()
+        .unwrap();
+    let h = Harness {
+        san,
+        http,
+        clock,
+        store,
+        keys: keys(),
+    };
+    add_integrations(&h).await;
+    connect_crm(&h, "at-1", None, None).await;
+    let spec = GrantSpec {
+        max_uses: Some(2),
+        ..write_grant(ApprovalMode::None)
+    };
+    let token = h.san.create_grant("dev", spec).await.unwrap().token;
+
+    flaky.hold_charges.store(true, Ordering::SeqCst);
+    let mut request = ProxyRequest::get("/v3/notes");
+    request.retries = 3;
+    tokio::select! {
+        r = h.san.grant_proxy(token.expose(), "crm", request) => panic!("no retry: {r:?}"),
+        () = async {
+            // The charge of the first send, then the one of the retry.
+            flaky.holds(1).await;
+            flaky.go.add_permits(1);
+            flaky.holds(1).await;
+        } => {}
+    }
+    assert!(h.http.requests_to(RP).is_empty(), "the retry is still held");
+    flaky.go.add_permits(1);
+    h.san.flush().await;
+
+    assert_eq!(h.http.requests_to(RP).len(), 1);
+    assert_eq!(h.http.requests_to(NOTES).len(), 1, "no retry goes out");
+}
+
+/// A caller that goes away does not hide a call that the REST route cannot
+/// read.
+#[tokio::test]
+async fn a_caller_that_goes_away_leaves_the_entry_of_a_call_that_nobody_can_read() {
+    let (h, flaky, token) = flaky_harness(ApprovalMode::None).await;
+    flaky.hold_entries.store(true, Ordering::SeqCst);
+    let call = GrantCall::Tool { name: "write-note" };
+    let purpose = CallPurpose::default();
+    tokio::select! {
+        r = h.san.log_invalid_grant_call(token.expose(), "crm", &call, purpose) => {
+            panic!("no wait for the entry: {r:?}")
+        }
+        () = flaky.holds(1) => {}
+    }
+    flaky.go.add_permits(10);
+    h.san.flush().await;
+
+    let grant = h.san.grant_by_token(token.expose()).await.unwrap();
+    let calls = h.san.grant_calls("dev", grant.id, 10).await.unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].verdict, policy::GRANT_INVALID_REQUEST);
 }

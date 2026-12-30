@@ -256,10 +256,11 @@ version change can break the API.
   after the reply of the provider, in the task of the request, and the
   server drops that task when the client goes away. Thus the write of an
   agent with a short time-out reached the provider, but `GET
-  /grants/{id}/calls` and `GET /audit/ocsf` did not show it. Now
-  `SanMateo::grant_proxy` and `SanMateo::grant_tool` run each call in a
-  task that `SanMateo::flush` waits for. After a hang-up, the first send
-  still goes out and a retry does not. A tool runs to its end. (#190)
+  /grants/{id}/calls` and `GET /audit/ocsf` did not show it. Now a task
+  that `SanMateo::flush` waits for writes the entry when the call ends or
+  its caller drops it. A hang-up still stops the call to the provider, and
+  no retry goes out. The entry then has the verdict and a null `status`: the
+  provider possibly did the call. A tool runs to its end. (#190)
 - **A callback URL on another host or path connects again.** In an
   environment whose OAuth callback URL (`SAN_MATEO_<ENV>_CALLBACK_URL`,
   `callback_url`) is not below the server URL, each `OAUTH2`, `OAUTH1` and

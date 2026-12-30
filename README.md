@@ -1889,8 +1889,9 @@ GET /audit/ocsf?limit=500&cursor=<next_cursor>
   start of a call, so it can go back. A slow call comes after the calls
   that ended before it, and a collector that keeps its cursor gets it.
 - A client that hangs up before the reply does not keep its call out of
-  the log. The entry comes when the provider replies. A retry that did not
-  go out yet does not go out then.
+  the log. The call to the provider stops and no retry goes out. The event
+  is `Failure` with severity `Low` and no provider status: the provider
+  possibly did the call. A tool call runs to its end.
 - A cursor of a call that is not in the log, for example after a restore of
   an old backup, gives 400. Start again with no cursor.
 - `actor.user.uid` is the end user, `actor.session.uid` the grant, and

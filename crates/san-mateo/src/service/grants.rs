@@ -30,8 +30,8 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
+use futures::channel::oneshot;
 use serde_json::Value;
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::grant_rules::{
@@ -758,10 +758,14 @@ impl SanMateo {
     /// `txn`. In the last part-second of the chain no token can be live, so
     /// the grant refuses the call as expired.
     ///
-    /// The call runs in a tracked task. A caller that drops this future, for
-    /// example because its client hung up, does not stop the first send, and
-    /// the call log gets the entry with the reply of the provider. A retry
-    /// does not go out then. [`SanMateo::flush`] waits for the task.
+    /// A caller that drops this future, for example because its client hung
+    /// up, stops the call to the provider, and no retry goes out. The call
+    /// log still gets the entry: a tracked task does the checks and the
+    /// charge, and writes the entry when the call ends or is dropped. The
+    /// entry of a dropped call has no status, because nobody saw the final
+    /// reply. A drop during the checks does not stop them, so the entry has
+    /// their verdict, but the call does not go out. [`SanMateo::flush`]
+    /// waits for the task, so also for each grant call in progress.
     ///
     /// # Errors
     ///
@@ -777,69 +781,24 @@ impl SanMateo {
         request: ProxyRequest,
     ) -> Result<ProxyResponse> {
         let grant = self.grant_by_token(token).await?;
-        let san = self.clone();
-        let integration = integration.to_owned();
-        let caller = CancellationToken::new();
-        // A drop of this future cancels the token.
-        let _waits = caller.clone().drop_guard();
-        self.grant_task(async move {
-            san.grant_proxy_task(grant, &integration, request, &caller)
-                .await
-        })
-        .await
-    }
-
-    /// Runs one grant call in a task that [`Self::flush`] waits for. The
-    /// task writes the call log entry after the provider replies, so it must
-    /// not end when the caller goes away.
-    async fn grant_task<T: Send + 'static>(
-        &self,
-        call: impl Future<Output = Result<T>> + Send + 'static,
-    ) -> Result<T> {
-        self.spawn_tracked_with_result(call)
-            .await
-            .map_err(|_| Error::Internal("the grant call task stopped".to_owned()))?
-    }
-
-    /// The task of [`Self::grant_proxy`]. `caller` is cancelled when the
-    /// caller goes away.
-    async fn grant_proxy_task(
-        &self,
-        grant: GrantRow,
-        integration: &str,
-        mut request: ProxyRequest,
-        caller: &CancellationToken,
-    ) -> Result<ProxyResponse> {
-        // The hook, the call log and the approval get the path that goes
-        // upstream. The rules refuse a path that the URL parser changes.
-        let path = call_path(&request.endpoint).into_owned();
-        let method = request.method.clone();
-        let call = GrantCall::Proxy {
-            method: &method,
-            path: Some(&path),
-        };
-        let purpose = std::mem::take(&mut request.purpose);
-        let purpose = self
-            .purpose_or_log(&grant, integration, &call, purpose)
-            .await?;
-        let Admitted {
-            connection,
-            charges,
-            mut log,
-            chain,
-            txn,
+        let PaidCall {
+            admitted:
+                Admitted {
+                    connection,
+                    charges,
+                    log,
+                    chain,
+                    txn,
+                },
+            write,
+            request,
+            entry,
         } = self
-            .admit_grant_call(
-                grant,
-                integration,
-                &call,
-                purpose,
-                (Some(&mut request), None),
-            )
+            .admit_in_task(grant, integration.to_owned(), request)
             .await?;
         let txn = txn.map(|current| TxnTokens {
             chain: &chain,
-            call: txn_call(&log, call.needs_write()),
+            call: txn_call(&log, write),
             current,
         });
         let result = self
@@ -852,18 +811,96 @@ impl SanMateo {
                     PayingGrants {
                         chain: &chain,
                         charges: &charges,
-                        caller: Some(caller),
                     },
                     txn,
                 ),
             )
             .await;
-        if let Err(Error::GrantRefused(verdict)) = &result {
-            log.verdict = *verdict;
-        }
-        log.status = result.as_ref().ok().map(|r| r.status);
-        self.log_grant_call(log).await;
+        let verdict = match &result {
+            Err(Error::GrantRefused(verdict)) => *verdict,
+            _ => log.verdict,
+        };
+        let status = result.as_ref().ok().map(|r| r.status);
+        entry.close(CallEnd { verdict, status }).await;
         result
+    }
+
+    /// Checks and charges a proxy call in a tracked task, and gives the call
+    /// to send. The task then waits for the end of the call and writes its
+    /// log entry. It is the one writer of the entry, so a caller that goes
+    /// away at any point leaves one entry and never two. The drop of the
+    /// [`OpenEntry`] only closes a channel, so it needs no runtime.
+    async fn admit_in_task(
+        &self,
+        grant: GrantRow,
+        integration: String,
+        request: ProxyRequest,
+    ) -> Result<PaidCall> {
+        let san = self.clone();
+        let (tx, paid) = oneshot::channel();
+        self.spawn_tracked(async move {
+            let (admitted, write, request) =
+                match san.admit_proxy_call(grant, &integration, request).await {
+                    Ok(admitted) => admitted,
+                    Err(e) => {
+                        // The admission wrote the entry of a refused call. The
+                        // caller can be gone.
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+            let mut log = admitted.log.clone();
+            let (end, ended) = oneshot::channel();
+            let (written, wait) = oneshot::channel();
+            // When the caller is gone, this drops the entry, so `ended`
+            // ends at once.
+            let _ = tx.send(Ok(PaidCall {
+                admitted,
+                write,
+                request,
+                entry: OpenEntry { end, written: wait },
+            }));
+            if let Ok(CallEnd { verdict, status }) = ended.await {
+                log.verdict = verdict;
+                log.status = status;
+            }
+            san.log_grant_call(log).await;
+            let _ = written.send(());
+        });
+        paid.await.map_err(|_| grant_task_stopped())?
+    }
+
+    /// Checks the purpose and the grants of a proxy call, and charges it.
+    /// Gives the admitted call, whether it needs write access, and the
+    /// request to send.
+    async fn admit_proxy_call(
+        &self,
+        grant: GrantRow,
+        integration: &str,
+        mut request: ProxyRequest,
+    ) -> Result<(Admitted, bool, ProxyRequest)> {
+        // The hook, the call log and the approval get the path that goes
+        // upstream. The rules refuse a path that the URL parser changes.
+        let path = call_path(&request.endpoint).into_owned();
+        let method = request.method.clone();
+        let call = GrantCall::Proxy {
+            method: &method,
+            path: Some(&path),
+        };
+        let purpose = std::mem::take(&mut request.purpose);
+        let purpose = self
+            .purpose_or_log(&grant, integration, &call, purpose)
+            .await?;
+        let admitted = self
+            .admit_grant_call(
+                grant,
+                integration,
+                &call,
+                purpose,
+                (Some(&mut request), None),
+            )
+            .await?;
+        Ok((admitted, call.needs_write(), request))
     }
 
     /// Calls the tool (action) `tool` of `integration` for the end user of
@@ -880,7 +917,9 @@ impl SanMateo {
     /// whether the action runs, not what it sends.
     ///
     /// The call runs in a tracked task. The action runs to its end and the
-    /// call log gets the entry, also when the caller drops this future.
+    /// call log gets the entry, also when the caller drops this future. An
+    /// action is code of the app: a stop between two of its writes would
+    /// leave half a change.
     ///
     /// # Errors
     ///
@@ -898,11 +937,12 @@ impl SanMateo {
         let grant = self.grant_by_token(token).await?;
         let san = self.clone();
         let (integration, tool) = (integration.to_owned(), tool.to_owned());
-        self.grant_task(async move {
+        self.spawn_tracked_with_result(async move {
             san.grant_tool_task(grant, &integration, &tool, input, purpose)
                 .await
         })
         .await
+        .map_err(|_| grant_task_stopped())?
     }
 
     /// The task of [`Self::grant_tool`].
@@ -956,6 +996,8 @@ impl SanMateo {
         Ok(())
     }
 
+    /// Writes the entry in a tracked task: a caller that goes away during
+    /// the write does not keep the call out of the log.
     async fn log_invalid_call(
         &self,
         grant: &GrantRow,
@@ -965,7 +1007,11 @@ impl SanMateo {
     ) {
         let mut log = self.call_entry(grant, integration, call, purpose.valid_texts());
         log.verdict = GRANT_INVALID_REQUEST;
-        self.log_grant_call(log).await;
+        let san = self.clone();
+        let written = self.spawn_tracked_with_result(async move { san.log_grant_call(log).await });
+        if written.await.is_err() {
+            tracing::warn!("the task of a grant call log entry stopped");
+        }
     }
 
     /// The checked `purpose` of `call`. A purpose with a bad text writes
@@ -1610,6 +1656,44 @@ fn window_calls_left(
         .iter()
         .filter_map(|g| window_left(g, integration, now, windows))
         .min()
+}
+
+/// A proxy call that is ready to send, with its log entry still open.
+struct PaidCall {
+    admitted: Admitted,
+    /// Whether the call needs write access.
+    write: bool,
+    request: ProxyRequest,
+    entry: OpenEntry,
+}
+
+/// How a proxy call ended, for its log entry.
+struct CallEnd {
+    verdict: u8,
+    status: Option<u16>,
+}
+
+/// The open log entry of a proxy call. [`SanMateo::admit_in_task`] writes
+/// the entry when this closes or drops.
+struct OpenEntry {
+    end: oneshot::Sender<CallEnd>,
+    /// Ends when the entry is in the log.
+    written: oneshot::Receiver<()>,
+}
+
+impl OpenEntry {
+    /// Gives the end of the call to the task, and waits for the write. A
+    /// drop during the wait changes nothing: the task has the end.
+    async fn close(self, end: CallEnd) {
+        if self.end.send(end).is_err() || self.written.await.is_err() {
+            tracing::warn!("the task of a grant call log entry stopped");
+        }
+    }
+}
+
+/// The error for a grant call whose task panicked or was dropped.
+fn grant_task_stopped() -> Error {
+    Error::Internal("the grant call task stopped".to_owned())
 }
 
 /// A grant call that passed each check and is charged.
