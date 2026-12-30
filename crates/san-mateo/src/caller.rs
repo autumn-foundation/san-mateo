@@ -618,6 +618,9 @@ fn remote_error(status: u16, code: &str, body: &[u8]) -> Error {
         "client_registration_failed" => {
             remote_provider_error("client_registration_failed", &body["error"], &message)
         }
+        "mcp_request_failed" => {
+            remote_provider_error("mcp_request_failed", &body["error"], &message)
+        }
         "refresh_failed" => remote_provider_error("refresh_failed", &body["error"], &message),
         "request_token_failed" => {
             remote_provider_error("request_token_failed", &body["error"], &message)
@@ -692,6 +695,7 @@ mod tests {
             provider("authorization_failed"),
             provider("discovery_failed"),
             provider("client_registration_failed"),
+            provider("mcp_request_failed"),
             provider("connection_test_failed"),
             provider("refresh_failed"),
             provider("request_token_failed"),
@@ -784,6 +788,7 @@ mod tests {
         ("authorization_failed", "authorization_failed"),
         ("discovery_failed", "discovery_failed"),
         ("client_registration_failed", "client_registration_failed"),
+        ("mcp_request_failed", "mcp_request_failed"),
         ("connection_test_failed", "connection_test_failed"),
         ("refresh_failed", "refresh_failed"),
         ("request_token_failed", "request_token_failed"),

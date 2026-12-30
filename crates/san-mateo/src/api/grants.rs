@@ -27,8 +27,8 @@ use crate::error::Error;
 use crate::purpose::{CallPurpose, GOAL_HEADER, INTENT_HEADER};
 use crate::service::{
     AuditRows, AuthorizationDetail, DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCall, GrantCreated,
-    GrantRunway, GrantSpec, GrantTree, NarrowSpec, RehearsalSpec, SanMateo, TokenPresentation,
-    from_authorization_details, verdict_name,
+    GrantRunway, GrantSpec, GrantTree, NarrowSpec, RehearsalSpec, SanMateo, TOOL_LIST_CALL,
+    TokenPresentation, from_authorization_details, verdict_name,
 };
 use crate::store::{ApprovalMode, GrantIntegration};
 
@@ -848,4 +848,25 @@ pub(super) async fn grant_tool(
     };
     let output = san.grant_tool(token, &key, &name, input, purpose).await?;
     Ok(axum::Json(output).into_response())
+}
+
+/// `GET /grant/tools/{key}`: the agent lists the tools of an integration
+/// that it can call with [`grant_tool`] (ADR 0067). A request with a bad
+/// purpose header is in the call log too.
+pub(super) async fn grant_tools(
+    State(san): State<SanMateo>,
+    Path(key): Path<String>,
+    holder: GrantHolder,
+    headers: HeaderMap,
+) -> ApiResult<axum::Json<Value>> {
+    let token = holder.0.as_str();
+    let purpose = match header_purpose(&headers) {
+        Ok(purpose) => purpose,
+        Err(refusal) => {
+            log_unread(&san, token, &key, &TOOL_LIST_CALL, &headers).await?;
+            return Err(refusal);
+        }
+    };
+    let tools = san.grant_tools(token, &key, purpose).await?;
+    Ok(axum::Json(json!({ "data": tools })))
 }

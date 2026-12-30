@@ -3,19 +3,19 @@
 //!
 //! The rehearsal makes the row of the child in memory, with the narrowing
 //! of [`SanMateo::narrow_grant`]. It gives each allowed call of the call
-//! log to [`chain_verdict`], the function that the grant proxy asks, at the
-//! time of the call. Thus the rehearsal has no rule of its own that can
+//! log to [`chain_verdict`] and [`raw_call_verdict`], the functions that the
+//! grant proxy asks, at the time of the call. Thus the rehearsal has no rule of its own that can
 //! differ from the proxy.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::grant_fit::subtree;
 use super::grant_rules::GrantCall;
-use super::grants::{chain_needs_approval, chain_verdict, child_integrations};
+use super::grants::{chain_needs_approval, chain_verdict, child_integrations, raw_call_verdict};
 use super::{SanMateo, TOOL_CALL_METHOD, verdict_name};
 use crate::error::{Error, Result};
 use crate::policy::{GRANT_ALLOW, grant_narrow_approval, grant_narrow_purpose};
@@ -141,6 +141,19 @@ fn charge(
 }
 
 impl SanMateo {
+    /// The integrations of `grant` that are remote MCP servers (ADR 0067).
+    async fn tool_servers_of(&self, grant: &GrantRow) -> Result<BTreeSet<String>> {
+        let mut found = BTreeSet::new();
+        for i in &grant.integrations {
+            let store = &self.inner.store;
+            let row = store.get_integration(&grant.environment, &i.key).await?;
+            if row.is_some_and(|r| self.is_tool_server(&r.provider)) {
+                found.insert(i.key.clone());
+            }
+        }
+        Ok(found)
+    }
+
     /// Runs the past calls of the grant `id`, and of each grant that was
     /// narrowed from it, through the child grant that `spec` asks for. It
     /// takes the calls that the grant allowed, oldest first, and reads at
@@ -197,13 +210,14 @@ impl SanMateo {
         let since = log.first().map(|c| c.at);
         log.retain(|c| c.verdict == GRANT_ALLOW);
 
+        let tool_servers = self.tool_servers_of(&child).await?;
         let mut windows: Vec<GrantWindowRow> = Vec::new();
         let (mut allowed, mut held) = (0, 0);
         let mut refused: BTreeMap<&'static str, u64> = BTreeMap::new();
         let mut groups: BTreeMap<(&str, &str, &str, u8), RefusedCalls> = BTreeMap::new();
         for c in &log {
             let call = logged_call(c);
-            let verdict = chain_verdict(
+            let mut verdict = chain_verdict(
                 std::slice::from_ref(&child),
                 c.at,
                 &c.integration,
@@ -213,6 +227,14 @@ impl SanMateo {
                 (c.goal.is_some(), c.intent.is_some()),
                 &windows,
             );
+            if verdict == GRANT_ALLOW {
+                verdict = raw_call_verdict(
+                    std::slice::from_ref(&child),
+                    &c.integration,
+                    tool_servers.contains(&c.integration),
+                    &call,
+                );
+            }
             if verdict == GRANT_ALLOW {
                 if chain_needs_approval(std::slice::from_ref(&child), call.needs_write()) {
                     held += 1;

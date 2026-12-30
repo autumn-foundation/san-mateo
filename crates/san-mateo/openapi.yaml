@@ -1523,12 +1523,55 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
+  /connections/{id}/tools:
+    get:
+      tags: [Tools]
+      operationId: listConnectionTools
+      x-scope: "environment:tools:call"
+      summary: Lists the tools of a connection.
+      description: |
+        The actions of the app for the integration, then the tools of the
+        remote MCP server of the connection when its auth mode is
+        `MCP_OAUTH2` (ADR 0067). For such a connection, San Mateo asks the
+        server at each request. These are the names that
+        `POST /connections/{id}/tools/{name}/calls` and the `tools` rule of
+        a grant take. The texts and schemas of a server are untrusted. A
+        failed request to the server gives 502 `mcp_request_failed`.
+      parameters:
+        - $ref: "#/components/parameters/ConnectionIdPath"
+        - name: Provider-Config-Key
+          in: header
+          description: Required when the connection id is in more than one integration.
+          schema: { type: string }
+      responses:
+        "200":
+          description: The tools.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/ConnectionTool" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
   /connections/{id}/tools/{name}/calls:
     post:
       tags: [Tools]
       operationId: callTool
       x-scope: "environment:tools:call"
-      summary: Calls a tool (an action) for a connection.
+      summary: Calls a tool for a connection.
+      description: |
+        Runs the action of the app with this name. When there is none and the
+        auth mode of the connection is `MCP_OAUTH2`, San Mateo calls the tool
+        of the remote MCP server, one time and with no retry, and the reply
+        is its `tools/call` result (ADR 0067). `input` must then be an object
+        or absent. A result with `isError: true` is a 200: the server ran the
+        tool. A failed request to the server gives 502 `mcp_request_failed`.
       parameters:
         - $ref: "#/components/parameters/ConnectionIdPath"
         - { name: name, in: path, required: true, schema: { type: string } }
@@ -1555,6 +1598,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
   /webhook/{env}/{key}:
     post:
       tags: [Webhooks]
@@ -2461,7 +2505,8 @@ paths:
       description: |
         One JSON-RPC 2.0 message for each request: `initialize`,
         `server/discover`, `ping`, `tools/list` and `tools/call`. The tools
-        are grant_get (`GET /grant`), proxy (`/grant/proxy`), tool_call
+        are grant_get (`GET /grant`), proxy (`/grant/proxy`), tool_list
+        (`GET /grant/tools/{key}`), tool_call
         (`POST /grant/tools/{key}/{name}`), grant_check
         (`POST /grant/check`), grant_narrow (`POST /grants/narrow`),
         grant_release (`POST /grant/release`), grant_tree
@@ -2964,6 +3009,39 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
+  /grant/tools/{key}:
+    get:
+      tags: [Grants]
+      operationId: listGrantTools
+      security: [{ grantToken: [] }]
+      summary: Lists the tools of an integration that the grant can call.
+      description: |
+        Only the tools that `POST /grant/tools/{key}/{name}` allows: each
+        grant of the chain names the tool and has write access. The list of a
+        remote MCP server comes from the server, so this is a call of the
+        grant. The chain checks it and pays for it as `GET /`, and the call
+        log has it with that method and path (ADR 0067).
+      parameters:
+        - $ref: "#/components/parameters/IntegrationKey"
+      responses:
+        "200":
+          description: The tools.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/ConnectionTool" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
   /grant/tools/{key}/{name}:
     post:
       tags: [Grants]
@@ -2977,7 +3055,10 @@ paths:
         chain is charged one call, and its rate window counts it. The call
         log entry has the method `TOOL` and the tool name as its path. The
         `Goal` and `Intent` headers go to the call log, as with the proxy.
-        The calls of the action run as the connection.
+        The calls of the action run as the connection. When the integration
+        is a sign-in to a remote MCP server, a name that is no action is a
+        tool of that server (ADR 0067), and the output is its `tools/call`
+        result. `input` must then be an object or absent.
       parameters:
         - $ref: "#/components/parameters/IntegrationKey"
         - name: name
@@ -3004,6 +3085,7 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
   /grant/proxy/{key}/{path}:
     parameters:
@@ -3912,6 +3994,20 @@ components:
                       children: { type: integer }
                       promised: { type: integer }
                       oversubscribed: { type: boolean }
+    ConnectionTool:
+      type: object
+      required: [name, source, title, description, input_schema, output_schema, annotations]
+      properties:
+        name: { type: string }
+        source:
+          type: string
+          enum: [action, mcp]
+          description: "`action`: an action of the app. `mcp`: a tool of the remote MCP server."
+        title: { type: [string, "null"] }
+        description: { type: [string, "null"], description: Untrusted text of the server. }
+        input_schema: { description: "The JSON schema of the input. Null for an action." }
+        output_schema: { description: "The JSON schema of the output, or null." }
+        annotations: { description: "The hints of the server, for example `readOnlyHint`, or null. San Mateo does not trust them." }
     GrantRunway:
       type: object
       properties:

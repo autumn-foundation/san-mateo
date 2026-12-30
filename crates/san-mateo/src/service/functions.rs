@@ -895,7 +895,9 @@ impl SanMateo {
     }
 
     /// Calls a tool (an action) for a connection, as `POST
-    /// /connections/{id}/tools/{name}/calls` in the Nango API.
+    /// /connections/{id}/tools/{name}/calls` in the Nango API. For a
+    /// connection to a remote MCP server, a name that is no action is a tool
+    /// of that server: the output is its `tools/call` result (ADR 0067).
     ///
     /// When `provider_config_key` is `None`, the connection id must match
     /// exactly one connection in the environment.
@@ -904,7 +906,9 @@ impl SanMateo {
     ///
     /// [`Error::UnknownConnection`] when no connection matches,
     /// [`Error::AmbiguousConnection`] when more than one matches, and the
-    /// errors of [`SanMateo::run_action`].
+    /// errors of [`SanMateo::run_action`]. For a tool of an MCP server, the
+    /// errors of [`SanMateo::proxy`], and [`Error::Provider`] with the code
+    /// `mcp_request_failed`.
     pub async fn call_tool(
         &self,
         env: &str,
@@ -916,7 +920,7 @@ impl SanMateo {
         let key = self
             .resolve_connection_key(env, connection_id, provider_config_key)
             .await?;
-        self.run_action(env, &key, tool, input).await
+        self.run_tool(env, &key, tool, input).await
     }
 
     /// Finds the key of a connection from its id and an optional
