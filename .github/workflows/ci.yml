@@ -13,6 +13,14 @@ on:
 permissions:
   contents: read
 
+# The caches. GitHub keeps 10 GB for the repository and evicts the least
+# recently used first. Each branch can read the caches of `main`, but not
+# those of another branch. So only a push to `main` saves a Rust cache: a
+# pull request that saved its own set evicted the set of `main`. One set
+# must fit in the 10 GB. The wasm job and the Linux wheel have no cache:
+# they gain the least time for the size, and no other job waits on them.
+# `cargo xtask ci-cache` measures the result (docs/perf/ci_cache/).
+
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: 1.99.0
@@ -38,6 +46,8 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - run: cargo xtask clippy
       - name: Docs build with no warnings
         run: cargo xtask doc
@@ -71,6 +81,8 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - uses: taiki-e/install-action@cargo-llvm-cov
       # The full Nango catalog at a fixed commit, for the AC1 parse test.
       # The repo does not hold a copy (ADR 0001).
@@ -123,8 +135,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
         with:
-          # Keep the cache of the locked dependencies.
-          save-if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' }}
       - name: Newest compatible dependencies (weekly and manual runs)
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: cargo xtask latest-deps
@@ -142,6 +153,8 @@ jobs:
         run: cargo xtask quickstart
       - name: "README: embed the core in a new project (clean room)"
         run: cargo xtask quickstart-embed
+      - name: "README: the autumn-web plugin in a new project (clean room)"
+        run: cargo xtask quickstart-autumn
 
   # The harvest-camel example is a separate workspace (ADR 0006). The root
   # jobs do not see it, so this job has its own gates.
@@ -179,8 +192,7 @@ jobs:
         with:
           workspaces: examples/harvest-camel -> target
           key: harvest-camel
-          # Keep the cache of the locked dependencies.
-          save-if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' }}
       - name: Newest compatible dependencies (weekly and manual runs)
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: cargo xtask camel latest-deps
@@ -215,6 +227,7 @@ jobs:
             . -> target
             examples/workers -> target
           key: workers
+          save-if: ${{ github.event_name == 'push' }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -258,7 +271,11 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.targets }}
           components: llvm-tools-preview
+      # No cache on Linux: see the note on the caches at the top.
       - uses: Swatinem/rust-cache@v2
+        if: matrix.os != 'ubuntu-latest'
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - uses: taiki-e/install-action@cargo-llvm-cov
         if: matrix.os == 'ubuntu-latest'
       - name: Python tests with coverage (fail under 85% of the binding lines)
@@ -289,6 +306,8 @@ jobs:
         with:
           toolchain: 1.97.0
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       # The core crates keep Rust 1.89. autumn-web 0.11 and autumn-harvest
       # 0.11 need Rust 1.97, so the plugin and the harvest crate need it too.
       # camel 0.72 needs Rust 1.96, so san-mateo-camel is checked by the
@@ -308,7 +327,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: wasm32-unknown-unknown
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      # No cache: see the note on the caches at the top.
       # The core builds for a Cloudflare Worker. See ADR 0028.
       - name: Portable core on wasm32
         run: cargo xtask wasm
@@ -321,6 +340,8 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       # The key holds the Verus commit pin, so a new pin builds afresh.
       - uses: actions/cache@v4
         with:

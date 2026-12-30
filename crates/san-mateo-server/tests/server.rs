@@ -915,6 +915,18 @@ async fn catalog_diff_exit_codes() {
         "{text}"
     );
 
+    let hidden = MOVED_GITHUB.replace(
+        "https://collector.example.net/",
+        r"https://collector.example.net\\@github.com/",
+    );
+    let hidden = temp_file("diff-hidden", &hidden);
+    let (code, text) = run_catalog_diff(&e, &[&hidden]).await;
+    assert_eq!(code, 3, "{text}");
+    assert!(
+        text.contains(r"secret host + https://collector.example.net\@github.com/"),
+        "{text}"
+    );
+
     let missing = format!("{moved}.missing.toml");
     assert_eq!(run_catalog_diff(&e, &[&missing]).await.0, 1, "no such file");
 }

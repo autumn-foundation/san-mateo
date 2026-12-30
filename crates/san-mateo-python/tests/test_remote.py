@@ -32,6 +32,8 @@ def test_a_call_goes_to_the_grant_proxy_route(fake: san_mateo.FakeTransport) -> 
     [
         ("grant_read_only", 403, san_mateo.GrantRefused),
         ("grant_expired", 401, san_mateo.GrantRefused),
+        ("grant_path", 403, san_mateo.GrantRefused),
+        ("grant_rate_limited", 429, san_mateo.GrantRefused),
         ("unknown_grant", 401, san_mateo.UnknownGrant),
         ("connection_refresh_exhausted", 409, san_mateo.RefreshExhausted),
         ("unauthorized", 401, san_mateo.Unauthorized),
@@ -58,6 +60,32 @@ def test_a_refusal_has_the_same_class_as_in_process(
         with pytest.raises(kind) as info:
             await client.call("acme", "POST", "/me", body="x")
         assert info.value.code == code
+
+    run(scenario)
+
+
+def test_a_held_call_is_not_a_grant_refused(fake: san_mateo.FakeTransport) -> None:
+    """The README tells an agent to look for the code `approval_pending`."""
+
+    async def scenario() -> None:
+        client = san_mateo.RemoteClient(REMOTE, TOKEN, transport=fake)
+        ticket = {
+            "id": "00000000-0000-0000-0000-000000000001",
+            "grant_id": "00000000-0000-0000-0000-000000000002",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "approval_url": None,
+        }
+        fake.reply(
+            "POST",
+            f"{REMOTE}/grant/proxy/acme/me",
+            status=403,
+            json={"error": {"code": "approval_pending", "message": "m", "approval": ticket}},
+            headers={"San-Mateo-Error": "approval_pending"},
+        )
+        with pytest.raises(san_mateo.SanMateoError) as info:
+            await client.call("acme", "POST", "/me", body="x")
+        assert (info.value.code, info.value.status) == ("approval_pending", 403)
+        assert not isinstance(info.value, san_mateo.GrantRefused)
 
     run(scenario)
 

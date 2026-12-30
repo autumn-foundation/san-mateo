@@ -36,6 +36,8 @@
 //!   have no refresh token (`ledger/refresh_sweep.rs`).
 //! - `approval inbox` and `approval flow`: the approval page of an app and
 //!   ten held calls (`ledger/approvals.rs`).
+//! - `keys` and `reseal`: the end of an encryption key rotation, with
+//!   records of up to 100 KB (`ledger/key_rotation.rs`).
 //!
 //! The counters do not use the clock:
 //!
@@ -99,6 +101,8 @@ mod approvals;
 mod cursor_reads;
 #[path = "ledger/grant_reads.rs"]
 mod grant_reads;
+#[path = "ledger/key_rotation.rs"]
+mod key_rotation;
 #[path = "ledger/refresh_sweep.rs"]
 mod refresh_sweep;
 
@@ -238,7 +242,22 @@ impl HttpTransport for Upstream {
     }
 }
 
-fn service(store: Arc<dyn Store>, clock: Arc<ManualClock>, idp: &grant_reads::Idp) -> SanMateo {
+/// A process on `store`. With `rotated`, its active key is `k2`, and it
+/// still opens the values of `k1`.
+fn service(
+    store: Arc<dyn Store>,
+    clock: Arc<ManualClock>,
+    idp: &grant_reads::Idp,
+    rotated: bool,
+) -> SanMateo {
+    let mut ring = KeyRing::new("k1", *TEST_KEY).unwrap();
+    if rotated {
+        ring = ring
+            .with_key("k2", *NEXT_KEY)
+            .unwrap()
+            .activate("k2")
+            .unwrap();
+    }
     let mut prod = EnvironmentConfig::new(PROD, PROD_SECRET);
     prod.signal_issuers = vec![idp.issuer()];
     SanMateo::builder()
@@ -247,7 +266,7 @@ fn service(store: Arc<dyn Store>, clock: Arc<ManualClock>, idp: &grant_reads::Id
         .environment(EnvironmentConfig::new(DEV, DEV_SECRET))
         .catalog(Catalog::from_yaml_str(CATALOG).unwrap())
         .store(store)
-        .key_ring(KeyRing::new("k1", *TEST_KEY).unwrap())
+        .key_ring(ring)
         .transport(Arc::new(Upstream))
         .clock(clock)
         .entropy(Arc::new(SeqEntropy::default()))
@@ -1690,6 +1709,8 @@ struct Counts {
     audit_grants: cursor_reads::Reads,
     /// The reads that tell whether a prune left more records.
     prune_more: cursor_reads::Reads,
+    /// The writes of the small prunes: 20 records for each call.
+    prune_writes: cursor_reads::Reads,
     /// The webhook signing key reads of all workloads.
     key_reads: u64,
     /// The reads of all grants of the environment.
@@ -1700,13 +1721,17 @@ struct Counts {
     sweep_pages: (u64, u64),
     /// The lists of the `approval inbox` workload: statements and cost.
     inbox_lists: (u64, u64),
+    /// The record counts of `san-mateo keys`: statements and cost.
+    rotation_reads: (u64, u64),
+    /// The records that these counts read.
+    sealed_records: u64,
 }
 
 async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     let store = open(probe).await;
     let clock = Arc::new(ManualClock::new(t0()));
     let idp = grant_reads::Idp::new();
-    let san = service(store, clock.clone(), &idp);
+    let san = service(store.clone(), clock.clone(), &idp, false);
     let fx = seed(&san, &clock, total).await;
     let sample = san
         .store()
@@ -1771,6 +1796,8 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     let sweep_plan = refresh_sweep::plan(probe, &sweep_m.profile).await;
     let cursor = cursor_reads::run(probe, &san, &clock, total, unit).await;
     let approvals = approvals::run(probe, &san, &clock, total, unit).await;
+    let rotated = service(store, clock.clone(), &idp, true);
+    let rotation = key_rotation::run(probe, &san, &rotated, &clock, total, unit).await;
     let all = [
         ("tick", &tick_m),
         ("sync status", &status_m),
@@ -1930,6 +1957,8 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     .unwrap();
     out.push_str(&cursor.report);
     out.push_str(&approvals.report);
+    out.push('\n');
+    out.push_str(&rotation.report);
     writeln!(
         out,
         "\n## webhook signing key reads (no webhook URL set)\n{key_line}; all workloads {key_reads}"
@@ -1947,11 +1976,14 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         audit_pages: cursor.audit,
         audit_grants: cursor.audit_grants,
         prune_more: cursor.prune_more,
+        prune_writes: cursor.prune_writes,
         key_reads,
         grant_lists,
         grant_cost: grant_reads_m.profile.values().map(|s| s.cost).sum(),
         sweep_pages,
         inbox_lists: approvals.inbox,
+        rotation_reads: rotation.counts,
+        sealed_records: rotation.records,
     };
     (out, counts)
 }
@@ -2034,11 +2066,14 @@ async fn main() {
                 audit_pages,
                 audit_grants,
                 prune_more,
+                prune_writes,
                 key_reads,
                 grant_lists,
                 grant_cost,
                 sweep_pages,
                 inbox_lists,
+                rotation_reads,
+                sealed_records,
             } = counts;
             // Write the profile before the checks: a failed check also shows
             // the profile.
@@ -2107,15 +2142,28 @@ async fn main() {
                 record_pages.calls,
                 record_pages.cost
             );
-            // A prune that finds fewer records than its limit left none, and
-            // the other calls look only after the last pruned record. So
-            // the cost does not grow with the pruned records.
+            // A prune reads one record more than its limit to tell if some
+            // are left. So a second read, when there is one, must not cost
+            // the pruned records.
             assert!(
                 prune_more.cost <= prune_more.calls * 40,
                 "{}: {} reads for more records to prune cost {}",
                 probe.name(),
                 prune_more.calls,
                 prune_more.cost
+            );
+            // The write of a small prune costs its 20 records: not the
+            // other records of the table.
+            let limit = match probe {
+                Probe::Sqlite { .. } => 700,
+                Probe::Postgres { .. } => 400,
+            };
+            assert!(
+                prune_writes.cost <= prune_writes.calls * limit,
+                "{}: {} small prune writes cost {}",
+                probe.name(),
+                prune_writes.calls,
+                prune_writes.cost
             );
             // A page of the audit export reads its grants, then the grants
             // above them, with one statement for each level of a chain: not
@@ -2160,6 +2208,17 @@ async fn main() {
                     "Postgres read {} buffers for {} audit pages",
                     audit_pages.cost,
                     audit_pages.calls
+                );
+                // The key id is at the start of a sealed value. A count by
+                // key reads the pages of the rows and the first chunk of
+                // each large value (about 38 % of the documents), not the
+                // full values.
+                let limit = sealed_records / 8 + (size as u64) * 2 * 14 / 10;
+                assert!(
+                    rotation_reads.1 <= limit,
+                    "Postgres read {} buffers to count {sealed_records} records by key, \
+                     the limit is {limit}",
+                    rotation_reads.1
                 );
                 // The webhook routing reads the route table: a few buffers
                 // for each webhook at each size, not all connections of the
@@ -2223,3 +2282,6 @@ async fn main() {
 /// `CodeQL` (`rust/hard-coded-cryptographic-value`) reports a key in the
 /// source, also in a test.
 static TEST_KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);
+
+/// The key after the rotation of the `keys` and `reseal` workloads.
+static NEXT_KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);

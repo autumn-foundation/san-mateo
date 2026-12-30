@@ -42,7 +42,7 @@ use san_mateo::store::{
     EnvironmentStateRow, GrantApprovalRow, GrantCallRow, GrantCharge, GrantRow, GrantWindowRow,
     IntegrationRow, McpAuthDecision, McpAuthRequestRow, McpRefreshFamilyRow, McpRefreshRotation,
     OAuthSessionRow, RecordRow, RecordWrite, SealedChange, SealedColumn, SealedValue, Store,
-    SyncStateRow, Upserted, charge_window, unknown_grant_call,
+    SyncStateRow, Upserted, charge_window, check_records, unknown_grant_call,
 };
 use san_mateo::{Error, Result};
 use serde_json::Value;
@@ -173,6 +173,13 @@ impl std::fmt::Debug for PgStore {
 /// API does not show to callers.
 fn db(e: impl std::fmt::Display) -> Error {
     Error::Store(format!("postgres: {e}"))
+}
+
+/// Returns `true` when a text has U+0000. Postgres refuses such a parameter,
+/// also in a lookup. No row can have the text, so a lookup does not send
+/// it: the answer is that nothing matches.
+fn never_stored<T: AsRef<str>>(texts: impl IntoIterator<Item = T>) -> bool {
+    texts.into_iter().any(|t| t.as_ref().contains('\0'))
 }
 
 fn from_micros(us: i64) -> Result<DateTime<Utc>> {
@@ -572,23 +579,11 @@ struct WrittenId {
     id: Uuid,
 }
 
-/// The count of the records that a prune emptied, and the last of them in
-/// `(updated_at, id)` order. No row: the prune emptied none.
-#[derive(QueryableByName, Default)]
-struct LastPruned {
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    n: i64,
-    #[diesel(sql_type = Timestamptz)]
-    updated_at: DateTime<Utc>,
-    #[diesel(sql_type = diesel::sql_types::Uuid)]
-    id: Uuid,
-}
-
-/// Whether a prune left more records.
+/// The place of a row that a prune empties.
 #[derive(QueryableByName)]
-struct More {
-    #[diesel(sql_type = Bool)]
-    more: bool,
+struct DueRow {
+    #[diesel(sql_type = Text)]
+    tid: String,
 }
 
 type UuidArray = diesel::sql_types::Array<diesel::sql_types::Uuid>;
@@ -745,6 +740,7 @@ async fn write_batch(
 impl Store for PgStore {
     async fn insert_integration(&self, row: IntegrationRow) -> Result<()> {
         use schema::sm_integrations::dsl as i;
+        row.check_text()?;
         let mut c = self.conn().await?;
         let n = diesel::insert_into(i::sm_integrations)
             .values(rows::IntegrationDb::from_row(&row)?)
@@ -763,6 +759,7 @@ impl Store for PgStore {
 
     async fn update_integration(&self, row: IntegrationRow) -> Result<bool> {
         use schema::sm_integrations::dsl as i;
+        row.check_text()?;
         let mut c = self.conn().await?;
         let n = diesel::update(
             i::sm_integrations
@@ -778,6 +775,9 @@ impl Store for PgStore {
 
     async fn get_integration(&self, env: &str, key: &str) -> Result<Option<IntegrationRow>> {
         use schema::sm_integrations::dsl as i;
+        if never_stored([key]) {
+            return Ok(None);
+        }
         let mut c = self.conn().await?;
         i::sm_integrations
             .filter(i::environment.eq(env))
@@ -808,6 +808,9 @@ impl Store for PgStore {
 
     async fn delete_integration(&self, env: &str, key: &str) -> Result<bool> {
         use schema::{sm_connections::dsl as cn, sm_integrations::dsl as i};
+        if never_stored([key]) {
+            return Ok(false);
+        }
         let mut c = self.conn().await?;
         let (env, key) = (env.to_owned(), key.to_owned());
         c.transaction(async |c| {
@@ -836,6 +839,7 @@ impl Store for PgStore {
 
     async fn upsert_connection(&self, row: ConnectionRow) -> Result<Upserted> {
         use schema::sm_connections::dsl as cn;
+        row.check_text()?;
         let new = rows::ConnectionDb::from_row(&row)?;
         let mut c = self.conn().await?;
         // Two tries: a concurrent delete can remove the row between the steps.
@@ -886,6 +890,9 @@ impl Store for PgStore {
         connection_id: &str,
     ) -> Result<Option<ConnectionRow>> {
         use schema::sm_connections::dsl as cn;
+        if never_stored([key, connection_id]) {
+            return Ok(None);
+        }
         let mut c = self.conn().await?;
         cn::sm_connections
             .filter(cn::environment.eq(env))
@@ -905,6 +912,19 @@ impl Store for PgStore {
         env: &str,
         filter: &ConnectionFilter,
     ) -> Result<Vec<ConnectionRow>> {
+        let config = filter.connection_config.as_ref();
+        if never_stored(
+            [
+                &filter.provider_config_key,
+                &filter.connection_id,
+                &filter.end_user_id,
+            ]
+            .into_iter()
+            .flatten()
+            .chain(config.into_iter().flat_map(|(key, value)| [key, value])),
+        ) {
+            return Ok(Vec::new());
+        }
         let mut c = self.conn().await?;
         let rows = load_connections(&mut c, env, filter).await.map_err(db)?;
         rows.into_iter().map(rows::ConnectionDb::into_row).collect()
@@ -916,6 +936,9 @@ impl Store for PgStore {
         integration: &str,
     ) -> Result<Vec<(Uuid, String)>> {
         use schema::sm_connections::dsl as cn;
+        if never_stored([integration]) {
+            return Ok(Vec::new());
+        }
         let mut c = self.conn().await?;
         // The order of `load_connections`. The statement reads only the
         // two key columns.
@@ -950,6 +973,7 @@ impl Store for PgStore {
 
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>> {
         use schema::sm_connections::dsl as cn;
+        row.check_text()?;
         let new = rows::ConnectionDb::from_row(row)?;
         let mut c = self.conn().await?;
         diesel::update(
@@ -985,6 +1009,9 @@ impl Store for PgStore {
         connection_id: &str,
     ) -> Result<Option<ConnectionRow>> {
         use schema::sm_connections::dsl as cn;
+        if never_stored([key, connection_id]) {
+            return Ok(None);
+        }
         let mut c = self.conn().await?;
         let (env, key, cid) = (env.to_owned(), key.to_owned(), connection_id.to_owned());
         let found = c
@@ -1088,6 +1115,7 @@ impl Store for PgStore {
 
     async fn insert_connect_session(&self, row: ConnectSessionRow) -> Result<()> {
         use schema::sm_connect_sessions::dsl as s;
+        row.check_text()?;
         let mut c = self.conn().await?;
         diesel::insert_into(s::sm_connect_sessions)
             .values(rows::SessionDb::from_row(&row)?)
@@ -1137,6 +1165,7 @@ impl Store for PgStore {
 
     async fn insert_oauth_session(&self, row: OAuthSessionRow) -> Result<()> {
         use schema::sm_oauth_sessions::dsl as o;
+        row.check_text()?;
         let mut c = self.conn().await?;
         diesel::insert_into(o::sm_oauth_sessions)
             .values(rows::OAuthDb::from_row(row))
@@ -1161,6 +1190,7 @@ impl Store for PgStore {
 
     async fn insert_mcp_auth_request(&self, row: McpAuthRequestRow) -> Result<()> {
         use schema::sm_mcp_auth_requests::dsl as m;
+        row.check_text()?;
         let mut c = self.conn().await?;
         let n = diesel::insert_into(m::sm_mcp_auth_requests)
             .values(rows::McpAuthDb::from_row(row))
@@ -1196,6 +1226,7 @@ impl Store for PgStore {
         at: DateTime<Utc>,
     ) -> Result<bool> {
         use schema::sm_mcp_auth_requests::dsl as m;
+        decision.check_text()?;
         let mut c = self.conn().await?;
         let n = diesel::update(
             m::sm_mcp_auth_requests
@@ -1244,6 +1275,7 @@ impl Store for PgStore {
         token_hash: &str,
     ) -> Result<()> {
         use schema::{sm_mcp_refresh_families::dsl as f, sm_mcp_refresh_tokens::dsl as t};
+        row.check_text()?;
         let created = row.created_at;
         let id = row.id;
         let value = rows::McpRefreshFamilyDb::from_row(row);
@@ -1454,6 +1486,7 @@ impl Store for PgStore {
         rows: Vec<RecordWrite>,
         now: DateTime<Utc>,
     ) -> Result<Vec<(String, Change)>> {
+        check_records(model, &rows)?;
         let mut c = self.conn().await?;
         let model = model.to_owned();
         let order = id_order(rows.iter().map(|w| w.id));
@@ -1515,6 +1548,9 @@ impl Store for PgStore {
         now: DateTime<Utc>,
     ) -> Result<Vec<(String, Change)>> {
         use schema::sm_records::dsl as r;
+        if never_stored([model]) {
+            return Ok(ids.into_iter().map(|(_, e)| (e, Change::Ignored)).collect());
+        }
         let mut c = self.conn().await?;
         let model = model.to_owned();
         let order = id_order(ids.iter().map(|(id, _)| *id));
@@ -1581,6 +1617,9 @@ impl Store for PgStore {
         now: DateTime<Utc>,
     ) -> Result<(u64, bool)> {
         use diesel::sql_types::{BigInt, Uuid as SqlUuid};
+        if never_stored([model]) {
+            return Ok((0, false));
+        }
         let ts = from_micros(until.updated_at_us)?;
         let mut c = self.conn().await?;
         let model = model.to_owned();
@@ -1588,50 +1627,39 @@ impl Store for PgStore {
             if !lock_connection(c, connection).await? {
                 return Ok(None);
             }
-            // The same `(updated_at, id)` order as `list_records`.
-            let last: Option<LastPruned> = diesel::sql_query(
-                "WITH pruned AS ( \
-                 UPDATE sm_records SET data = '', pruned_at = $6 WHERE (connection, model, id) IN \
-                 (SELECT connection, model, id FROM sm_records \
-                  WHERE connection = $1 AND model = $2 AND data <> '' \
-                  AND (updated_at < $3 OR (updated_at = $3 AND id <= $4)) \
-                  ORDER BY updated_at, id LIMIT $5 FOR UPDATE) \
-                 RETURNING updated_at, id) \
-                 SELECT count(*) OVER () AS n, updated_at, id FROM pruned \
-                 ORDER BY updated_at DESC, id DESC LIMIT 1",
+            // The same `(updated_at, id)` order as `list_records`. One record
+            // more than `limit` tells that some are left.
+            let mut due: Vec<DueRow> = diesel::sql_query(
+                "SELECT ctid::text AS tid FROM sm_records \
+                 WHERE connection = $1 AND model = $2 AND data <> '' \
+                 AND (updated_at < $3 OR (updated_at = $3 AND id <= $4)) \
+                 ORDER BY updated_at, id LIMIT $5 FOR UPDATE",
             )
             .bind::<SqlUuid, _>(connection)
             .bind::<Text, _>(&model)
             .bind::<Timestamptz, _>(ts)
             .bind::<SqlUuid, _>(until.id)
-            .bind::<BigInt, _>(i64::from(limit))
-            .bind::<Timestamptz, _>(now)
-            .get_result(c)
-            .await
-            .optional()?;
-            let last = last.unwrap_or_default();
-            // Fewer records than `limit`: none is left. Otherwise look only
-            // after the last pruned one. No record before it has data. The
-            // `ORDER BY` keeps Postgres on the index: for an `EXISTS` it can
-            // scan the table.
-            let more = last.n >= i64::from(limit)
-                && diesel::sql_query(
-                    "SELECT true AS more FROM sm_records \
-                     WHERE connection = $1 AND model = $2 AND data <> '' \
-                     AND (updated_at, id) > ($3, $4) AND (updated_at, id) <= ($5, $6) \
-                     ORDER BY updated_at, id LIMIT 1",
+            .bind::<BigInt, _>(i64::from(limit) + 1)
+            .load(c)
+            .await?;
+            let more = due.len() > limit as usize;
+            due.truncate(limit as usize);
+            if !due.is_empty() {
+                // The lock keeps each row at its `ctid` until the commit.
+                // This must be a second statement: when another transaction
+                // changed a row while the read waited for its lock, only a
+                // new snapshot sees the row at its new `ctid`.
+                let tids: Vec<String> = due.iter().map(|r| r.tid.clone()).collect();
+                diesel::sql_query(
+                    "UPDATE sm_records SET data = '', pruned_at = $2 \
+                     WHERE ctid = ANY($1::tid[])",
                 )
-                .bind::<SqlUuid, _>(connection)
-                .bind::<Text, _>(&model)
-                .bind::<Timestamptz, _>(last.updated_at)
-                .bind::<SqlUuid, _>(last.id)
-                .bind::<Timestamptz, _>(ts)
-                .bind::<SqlUuid, _>(until.id)
-                .get_result::<More>(c)
-                .await
-                .optional()?
-                .is_some_and(|r| r.more);
-            Ok::<_, diesel::result::Error>(Some((u64::try_from(last.n).unwrap_or(0), more)))
+                .bind::<TextArray, _>(tids)
+                .bind::<Timestamptz, _>(now)
+                .execute(c)
+                .await?;
+            }
+            Ok::<_, diesel::result::Error>(Some((due.len() as u64, more)))
         })
         .await
         .map_err(db)?
@@ -1640,6 +1668,9 @@ impl Store for PgStore {
 
     async fn purge_records(&self, connection: Uuid, model: &str) -> Result<u64> {
         use schema::sm_records::dsl as r;
+        if never_stored([model]) {
+            return Ok(0);
+        }
         let mut c = self.conn().await?;
         let model = model.to_owned();
         c.transaction(async |c| {
@@ -1663,6 +1694,16 @@ impl Store for PgStore {
     async fn list_records(&self, connection: Uuid, query: &RecordQuery) -> Result<Vec<RecordRow>> {
         use schema::sm_records::dsl as r;
         type Key = Record<(Timestamptz, SqlUuid)>;
+        // An empty list of ids selects each record. So only a list that
+        // had no other id stops here.
+        let ids: Vec<&String> = query
+            .external_ids
+            .iter()
+            .filter(|id| !never_stored([id]))
+            .collect();
+        if never_stored([&query.model]) || (ids.is_empty() && !query.external_ids.is_empty()) {
+            return Ok(Vec::new());
+        }
         let mut q = r::sm_records
             .filter(r::connection.eq(connection))
             .filter(r::model.eq(&query.model))
@@ -1681,8 +1722,8 @@ impl Store for PgStore {
         if let Some(us) = query.modified_after_us {
             q = q.filter(r::updated_at.ge(from_micros(us)?));
         }
-        if !query.external_ids.is_empty() {
-            q = q.filter(r::external_id.eq_any(&query.external_ids));
+        if !ids.is_empty() {
+            q = q.filter(r::external_id.eq_any(ids));
         }
         if !query.filter.is_empty() {
             // The parts are fixed text, so this SQL has no caller input.
@@ -1714,6 +1755,7 @@ impl Store for PgStore {
     }
 
     async fn put_sync_state(&self, row: SyncStateRow) -> Result<()> {
+        row.check_text()?;
         // `paused`, `frequency_override_ms` and `checkpoint` have their own
         // writes: keep the stored values.
         self.write_sync_state(
@@ -1728,6 +1770,7 @@ impl Store for PgStore {
     }
 
     async fn set_sync_paused(&self, row: SyncStateRow) -> Result<()> {
+        row.check_text()?;
         self.write_sync_state(
             &row,
             "jsonb_set(sm_sync_states.data, '{paused}', EXCLUDED.data -> 'paused')",
@@ -1736,6 +1779,7 @@ impl Store for PgStore {
     }
 
     async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
+        row.check_text()?;
         self.write_sync_state(
             &row,
             "jsonb_set(sm_sync_states.data, '{frequency_override_ms}', \
@@ -1745,6 +1789,7 @@ impl Store for PgStore {
     }
 
     async fn set_sync_checkpoint(&self, row: SyncStateRow) -> Result<()> {
+        row.check_text()?;
         self.write_sync_state(
             &row,
             "jsonb_set(sm_sync_states.data, '{checkpoint}', EXCLUDED.data -> 'checkpoint')",
@@ -1758,6 +1803,9 @@ impl Store for PgStore {
         sync_name: &str,
     ) -> Result<Option<SyncStateRow>> {
         use schema::sm_sync_states::dsl as s;
+        if never_stored([sync_name]) {
+            return Ok(None);
+        }
         let mut c = self.conn().await?;
         let found: Option<Value> = s::sm_sync_states
             .filter(s::connection.eq(connection))
@@ -1796,6 +1844,9 @@ impl Store for PgStore {
     ) -> Result<Vec<SyncStateRow>> {
         use schema::sm_connections::dsl as cn;
         use schema::sm_sync_states::dsl as s;
+        if never_stored([integration, sync_name]) {
+            return Ok(Vec::new());
+        }
         let mut c = self.conn().await?;
         // One statement for all connections. The planner selects the join:
         // for a large integration it hashes the two tables
@@ -1816,6 +1867,7 @@ impl Store for PgStore {
     }
     async fn insert_api_key(&self, row: ApiKeyRow) -> Result<()> {
         use schema::sm_api_keys::dsl as k;
+        row.check_text()?;
         let mut c = self.conn().await?;
         let n = diesel::insert_into(k::sm_api_keys)
             .values(rows::ApiKeyDb::from_row(&row)?)
@@ -1886,6 +1938,7 @@ impl Store for PgStore {
 
     async fn insert_grant(&self, row: GrantRow) -> Result<()> {
         use schema::sm_grants::dsl as g;
+        row.check_text()?;
         let value = rows::GrantDb::from_row(&row)?;
         let (env, parent) = (row.environment.clone(), row.parent_id);
         let mut c = self.conn().await?;
@@ -1980,6 +2033,9 @@ impl Store for PgStore {
 
     async fn list_end_user_grants(&self, env: &str, end_user_id: &str) -> Result<Vec<GrantRow>> {
         use schema::sm_grants::dsl as g;
+        if never_stored([end_user_id]) {
+            return Ok(Vec::new());
+        }
         let mut c = self.conn().await?;
         let rows: Vec<rows::GrantDb> = g::sm_grants
             .filter(g::environment.eq(env))
@@ -2130,6 +2186,7 @@ impl Store for PgStore {
     async fn park_grant_approval(&self, row: GrantApprovalRow) -> Result<GrantApprovalRow> {
         use schema::sm_grant_approvals::dsl as a;
         use schema::sm_grants::dsl as g;
+        row.check_text()?;
         let value = rows::GrantApprovalDb::from_row(&row);
         let mut c = self.conn().await?;
         c.transaction(async |c| {
@@ -2291,6 +2348,7 @@ impl Store for PgStore {
 
     async fn insert_grant_call(&self, row: GrantCallRow) -> Result<()> {
         use schema::sm_grant_calls::dsl as k;
+        row.check_text()?;
         let mut c = self.conn().await?;
         diesel::insert_into(k::sm_grant_calls)
             .values(rows::GrantCallDb::from_row(&row))
@@ -2384,9 +2442,12 @@ impl Store for PgStore {
     async fn count_sealed(&self, column: SealedColumn) -> Result<Vec<(String, u64)>> {
         let SealedSql { table, value, .. } = sealed_sql(column);
         let mut c = self.conn().await?;
+        // `sm1.` has 4 characters, and a key id has at most 32. Postgres
+        // keeps a large value in chunks outside the row: `left` reads only
+        // the first one. One expression, so it reads each value one time.
         let rows: Vec<SealedCount> = diesel::sql_query(format!(
-            "SELECT CASE WHEN left({value}, 4) = 'sm1.' THEN split_part({value}, '.', 2) \
-             ELSE '' END AS key_id, COUNT(*) AS n FROM {table} WHERE {value} <> '' GROUP BY 1"
+            "SELECT coalesce(substring(left({value}, 37) from '^sm1[.]([^.]*)'), '') \
+             AS key_id, COUNT(*) AS n FROM {table} WHERE {value} <> '' GROUP BY 1"
         ))
         .load(&mut c)
         .await

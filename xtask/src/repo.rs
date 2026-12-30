@@ -231,6 +231,73 @@ mod tests {
         }
     }
 
+    /// The faults of the cache steps of a workflow: each `rust-cache` step
+    /// must save on a push only.
+    fn cache_faults(workflow: &str) -> Vec<String> {
+        let lines: Vec<&str> = workflow.lines().collect();
+        let indent = |l: &str| l.len() - l.trim_start().len();
+        let mut faults = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let step = line.trim_start().trim_start_matches("- ");
+            if !step.starts_with("uses: Swatinem/rust-cache") {
+                continue;
+            }
+            // The step ends at the next list item or at a smaller indent.
+            // A name before `uses:` is a line up, so `uses:` has no dash.
+            let keys = if line.trim_start().starts_with("- ") {
+                indent(line) + 2
+            } else {
+                indent(line)
+            };
+            let saves_on_push = lines[i + 1..]
+                .iter()
+                .take_while(|l| l.trim().is_empty() || indent(l) >= keys)
+                .any(|l| l.trim() == "save-if: ${{ github.event_name == 'push' }}");
+            if !saves_on_push {
+                faults.push(format!("line {}: {}", i + 1, line.trim()));
+            }
+        }
+        faults
+    }
+
+    #[test]
+    fn the_cache_guard_finds_each_fault() {
+        let good = "\
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: x
+          save-if: ${{ github.event_name == 'push' }}
+      - run: cargo xtask fmt
+";
+        assert!(cache_faults(good).is_empty());
+        let named = good.replace("- uses:", "- name: cache\n        uses:");
+        assert!(cache_faults(&named).is_empty());
+        // The setting of the next step does not count.
+        let bare = format!("      - uses: Swatinem/rust-cache@v2\n{good}");
+        assert_eq!(cache_faults(&bare).len(), 1);
+        let pull = good.replace("'push'", "'pull_request'");
+        assert_eq!(cache_faults(&pull).len(), 1);
+    }
+
+    /// GitHub keeps 10 GB of caches and evicts the least recently used
+    /// first. One set of the CI caches fills most of it, so a pull request
+    /// that saves its own set evicts the set of `main`, and each other job
+    /// builds from nothing (`docs/perf/ci_cache/`).
+    #[test]
+    fn only_a_push_to_main_saves_a_rust_cache() {
+        for (path, text) in workflows() {
+            let faults = cache_faults(&text);
+            assert!(faults.is_empty(), "{}: {faults:#?}", path.display());
+            if text.contains("Swatinem/rust-cache") {
+                assert!(
+                    text.contains("  push:\n    branches: [main]\n"),
+                    "{}: a push event must be a push to main",
+                    path.display()
+                );
+            }
+        }
+    }
+
     /// Two ADR files with one number make each "ADR NNNN" reference
     /// ambiguous. Parallel branches can each take the next free number.
     #[test]

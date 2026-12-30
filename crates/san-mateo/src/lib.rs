@@ -2,7 +2,7 @@
 //!
 //! San Mateo keeps OAuth tokens and API keys for the users of a product. It
 //! connects users with OAuth 2.0, OAuth 1.0a, GitHub Apps, JWTs, two-step
-//! token requests, API keys and Basic auth, and it refreshes tokens. It
+//! token requests, AWS signatures, API keys and Basic auth, and it refreshes tokens. It
 //! sends authorized calls to provider APIs through a proxy. It runs Rust
 //! syncs and actions, and it keeps the records that syncs make. It checks
 //! webhooks from providers and forwards them. Scoped API keys and a
@@ -36,11 +36,14 @@
 //! builder. See ADR 0028.
 
 pub mod api;
+pub mod atproto;
+pub mod aws;
 pub mod call_policy;
 pub mod caller;
 pub mod clock;
 pub mod credentials;
 pub mod crypto;
+pub mod discovery;
 pub mod dpop;
 pub mod error;
 pub mod functions;
@@ -88,21 +91,23 @@ pub use runtime::Runtime;
 pub use runtime::TokioRuntime;
 pub use secret::Secret;
 pub use service::{
-    AgentAccess, AgentGrant, ApiKey, ApiKeyCreated, Background, BackgroundSettings, CatalogDiff,
-    CatalogVerdict, CheckVerdict, Config, ConnectOptions, ConnectSession, ConnectSessionCreated,
-    ConnectSessionInput, Connection, ConnectionHealth, ConnectionHealthItem, ConnectionPatch,
-    ConnectionSummary, DeleteImpact, EnvironmentConfig, ExplainRefusal, ExplainedHeader,
-    GRANT_TOKEN_PREFIX, GetOptions, Grant, GrantCreated, GrantIntegrationView, GrantLoss,
-    GrantSpec, GrantView, HeaderSource, HealthCounts, HealthQuery, HealthState, ImportConnection,
-    InboundReply, InboundReport, Integration, IntegrationAccess, IntegrationPatch, IntegrationPlan,
-    IntegrationScopeGaps, IntegrationsPlan, KeyReport, KeyState, KeyUse, MAX_GRANT_CALLS,
-    MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, MAX_IMPACT_GRANTS, McpApproval, McpAuthorizeOutcome,
+    AgentAccess, AgentGrant, ApiKey, ApiKeyCreated, Background, BackgroundSettings, BlockedCall,
+    CatalogDiff, CatalogVerdict, CheckVerdict, Config, ConnectOptions, ConnectSession,
+    ConnectSessionCreated, ConnectSessionInput, Connection, ConnectionHealth, ConnectionHealthItem,
+    ConnectionPatch, ConnectionSummary, DeleteImpact, EnvironmentConfig, ExplainRefusal,
+    ExplainedHeader, GRANT_TOKEN_PREFIX, GetOptions, Grant, GrantCreated, GrantIntegrationView,
+    GrantLoss, GrantSpec, GrantView, GraphSubscription, HeaderSource, HealthCounts, HealthQuery,
+    HealthState, ImportConnection, InboundReply, InboundReport, Integration, IntegrationAccess,
+    IntegrationPatch, IntegrationPlan, IntegrationScopeGaps, IntegrationsPlan, KeyReport, KeyState,
+    KeyUse, MAX_BLOCKED_CALLS, MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS,
+    MAX_IMPACT_GRANTS, MAX_REHEARSED_CHANGES, McpApproval, McpAuthorizeOutcome,
     McpAuthorizeRequest, McpEndpoint, McpSignIn, McpSignInStatus, McpToken, McpTokenError,
-    McpTokenRequest, NarrowSpec, NewIntegration, PlanAction, Principal, ProxyExplain, PruneOutcome,
-    RecordPage, RecordsRequest, RefreshReport, ResealReport, RoutedBy, SanMateo, SanMateoBuilder,
-    ScopeGaps, SecretPlan, ShortConnection, SignatureExplain, SignatureMode, SyncRunReport,
-    SyncStatusEntry, TXN_TOKEN_HEADER, TargetExplain, TokenPresentation, TriggerOptions,
-    TxnTokenAudience, TxnTokenConfig, WebhookExplain, WebhookOutcome,
+    McpTokenRequest, ModelCounts, NarrowSpec, NewIntegration, OAuthStart, PlanAction, Principal,
+    ProxyExplain, PruneOutcome, RecordChange, RecordPage, RecordsRequest, RefreshReport,
+    RehearsedChange, ResealReport, RoutedBy, SanMateo, SanMateoBuilder, ScopeGaps, SecretPlan,
+    ShortConnection, SignatureExplain, SignatureMode, SyncRehearsal, SyncRehearsalOptions,
+    SyncRunReport, SyncStatusEntry, TXN_TOKEN_HEADER, TargetExplain, TokenPresentation,
+    TriggerOptions, TxnTokenAudience, TxnTokenConfig, WebhookExplain, WebhookOutcome,
 };
 pub use settings::{Applied, IntegrationSettings, RemoteSettings, Settings};
 pub use store::{MemoryStore, Store};

@@ -30,12 +30,13 @@ use crate::service::{
     APP_LINK, ApiKey, CONNECT_TOKEN_PREFIX, ConnectOptions, ConnectSession, ConnectSessionCreated,
     ConnectSessionInput, Connection, ConnectionPatch, GetOptions, HealthQuery, ImportConnection,
     InboundReply, Integration, IntegrationPatch, NewIntegration, Principal, RecordsRequest,
-    SanMateo, SyncStatusEntry, TriggerOptions,
+    SanMateo, SyncRehearsalOptions, SyncStatusEntry, TriggerOptions,
 };
 use crate::store::ConnectionFilter;
 
 mod dpop;
 mod grant_approvals;
+mod grant_items;
 mod grant_mcp;
 mod grants;
 mod html;
@@ -89,11 +90,15 @@ const CONNECTIONS_READ_CREDENTIALS: &str = "environment:connections:read_credent
 const CONNECTIONS_UPDATE: &str = "environment:connections:update";
 const CONNECTIONS_DELETE: &str = "environment:connections:delete";
 const CONNECT_SESSIONS: &str = "environment:connect_sessions:write";
+const RECORDS_READ: &str = "environment:records:read";
 const SYNCS_EXECUTE: &str = "environment:syncs:execute";
 const TOOLS_CALL: &str = "environment:tools:call";
 const FULL: &str = crate::scopes::FULL_ACCESS;
 
 /// All routes of the API.
+///
+/// `{*path}` does not match an empty path. So each proxy route has a second
+/// entry for `/`, the root path of the provider, with the same scope.
 pub const ROUTES: &[RouteSpec] = &[
     open("GET", "/health"),
     open("GET", "/openapi.yaml"),
@@ -126,11 +131,15 @@ pub const ROUTES: &[RouteSpec] = &[
     open("GET", "/oauth/connect/{key}"),
     open("GET", "/oauth/callback"),
     open("GET", "/oauth/callback/{key}"),
+    open("GET", "/oauth/callback/{key}/{issuer_tag}"),
+    open("GET", "/oauth/client/{env}/{key}"),
+    open("GET", "/oauth/client/{env}/{key}/{issuer_tag}"),
     open("POST", "/oauth2/auth/{key}"),
     open("POST", "/api-auth/api-key/{key}"),
     open("POST", "/api-auth/basic/{key}"),
     open("POST", "/auth/unauthenticated/{key}"),
     open("POST", "/auth/two-step/{key}"),
+    open("POST", "/auth/aws-sigv4/{key}"),
     open("POST", "/auth/jwt/{key}"),
     r("GET", "/connections", CONNECTIONS_LIST),
     r("GET", "/health/connections", CONNECTIONS_LIST),
@@ -143,11 +152,14 @@ pub const ROUTES: &[RouteSpec] = &[
     r("GET", "/connection", CONNECTIONS_LIST),
     r("GET", "/connection/{id}", CONNECTIONS_READ_CREDENTIALS),
     r("DELETE", "/connection/{id}", CONNECTIONS_DELETE),
+    r("ANY", "/proxy/", "environment:proxy"),
     r("ANY", "/proxy/{*path}", "environment:proxy"),
+    r("ANY", "/explain/proxy/", "environment:proxy"),
     r("ANY", "/explain/proxy/{*path}", "environment:proxy"),
-    r("GET", "/records", "environment:records:read"),
+    r("GET", "/records", RECORDS_READ),
     r("PATCH", "/records/prune", "environment:records:write"),
     r("POST", "/sync/trigger", SYNCS_EXECUTE),
+    r("POST", "/sync/rehearse", SYNCS_EXECUTE),
     r("POST", "/sync/pause", SYNCS_EXECUTE),
     r("POST", "/sync/start", SYNCS_EXECUTE),
     r("GET", "/sync/status", "environment:syncs:read"),
@@ -211,6 +223,7 @@ pub const ROUTES: &[RouteSpec] = &[
         "environment:grant_approvals:write",
     ),
     open("POST", "/grants/narrow"),
+    open("ANY", "/grant/proxy/{key}/"),
     open("ANY", "/grant/proxy/{key}/{*path}"),
     open("POST", "/grant/tools/{key}/{name}"),
     open("GET", "/grant"),
@@ -288,10 +301,13 @@ fn health_routes() -> Router<SanMateo> {
         .route("/health/connections", get(connection_health))
 }
 
-/// The proxy routes: the call and its explain (ADR 0034).
+/// The proxy routes: the call and its explain (ADR 0034). `{*path}` does
+/// not match the root path of the provider, so `/` has its own route.
 fn proxy_routes() -> Router<SanMateo> {
     Router::new()
+        .route("/proxy/", any(proxy))
         .route("/proxy/{*path}", any(proxy))
+        .route("/explain/proxy/", any(explain_proxy))
         .route("/explain/proxy/{*path}", any(explain_proxy))
 }
 
@@ -322,6 +338,7 @@ fn grant_owner_routes() -> Router<SanMateo> {
 /// the tool route).
 fn grant_holder_routes() -> Router<SanMateo> {
     Router::new()
+        .route("/grant/proxy/{key}/", any(grants::grant_proxy))
         .route("/grant/proxy/{key}/{*path}", any(grants::grant_proxy))
         .route("/grant/tools/{key}/{name}", post(grants::grant_tool))
         .route("/grant", get(grants::view_grant))
@@ -349,11 +366,21 @@ pub fn router(san: SanMateo) -> Router {
         .route("/oauth/connect/{key}", get(oauth_connect))
         .route("/oauth/callback", get(html::oauth_callback))
         .route("/oauth/callback/{key}", get(html::oauth_callback_of))
+        .route(
+            "/oauth/callback/{key}/{issuer_tag}",
+            get(html::oauth_callback_of_issuer),
+        )
+        .route("/oauth/client/{env}/{key}", get(atproto_client_document))
+        .route(
+            "/oauth/client/{env}/{key}/{issuer_tag}",
+            get(client_document),
+        )
         .route("/oauth2/auth/{key}", post(connect_client_credentials))
         .route("/api-auth/api-key/{key}", post(connect_api_key))
         .route("/api-auth/basic/{key}", post(connect_basic))
         .route("/auth/unauthenticated/{key}", post(connect_unauthenticated))
         .route("/auth/two-step/{key}", post(connect_two_step))
+        .route("/auth/aws-sigv4/{key}", post(connect_aws_sigv4))
         .route("/auth/jwt/{key}", post(connect_jwt))
         .route(
             "/connections",
@@ -378,6 +405,7 @@ pub fn router(san: SanMateo) -> Router {
         .route("/records", get(list_records))
         .route("/records/prune", patch(prune_records))
         .route("/sync/trigger", post(trigger_syncs))
+        .route("/sync/rehearse", post(rehearse_sync))
         .route("/sync/pause", post(pause_syncs))
         .route("/sync/start", post(start_syncs))
         .route("/sync/status", get(sync_status))
@@ -803,9 +831,18 @@ async fn receive_webhook(
 ) -> ApiResult<Response> {
     let request = inbound_request(q.as_deref(), &headers, &body, &[])?;
     Ok(match san.receive_webhook(&env, &key, request).await? {
-        InboundReply::Challenge(text) => {
-            ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
-        }
+        InboundReply::Challenge(text) if text.is_empty() => StatusCode::NO_CONTENT.into_response(),
+        // The text can come from the query of a request with no auth. A
+        // browser must not guess that it is HTML.
+        InboundReply::Challenge(text) => (
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            text,
+        )
+            .into_response(),
+        InboundReply::Accepted(r) if r.empty_reply => StatusCode::NO_CONTENT.into_response(),
         InboundReply::Accepted(_) => axum::Json(json!({"success": true})).into_response(),
     })
 }
@@ -1227,6 +1264,7 @@ async fn connection_health(
             "idle": c.idle,
             "expired": c.expired,
             "failing": c.failing,
+            "lapsed": c.lapsed,
             "exhausted": c.exhausted,
         },
         "attention": attention,
@@ -1399,7 +1437,11 @@ async fn get_session(
     SessionToken(token): SessionToken,
 ) -> ApiResult<axum::Json<Value>> {
     let s = san.connect_session(&token).await?;
-    Ok(axum::Json(json!({ "data": session_json(&s) })))
+    let mut data = session_json(&s);
+    if let Some(id) = san.shown_external_id(&s).await? {
+        data["aws_external_id"] = json!(id);
+    }
+    Ok(axum::Json(json!({ "data": data })))
 }
 
 async fn delete_session(
@@ -1457,6 +1499,24 @@ async fn oauth_connect(
     }
 }
 
+/// `GET /oauth/client/{env}/{key}/{issuer_tag}`: the client document that an
+/// authorization server reads (ADR 0064). It has no secret.
+async fn client_document(
+    State(san): State<SanMateo>,
+    Path((env, key, tag)): Path<(String, String, String)>,
+) -> ApiResult<axum::Json<crate::discovery::ClientMetadata>> {
+    Ok(axum::Json(san.client_document(&env, &key, &tag).await?))
+}
+
+/// `GET /oauth/client/{env}/{key}`: the client document of an
+/// `ATPROTO_OAUTH2` integration (ADR 0066). It has the public key only.
+async fn atproto_client_document(
+    State(san): State<SanMateo>,
+    Path((env, key)): Path<(String, String)>,
+) -> ApiResult<axum::Json<crate::discovery::ClientMetadata>> {
+    Ok(axum::Json(san.atproto_client_document(&env, &key).await?))
+}
+
 /// Starts the OAuth flow and gives the 302 to the provider. The cookie binds
 /// the flow to this browser: the callback requires it.
 async fn oauth_redirect(
@@ -1465,19 +1525,16 @@ async fn oauth_redirect(
     key: &str,
     q: Option<&str>,
 ) -> crate::error::Result<Response> {
-    let url = san
-        .oauth_start(token, key, connect_options(&query_pairs(q)))
+    let started = san
+        .oauth_start_flow(token, key, connect_options(&query_pairs(q)))
         .await?;
-    let query: std::collections::BTreeMap<String, String> = url::Url::parse(&url)
-        .map(|u| u.query_pairs().into_owned().collect())
-        .unwrap_or_default();
-    let binding = san
-        .oauth_browser_binding(&query)
+    let binding = started
+        .browser_binding
         .ok_or_else(|| Error::Internal("the provider URL has no state".to_owned()))?;
     Ok((
         StatusCode::FOUND,
         [
-            (header::LOCATION, url),
+            (header::LOCATION, started.url),
             (header::SET_COOKIE, html::flow_cookie(san, &binding)),
         ],
     )
@@ -1557,6 +1614,25 @@ async fn connect_two_step(
     let b: Map<String, Value> = body_json::<Option<Map<String, Value>>>(&body)?.unwrap_or_default();
     let c = san
         .connect_two_step(
+            &token,
+            &key,
+            body_fields(&b),
+            body_options(q.as_deref(), &b),
+        )
+        .await?;
+    Ok(auth_result(&c))
+}
+
+async fn connect_aws_sigv4(
+    State(san): State<SanMateo>,
+    SessionToken(token): SessionToken,
+    Path(key): Path<String>,
+    RawQuery(q): RawQuery,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let b: Map<String, Value> = body_json::<Option<Map<String, Value>>>(&body)?.unwrap_or_default();
+    let c = san
+        .connect_aws_sigv4(
             &token,
             &key,
             body_fields(&b),
@@ -1696,6 +1772,17 @@ async fn get_connection(
             if let Some(v) = body.get_mut(field) {
                 strip_refresh_tokens(v);
             }
+        }
+        // The secret of a dynamic client only helps to refresh.
+        if let Some(client) = body
+            .pointer_mut("/credentials/client")
+            .and_then(Value::as_object_mut)
+        {
+            client.remove("client_secret");
+        }
+        // With this key, a copy of the access token works at any place.
+        if let Some(creds) = body.get_mut("credentials").and_then(Value::as_object_mut) {
+            creds.remove("dpop_key");
         }
     }
     Ok(axum::Json(body))
@@ -1995,9 +2082,10 @@ fn proxy_response(reply: crate::proxy::ProxyResponse) -> Response {
         if k.eq_ignore_ascii_case(crate::caller::ERROR_HEADER) {
             continue;
         }
+        // `from_str` refuses text that is not ASCII, from `http` 1.6 on.
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(&v),
+            HeaderValue::from_bytes(v.as_bytes()),
         ) {
             res.headers_mut().append(name, value);
         }
@@ -2118,6 +2206,70 @@ async fn trigger_syncs(
     )
     .await?;
     Ok(axum::Json(json!({"success": true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RehearseSyncBody {
+    provider_config_key: String,
+    connection_id: String,
+    sync_name: String,
+    #[serde(default)]
+    reset: bool,
+    #[serde(default)]
+    max_calls: Option<u32>,
+}
+
+/// `POST /sync/rehearse`: what a run would change, with no write (ADR 0061).
+async fn rehearse_sync(
+    Env(env): Env,
+    Caller(caller): Caller,
+    State(san): State<SanMateo>,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let b: RehearseSyncBody = body_json(&body)?;
+    let key = ConnectionKey::new(b.provider_config_key, b.connection_id);
+    let options = SyncRehearsalOptions {
+        reset: b.reset,
+        max_calls: b.max_calls,
+    };
+    let r = san.rehearse_sync(&env, &key, &b.sync_name, options).await?;
+    // The route scope is `syncs:execute`. The changes hold record ids and
+    // field names, so they need `records:read` too.
+    let changes = caller
+        .scopes
+        .require(RECORDS_READ)
+        .is_ok()
+        .then_some(&r.changes);
+    let models: Vec<Value> = r
+        .models
+        .iter()
+        .map(|(model, c)| {
+            json!({
+                "model": model,
+                "added": c.added,
+                "updated": c.updated,
+                "unchanged": c.unchanged,
+                "deleted": c.deleted,
+            })
+        })
+        .collect();
+    Ok(axum::Json(json!({ "data": {
+        "sync_name": r.sync_name,
+        "connection_id": r.connection.connection_id,
+        "provider_config_key": r.connection.provider_config_key,
+        "success": r.success,
+        "error": r.error,
+        "complete": r.complete,
+        "last_sync_date": r.last_sync_date,
+        "calls": r.calls,
+        "max_calls": r.max_calls,
+        "limit_reached": r.limit_reached,
+        "blocked": r.blocked,
+        "models": models,
+        "changes": changes,
+        "checkpoint_changed": r.checkpoint_changed,
+    }})))
 }
 
 async fn pause_syncs(

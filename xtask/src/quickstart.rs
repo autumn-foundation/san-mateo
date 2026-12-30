@@ -252,6 +252,8 @@ pub struct Place<'a> {
     pub work: &'a Path,
     /// Variables that the session gets on top of [`KEPT_VARS`].
     pub env: &'a [(&'a str, OsString)],
+    /// The port of the server.
+    pub port: u16,
 }
 
 /// The state of one run.
@@ -261,6 +263,7 @@ struct Session {
     log: std::path::PathBuf,
     pid_file: std::path::PathBuf,
     exit_file: std::path::PathBuf,
+    port: u16,
 }
 
 impl Drop for Session {
@@ -309,6 +312,7 @@ impl Session {
             log,
             pid_file,
             exit_file,
+            port: place.port,
         })
     }
 
@@ -332,7 +336,7 @@ impl Session {
     /// Waits for `GET /health`. Gives the failure when the server stops
     /// first or does not answer in time.
     fn wait_up(&self) -> Option<String> {
-        let url = format!("http://127.0.0.1:{PORT}/health");
+        let url = format!("http://127.0.0.1:{}/health", self.port);
         let end = Instant::now() + BUILD_LIMIT;
         loop {
             if let Some(code) = self.server_exit() {
@@ -502,6 +506,7 @@ pub fn run(root: &Path) -> Result<()> {
             dir: root,
             work: work.path(),
             env: &[],
+            port: PORT,
         },
         &steps,
         true,

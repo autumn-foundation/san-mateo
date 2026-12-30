@@ -90,7 +90,8 @@ impl HttpTransport for ReqwestTransport {
         for (k, v) in &request.headers {
             let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
                 .map_err(|_| TransportError::Invalid("bad header name".to_owned()))?;
-            let value = reqwest::header::HeaderValue::from_str(v)
+            // `from_str` refuses text that is not ASCII, from `http` 1.6 on.
+            let value = reqwest::header::HeaderValue::from_bytes(v.as_bytes())
                 .map_err(|_| TransportError::Invalid("bad header value".to_owned()))?;
             builder = builder.header(name, value);
         }

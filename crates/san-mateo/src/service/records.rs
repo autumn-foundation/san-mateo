@@ -23,7 +23,7 @@ fn rfc3339(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
-fn record_aad(connection: Uuid, model: &str, id: Uuid) -> Vec<u8> {
+pub(super) fn record_aad(connection: Uuid, model: &str, id: Uuid) -> Vec<u8> {
     // The text of each id goes in a stack buffer: no `String` for each record.
     let (mut c, mut i) = (Uuid::encode_buffer(), Uuid::encode_buffer());
     crate::crypto::aad(&[
@@ -34,11 +34,11 @@ fn record_aad(connection: Uuid, model: &str, id: Uuid) -> Vec<u8> {
     ])
 }
 
-fn check_model(model: &str) -> Result<()> {
+pub(super) fn check_model(model: &str) -> Result<()> {
     if model.is_empty() || model.len() > 255 {
         return Err(invalid("the model name must be 1 to 255 chars"));
     }
-    Ok(())
+    crate::store::check_text("the model name", model)
 }
 
 /// The key of the record metadata in each record of a page.
@@ -290,7 +290,7 @@ fn write_with_metadata(
 ///
 /// A hash index finds the first use of each id, so the cost is linear in
 /// the batch size. A batch with no duplicate ids comes back as it is.
-fn dedupe(records: Vec<Value>) -> Result<Vec<(String, Value)>> {
+pub(super) fn dedupe(records: Vec<Value>) -> Result<Vec<(String, Value)>> {
     let pairs = records
         .into_iter()
         .map(|r| Ok((records::external_id(&r)?, r)))

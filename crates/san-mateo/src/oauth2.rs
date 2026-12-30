@@ -191,12 +191,34 @@ pub fn token_request(
     url: &str,
     client_id: &str,
     client_secret: &str,
+    params: Vec<(String, String)>,
+) -> HttpRequest {
+    client_request(
+        url,
+        provider.uses_basic_client_auth(),
+        body_format(provider),
+        client_id,
+        client_secret,
+        params,
+    )
+}
+
+/// Builds a token endpoint request with explicit client auth. `basic`: the
+/// client id and the secret go in a Basic header, else in the body. An empty
+/// secret is not in the body.
+#[must_use]
+pub fn client_request(
+    url: &str,
+    basic: bool,
+    format: BodyFormat,
+    client_id: &str,
+    client_secret: &str,
     mut params: Vec<(String, String)>,
 ) -> HttpRequest {
     let mut req = HttpRequest::new("POST", url)
         .header("accept", "application/json")
         .header("user-agent", USER_AGENT);
-    if provider.uses_basic_client_auth() {
+    if basic {
         let id: String = url::form_urlencoded::byte_serialize(client_id.as_bytes()).collect();
         let secret: String =
             url::form_urlencoded::byte_serialize(client_secret.as_bytes()).collect();
@@ -210,7 +232,7 @@ pub fn token_request(
             params.push(("client_secret".to_owned(), client_secret.to_owned()));
         }
     }
-    match body_format(provider) {
+    match format {
         BodyFormat::Form => {
             let body = url::form_urlencoded::Serializer::new(String::new())
                 .extend_pairs(params.iter())

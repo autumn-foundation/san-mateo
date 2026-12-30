@@ -8,7 +8,7 @@ San Mateo does these tasks for the users of your product:
 - It keeps OAuth tokens, API keys and passwords. It seals them with
   AES-256-GCM.
 - It connects users with OAuth 2.0, OAuth 1.0a, GitHub Apps, JWTs,
-  two-step token requests, API keys and Basic auth.
+  two-step token requests, AWS signatures, API keys and Basic auth.
 - It refreshes tokens before they expire.
 - It sends authorized calls to provider APIs through a proxy.
 - It runs syncs and actions that you write in Rust. It keeps the records
@@ -175,7 +175,7 @@ The server reads these variables:
 | `SAN_MATEO_LOOKUP_KEY_ID` | Key id for lookup hashes. Default: the active key. Required with old keys. |
 | `SAN_MATEO_ENVIRONMENTS` | Environment ids, comma separated. Default `dev`. |
 | `SAN_MATEO_<ENV>_SECRET_KEY` | Secret key of each environment. Required. |
-| `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. Default: `<server URL>/oauth/callback`. Another host or path must get to that route, through a proxy or a redirect. The browser then goes to the default URL to end the flow. An integration with `custom.own_callback` adds `/<integration key>` to the path: send that path to `/oauth/callback/<integration key>`. |
+| `SAN_MATEO_<ENV>_CALLBACK_URL` | OAuth callback URL of the environment. Default: `<server URL>/oauth/callback`. Another host or path must get to that route, through a proxy or a redirect. The browser then goes to the default URL to end the flow. An integration with `custom.own_callback` adds `/<integration key>` to the path: send that path to `/oauth/callback/<integration key>`. An `MCP_OAUTH2` integration adds `/<integration key>/<issuer tag>`: send each path below the callback to the same path below `/oauth/callback`. |
 | `SAN_MATEO_<ENV>_WEBHOOK_URL`, `..._WEBHOOK_URL_SECONDARY` | Webhook URLs. |
 | `SAN_MATEO_<ENV>_GRANT_CONNECT_URL` | The page of the app where an end user connects an account for a grant. See [Grants for agents](#grants-for-agents). |
 | `SAN_MATEO_<ENV>_GRANT_APPROVAL_URL` | The page of the app where a person approves a held grant call. See [Approval-gated grants](#approval-gated-grants). |
@@ -284,6 +284,42 @@ An action is also a tool: `POST /connections/{id}/tools/{name}/calls` with
 
 The [`embedded`](crates/san-mateo/examples/embedded.rs) example is a full
 app that you can run. See [Examples](#examples).
+
+### Rehearse a sync
+
+Try a sync before it writes. `POST /sync/rehearse` (scope
+`environment:syncs:execute`, MCP tool `syncs_rehearse`, or
+`SanMateo::rehearse_sync`) runs the function for one connection and tells
+what a run would add, update and delete:
+
+```bash
+curl -s -X POST "$SM/sync/rehearse" -H "Authorization: Bearer $KEY" \
+  -d '{"provider_config_key": "github", "connection_id": "c1", "sync_name": "issues"}'
+```
+
+```json
+{ "data": {
+  "sync_name": "issues", "connection_id": "c1", "provider_config_key": "github",
+  "success": true, "error": null, "complete": true,
+  "last_sync_date": "2026-12-28T08:00:00Z",
+  "calls": 3, "max_calls": 100, "limit_reached": false, "blocked": [],
+  "models": [{ "model": "Issue", "added": 1, "updated": 1, "unchanged": 240, "deleted": 0 }],
+  "changes": [
+    { "model": "Issue", "id": "77", "change": "updated", "fields": ["state", "title"] },
+    { "model": "Issue", "id": "81", "change": "added", "fields": null }
+  ],
+  "checkpoint_changed": true
+} }
+```
+
+A rehearsal saves no record, checkpoint or sync state and sends no `sync`
+webhook. It sends only read calls to the provider: a `POST` goes in
+`blocked`, the function gets an error for it, and `complete` is `false`.
+`"reset": true` starts as a first run, and `max_calls` (default 100) limits
+the provider calls. `changes` needs the scope `environment:records:read`
+too. A function that writes outside of its context, for example to a
+database of the app, must ask `ctx.is_rehearsal()` first. See
+[ADR 0061](docs/adr/0061-sync-rehearsal.md).
 
 ### Syncs and actions in WASM
 
@@ -421,11 +457,68 @@ The server reads the file of `SAN_MATEO_CONFIG` at each start.
 `SAN_MATEO_BIND` wins over `bind`, and a relative `catalog` path starts at
 the directory of the file.
 
+### Provider webhooks
+
+Give the provider the `webhook_url` of the integration
+(`https://<server>/webhook/{env}/{key}`). A connection id goes in the query:
+`?connectionId=<id>`.
+
+| Provider | The secret | How San Mateo finds the connection |
+| --- | --- | --- |
+| GitHub, Slack | `webhook_secret` of the integration | The body |
+| Notion | `webhook_secret`: the `verification_token` | `workspace_id`, from the sign-in |
+| Linear | `webhook_secret` | `organizationId` in the connection config. Your backend sets it. |
+| Sentry | `webhook_secret`: the client secret | `installation_uuid` in the connection config. Your backend sets it. |
+| Zendesk | `webhookSecret` in the connection metadata | `?connectionId=` |
+| Stripe, one endpoint for each connection | `webhookSecret` in the connection metadata | `?connectionId=` |
+| Stripe Connect, one endpoint | `webhook_secret` | `account_id` in the connection config. Your backend sets it. |
+| Telegram | `webhookSecret` in the connection metadata: the `secret_token` of `setWebhook` | `?connectionId=` |
+| Discord | `webhook_secret`: the public key of the app | `?connectionId=`, or none |
+| Microsoft Graph, Outlook, SharePoint | `webhookSecret` in the connection metadata: the `clientState` | `?connectionId=` |
+
+- **Notion.** Notion sends its `verification_token` one time, before you
+  have a secret. Set `allow_unverified_webhooks`, and start the setup in
+  Notion. The token comes to your backend in a `forward` event with
+  `unverified: true`. Give it to Notion, set it as the `webhook_secret`,
+  and set `allow_unverified_webhooks` to `false`. A connection from before
+  this version has no `workspace_id`: connect it again.
+- **Microsoft Graph.** A Graph subscription ends after 1 hour to 30 days.
+  Register a `GraphSubscription` sync. It makes the subscription of each
+  connection and renews it:
+
+```rust
+use std::time::Duration;
+
+use san_mateo::{GraphSubscription, Registry};
+
+fn main() {
+    // The connection metadata needs a `webhookSecret`: a random text of at
+    // most 128 characters.
+    let registry = Registry::new().sync(
+        GraphSubscription::new("microsoft", "me/messages", "created,updated")
+            .lifetime(Duration::from_secs(6 * 24 * 3600)),
+    );
+    assert_eq!(registry.syncs().len(), 1);
+}
+```
+
+A webhook handler for Graph subscribes to `*`: one Graph request can have
+many change types. See
+[ADR 0063](docs/adr/0063-provider-webhook-blocks.md).
+
 ### Providers in TOML
 
 A provider catalog file can be TOML or the Nango `providers.yaml` format.
 A `.toml` name gives TOML. Each other name gives YAML, so Nango files work
 with no change. The TOML has the same keys: one table for each provider.
+
+A `pattern` of `connection_config` can have look-around, as in the Nango
+catalog. The load logs a warning for a pattern that is not valid. A
+connection with a value for that field then fails, and the other providers
+work. A pattern that permits each domain does not make a host safe: for the
+hostname of the Nango `salesforce`, `salesforce-sandbox` and `salesforce-cc`
+providers, set the value in the session defaults, or add `*.salesforce.com`
+to `SAN_MATEO_ALLOWED_HOSTS`.
 
 ```toml
 [acme]
@@ -467,6 +560,101 @@ fn main() -> san_mateo::Result<()> {
 `Catalog::from_file` chooses by the name. `from_toml_file` and
 `from_yaml_file` read one format. See
 [ADR 0043](docs/adr/0043-providers-in-toml.md).
+
+### Connect a remote MCP server
+
+With the auth mode `MCP_OAUTH2`, an end user signs in to a remote MCP server,
+and San Mateo keeps and refreshes the token. You give no OAuth URL: San Mateo
+asks the server. The built-in provider `mcp-generic` asks the end user for the
+server URL. For one server, add a provider with its URL:
+
+```toml
+[acme-mcp]
+display_name = "Acme MCP"
+auth_mode = "MCP_OAUTH2"
+docs = "https://acme.example/docs/mcp"
+proxy = { base_url = "https://mcp.acme.example/mcp" }
+```
+
+Add the integration with no client id, and use a connect session as for an
+`OAUTH2` provider. San Mateo gets its OAuth client in this order:
+
+1. **Your client.** Set the `client_id` and the `client_secret` of the
+   integration, and set `custom.mcp_issuer` to the authorization server that
+   they are from. San Mateo refuses to use them at another one.
+2. **The published client document.** San Mateo serves it at
+   `/oauth/client/...`, and that URL is the client id. The authorization server
+   must support such documents, and `server_url` must be a public `https` URL.
+   `custom.mcp_client_name` sets the name that the end user sees.
+3. **Dynamic client registration.** It is off. The MCP spec deprecates it, and
+   each registration stays at the other server. Set
+   `custom.mcp_dynamic_registration` to `"true"` to permit it.
+
+With 2 and 3, the callback URL is
+`/oauth/callback/<integration key>/<issuer tag>`: one for each authorization
+server, so a hostile MCP server cannot get a code of another one.
+
+Send MCP messages with the proxy. The path `/proxy/` is the exact server URL.
+The proxy sends only the headers with the prefix, so add it to the MCP headers:
+
+```sh
+curl -X POST "$SAN_MATEO_URL/proxy/" \
+  -H "Authorization: Bearer $SAN_MATEO_SECRET_KEY" \
+  -H "Provider-Config-Key: acme-mcp" -H "Connection-Id: $CONNECTION_ID" \
+  -H "Content-Type: application/json" \
+  -H "San-Mateo-Proxy-Accept: application/json, text/event-stream" \
+  -H "San-Mateo-Proxy-MCP-Protocol-Version: 2025-06-18" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+The proxy reads the full reply before it answers, so it does not fit a
+long-lived event stream. When a server answers 403 with `insufficient_scope`,
+make a reconnect session with more scopes: set them in
+`integrations_config_defaults.<key>.authorization_params.scope`. See
+[ADR 0064](docs/adr/0064-mcp-sign-in-to-remote-servers.md).
+
+### Connect a Bluesky or AT Protocol account
+
+With the auth mode `ATPROTO_OAUTH2`, an end user signs in with an AT Protocol
+account, and San Mateo keeps and refreshes the session. The built-in provider
+`bluesky` asks for the scopes `atproto transition:generic`. The provider
+`atproto` asks only for `atproto`: set the scopes of your app on the
+integration.
+
+You register no client. San Mateo publishes the client document at
+`/oauth/client/<environment>/<integration key>`, so `server_url` must be a
+public `https` URL with a host name and no port. To develop, use
+`http://127.0.0.1:<port>`, not `localhost`.
+
+Add the integration with no client id, and use a connect session. The end user
+gives a handle (`alice.bsky.social`), a DID or the URL of a server. The proxy
+then sends each call to the server of that account, also after the account
+moves:
+
+```sh
+curl -X POST "$SAN_MATEO_URL/proxy/xrpc/com.atproto.repo.createRecord" \
+  -H "Authorization: Bearer $SAN_MATEO_SECRET_KEY" \
+  -H "Provider-Config-Key: bluesky" -H "Connection-Id: $CONNECTION_ID" \
+  -H "Content-Type: application/json" \
+  -d '{"repo":"'"$DID"'","collection":"app.bsky.feed.post","record":{"$type":"app.bsky.feed.post","text":"Hello","createdAt":"2026-12-29T12:00:00Z"}}'
+```
+
+`connection_config.did` of the connection is the DID for `repo`. To read
+timelines and profiles (`app.bsky.*`), send the header
+`San-Mateo-Proxy-Atproto-Proxy: did:web:api.bsky.app#bsky_appview`: the server
+of the account then forwards the call.
+
+These `custom` values of the integration are optional:
+
+| Value | Default |
+|---|---|
+| `atproto_client_name`: the name that the end user sees | `San Mateo` |
+| `atproto_dns_url`: the DNS-over-HTTPS resolver for handles, with JSON replies | `https://cloudflare-dns.com/dns-query` |
+| `atproto_plc_url`: the directory of `did:plc` | `https://plc.directory` |
+
+A change of `server_url`, of the integration key or of the lookup key makes a
+new client. The end users must then connect again. See
+[ADR 0066](docs/adr/0066-at-protocol-sign-in.md).
 
 ### See the plan before you apply
 
@@ -537,9 +725,11 @@ Providers in use: 2 egress, 1 breaks, 1 changed, 4 same.
 
 `egress`: a host that gets a secret (token and refresh URLs; each URL
 for `OAUTH1`), the tokens (the proxy base URL) or the end user (the
-authorization URL) is new. `breaks`: the auth mode changes. `gone`: the
-next catalog has no such provider. Each of these blocks. A change of
-another field (`changed`) does not. In Rust, call
+authorization URL) is new. When the text of a new URL does not show for
+certain which host gets the request, as in `https://a.test\@b.test/`, the
+diff shows the full URL as a new host. `breaks`: the auth mode changes.
+`gone`: the next catalog has no such provider. Each of these blocks. A
+change of another field (`changed`) does not. In Rust, call
 `SanMateo::catalog_diff(&next, Some(&settings))`. See
 [ADR 0054](docs/adr/0054-catalog-diff.md).
 
@@ -584,17 +774,18 @@ See [ADR 0051](docs/adr/0051-integration-delete-impact.md).
 Which connections are about to break? `GET /health/connections` (scope
 `environment:connections:list`, MCP tool `connections_health`, or
 `SanMateo::connection_health`) gives the state of each connection, worst
-first: `exhausted` (refresh stopped: send a reconnect link), `failing` (a
-refresh failed: `failure_days_left` more days of failures make it
-exhausted), `expired` (the next read refreshes it) and `idle` (no read for
-`idle_days`, default 30, `0` turns it off). It opens no credentials and
-calls no provider:
+first: `exhausted` (refresh stopped: send a reconnect link), `lapsed` (the
+token is expired and no refresh can renew it, for example with no refresh
+token: send a reconnect link), `failing` (a refresh failed:
+`failure_days_left` more days of failures make it exhausted), `expired`
+(the next read refreshes it) and `idle` (no read for `idle_days`, default
+30, `0` turns it off). It opens no credentials and calls no provider:
 
 ```json
 { "data": {
   "checked_at": "2026-12-12T09:00:00Z",
   "idle_days": 30,
-  "counts": { "healthy": 37, "idle": 1, "expired": 0, "failing": 1, "exhausted": 1 },
+  "counts": { "healthy": 37, "idle": 1, "expired": 0, "failing": 1, "lapsed": 0, "exhausted": 1 },
   "attention": [
     { "connection_id": "u-9", "provider_config_key": "github", "provider": "github",
       "state": "exhausted", "next_step": "reconnect",
@@ -730,6 +921,18 @@ See [the package README](crates/san-mateo-python/README.md) and
 
 ### autumn-web
 
+In your autumn-web app, or in a new cargo project, add the plugin and make
+two secrets. An app that has `autumn-web` does not need the second line:
+
+```sh
+cargo add autumn-plugin-san-mateo
+cargo add autumn-web --no-default-features
+export SAN_MATEO_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+export SAN_MATEO_DEV_SECRET_KEY="sk_dev_$(openssl rand -hex 16)"
+```
+
+This is a full `src/main.rs`. autumn needs one or more routes of the app:
+
 ```rust,no_run
 use autumn_plugin_san_mateo::SanMateoPlugin;
 use autumn_web::prelude::*;
@@ -749,28 +952,50 @@ async fn main() {
 }
 ```
 
-autumn needs one or more routes of the app. The
-[`autumn_app`](crates/autumn-plugin-san-mateo/examples/autumn_app/main.rs)
-example is a full app that you can run.
+Put the config in `autumn.toml`, next to `Cargo.toml`. It holds env var
+names, never secrets:
 
 ```toml
 [san_mateo]
-server_url = "https://app.example.com"
+server_url = "http://localhost:3000"
 encryption_key_env = "SAN_MATEO_ENCRYPTION_KEY"
 
-[san_mateo.environments.prod]
-secret_key_env = "SM_PROD_SK"
+[san_mateo.environments.dev]
+secret_key_env = "SAN_MATEO_DEV_SECRET_KEY"
 
+# San Mateo clients send a key, not a cookie. The prod profile has CSRF on.
 [security.csrf]
 exempt_paths = ["/san-mateo"]
+
+# The connect page has a script, and the autumn CSP needs its nonce.
+[security.headers.csp_nonce]
+enabled = true
 ```
 
-- The config holds env var names, never secrets.
-- Handlers and jobs get the service with `SanMateoService`.
+Start it with `cargo run`. Then ask it, from a second terminal with the
+same `SAN_MATEO_DEV_SECRET_KEY`:
+
+```sh
+curl -s localhost:3000/san-mateo/integrations \
+  -H "Authorization: Bearer $SAN_MATEO_DEV_SECRET_KEY"
+```
+
+The reply is `{"data":[]}`. Go on from step 4 of
+[Quick start: the server](#quick-start-the-server), with
+`localhost:3000/san-mateo` in place of `localhost:3003`.
+
+- In production, set `server_url` to the public URL of the app, for example
+  `https://app.example.com`. The plugin adds the prefix.
+- Data stays in memory. To keep it, give the plugin a store with
+  `.store(..)`, for example the `open_store` of
+  [Embed the core](#embed-the-core).
+- Handlers and jobs get the service with `SanMateoService`. The
+  [`autumn_app`](crates/autumn-plugin-san-mateo/examples/autumn_app/main.rs)
+  example shows a route that uses it.
 - The plugin adds a `san_mateo` health indicator. It stops the loops and
   waits for webhooks at shutdown.
-- See [`autumn-plugin-san-mateo`](crates/autumn-plugin-san-mateo) for the
-  CSRF, CSP and root-prefix notes.
+- See the [docs of the plugin](crates/autumn-plugin-san-mateo/src/lib.rs)
+  for the CSRF, CSP and root-prefix notes.
 
 ### autumn-harvest
 
@@ -936,11 +1161,22 @@ items are different:
 - **Functions.** Syncs and actions are Rust types, not TypeScript scripts.
   In-process syncs are not durable. Use `san-mateo-harvest` for durable syncs.
 - **Auth modes.** San Mateo supports `OAUTH2`, `OAUTH2_CC`, `API_KEY`,
-  `BASIC`, `NONE`, `TWO_STEP`, `JWT` (HS256 and RS256), `APP` (GitHub App
-  installations) and `OAUTH1` (OAuth 1.0a, `HMAC-SHA1` or `PLAINTEXT`).
+  `BASIC`, `NONE`, `TWO_STEP`, `JWT` (HS256, RS256, RS384, PS256, ES256 and ES384), `APP` (GitHub App
+  installations), `OAUTH1` (OAuth 1.0a, `HMAC-SHA1` or `PLAINTEXT`),
+  `AWS_SIGV4` (see [Clouds](#clouds)),
+  `MCP_OAUTH2` (see [Connect a remote MCP server](#connect-a-remote-mcp-server))
+  and `ATPROTO_OAUTH2` (see
+  [Connect a Bluesky or AT Protocol account](#connect-a-bluesky-or-at-protocol-account)).
   The catalog reads all other modes. The service rejects them with
   `unsupported_auth_mode`. `TWO_STEP` and `JWT` keep the fields of the end
-  user (sealed) to get or sign the next token. For `APP`, the integration
+  user (sealed) to get or sign the next token. For a `TWO_STEP` provider
+  that needs a signed token (Google service accounts, Salesforce JWT and
+  others), San Mateo signs it for each token request. It does not sign
+  SAML. When the catalog entry has `integration_config` (Epic,
+  eClinicalWorks, ModMed), the developer gives the key: the client id is
+  `clientId`, the client secret is the PEM private key, `custom.keyId` is
+  the key id, and `scope` is `custom.scope` or the integration scopes. For
+  `APP`, the integration
   client id is the app id, the client secret is the PEM private key, and
   `custom.app_link` is the public link of the app (Nango names:
   `app_id`, `private_key`, `app_link`). Set the Setup URL of the app to
@@ -994,16 +1230,62 @@ items are different:
 - **Provider webhooks.** `POST /webhook/{env}/{key}` takes webhooks from
   providers. A provider `inbound_webhook` block (a San Mateo extension of
   the Nango file format) sets the signature check, the routing rules, the
-  URL check and the event type. The built-in `github` and `slack`
-  providers have one. Routing rules replace the Nango TypeScript routing
+  URL check and the event type. The built-in `github`, `slack`, `notion`,
+  `linear`, `sentry`, `zendesk`, `stripe`, `telegram`, `discord` and
+  `microsoft` providers have one: see [Provider webhooks](#provider-webhooks). Routing rules replace the Nango TypeScript routing
   scripts. A wrong or stale signature is always refused. An unsigned
   webhook goes through only with `allow_unverified_webhooks`, and then has
   `unverified: true`. Syncs take webhooks with `webhook_subscriptions` and
   `on_webhook`. Only a verified webhook starts a sync handler. `POST /explain/webhook/{key}` shows the decisions for a
   webhook and forwards nothing (ADR 0035).
 - **Not included:** the other auth modes above (for example `TBA`,
-  `CUSTOM`, `SIGNATURE`, `AWS_SIGV4`), TypeScript deploy, billing and
+  `CUSTOM`, `SIGNATURE`), TypeScript deploy, billing and
   KMS-wrapped keys.
+
+## Clouds
+
+The built-in catalog has these cloud providers:
+
+| Cloud | Provider | The end user gives |
+|---|---|---|
+| AWS | `aws-s3`, `aws-bedrock`, `aws-iam-sigv4`, `aws-sigv4` (any other service) | A role ARN, or access keys |
+| Google Cloud | `google-cloud`, `google-cloud-storage` | A Google sign-in |
+| Google Cloud | `google-cloud-service-account`, `google-service-account` | The key of a service account |
+| Azure | `azure`, `azure-blob-storage-cc` | The client id and secret of an Entra app |
+| Azure | `azure-certificate` | The client id and certificate key of an Entra app |
+| Azure | `azure-user`, `azure-blob-storage` | A Microsoft sign-in |
+
+**AWS with a role (recommended).** Set the access key of an IAM user of your
+account as the client id and the client secret of the integration. That user
+needs only `sts:AssumeRole`. The end user makes a role that trusts your
+account and requires the external ID that the connect page shows
+(`aws_external_id` in `GET /connect/session`):
+
+```json
+{
+  "Effect": "Allow",
+  "Principal": { "AWS": "arn:aws:iam::<your account>:root" },
+  "Action": "sts:AssumeRole",
+  "Condition": { "StringEquals": { "sts:ExternalId": "<external ID>" } }
+}
+```
+
+The external ID is the same for each session of one end user, so set
+`end_user` in the session. San Mateo refuses a role that opens with no
+external ID. It gets new one-hour keys before the old ones expire.
+
+**AWS with access keys.** Make the integration with no client id. The connect
+page then asks for an access key, and San Mateo checks it with STS.
+
+San Mateo signs each proxy call for the service and region of the connection.
+The secret key never goes upstream. For another S3-compatible store, add a
+provider with `auth_mode: AWS_SIGV4`, its `base_url` and an `aws_sigv4` block
+with `service` and `region`. A provider with the China or GovCloud partition
+also needs its own entry.
+
+The method and path rules of a grant do not see an AWS action in the body or
+in `x-amz-target` (SQS, IAM, DynamoDB). Limit those with the permissions of
+the role. See [ADR 0065](docs/adr/0065-aws-signatures-and-clouds.md).
 
 ## Grants for agents
 
@@ -1129,6 +1411,36 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
 API keys use the scopes `environment:grants:list`, `:read`, `:create` and
 `:delete`. See [ADR 0014](docs/adr/0014-grants.md).
 
+### When a grant refuses a call
+
+A refusal of San Mateo has the error code in `error.code` and in the
+`San-Mateo-Error` header. A provider reply never has this header.
+`POST /grant/check` tells the refusal before the call, with
+`needs_approval` for a call that a person must approve.
+
+| Status | Code | Why | What to do |
+|---|---|---|---|
+| 400 | `grant_no_purpose` | The grant needs a goal and an intent. | Send [both](#goal-and-intent). |
+| 400 | `invalid_body` | San Mateo cannot read the goal, the intent, a header or the body. | Correct the request. |
+| 401 | `grant_revoked` | This grant or a grant above it was revoked or released. | Stop. Only a new grant helps. |
+| 401 | `grant_expired` | This grant or a grant above it is past its expiry. | Stop. Only a new grant helps. |
+| 403 | `grant_read_only` | The grant has read access, and the call can write. | Get a grant with `write: true`. |
+| 403 | `grant_method` | The rules do not allow the method, or the request asks the provider for another method. | Use an allowed method. |
+| 403 | `grant_path` | The rules do not allow the path, or the URL parser changes the path (for example `..`). Or the rules have a path list and the call has a copy source header (`x-amz-copy-source`). | Use an allowed path. |
+| 403 | `grant_tool` | The integration of the grant does not name the tool. | Use a named tool. |
+| 403 | `grant_policy_denied` | The [policy engine](#an-outside-policy-engine) refused the call. | Do not retry. |
+| 403 | `approval_pending` | A person must [approve](#approval-gated-grants) the call. | Wait for the decision, then send the same call again. |
+| 403 | `approval_denied` | A person denied the call. | Do not retry. |
+| 404 | `unknown_provider_config` | The grant does not list the integration, or the end user has no working connection. | Read `connected` in the reply of `POST /grant/check`. When it is `false`, let the end user connect. |
+| 429 | `grant_exhausted` | This grant or a grant above it has no call left. | Stop. Only a new grant helps. |
+| 429 | `grant_rate_limited` | The rate window has no call left. | Try again in the next window. |
+| 503 | `grant_policy_unavailable` | The policy engine gave no decision. | Try again later. |
+
+An unknown token gives 401 `unauthorized`. A failed
+[DPoP check](#dpop-bound-grants) gives 401 with a `dpop` code. A
+connection whose token expired, with a refresh that failed a short time
+ago, gives 424 `connection_refresh_backoff`: try again later.
+
 ### Goal and intent
 
 An agent can tell why it makes a call: the `goal` of the user (the task,
@@ -1252,9 +1564,7 @@ curl -s "$SM/grant/proxy/github/user" \
   the public key in its `jwk` header. Its claims are `jti`, `htm` (the
   method), `htu` (the URL with no query), `iat` and `ath` (the SHA-256 of
   the token). A proof is good for 2 minutes and one use.
-- Each holder route checks it: `/grant`, `/grant/check`,
-  `/grant/release`, `/grant/tree`, `/grant/runway`, `/grants/narrow`,
-  `/grant/proxy` and `/grant/mcp`.
+- Each route that takes a grant token checks it.
 - A child of a DPoP grant requires DPoP too. It keeps the key of its
   parent, or takes the `dpop_jkt` of a sub-agent in the narrow request.
 - A refusal is 401 with `dpop_required`, `invalid_dpop_proof` or
@@ -1614,6 +1924,10 @@ GET /audit/ocsf?limit=500&cursor=<next_cursor>
 - The events come in the order in which the calls ended. `time` is the
   start of a call, so it can go back. A slow call comes after the calls
   that ended before it, and a collector that keeps its cursor gets it.
+- A client that hangs up before the reply does not keep its call out of
+  the log. The call to the provider stops and no retry goes out. The event
+  is `Failure` with severity `Low` and no provider status: the provider
+  possibly did the call. A tool call runs to its end.
 - A cursor of a call that is not in the log, for example after a restore of
   an old backup, gives 400. Start again with no cursor.
 - `actor.user.uid` is the end user, `actor.session.uid` the grant, and
@@ -1694,7 +2008,8 @@ See [ADR 0022](docs/adr/0022-ocsf-audit-export.md).
   changes only webhooks that San Mateo cannot check. Without a provider
   signature, an unknown `connectionId` gives the same 401 as a wrong
   secret, so the route does not tell which connections exist. See
-  [ADR 0010](docs/adr/0010-inbound-provider-webhooks.md).
+  [ADR 0010](docs/adr/0010-inbound-provider-webhooks.md) and
+  [ADR 0063](docs/adr/0063-provider-webhook-blocks.md).
 - **DNS.** The SSRF check reads IP literals. It does not resolve host names.
   Put a network policy in front of San Mateo if a provider host can resolve
   to a private address.

@@ -300,6 +300,8 @@ fn split_links(value: &str) -> Vec<&str> {
 }
 
 /// Returns the URL with `rel` from an RFC 8288 `Link` header value.
+///
+/// It skips a link with `results="false"`: Sentry sends one on the last page.
 #[must_use]
 pub fn parse_link_header(value: &str, rel: &str) -> Option<String> {
     for link in split_links(value) {
@@ -310,19 +312,21 @@ pub fn parse_link_header(value: &str, rel: &str) -> Option<String> {
         else {
             continue;
         };
-        let has_rel = params.split(';').any(|p| {
-            let p = p.trim();
-            p.strip_prefix("rel")
-                .map(str::trim_start)
-                .and_then(|p| p.strip_prefix('='))
-                .is_some_and(|v| {
-                    v.trim()
-                        .trim_matches('"')
-                        .split_whitespace()
-                        .any(|r| r.eq_ignore_ascii_case(rel))
-                })
-        });
-        if has_rel {
+        let has = |name: &str, want: &str| {
+            params.split(';').any(|p| {
+                p.trim()
+                    .strip_prefix(name)
+                    .map(str::trim_start)
+                    .and_then(|p| p.strip_prefix('='))
+                    .is_some_and(|v| {
+                        v.trim()
+                            .trim_matches('"')
+                            .split_whitespace()
+                            .any(|r| r.eq_ignore_ascii_case(want))
+                    })
+            })
+        };
+        if has("rel", rel) && !has("results", "false") {
             return Some(url.to_owned());
         }
     }
@@ -343,6 +347,22 @@ mod tests {
             "response_path": "results"
         }))
         .unwrap()
+    }
+
+    /// Sentry sends a next link on the last page too, with `results="false"`.
+    #[test]
+    fn a_link_with_no_results_is_the_end() {
+        let page = |results: &str| {
+            format!(
+                "<https://sentry.io/api/0/x/?cursor=0:0:1>; rel=\"previous\"; results=\"false\"; cursor=\"0:0:1\", \
+                 <https://sentry.io/api/0/x/?cursor=0:100:0>; rel=\"next\"; results=\"{results}\"; cursor=\"0:100:0\""
+            )
+        };
+        assert_eq!(
+            parse_link_header(&page("true"), "next").as_deref(),
+            Some("https://sentry.io/api/0/x/?cursor=0:100:0")
+        );
+        assert_eq!(parse_link_header(&page("false"), "next"), None);
     }
 
     #[test]

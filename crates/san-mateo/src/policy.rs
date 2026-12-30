@@ -645,6 +645,9 @@ pub const METHOD_DELETE: u16 = 64;
 pub const METHOD_OTHER: u16 = 128;
 /// The method mask of a grant with no method list: each method.
 pub const METHODS_ANY: u16 = 255;
+/// The method mask of the methods that only read: `GET`, `HEAD` and
+/// `OPTIONS`.
+pub const METHODS_READ: u16 = 7;
 
 /// Checks the method and the path of one call against one integration of
 /// a grant, and returns a `GRANT_*` verdict (ADR 0047).
@@ -666,11 +669,18 @@ pub const fn grant_detail_check(methods: u16, method: u16, path_ok: bool) -> u8 
 }
 
 /// Returns the method mask of a narrowed integration: the methods that
-/// both masks allow. The Verus spec proves that the result allows no
-/// method that the parent refuses.
+/// both masks allow, and only the read methods when `write` is false.
+///
+/// `write` is the write access of the narrowed integration. The Verus spec
+/// proves that the result allows no method that the parent refuses, and
+/// that a read integration names no method that writes.
 #[must_use]
-pub const fn grant_narrow_methods(parent: u16, asked: u16) -> u16 {
-    parent & asked
+pub const fn grant_narrow_methods(parent: u16, asked: u16, write: bool) -> u16 {
+    if write {
+        parent & asked
+    } else {
+        parent & asked & METHODS_READ
+    }
 }
 
 /// Path pattern segment: `*`, one segment of any text.
@@ -761,17 +771,31 @@ pub const fn tool_check(listed: bool) -> u8 {
     if listed { GRANT_ALLOW } else { GRANT_TOOL }
 }
 
+/// The least time that a call can be older than the start of a rate window
+/// and still count in it: 60 seconds.
+///
+/// A call reads the time before it waits for the grant row, and the clocks
+/// of two servers differ. So its time can be before the start of the window
+/// that another call opened.
+pub const RATE_CLOCK_SLACK_MS: u64 = 60_000;
+
 /// Charges one call against a rate window, and returns `(allowed, start,
 /// uses)`: the verdict, and the window after the charge (ADR 0047).
 ///
 /// `has_window` is false before the first call. A window starts at the
 /// first call after the last window ended, and holds `calls` calls for
-/// `window_ms` milliseconds. A clock that goes back starts a new window. A
-/// refused charge changes nothing.
+/// `window_ms` milliseconds. A refused charge changes nothing.
+///
+/// A call can be older than the start of the window: another call overtook
+/// it. It counts in that window, and does not open the window again. Only
+/// a call that is older than the start by more than one window, and by more
+/// than [`RATE_CLOCK_SLACK_MS`], starts a new window: then the clock went
+/// back, and a grant must not wait until the clock is at the old time again.
 ///
 /// The Verus spec proves that a window never holds more than `calls`
 /// calls, that each allowed call in a running window adds exactly one use,
-/// and that a refusal leaves the window as it is.
+/// that an overtaken call never moves the start, and that a refusal leaves
+/// the window as it is.
 #[must_use]
 pub const fn rate_window_charge(
     now_ms: u64,
@@ -781,7 +805,17 @@ pub const fn rate_window_charge(
     calls: u64,
     window_ms: u64,
 ) -> (bool, u64, u64) {
-    if !has_window || now_ms < start_ms || now_ms - start_ms >= window_ms {
+    let slack = if window_ms > RATE_CLOCK_SLACK_MS {
+        window_ms
+    } else {
+        RATE_CLOCK_SLACK_MS
+    };
+    let ended = if now_ms < start_ms {
+        start_ms - now_ms > slack
+    } else {
+        now_ms - start_ms >= window_ms
+    };
+    if !has_window || ended {
         if calls == 0 {
             (false, start_ms, uses)
         } else {
@@ -918,23 +952,39 @@ pub const fn function_may(grants: u8, cap: u8) -> bool {
 pub const HEALTH_OK: u8 = 0;
 /// Health state: no caller read the credentials for the idle time.
 pub const HEALTH_IDLE: u8 = 1;
-/// Health state: the stored token is expired. The next read refreshes it.
+/// Health state: the stored token is expired, and a refresh can renew it.
+/// The next read refreshes it.
 pub const HEALTH_EXPIRED: u8 = 2;
 /// Health state: a refresh failed, and no refresh worked after it.
 pub const HEALTH_FAILING: u8 = 3;
+/// Health state: the stored token is expired, and no refresh can renew it.
+/// The end user must connect again.
+pub const HEALTH_LAPSED: u8 = 4;
 /// Health state: refresh stopped. The end user must connect again.
-pub const HEALTH_EXHAUSTED: u8 = 4;
+pub const HEALTH_EXHAUSTED: u8 = 5;
 
 /// Returns the health state of one connection (ADR 0033).
 ///
-/// The worst fact wins: exhausted, then failing (`attempts` above zero),
-/// then expired, then idle. The Verus spec proves that the state is
-/// `HEALTH_OK` only when no fact is true, and that an exhausted connection
-/// is always `HEALTH_EXHAUSTED`.
+/// The worst fact wins: exhausted, then lapsed (`expired` and not
+/// `refreshable`), then failing (`attempts` above zero), then expired, then
+/// idle. The Verus spec proves that the state is `HEALTH_OK` only when no
+/// fact is true, that an exhausted connection is always
+/// `HEALTH_EXHAUSTED`, and that `HEALTH_EXPIRED` comes only for a token
+/// that a refresh can renew.
 #[must_use]
-pub const fn connection_health(exhausted: bool, attempts: u32, expired: bool, idle: bool) -> u8 {
+// Each argument is one fact of the row, as in the Verus spec.
+#[allow(clippy::fn_params_excessive_bools)]
+pub const fn connection_health(
+    exhausted: bool,
+    attempts: u32,
+    expired: bool,
+    refreshable: bool,
+    idle: bool,
+) -> u8 {
     if exhausted {
         HEALTH_EXHAUSTED
+    } else if expired && !refreshable {
+        HEALTH_LAPSED
     } else if attempts > 0 {
         HEALTH_FAILING
     } else if expired {
@@ -1317,6 +1367,34 @@ pub const fn agent_access(so_far: u8, standing: u8, may_write: bool) -> u8 {
     }
 }
 
+// ----------------------------------------------------------- sync rehearsal
+
+/// The rehearsal sends the call.
+pub const REHEARSE_SEND: u8 = 0;
+/// The rehearsal refuses the call: it can change something.
+pub const REHEARSE_WRITE: u8 = 1;
+/// The rehearsal refuses the call: it sent its last call.
+pub const REHEARSE_LIMIT: u8 = 2;
+
+/// Decides one provider call of a sync rehearsal (ADR 0061).
+///
+/// `writes` tells if the call can change something. `sent` is the number of
+/// calls that the rehearsal sent before, and `max` the most that it sends.
+///
+/// The Verus spec proves, for each list of calls, that no call that can
+/// change something goes out, that at most `max` calls go out, and that a
+/// sync with at most `max` calls, all reads, gets each of them.
+#[must_use]
+pub const fn rehearsal_call(writes: bool, sent: u32, max: u32) -> u8 {
+    if writes {
+        REHEARSE_WRITE
+    } else if sent >= max {
+        REHEARSE_LIMIT
+    } else {
+        REHEARSE_SEND
+    }
+}
+
 // -------------------------------------------------------- transaction token
 
 /// The longest life of a transaction token: 5 minutes (ADR 0045).
@@ -1625,6 +1703,109 @@ pub const fn catalog_change(gone: bool, egress: bool, mode: bool, changed: bool)
 #[must_use]
 pub const fn catalog_blocks(verdict: u8) -> bool {
     verdict >= CATALOG_BREAKS
+}
+
+/// OAuth client choice: no way to get a client. The developer must act.
+pub const OAUTH_CLIENT_NONE: u8 = 0;
+/// OAuth client choice: the client of the integration.
+pub const OAUTH_CLIENT_REGISTERED: u8 = 1;
+/// OAuth client choice: refused. The client of the integration belongs to
+/// another authorization server.
+pub const OAUTH_CLIENT_WRONG_ISSUER: u8 = 2;
+/// OAuth client choice: the published client document.
+pub const OAUTH_CLIENT_DOCUMENT: u8 = 3;
+/// OAuth client choice: dynamic client registration.
+pub const OAUTH_CLIENT_DYNAMIC: u8 = 4;
+
+/// Returns `true` when a callback comes from the authorization server of
+/// its flow, as far as `iss` tells (RFC 9207, ADR 0064).
+///
+/// `supported`: the server says that it always sends `iss`. `present`: the
+/// callback has one. `equal`: it is the issuer of the flow.
+#[must_use]
+pub const fn iss_accepted(supported: bool, present: bool, equal: bool) -> bool {
+    if present { equal } else { !supported }
+}
+
+/// AT Protocol session: accepted.
+pub const ATPROTO_ACCEPT: u8 = 0;
+/// AT Protocol session: refused. The token is not bound to a key.
+pub const ATPROTO_NOT_DPOP: u8 = 1;
+/// AT Protocol session: refused. The token has no `atproto` scope, so its
+/// account id has no meaning.
+pub const ATPROTO_NO_SCOPE: u8 = 2;
+/// AT Protocol session: refused. The token is for another account than the
+/// one that the flow or the connection is for.
+pub const ATPROTO_WRONG_ACCOUNT: u8 = 3;
+/// AT Protocol session: refused. The server that gave the token is not the
+/// server of the account.
+pub const ATPROTO_WRONG_SERVER: u8 = 4;
+
+/// Checks a token reply of an AT Protocol server, and returns an
+/// `ATPROTO_*` verdict (ADR 0066).
+///
+/// `dpop`: the token is bound to the key of the connection. `scope`: the
+/// token has the `atproto` scope. `expected`: the flow or the connection has
+/// an account already. `same_account`: the token is for that account.
+/// `own_server`: the identity of the account names this server.
+#[must_use]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    clippy::if_not_else,
+    reason = "the Verus spec states the check over plain values; the body must match it"
+)]
+pub const fn atproto_session_check(
+    dpop: bool,
+    scope: bool,
+    expected: bool,
+    same_account: bool,
+    own_server: bool,
+) -> u8 {
+    if !dpop {
+        ATPROTO_NOT_DPOP
+    } else if !scope {
+        ATPROTO_NO_SCOPE
+    } else if expected && !same_account {
+        ATPROTO_WRONG_ACCOUNT
+    } else if !own_server {
+        ATPROTO_WRONG_SERVER
+    } else {
+        ATPROTO_ACCEPT
+    }
+}
+
+/// Chooses the client of a flow with an authorization server that San Mateo
+/// discovered, and returns an `OAUTH_CLIENT_*` value (ADR 0064).
+///
+/// `registered`: the integration has a client. `issuer_match`: that client
+/// belongs to this server. `document`: the server reads client documents
+/// and San Mateo can publish one. `dynamic_on`: the integration permits
+/// dynamic registration. `dynamic_offered`: the server has it.
+#[must_use]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the Verus spec states the choice over plain values; the body must match it"
+)]
+pub const fn oauth_client_choice(
+    registered: bool,
+    issuer_match: bool,
+    document: bool,
+    dynamic_on: bool,
+    dynamic_offered: bool,
+) -> u8 {
+    if registered {
+        if issuer_match {
+            OAUTH_CLIENT_REGISTERED
+        } else {
+            OAUTH_CLIENT_WRONG_ISSUER
+        }
+    } else if document {
+        OAUTH_CLIENT_DOCUMENT
+    } else if dynamic_on && dynamic_offered {
+        OAUTH_CLIENT_DYNAMIC
+    } else {
+        OAUTH_CLIENT_NONE
+    }
 }
 
 #[cfg(test)]
@@ -2007,6 +2188,43 @@ mod tests {
             u64::MAX - 1,
             "a finite forecast never reads as no end"
         );
+    }
+
+    #[test]
+    fn iss_is_required_only_from_a_server_that_sends_it() {
+        assert!(iss_accepted(true, true, true));
+        assert!(!iss_accepted(true, true, false));
+        assert!(!iss_accepted(true, false, false));
+        assert!(iss_accepted(false, false, false));
+        assert!(iss_accepted(false, true, true));
+        assert!(!iss_accepted(false, true, false));
+    }
+
+    #[test]
+    fn atproto_session_check_accepts_only_the_right_account_of_its_server() {
+        for bits in 0..32_u8 {
+            let b = |i: u8| bits & (1 << i) != 0;
+            let (dpop, scope, expected, same, own) = (b(0), b(1), b(2), b(3), b(4));
+            let verdict = atproto_session_check(dpop, scope, expected, same, own);
+            let good = dpop && scope && own && (same || !expected);
+            assert_eq!(verdict == ATPROTO_ACCEPT, good, "{bits:05b}");
+        }
+        let c = atproto_session_check;
+        assert_eq!(c(false, false, true, false, false), ATPROTO_NOT_DPOP);
+        assert_eq!(c(true, false, true, false, false), ATPROTO_NO_SCOPE);
+        assert_eq!(c(true, true, true, false, false), ATPROTO_WRONG_ACCOUNT);
+        assert_eq!(c(true, true, false, false, false), ATPROTO_WRONG_SERVER);
+    }
+
+    #[test]
+    fn oauth_client_choice_cases() {
+        let c = oauth_client_choice;
+        assert_eq!(c(true, true, true, true, true), OAUTH_CLIENT_REGISTERED);
+        assert_eq!(c(true, false, true, true, true), OAUTH_CLIENT_WRONG_ISSUER);
+        assert_eq!(c(false, false, true, true, true), OAUTH_CLIENT_DOCUMENT);
+        assert_eq!(c(false, false, false, true, true), OAUTH_CLIENT_DYNAMIC);
+        assert_eq!(c(false, false, false, false, true), OAUTH_CLIENT_NONE);
+        assert_eq!(c(false, false, false, true, false), OAUTH_CLIENT_NONE);
     }
 
     #[test]
@@ -2414,7 +2632,11 @@ mod tests {
             "integration_loss",
             "delete_impact",
             "agent_access",
+            "rehearsal_call",
             "key_state",
+            "iss_accepted",
+            "oauth_client_choice",
+            "atproto_session_check",
             "catalog_change",
             "catalog_blocks",
         ] {
@@ -2461,6 +2683,15 @@ mod tests {
         assert_eq!(agent_access(FIT_READ, GRANT_ALLOW, true), FIT_WRITE);
         assert_eq!(agent_access(FIT_READ, GRANT_EXPIRED, true), FIT_READ);
         assert_eq!(agent_access(FIT_WRITE, GRANT_ALLOW, false), FIT_WRITE);
+    }
+
+    #[test]
+    fn a_rehearsal_sends_reads_up_to_its_limit() {
+        assert_eq!(rehearsal_call(false, 0, 1), REHEARSE_SEND);
+        assert_eq!(rehearsal_call(false, 1, 1), REHEARSE_LIMIT);
+        assert_eq!(rehearsal_call(true, 0, 1), REHEARSE_WRITE);
+        assert_eq!(rehearsal_call(true, 1, 1), REHEARSE_WRITE);
+        assert_eq!(rehearsal_call(false, 0, 0), REHEARSE_LIMIT);
     }
 
     #[test]
@@ -2534,12 +2765,24 @@ mod tests {
 
     #[test]
     fn the_worst_health_fact_wins() {
-        assert_eq!(connection_health(false, 0, false, false), HEALTH_OK);
-        assert_eq!(connection_health(false, 0, false, true), HEALTH_IDLE);
-        assert_eq!(connection_health(false, 0, true, true), HEALTH_EXPIRED);
-        assert_eq!(connection_health(false, 1, true, true), HEALTH_FAILING);
-        assert_eq!(connection_health(true, 0, false, false), HEALTH_EXHAUSTED);
-        assert_eq!(connection_health(true, 4, true, true), HEALTH_EXHAUSTED);
+        for (exhausted, attempts, expired, refreshable, idle, want) in [
+            (false, 0, false, true, false, HEALTH_OK),
+            (false, 0, false, false, false, HEALTH_OK),
+            (false, 0, false, true, true, HEALTH_IDLE),
+            (false, 0, true, true, true, HEALTH_EXPIRED),
+            (false, 1, true, true, true, HEALTH_FAILING),
+            (false, 1, false, false, true, HEALTH_FAILING),
+            (false, 0, true, false, true, HEALTH_LAPSED),
+            (false, 1, true, false, true, HEALTH_LAPSED),
+            (true, 0, false, true, false, HEALTH_EXHAUSTED),
+            (true, 4, true, false, true, HEALTH_EXHAUSTED),
+        ] {
+            assert_eq!(
+                connection_health(exhausted, attempts, expired, refreshable, idle),
+                want,
+                "{exhausted} {attempts} {expired} {refreshable} {idle}"
+            );
+        }
     }
 
     #[test]
@@ -2550,6 +2793,48 @@ mod tests {
         assert_eq!(failure_days_left(4, max), 0);
         assert_eq!(failure_days_left(u32::MAX, max), 0);
         assert_eq!(failure_days_left(0, 0), 0);
+    }
+
+    #[test]
+    fn rate_window_charge_cases() {
+        let w = 60_000;
+        let t = 10 * w;
+        assert_eq!(rate_window_charge(t, false, 0, 0, 2, w), (true, t, 1));
+        assert_eq!(rate_window_charge(t + w - 1, true, t, 1, 2, w).2, 2);
+        assert_eq!(rate_window_charge(t + w, true, t, 2, 2, w).1, t + w);
+        // A call that was overtaken counts in the running window.
+        assert_eq!(rate_window_charge(t - 1, true, t, 1, 2, w), (true, t, 2));
+        assert_eq!(rate_window_charge(t - 1, true, t, 2, 2, w), (false, t, 2));
+        assert_eq!(rate_window_charge(t - w, true, t, 2, 2, w), (false, t, 2));
+        // The clock went back by more than a window: a new window.
+        let back = t - w - 1;
+        assert_eq!(rate_window_charge(back, true, t, 2, 2, w), (true, back, 1));
+        // A window shorter than the slack keeps the slack.
+        let s = RATE_CLOCK_SLACK_MS;
+        assert!(!rate_window_charge(t - s, true, t, 1, 1, 1_000).0);
+        assert!(rate_window_charge(t - s - 1, true, t, 1, 1, 1_000).0);
+        assert!(rate_window_charge(0, true, u64::MAX, 1, 1, 1_000).0);
+        assert!(!rate_window_charge(t, false, 0, 0, 0, w).0);
+    }
+
+    proptest! {
+        #[test]
+        fn a_burst_in_any_order_never_passes_the_rate(
+            offsets in proptest::collection::vec(0u64..1_000, 1..40), calls in 1u64..10,
+        ) {
+            // All times are in one window length, so one window holds them.
+            let (mut row, mut sent) = (None, 0u64);
+            for o in offsets {
+                let (start, uses) = row.unwrap_or((0, 0));
+                let (ok, start, uses) =
+                    rate_window_charge(5_000 + o, row.is_some(), start, uses, calls, 1_000);
+                if ok {
+                    row = Some((start, uses));
+                    sent += 1;
+                }
+            }
+            prop_assert!(sent <= calls, "{sent} calls, limit {calls}");
+        }
     }
 
     #[test]
@@ -2587,12 +2872,15 @@ mod tests {
             exhausted in any::<bool>(),
             attempts in 0_u32..10,
             expired in any::<bool>(),
+            refreshable in any::<bool>(),
             idle in any::<bool>(),
         ) {
-            let s = connection_health(exhausted, attempts, expired, idle);
+            let s = connection_health(exhausted, attempts, expired, refreshable, idle);
             prop_assert!(s <= HEALTH_EXHAUSTED);
             prop_assert_eq!(s == HEALTH_OK, !exhausted && attempts == 0 && !expired && !idle);
             prop_assert_eq!(s == HEALTH_EXHAUSTED, exhausted);
+            prop_assert_eq!(s == HEALTH_LAPSED, !exhausted && expired && !refreshable);
+            prop_assert!(s != HEALTH_EXPIRED || refreshable);
         }
 
         #[test]

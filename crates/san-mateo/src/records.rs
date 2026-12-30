@@ -117,13 +117,24 @@ pub fn record_id(connection: Uuid, model: &str, external_id: &str) -> Uuid {
 /// The UUID v5 namespace of record ids.
 const RECORD_NAMESPACE: Uuid = Uuid::from_u128(0x5a4e_4d41_5445_4f00_8000_7265_636f_7264);
 
+/// The most characters of a refused record id in an error message.
+const MAX_SHOWN_ID: usize = 64;
+
 /// Returns the external id of a record: its `id` field (a string or a number).
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] when the field is missing, empty or of another type.
+/// [`Error::Invalid`] when the field is missing, empty or of another type,
+/// or when it has U+0000, which no store takes. The message then has the
+/// id, because an author must find the record at the provider.
 pub fn external_id(record: &Value) -> Result<String> {
     match record.get("id") {
+        Some(Value::String(s)) if s.contains('\0') => {
+            let id: String = s.chars().take(MAX_SHOWN_ID).collect();
+            Err(invalid(format!(
+                "the record id {id:?} must not have the character U+0000"
+            )))
+        }
         Some(Value::String(s)) if !s.is_empty() => Ok(s.clone()),
         Some(Value::Number(n)) => Ok(n.to_string()),
         _ => Err(invalid("each record needs an `id` (text or number)")),

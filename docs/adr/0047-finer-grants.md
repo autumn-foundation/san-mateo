@@ -74,13 +74,23 @@ verdicts: `GRANT_METHOD` (403 `grant_method`), `GRANT_PATH` (403
   `sm_grant_windows`, holds one row for each grant and integration with
   a window. `Store::charge_grants` now takes a `GrantCharge` for each
   grant, and `Store::list_grant_windows` reads the windows.
+- A call reads the time before it has the lock, and the clocks of two
+  servers differ. So a charge can be older than the start of the window
+  that it finds. Such a call was overtaken: it counts in that window, and
+  does not open the window again (issue 196). The proxy reads the time for
+  the charge after the policy hook, so the wait for the hook does not make
+  the call old. A charge that is older than the start by more than one
+  window and more than 60 seconds (`RATE_CLOCK_SLACK_MS`) starts a new
+  window: the clock went back. After a smaller step back, the window ends
+  later by the size of the step.
 
 ### Narrowing
 
 A rule that a narrowing request omits keeps the rule of the parent. The
-child gets the methods that both allow (`grant_narrow_methods`), each
-asked pattern that a pattern of the parent covers (`path_glob_covers`),
-the tools that both name, and the fewer calls in the longer window. The
+child gets the methods that both allow, and only the read methods of
+those when it has no write access (`grant_narrow_methods`), each asked
+pattern that a pattern of the parent covers (`path_glob_covers`), the
+tools that both name, and the fewer calls in the longer window. The
 proxy checks each grant of the chain at each call, so the rules of the
 parent bind the child whatever the child stores.
 
@@ -109,9 +119,10 @@ paths and the rate window.
 
 - `grant_detail_check`: an allowed call has its method bit in the mask
   and a matched path.
-- `lemma_narrowed_methods_never_widen`, `lemma_read_methods_never_write`:
-  a narrowed mask allows no method that the parent refuses, and a read
-  mask allows no method that writes.
+- `lemma_narrowed_methods_never_widen`, `lemma_read_methods_never_write`,
+  `lemma_narrowed_read_never_writes`: a narrowed mask allows no method
+  that the parent refuses, a read mask allows no method that writes, and
+  the narrowed mask of a read integration is a read mask.
 - `path_glob_matches` and `path_glob_covers` equal their recursive specs.
   `lemma_glob_cover_is_sound`: when a pattern covers another, it matches
   each path that the other matches. `lemma_narrowed_paths_never_widen`
@@ -120,8 +131,8 @@ paths and the rate window.
   tools that the parent names.
 - `rate_window_charge`: a refusal changes nothing, an allowed call never
   takes a window past `calls`, and an allowed call in a running window
-  adds exactly one use. `lemma_window_never_overfills`: the bound is an
-  invariant.
+  adds exactly one use. An overtaken call never opens the window again.
+  `lemma_window_never_overfills`: the bound is an invariant.
 - `grant_fit_methods`: the fit keeps the method of each counted call and
   adds no method.
 
@@ -138,6 +149,9 @@ paths and the rate window.
 - A fixed window lets up to twice `calls` through around the end of a
   window. A sliding window needs a row for each call. The fixed window is
   one row, and the chain of a child can add a tighter window.
+- A copy source header (`x-amz-copy-source` and the same headers of Google
+  Cloud Storage and Azure) names a second path. A grant with a path list
+  refuses such a call with `grant_path` (ADR 0065).
 - The method list has no way to name a method outside the seven. Such a
   call needs a grant with no method list.
 

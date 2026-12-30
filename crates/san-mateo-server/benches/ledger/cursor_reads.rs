@@ -302,6 +302,19 @@ fn more_reads(profile: &Profile) -> Reads {
     out
 }
 
+/// The statements that empty the records of a prune, in `profile`.
+fn prune_writes(profile: &Profile) -> Reads {
+    let mut out = Reads::default();
+    for (sql, s) in profile {
+        let t = sql.replace('"', "").to_lowercase();
+        if t.contains("update sm_records set data") && t.contains("pruned_at") {
+            out.calls += s.calls;
+            out.cost += s.cost;
+        }
+    }
+    out
+}
+
 /// A digest of all records of [`FEED`], in cursor order.
 async fn feed_state(san: &SanMateo, readers: &[Reader]) -> String {
     let mut all = Vec::new();
@@ -392,6 +405,8 @@ pub struct Outcome {
     pub audit_grants: Reads,
     /// The "has more" reads of `record_prunes` and `record_prune_polls`.
     pub prune_more: Reads,
+    /// The writes of `record_prune_polls`: 20 records for each call.
+    pub prune_writes: Reads,
 }
 
 /// Runs the workloads on a filled store. They come last: their rows are
@@ -475,6 +490,13 @@ pub async fn run(
         more_reads(&prunes.profile),
         more_reads(&prune_polls.profile),
     );
+    let writes = prune_writes(&prune_polls.profile);
+    writeln!(
+        report,
+        "\nprune polls: {} statements that empty records, {} {unit}",
+        writes.calls, writes.cost
+    )
+    .unwrap();
     writeln!(
         report,
         "\nprune \"has more\" reads: backlog {} statements, {} {unit}; \
@@ -497,5 +519,6 @@ pub async fn run(
             calls: backlog.calls + polls.calls,
             cost: backlog.cost + polls.cost,
         },
+        prune_writes: writes,
     }
 }

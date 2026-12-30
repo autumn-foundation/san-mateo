@@ -12,8 +12,9 @@ use crate::functions::PaginateOptions;
 use crate::model::ConnectionKey;
 use crate::paginate::Paginator;
 use crate::policy::{self, Outcome, RetryRule, Step};
-use crate::provider::Provider;
+use crate::provider::{AuthMode, Provider};
 use crate::proxy::{self as px, ProxyRequest, ProxyResponse};
+use crate::store::{GrantCharge, GrantRow};
 use crate::transport::{HttpRequest, HttpResponse, TransportError};
 
 /// The default page limit of [`SanMateo::paginate`].
@@ -23,6 +24,57 @@ const DEFAULT_MAX_PAGES: u32 = 100;
 pub(super) struct Prepared {
     pub(super) url: String,
     headers: Vec<(String, String)>,
+}
+
+/// The grants that pay for the sends of one proxy call. A call with a
+/// secret key has none.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PayingGrants<'a> {
+    /// The grants of the call, root first, as the admission read them.
+    pub(super) chain: &'a [GrantRow],
+    /// The charges for each retry.
+    pub(super) charges: &'a [GrantCharge],
+}
+
+/// The step after a send with no reply. An error for a failure that a retry
+/// does not change.
+fn step_after_failure(
+    e: &TransportError,
+    attempt: u32,
+    idempotent: bool,
+    rule: &RetryRule,
+) -> Result<Step> {
+    match e {
+        TransportError::BodyTooLarge => Err(Error::UpstreamTooLarge),
+        TransportError::Invalid(m) => {
+            Err(invalid(format!("the upstream request is not valid: {m}")))
+        }
+        _ => Ok(policy::decide(
+            Outcome::NetworkError,
+            attempt,
+            idempotent,
+            false,
+            None,
+            rule,
+        )),
+    }
+}
+
+/// Makes the request of one send, before its signature.
+fn request_of(
+    prepared: &Prepared,
+    request: &ProxyRequest,
+    txn: Option<&TxnTokens<'_>>,
+) -> HttpRequest {
+    let mut send =
+        HttpRequest::new(&request.method, prepared.url.clone()).body(request.body.clone());
+    send.headers.clone_from(&prepared.headers);
+    if let Some(t) = txn {
+        send.headers.retain(|(name, _)| name != TXN_TOKEN_HEADER);
+        send.headers
+            .push((TXN_TOKEN_HEADER.to_owned(), t.current.token.clone()));
+    }
+    send
 }
 
 impl SanMateo {
@@ -58,14 +110,23 @@ impl SanMateo {
         };
         let mut query = px::provider_query(provider, &vars)?;
         query.extend(request.params.iter().cloned());
-        let url = px::upstream_url(
-            &base,
-            &request.endpoint,
-            &query,
-            provider_base.ok().flatten().as_deref(),
-            is_override,
-            &self.inner.config.proxy,
-        )?;
+        let root = (provider.auth_mode == AuthMode::McpOAuth2 && !is_override)
+            .then(|| px::mcp_root_url(&base, &request.endpoint))
+            .flatten();
+        let url = if let Some(root) = root {
+            let url = px::add_query(&root, &query)?;
+            px::check_upstream(&url, None, false, &self.inner.config.proxy)?;
+            url
+        } else {
+            px::upstream_url(
+                &base,
+                &request.endpoint,
+                &query,
+                provider_base.ok().flatten().as_deref(),
+                is_override,
+                &self.inner.config.proxy,
+            )?
+        };
         let headers = px::merge_headers(
             px::provider_headers(provider, &vars)?,
             px::auth_headers(&conn.credentials, provider),
@@ -77,10 +138,13 @@ impl SanMateo {
     pub(super) const fn can_refresh(conn: &Connection) -> bool {
         match &conn.credentials {
             crate::Credentials::OAuth2(o) => o.refresh_token.is_some(),
+            crate::Credentials::McpOAuth2(m) => m.refresh_token.is_some() && m.client.is_some(),
+            crate::Credentials::AtprotoOAuth2(a) => a.refresh_token.is_some(),
             crate::Credentials::OAuth2ClientCredentials(_)
             | crate::Credentials::TwoStep(_)
             | crate::Credentials::Jwt(_)
             | crate::Credentials::App(_) => true,
+            crate::Credentials::AwsSigV4(c) => c.role_arn.is_some(),
             _ => false,
         }
     }
@@ -124,7 +188,8 @@ impl SanMateo {
         request: ProxyRequest,
     ) -> Result<ProxyResponse> {
         let conn = self.get_connection(env, key, GetOptions::default()).await?;
-        self.proxy_charged(env, key, conn, request, &[], None).await
+        self.proxy_charged(env, key, conn, request, PayingGrants::default(), None)
+            .await
     }
 
     /// Does [`Self::proxy`], and charges one call to each grant of
@@ -135,9 +200,15 @@ impl SanMateo {
     /// A retry counts against the rate window of each charge too (ADR
     /// 0047).
     /// The send after a token refresh is not charged: the provider refused
-    /// the first send with a 401. `conn` is the connection of `key`, which
+    /// the first send with a 401. The send with a new DPoP nonce is not
+    /// charged for the same reason (ADR 0066). `conn` is the connection of `key`, which
     /// the caller has read with [`Self::get_connection`] or
     /// [`Self::connection_from_row`].
+    ///
+    /// No send goes out after a grant of the chain expires, and no send
+    /// after the first one goes out after a revocation: a wait before a
+    /// retry, a token refresh and the policy hook take time. The proxy then
+    /// gives the last reply, or [`Error::GrantRefused`] when there is none.
     ///
     /// With `txn`, each send carries a transaction token that is live at
     /// the time of the send (ADR 0045). When the grant chain ends before a
@@ -149,7 +220,7 @@ impl SanMateo {
         key: &ConnectionKey,
         mut conn: Connection,
         request: ProxyRequest,
-        grants: &[crate::store::GrantCharge],
+        grants: PayingGrants<'_>,
         mut txn: Option<TxnTokens<'_>>,
     ) -> Result<ProxyResponse> {
         let provider = self.catalog().require(&conn.provider)?;
@@ -167,10 +238,15 @@ impl SanMateo {
             max_wait_ms: self.inner.config.proxy.max_wait_ms,
         };
         let mut refreshed = false;
+        let mut nonced = false;
         let mut attempt = 1_u32;
         // The result of the send before this one.
         let mut last = None;
         loop {
+            let end = self.chain_end(env, grants.chain, attempt).await?;
+            if end != policy::GRANT_ALLOW {
+                return last.map_or(Err(Error::GrantRefused(end)), proxy_result);
+            }
             if let Some(t) = &mut txn {
                 match self.renew_txn_token(env, t, attempt) {
                     Ok(()) => {}
@@ -178,26 +254,34 @@ impl SanMateo {
                     Err(e) => return Err(e),
                 }
             }
-            let mut send =
-                HttpRequest::new(&request.method, prepared.url.clone()).body(request.body.clone());
-            send.headers.clone_from(&prepared.headers);
-            if let Some(t) = &txn {
-                send.headers.retain(|(name, _)| name != TXN_TOKEN_HEADER);
-                send.headers
-                    .push((TXN_TOKEN_HEADER.to_owned(), t.current.token.clone()));
-            }
+            let send = request_of(&prepared, &request, txn.as_ref());
             let send = self.oauth1_sign(&provider, &conn.credentials, client, send)?;
+            let send = self.aws_sign(&provider, &conn, send)?;
+            let send = self.dpop_sign(&conn.credentials, send)?;
             let result = self.inner.transport.send(send).await;
             let step = match &result {
                 Ok(reply) => {
+                    let wants_nonce = self.dpop_retry(&conn.credentials, &prepared.url, reply);
+                    // One more send with the new nonce, for each token. The
+                    // server checks the proof before the call, so it did
+                    // nothing, and a method that is not idempotent goes too.
+                    if wants_nonce && !nonced && attempt < policy::MAX_ATTEMPTS {
+                        nonced = true;
+                        attempt += 1;
+                        rule.max_attempts = rule.max_attempts.saturating_add(1);
+                        last = Some(result);
+                        continue;
+                    }
                     // One refresh and one more send. The send counts as an
                     // attempt, so all sends stay within `MAX_ATTEMPTS`.
                     if reply.status == 401
+                        && !wants_nonce
                         && !refreshed
                         && attempt < policy::MAX_ATTEMPTS
                         && Self::can_refresh(&conn)
                     {
                         refreshed = true;
+                        nonced = false;
                         if let Ok((row, creds)) =
                             self.refresh(env, key, RefreshMode::Rejected).await
                         {
@@ -214,18 +298,7 @@ impl SanMateo {
                     let wait = px::header_wait_ms(&reply.headers, retry, self.now_ms());
                     policy::decide(outcome, attempt, idempotent, opted_in, wait, &rule)
                 }
-                Err(TransportError::BodyTooLarge) => return Err(Error::UpstreamTooLarge),
-                Err(TransportError::Invalid(m)) => {
-                    return Err(invalid(format!("the upstream request is not valid: {m}")));
-                }
-                Err(_) => policy::decide(
-                    Outcome::NetworkError,
-                    attempt,
-                    idempotent,
-                    false,
-                    None,
-                    &rule,
-                ),
+                Err(e) => step_after_failure(e, attempt, idempotent, &rule)?,
             };
             let step = match step {
                 Step::Retry(wait) if !self.admit_retry(env, grants, txn.as_ref(), wait).await? => {
@@ -247,31 +320,71 @@ impl SanMateo {
         }
     }
 
+    /// Tells whether a grant of `chain` ended before send number `attempt`:
+    /// [`policy::GRANT_REVOKED`], [`policy::GRANT_EXPIRED`], or
+    /// [`policy::GRANT_ALLOW`] while each grant lives. The budget is not part
+    /// of it: the charge of the send decided that.
+    ///
+    /// The first send uses the rows that the admission read, so the usual
+    /// call needs no more store reads. A later send comes after a wait or a
+    /// token refresh, so it reads the rows again.
+    async fn chain_end(&self, env: &str, chain: &[GrantRow], attempt: u32) -> Result<u8> {
+        for g in chain {
+            let revoked = attempt > 1
+                && self
+                    .inner
+                    .store
+                    .get_grant(env, g.id)
+                    .await?
+                    .is_none_or(|now| now.revoked_at.is_some());
+            let end = grant_end(g, revoked, self.now_ms());
+            if end != policy::GRANT_ALLOW {
+                return Ok(end);
+            }
+        }
+        Ok(policy::GRANT_ALLOW)
+    }
+
     /// Charges one retry after `wait_ms` to `grants`. `false`: the retry must
-    /// not go out, because no transaction token can be live then or a grant
-    /// has no call left. Such a retry is not charged.
+    /// not go out, because a grant expires before then, no transaction token
+    /// can be live then, or a grant has no call left. Such a retry is not
+    /// charged.
     async fn admit_retry(
         &self,
         env: &str,
-        grants: &[crate::store::GrantCharge],
+        grants: PayingGrants<'_>,
         txn: Option<&TxnTokens<'_>>,
         wait_ms: u64,
     ) -> Result<bool> {
-        if let Some(t) = txn {
-            let at = self.now_ms().saturating_add(wait_ms);
-            if !self.txn_token_can_live(env, t.chain, t.call.integration, at)? {
-                return Ok(false);
-            }
-        }
-        if grants.is_empty() {
-            return Ok(true);
-        }
-        if !self.inner.store.charge_grants(grants, self.now()).await? {
+        let at = self.now_ms().saturating_add(wait_ms);
+        if grants
+            .chain
+            .iter()
+            .any(|g| grant_end(g, false, at) != policy::GRANT_ALLOW)
+        {
             return Ok(false);
         }
-        let ids: Vec<uuid::Uuid> = grants.iter().map(|g| g.id).collect();
-        self.signal_exhausted(env, &ids).await?;
-        Ok(true)
+        if let Some(t) = txn
+            && !self.txn_token_can_live(env, t.chain, t.call.integration, at)?
+        {
+            return Ok(false);
+        }
+        if grants.charges.is_empty() {
+            return Ok(true);
+        }
+        // In a tracked task: a caller that goes away after the charge does
+        // not keep the signal of an exhausted grant from its receivers.
+        let (san, env, charges) = (self.clone(), env.to_owned(), grants.charges.to_vec());
+        self.spawn_tracked_with_result(async move {
+            if !san.inner.store.charge_grants(&charges, san.now()).await? {
+                return Ok(false);
+            }
+            let ids: Vec<uuid::Uuid> = charges.iter().map(|g| g.id).collect();
+            san.signal_exhausted(&env, &ids).await?;
+            Ok(true)
+        })
+        .await
+        .map_err(|_| Error::Internal("the charge of a retry stopped".to_owned()))?
     }
 
     /// Makes the token of `txn` ready for send number `attempt`. The first
@@ -305,6 +418,26 @@ impl SanMateo {
         request: ProxyRequest,
         options: PaginateOptions,
     ) -> Result<Vec<Value>> {
+        self.paginate_through(env, key, request, options, |page| {
+            self.proxy(env, key, page)
+        })
+        .await
+    }
+
+    /// Reads all pages as [`SanMateo::paginate`], with `send` for the call
+    /// of each page.
+    pub(crate) async fn paginate_through<F, R>(
+        &self,
+        env: &str,
+        key: &ConnectionKey,
+        request: ProxyRequest,
+        options: PaginateOptions,
+        send: F,
+    ) -> Result<Vec<Value>>
+    where
+        F: Fn(ProxyRequest) -> R + Send + Sync,
+        R: Future<Output = Result<ProxyResponse>> + Send,
+    {
         let row = self.connection_row(env, key).await?;
         let provider = self.catalog().require(&row.provider)?;
         let config = options
@@ -323,7 +456,7 @@ impl SanMateo {
         set_params(&mut page, &request.params, paginator.first().params);
         let mut records = Vec::new();
         for _ in 0..max_pages {
-            let reply = self.proxy(env, key, page.clone()).await?;
+            let reply = send(page.clone()).await?;
             if !reply.is_success() {
                 return Err(Error::Upstream(format!(
                     "a page reply has status {}",
@@ -353,6 +486,22 @@ impl SanMateo {
         }
         Ok(records)
     }
+}
+
+/// The verdict of [`policy::grant_check`] on the life of `grant` alone, for
+/// a call that the admission allowed and charged.
+fn grant_end(grant: &GrantRow, revoked: bool, now_ms: u64) -> u8 {
+    policy::grant_check(
+        revoked,
+        now_ms,
+        crate::clock::to_ms(grant.expires_at),
+        0,
+        u64::MAX,
+        true,
+        true,
+        true,
+        true,
+    )
 }
 
 /// The answer of the proxy for the result of its last send.

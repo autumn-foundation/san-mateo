@@ -1156,7 +1156,239 @@ async fn the_grant_call_seq_migration_keeps_the_place_of_old_cursors() {
         .unwrap();
 }
 
+/// Waits until the backend `pid` waits for a lock.
+async fn wait_for_lock(url: &str, pid: i32) {
+    use diesel::sql_types::{Bool, Integer};
+    use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl as _};
+    #[derive(diesel::QueryableByName)]
+    struct Waits {
+        #[diesel(sql_type = Bool)]
+        waits: bool,
+    }
+    let mut admin = AsyncPgConnection::establish(url).await.unwrap();
+    for _ in 0..500 {
+        let w = diesel::sql_query(
+            "SELECT coalesce(wait_event_type = 'Lock', false) AS waits \
+             FROM pg_stat_activity WHERE pid = $1",
+        )
+        .bind::<Integer, _>(pid)
+        .get_result::<Waits>(&mut admin)
+        .await
+        .unwrap();
+        if w.waits {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the backend {pid} did not wait for a lock");
+}
+
+/// A prune waits for another writer of its records, then uses the rows that
+/// the writer left. A key rotation changes only the sealed data: the prune
+/// empties the new row version. A save moves the record after the cursor:
+/// the record keeps its data.
+#[tokio::test]
+async fn a_prune_uses_the_rows_that_a_concurrent_writer_left() {
+    use diesel::sql_types::Uuid as SqlUuid;
+    use diesel_async::{
+        AsyncConnection as _, AsyncPgConnection, RunQueryDsl as _, SimpleAsyncConnection as _,
+    };
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+        return;
+    };
+    let s = PgStore::connect(&url, 1).unwrap();
+    s.migrate().await.unwrap();
+    let at = |secs| Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap();
+    for (limit, more) in [(10, false), (2, false), (1, true)] {
+        let conn = new_connection(&s).await;
+        for (i, ext) in ["resealed", "saved", "same"].into_iter().enumerate() {
+            let w = writes(conn, ext, 1, "h1");
+            s.upsert_records(conn, "m", w, at(i64::try_from(i).unwrap()))
+                .await
+                .unwrap();
+        }
+        let query = RecordQuery {
+            model: "m".into(),
+            limit: 10,
+            ..RecordQuery::default()
+        };
+        let last = s.list_records(conn, &query).await.unwrap().pop().unwrap();
+        let until = san_mateo::records::Cursor {
+            updated_at_us: last.updated_at.timestamp_micros(),
+            id: last.id,
+        };
+        let pid = pool_pid(&s).await;
+
+        let mut other = AsyncPgConnection::establish(&url).await.unwrap();
+        other.batch_execute("BEGIN").await.unwrap();
+        for sql in [
+            "UPDATE sm_records SET data = 'sm1.new.x' \
+             WHERE connection = $1 AND external_id = 'resealed0'",
+            "UPDATE sm_records SET data = 'sm1.k.new', updated_at = updated_at + interval '1 day' \
+             WHERE connection = $1 AND external_id = 'saved0'",
+        ] {
+            let n = diesel::sql_query(sql)
+                .bind::<SqlUuid, _>(conn)
+                .execute(&mut other)
+                .await
+                .unwrap();
+            assert_eq!(n, 1);
+        }
+        let (pruned, ()) = tokio::join!(s.prune_records(conn, "m", until, limit, at(60)), async {
+            wait_for_lock(&url, pid).await;
+            other.batch_execute("COMMIT").await.unwrap();
+        });
+        let n = u64::from(limit.min(2));
+        assert_eq!(pruned.unwrap(), (n, more), "limit {limit}");
+        let rows = s.list_records(conn, &query).await.unwrap();
+        let left: Vec<_> = rows
+            .iter()
+            .filter(|r| !r.data.is_empty())
+            .map(|r| r.external_id.as_str())
+            .collect();
+        let want: &[&str] = if more {
+            &["same0", "saved0"]
+        } else {
+            &["saved0"]
+        };
+        assert_eq!(left, want, "limit {limit}");
+    }
+}
+
 /// The key ring key of the tests in this file, random for each process.
 /// `CodeQL` (`rust/hard-coded-cryptographic-value`) reports a key in the
 /// source, also in a test.
 static TEST_KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);
+
+/// A store with one connection in the pool, on a new schema of its own: a
+/// count over all environments sees only the rows of the test. Drop the
+/// schema at the end.
+async fn scoped_store(name: &str) -> Option<(PgStore, String, String)> {
+    use diesel_async::{AsyncConnection as _, AsyncPgConnection, SimpleAsyncConnection as _};
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+        return None;
+    };
+    let schema = format!("{name}_{}", Uuid::new_v4().simple());
+    let mut admin = AsyncPgConnection::establish(&url).await.unwrap();
+    admin
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{url}{sep}options=-csearch_path%3D{schema}");
+    let s = PgStore::connect(&scoped, 1).unwrap();
+    s.migrate().await.unwrap();
+    Some((s, scoped, schema))
+}
+
+async fn drop_schema(url: &str, schema: &str) {
+    use diesel_async::{AsyncConnection as _, AsyncPgConnection, SimpleAsyncConnection as _};
+    let mut admin = AsyncPgConnection::establish(url).await.unwrap();
+    admin
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}
+
+/// Adds one record for each text, with the text as its sealed data.
+async fn sealed_records(s: &PgStore, data: &[String]) {
+    let conn = new_connection(s).await;
+    let mut rows = writes(conn, "r", data.len(), "h");
+    for (row, data) in rows.iter_mut().zip(data) {
+        row.data.clone_from(data);
+    }
+    s.upsert_records(conn, "m", rows, Utc::now()).await.unwrap();
+}
+
+/// The count by key of small and large values, and of texts that San Mateo
+/// did not seal.
+#[tokio::test]
+async fn a_key_count_groups_each_form_of_a_value() {
+    use san_mateo::crypto::{sealed_key_id, sealed_start};
+    use san_mateo::store::SealedColumn;
+    let Some((s, url, schema)) = scoped_store("keycount").await else {
+        return;
+    };
+    // The longest key id has 32 characters.
+    let long = "k".repeat(32);
+    let too_long = "k".repeat(33);
+    let mut data = Vec::new();
+    for size in [1, 2_000, 9_000, 300_000] {
+        data.push(format!("sm1.k1.n.{}", "x".repeat(size)));
+        data.push(format!("sm1.{long}.n.{}", "y".repeat(size)));
+        // These texts name no key.
+        for bad in ["plain ", "sm2.k1.", "SM1.k1.", " sm1.k1.", "é\n.sm1.k1."] {
+            data.push(format!("{bad}{}", "z".repeat(size)));
+        }
+        for bad in ["sm1..n.", "sm1.a b.", "sm1.a\nb.", "sm1.é.n."] {
+            data.push(format!("{bad}{}", "z".repeat(size)));
+        }
+        data.push(format!("sm1.{too_long}.n.{}", "z".repeat(size)));
+        data.push(format!("sm1.{}", "é".repeat(33 + size)));
+    }
+    // A pruned record.
+    data.push(String::new());
+    sealed_records(&s, &data).await;
+    let mut keys = std::collections::BTreeMap::new();
+    for (id, n) in s.count_sealed(SealedColumn::Record).await.unwrap() {
+        let id = sealed_key_id(&sealed_start(&id)).map(str::to_owned);
+        *keys.entry(id).or_insert(0) += n;
+    }
+    let want = [(None, 4 * 11), (Some("k1".to_owned()), 4), (Some(long), 4)];
+    assert_eq!(keys.into_iter().collect::<Vec<_>>(), want);
+    drop(s);
+    drop_schema(&url, &schema).await;
+}
+
+/// The key id is in the first 37 characters of a sealed value. Postgres
+/// keeps a large value in chunks outside the row, and the count must not
+/// read all of them.
+#[tokio::test]
+async fn a_key_count_reads_only_the_start_of_a_large_value() {
+    use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl as _};
+    #[derive(diesel::QueryableByName)]
+    struct Line {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        #[diesel(column_name = "QUERY PLAN")]
+        line: String,
+    }
+    let Some((s, url, schema)) = scoped_store("keyread").await else {
+        return;
+    };
+    // Random text, so Postgres cannot compress it: about 1 MB, 125 pages.
+    let mut body = String::new();
+    while body.len() < 1_000_000 {
+        body.push_str(&Uuid::new_v4().simple().to_string());
+    }
+    sealed_records(&s, &[format!("sm1.k1.n.{body}")]).await;
+    let pid = pool_pid(&s).await;
+    let counts = s
+        .count_sealed(san_mateo::store::SealedColumn::Record)
+        .await
+        .unwrap();
+    assert_eq!(counts, [("k1".to_owned(), 1)]);
+    let sql = last_query(&url, pid).await;
+    assert!(sql.contains("AS key_id"), "{sql}");
+    let mut c = AsyncPgConnection::establish(&url).await.unwrap();
+    let sql = format!("EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) {sql}");
+    let mut plan: Vec<Line> = Vec::new();
+    // A new backend also reads the catalog: use the second run.
+    for _ in 0..2 {
+        plan = diesel::sql_query(&sql).load(&mut c).await.unwrap();
+    }
+    // The first line with buffers is the total of the statement.
+    let total = plan
+        .iter()
+        .find_map(|l| l.line.trim().strip_prefix("Buffers: shared "))
+        .unwrap();
+    let buffers: u64 = total
+        .split(' ')
+        .filter_map(|part| part.split_once('='))
+        .map(|(_, n)| n.parse::<u64>().unwrap())
+        .sum();
+    assert!(buffers <= 20, "the count read {buffers} buffers");
+    drop(s);
+    drop_schema(&url, &schema).await;
+}

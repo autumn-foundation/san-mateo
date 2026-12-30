@@ -24,7 +24,9 @@ use crate::functions::{ActionContext, SyncContext, SyncFunction};
 use crate::model::ConnectionKey;
 use crate::policy;
 use crate::records::BatchOutcome;
-use crate::store::{ConnectionFilter, ConnectionRow, SyncCounts, SyncStateRow, SyncStatus};
+use crate::store::{
+    ConnectionFilter, ConnectionRow, SyncCounts, SyncStateRow, SyncStatus, replace_nul,
+};
 use crate::webhook::{ErrorPayload, SyncEvent, WebhookEvent};
 
 /// The life of a sync lease.
@@ -61,7 +63,7 @@ fn counts(outcome: &BatchOutcome) -> SyncCounts {
     }
 }
 
-fn frequency_ms(sync: &dyn SyncFunction) -> u64 {
+pub(super) fn frequency_ms(sync: &dyn SyncFunction) -> u64 {
     policy::sync_frequency_ms(u64::try_from(sync.spec().frequency.as_millis()).unwrap_or(u64::MAX))
 }
 
@@ -81,12 +83,12 @@ fn checkpoint_aad(connection: Uuid, sync_name: &str) -> Vec<u8> {
     ])
 }
 
-fn panic_text() -> Error {
+pub(super) fn panic_text() -> Error {
     Error::Function("the function panicked".to_owned())
 }
 
 impl SanMateo {
-    fn sync_fn(&self, integration: &str, name: &str) -> Result<Arc<dyn SyncFunction>> {
+    pub(super) fn sync_fn(&self, integration: &str, name: &str) -> Result<Arc<dyn SyncFunction>> {
         self.registry()
             .get_sync(integration, name)
             .ok_or_else(|| Error::UnknownFunction(format!("{integration}/{name}")))
@@ -109,13 +111,21 @@ impl SanMateo {
         }
     }
 
-    async fn state_of(&self, conn: Uuid, sync: &dyn SyncFunction) -> Result<SyncStateRow> {
-        Ok(self
+    pub(super) async fn state_of(
+        &self,
+        conn: Uuid,
+        sync: &dyn SyncFunction,
+    ) -> Result<SyncStateRow> {
+        let mut state = self
             .inner
             .store
             .get_sync_state(conn, &sync.spec().name)
             .await?
-            .unwrap_or_else(|| Self::default_state(conn, sync)))
+            .unwrap_or_else(|| Self::default_state(conn, sync));
+        // A run writes this state back. An older version stored U+0000 in
+        // SQLite, and the store now refuses it.
+        state.last_error = state.last_error.map(replace_nul);
+        Ok(state)
     }
 
     /// Returns the state of `sync` for each of `conns`, in the same order.
@@ -172,6 +182,7 @@ impl SanMateo {
             last_success_at: state.last_success_at,
             outcome: Mutex::new(BatchOutcome::default()),
             frequency_ms: frequency_ms(sync.as_ref()),
+            rehearsal: None,
         };
         self.spawn_tracked(async move {
             let result = AssertUnwindSafe(sync.on_webhook(&ctx, payload))
@@ -274,6 +285,7 @@ impl SanMateo {
             last_success_at: state.last_success_at,
             outcome: Mutex::new(BatchOutcome::default()),
             frequency_ms: frequency_ms(sync.as_ref()),
+            rehearsal: None,
         };
         let result = self.run_with_lease(&ctx, sync.as_ref(), lease).await;
         let run_counts = counts(
@@ -293,7 +305,9 @@ impl SanMateo {
             // that came during this run.
             state.last_success_at = Some(started);
         }
-        state.last_error = result.as_ref().err().map(ToString::to_string);
+        // The text can come from the provider. Without this write, the sync
+        // stays `RUNNING`, so the store must not refuse it.
+        state.last_error = result.as_ref().err().map(|e| replace_nul(e.to_string()));
         state.last_counts = run_counts;
         let frequency = Duration::from_millis(effective_frequency_ms(&state, sync.as_ref()));
         // The store keeps a pause that a caller set during the run.

@@ -25,6 +25,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{Error, Result};
 use crate::paginate::PaginationConfig;
+use crate::template;
 
 /// The built-in catalog source. It comes from public provider docs.
 pub const BUILTIN_YAML: &str = include_str!("../providers/providers.yaml");
@@ -50,6 +51,13 @@ pub enum AuthMode {
     App,
     /// OAuth 1.0a.
     OAuth1,
+    /// AWS Signature Version 4, with a role or with access keys.
+    AwsSigV4,
+    /// Sign-in to a remote MCP server. San Mateo discovers the OAuth server
+    /// (ADR 0064).
+    McpOAuth2,
+    /// Sign-in with an AT Protocol account, for example Bluesky (ADR 0066).
+    AtprotoOAuth2,
     /// A mode that San Mateo reads but does not support.
     Other(String),
 }
@@ -74,6 +82,9 @@ impl AuthMode {
             Self::Jwt => "JWT",
             Self::App => "APP",
             Self::OAuth1 => "OAUTH1",
+            Self::AwsSigV4 => "AWS_SIGV4",
+            Self::McpOAuth2 => "MCP_OAUTH2",
+            Self::AtprotoOAuth2 => "ATPROTO_OAUTH2",
             Self::Other(s) => s,
         }
     }
@@ -97,6 +108,9 @@ impl AuthMode {
             "JWT" => Self::Jwt,
             "APP" => Self::App,
             "OAUTH1" => Self::OAuth1,
+            "AWS_SIGV4" => Self::AwsSigV4,
+            "MCP_OAUTH2" => Self::McpOAuth2,
+            "ATPROTO_OAUTH2" => Self::AtprotoOAuth2,
             other => Self::Other(other.to_owned()),
         }
     }
@@ -218,7 +232,8 @@ pub struct FieldSchema {
     /// An example value.
     #[serde(default, deserialize_with = "de_opt_string")]
     pub example: Option<String>,
-    /// A regular expression that the value must match.
+    /// A regular expression that the value must match. It can have
+    /// look-around, as in the Nango catalog.
     #[serde(default, deserialize_with = "de_opt_string")]
     pub pattern: Option<String>,
     /// `true` when the field can be empty.
@@ -236,6 +251,10 @@ pub struct FieldSchema {
     /// `true` when San Mateo fills the field (for example from the token reply).
     #[serde(default, deserialize_with = "de_opt_bool")]
     pub automated: Option<bool>,
+    /// `true` when the connect page does not show the field. A hidden field
+    /// that nothing else fills is shown, see [`FieldSchema::on_form`].
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub hidden: Option<bool>,
     /// The allowed values.
     #[serde(default, rename = "enum", deserialize_with = "de_string_vec")]
     pub allowed: Vec<String>,
@@ -245,6 +264,54 @@ pub struct FieldSchema {
     /// Text to show after the input.
     #[serde(default, deserialize_with = "de_opt_string")]
     pub suffix: Option<String>,
+}
+
+impl FieldSchema {
+    /// `true` when a person can leave the field empty: the field is
+    /// optional, or its default fills it.
+    #[must_use]
+    pub fn can_be_empty(&self) -> bool {
+        self.optional.unwrap_or(false) || self.default_value.is_some()
+    }
+
+    /// `true` when the connect page shows the field. A hidden field that
+    /// needs a value and has no default is shown: only the person can fill
+    /// it.
+    #[must_use]
+    pub fn on_form(&self) -> bool {
+        !self.hidden.unwrap_or(false) || !self.can_be_empty()
+    }
+}
+
+/// Compiles the pattern of a catalog field. Each check of a pattern uses
+/// this function, so all of them agree on the patterns that are valid.
+///
+/// A pattern with look-around can backtrack. Then a match stops with an
+/// error at the step limit of the engine. The caller must refuse the value.
+pub(crate) fn compile_pattern(
+    pattern: &str,
+) -> std::result::Result<fancy_regex::Regex, Box<fancy_regex::Error>> {
+    fancy_regex::Regex::new(pattern).map_err(Box::new)
+}
+
+/// Logs each connection config pattern of `provider` that does not compile.
+/// The catalog still loads: one bad entry must not stop the other
+/// providers.
+fn warn_bad_patterns(provider: &Provider) {
+    for (field, schema) in &provider.connection_config {
+        let Some(pattern) = &schema.pattern else {
+            continue;
+        };
+        if let Err(e) = compile_pattern(pattern) {
+            tracing::warn!(
+                provider = %provider.name,
+                field = %field,
+                pattern = %pattern,
+                error = %e,
+                "a catalog pattern is not valid: a connection with a value for this field fails"
+            );
+        }
+    }
 }
 
 /// Provider headers that tell when to retry.
@@ -322,29 +389,98 @@ pub enum SignatureEncoding {
     Base64,
 }
 
-/// How a provider signs its webhooks: HMAC-SHA256 with the webhook secret
-/// of the integration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The algorithm of an inbound webhook signature.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureAlgorithm {
+    /// HMAC-SHA256. The webhook secret is the key.
+    #[default]
+    HmacSha256,
+    /// Ed25519. The webhook secret is the public key of the provider, as
+    /// 64 hex digits.
+    Ed25519,
+}
+
+/// The format of the send time of an inbound webhook.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimestampFormat {
+    /// Unix time in seconds.
+    #[default]
+    Seconds,
+    /// Unix time in milliseconds.
+    Milliseconds,
+    /// RFC 3339 text, for example `2021-03-25T05:09:27Z`.
+    Rfc3339,
+}
+
+/// How a provider signs its webhooks. The key is the webhook secret of the
+/// integration, or of the connection with `connection_secret`.
+///
+/// The send time comes from one place: `timestamp_key`, else
+/// `timestamp_header`, else `timestamp_pointer`. With one of them, a stale
+/// webhook is refused. The provider must sign the time. If it does not, a
+/// person who replays a webhook can send a new time.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebhookSignature {
     /// The header with the signature.
     pub header: String,
+    /// The algorithm. Default HMAC-SHA256.
+    #[serde(default)]
+    pub algorithm: SignatureAlgorithm,
+    /// Set when the header is a list such as `t=1700000000,v1=ab,v1=cd`:
+    /// the key of the signatures. One valid signature is sufficient, because
+    /// a provider sends one for each active secret. San Mateo ignores the
+    /// other keys.
+    #[serde(default)]
+    pub signature_key: Option<String>,
     /// Text before the signature in the header, for example `sha256=`.
     #[serde(default)]
     pub prefix: Option<String>,
     /// The signature encoding. Default hex.
     #[serde(default)]
     pub encoding: SignatureEncoding,
-    /// The signed bytes. `${body}` is the raw body and `${header.NAME}` is
-    /// a header value. Default `${body}`.
+    /// The signed bytes. `${body}` is the raw body, `${header.NAME}` is a
+    /// header value and `${timestamp}` is the send time as the provider
+    /// wrote it. Default `${body}`.
     #[serde(default)]
     pub signed: Option<String>,
-    /// The header with the send time in Unix seconds. With it, a stale
-    /// webhook is refused.
+    /// The key of the send time in the list of the signature header.
+    #[serde(default)]
+    pub timestamp_key: Option<String>,
+    /// The header with the send time.
     #[serde(default)]
     pub timestamp_header: Option<String>,
+    /// A JSON pointer to the send time in the body.
+    #[serde(default)]
+    pub timestamp_pointer: Option<String>,
+    /// The format of the send time. Default Unix seconds.
+    #[serde(default)]
+    pub timestamp_format: TimestampFormat,
     /// The largest age of a webhook in seconds. Default 300.
     #[serde(default)]
     pub tolerance_secs: Option<u64>,
+    /// `true` when each account at the provider makes its own webhook with
+    /// its own secret. Then the `webhookSecret` in the metadata of the
+    /// connection that the `connectionId` query parameter names is the key.
+    /// With no such secret, the webhook secret of the integration is the key.
+    #[serde(default)]
+    pub connection_secret: bool,
+}
+
+/// Where a provider with no signature sends the shared secret of a
+/// connection. San Mateo looks here first, then in its own header and query
+/// parameter.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookSharedSecret {
+    /// A header.
+    #[serde(default)]
+    pub header: Option<String>,
+    /// A JSON pointer in the body. One `*` segment is each item of an
+    /// array, for example `/value/*/clientState`: then each item must have
+    /// the secret.
+    #[serde(default)]
+    pub pointer: Option<String>,
 }
 
 /// A rule that finds the connections of an inbound webhook: the body value
@@ -358,14 +494,23 @@ pub struct WebhookRoute {
 }
 
 /// A URL check from the provider. San Mateo answers it and forwards nothing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A check has the `query` parameter, or the value `equals` at `pointer`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebhookChallenge {
+    /// A query parameter that marks a check. San Mateo sends its value back
+    /// as plain text.
+    #[serde(default)]
+    pub query: Option<String>,
     /// A JSON pointer in the body.
-    pub pointer: String,
+    #[serde(default)]
+    pub pointer: Option<String>,
     /// The value at `pointer` that marks a check.
-    pub equals: String,
-    /// A JSON pointer to the value to send back as plain text.
-    pub reply: String,
+    #[serde(default)]
+    pub equals: Option<String>,
+    /// A JSON pointer to the value to send back as plain text. With none,
+    /// the reply is an empty 204.
+    #[serde(default)]
+    pub reply: Option<String>,
 }
 
 /// Where the event type of an inbound webhook is. San Mateo uses the
@@ -388,6 +533,10 @@ pub struct InboundWebhook {
     /// secret in its metadata (`webhookSecret`).
     #[serde(default, deserialize_with = "de_lenient")]
     pub signature: Option<WebhookSignature>,
+    /// Where the provider sends the shared secret of a connection. San Mateo
+    /// uses it only with no `signature`.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub shared_secret: Option<WebhookSharedSecret>,
     /// Rules to find the connections. San Mateo uses the first rule that
     /// gives a value.
     #[serde(default)]
@@ -398,6 +547,10 @@ pub struct InboundWebhook {
     /// Where the event type is. Webhook handlers subscribe to event types.
     #[serde(default, deserialize_with = "de_lenient")]
     pub event_type: Option<WebhookEventType>,
+    /// `true` when the provider wants an empty 204 for each webhook that San
+    /// Mateo takes. Default: a 200 with a JSON body.
+    #[serde(default)]
+    pub empty_reply: bool,
 }
 
 /// Where a `TWO_STEP` token reply has the token and its expiry.
@@ -418,7 +571,8 @@ pub struct TokenResponse {
 /// The signature of a `JWT` provider.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JwtSignature {
-    /// `RSA` (RS256) or `HMAC` (HS256).
+    /// `RSA` (RS256), `EC` (ES256) or `HMAC` (HS256). The `alg` of the
+    /// token header wins.
     #[serde(default)]
     pub protocol: String,
 }
@@ -442,6 +596,48 @@ pub struct JwtToken {
     pub payload: BTreeMap<String, String>,
 }
 
+/// The assertion that San Mateo makes for the token request of a
+/// `TWO_STEP` provider: `${credentials.assertion}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Assertion {
+    /// `jwt`. San Mateo does not make an assertion of another type, such as
+    /// `saml`.
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    /// The template of the signing key.
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub key: Option<String>,
+    /// The life in seconds. Default 5 minutes.
+    #[serde(default, rename = "lifetimeInSeconds", deserialize_with = "de_opt_u64")]
+    pub lifetime_in_seconds: Option<u64>,
+    /// Header values. `alg` names the algorithm. Values can be templates.
+    #[serde(default, deserialize_with = "de_string_map")]
+    pub header: BTreeMap<String, String>,
+    /// Claims. Values can be templates.
+    #[serde(default, deserialize_with = "de_string_map")]
+    pub payload: BTreeMap<String, String>,
+}
+
+/// One token call of a `TWO_STEP` provider. A later call reads the reply of
+/// call N as `${stepN.<path>}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenStep {
+    /// The method: `POST` (the default) or `GET`.
+    #[serde(default)]
+    pub token_request_method: Option<String>,
+    /// The URL. It can be a template.
+    pub token_url: String,
+    /// Headers. Values can be templates.
+    #[serde(default, deserialize_with = "de_string_map")]
+    pub token_headers: BTreeMap<String, String>,
+    /// The body, or the query of a `GET`. Values can be templates.
+    #[serde(default, deserialize_with = "de_string_map")]
+    pub token_params: BTreeMap<String, String>,
+    /// The body format. Default JSON.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub body_format: Option<BodyFormat>,
+}
+
 /// The `OAuth1` signature method.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OAuth1SignatureMethod {
@@ -452,6 +648,26 @@ pub enum OAuth1SignatureMethod {
     /// `PLAINTEXT`.
     #[serde(rename = "PLAINTEXT")]
     Plaintext,
+}
+
+/// How a provider signs its calls with AWS Signature Version 4. It is a San
+/// Mateo extension of the Nango file format. Each value is a template over
+/// `connectionConfig` and `credentials`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwsSigning {
+    /// The signing name of the service. Default
+    /// `${connectionConfig.signing_name} || ${connectionConfig.service}`.
+    #[serde(default)]
+    pub service: Option<String>,
+    /// The region. Default `${connectionConfig.region}`.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// The access key id. Default `${credentials.access_key_id}`.
+    #[serde(default)]
+    pub access_key_id: Option<String>,
+    /// The secret access key. Default `${credentials.secret_access_key}`.
+    #[serde(default)]
+    pub secret_access_key: Option<String>,
 }
 
 /// One provider from the catalog.
@@ -545,13 +761,30 @@ pub struct Provider {
     /// `TWO_STEP`: headers of the token request. Values can be templates.
     #[serde(default, deserialize_with = "de_string_map")]
     pub token_headers: BTreeMap<String, String>,
+    /// `TWO_STEP`: the method of the token request. Default `POST`.
+    #[serde(default)]
+    pub token_request_method: Option<String>,
+    /// `TWO_STEP`: token calls after the first one. The last reply has the
+    /// token.
+    #[serde(default)]
+    pub additional_steps: Vec<TokenStep>,
+    /// `TWO_STEP`: the assertion that San Mateo signs.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub assertion: Option<Assertion>,
+    /// `TWO_STEP`: inputs of the end user for the assertion.
+    #[serde(default, deserialize_with = "de_schema_map")]
+    pub assertion_option: BTreeMap<String, FieldSchema>,
+    /// Values that the developer sets on the integration.
+    #[serde(default, deserialize_with = "de_schema_map")]
+    pub integration_config: BTreeMap<String, FieldSchema>,
     /// `TWO_STEP`: where the reply has the token.
     #[serde(default, deserialize_with = "de_lenient")]
     pub token_response: Option<TokenResponse>,
     /// `JWT`: the signature.
     #[serde(default, deserialize_with = "de_lenient")]
     pub signature: Option<JwtSignature>,
-    /// `JWT`: the token claims and key.
+    /// `JWT`: the token claims and key. `TWO_STEP`: the same, for the
+    /// `${token}` of the token request.
     #[serde(default, deserialize_with = "de_lenient")]
     pub token: Option<JwtToken>,
     /// `OAUTH1`: the temporary credentials (request token) URL.
@@ -563,6 +796,10 @@ pub struct Provider {
     /// `OAUTH1`: the signature method. Default `HMAC-SHA1`.
     #[serde(default, deserialize_with = "de_lenient")]
     pub signature_method: Option<OAuth1SignatureMethod>,
+    /// The AWS signature of each call. `AWS_SIGV4` providers can leave it
+    /// out.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub aws_sigv4: Option<AwsSigning>,
 }
 
 impl Provider {
@@ -579,6 +816,86 @@ impl Provider {
                 m.get(key).map(String::as_str)
             }
         }
+    }
+
+    /// Moves the Nango header template `${awsSigV4(...)}` to
+    /// [`Provider::aws_sigv4`]. The signature covers the body and the time
+    /// of the send, so no template can make it.
+    fn read_aws_header(&mut self) {
+        let Some(proxy) = &mut self.proxy else { return };
+        let signing = proxy
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .find_map(|(_, v)| crate::aws::from_header_template(v));
+        if signing.is_some() {
+            proxy.headers.retain(|k, _| {
+                !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("x-amz-date")
+            });
+            self.aws_sigv4 = signing;
+        }
+    }
+
+    /// The assertion that San Mateo signs, if any.
+    #[must_use]
+    pub fn signed_assertion(&self) -> Option<&Assertion> {
+        let assertion = self.assertion.as_ref();
+        assertion.filter(|a| a.kind.eq_ignore_ascii_case("jwt"))
+    }
+
+    /// The credential fields that the end user gives: `credentials` with
+    /// no field that San Mateo signs, then `assertion_option`.
+    pub fn person_fields(&self) -> impl Iterator<Item = (&String, &FieldSchema)> {
+        let signs = self.signed_assertion().is_some();
+        let options = self.assertion_option.iter().filter(move |_| signs);
+        self.credentials
+            .iter()
+            .filter(move |(_, s)| !(signs && s.automated.unwrap_or(false)))
+            .chain(options)
+    }
+
+    /// Renders the templates of a header or parameter map of this provider.
+    /// It leaves out an entry when each missing value is an optional field of
+    /// the catalog.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Template`] when the syntax is wrong, or when a value is
+    /// missing that is not an optional field.
+    pub fn render_params(
+        &self,
+        params: &BTreeMap<String, String>,
+        vars: &serde_json::Value,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
+        for (name, value) in params {
+            let value = template::render_optional(value, vars, |p| self.is_optional_field(p))?;
+            if let Some(value) = value {
+                out.insert(name.clone(), value);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `true` when the template path reads a field that a person can leave
+    /// empty. An automated field is not one: San Mateo fills it, so a missing
+    /// value is not a choice of the person.
+    fn is_optional_field(&self, path: &str) -> bool {
+        let Some((source, field)) = path.split_once('.') else {
+            return false;
+        };
+        let schemas = match source {
+            "connectionConfig" => &self.connection_config,
+            "credentials" => &self.credentials,
+            "assertionOption" => &self.assertion_option,
+            _ => return false,
+        };
+        // A path can read a value inside the field.
+        let root = field.split('.').next().unwrap_or(field);
+        schemas
+            .get(field)
+            .or_else(|| schemas.get(root))
+            .is_some_and(|s| s.optional.unwrap_or(false) && !s.automated.unwrap_or(false))
     }
 
     /// Returns the refresh margin in ms.
@@ -694,6 +1011,8 @@ impl Catalog {
             let mut p: Provider = serde_norway::from_value(merged)
                 .map_err(|e| Error::Invalid(format!("provider {name}: {e}")))?;
             p.name.clone_from(name);
+            p.read_aws_header();
+            warn_bad_patterns(&p);
             providers.insert(name.clone(), Arc::new(p));
         }
         Ok(Self { providers })
@@ -875,6 +1194,11 @@ fn de_schema_map<'de, D: Deserializer<'de>>(
     Ok(out)
 }
 
+fn de_opt_u64<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<u64>, D::Error> {
+    let v = serde_norway::Value::deserialize(d)?;
+    Ok(scalar_to_string(v).and_then(|s| s.parse().ok()))
+}
+
 fn de_opt_bool<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<bool>, D::Error> {
     let v = serde_norway::Value::deserialize(d)?;
     Ok(match v {
@@ -953,7 +1277,10 @@ mod tests {
         assert_eq!(sig.tolerance_secs, Some(300));
         assert_eq!(slack.routing.len(), 2);
         assert_eq!(slack.routing[0].connection_config, "team.id");
-        assert_eq!(slack.challenge.unwrap().equals, "url_verification");
+        assert_eq!(
+            slack.challenge.unwrap().equals.as_deref(),
+            Some("url_verification")
+        );
         assert!(cat.get("gitlab").unwrap().inbound_webhook.is_none());
     }
 
@@ -1137,6 +1464,9 @@ two-step:
             ("JWT", AuthMode::Jwt, true),
             ("APP", AuthMode::App, true),
             ("OAUTH1", AuthMode::OAuth1, true),
+            ("AWS_SIGV4", AuthMode::AwsSigV4, true),
+            ("MCP_OAUTH2", AuthMode::McpOAuth2, true),
+            ("ATPROTO_OAUTH2", AuthMode::AtprotoOAuth2, true),
             ("TBA", AuthMode::Other("TBA".into()), false),
         ] {
             assert_eq!(AuthMode::parse(s), m);
@@ -1181,6 +1511,8 @@ two-step:
             AuthMode::ApiKey,
             AuthMode::Basic,
             AuthMode::None,
+            AuthMode::McpOAuth2,
+            AuthMode::AtprotoOAuth2,
         ] {
             assert!(c.iter().any(|p| p.auth_mode == mode), "{mode:?}");
         }
@@ -1208,6 +1540,14 @@ two-step:
         };
         let c = Catalog::from_yaml_file(path).unwrap();
         assert!(c.len() > 1_000, "{}", c.len());
+        for p in c.iter() {
+            for (field, schema) in &p.connection_config {
+                if let Some(pattern) = &schema.pattern {
+                    let re = compile_pattern(pattern);
+                    assert!(re.is_ok(), "{} {field}: {pattern}", p.name);
+                }
+            }
+        }
         let supported = c.iter().filter(|p| p.auth_mode.is_supported()).count();
         assert!(supported * 100 / c.len() >= 80, "{supported}");
     }
