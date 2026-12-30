@@ -1723,7 +1723,9 @@ so the app signs in the person and approves each request.
 3. The client sends the browser to `/oauth2/<env>/authorize`. Its
    `client_id` is the https URL of its Client ID Metadata Document. San
    Mateo fetches the document with the SSRF checks of the proxy and no
-   redirect, and checks `client_id` and `redirect_uri`. PKCE S256 and
+   redirect, and checks `client_id` and `redirect_uri`. The redirect URI
+   must be an `https` URL, or an `http` URL of this computer (`localhost`,
+   `127.0.0.1` or `[::1]`). PKCE S256 and
    `resource` are required. San Mateo sends the browser to the login page
    with `request_id` only.
 4. The login page signs in the person and reads the request with
