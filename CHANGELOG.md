@@ -812,6 +812,16 @@ version change can break the API.
   store change is one edit. `san-mateo-sqlite` has a new feature `exec`
   with `DoStore` and its statement API. `san-mateo-workers` exports them
   again: its public paths and its behaviour do not change. ADR 0036.
+- **A pause of all syncs of an integration writes in batches.** `POST
+  /sync/pause` and `POST /sync/start` with no `connection_id` sent one
+  write and one commit for each connection and sync. Now a store changes
+  many states with one statement: up to 1,000 on SQLite and 50 on Postgres.
+  The states do not change. With 8,814 sync states: Postgres 8,814 to 177
+  statements, SQLite 8,814 to 9 statements and 8,814 to 1,332 page writes
+  (`docs/perf/ledger/README.md`). `Store` has the new method
+  `set_syncs_paused`, with a default. When a connection goes away during the
+  request, the error is the same, but other states can be changed than
+  before.
 - **The grant list, the grant tree and the call log make no JSON value for
   each item.** `GET /grants`, `GET /grants/{id}/tree`, `GET /grant/tree`,
   `GET /grants/access` and `GET /grants/{id}/calls` write each item from
