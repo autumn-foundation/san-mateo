@@ -99,6 +99,21 @@ async fn connect_and_proxy_through_the_autumn_stack() {
     );
     assert_eq!(sent.header_value("x-api-key"), Some("user-api-key"));
     assert_eq!(sent.body, br#"{"text":"hi"}"#);
+    // The root path of the provider is mounted too.
+    http.reply(
+        "POST",
+        "https://api.keyed.example.com/",
+        HttpResponse::new(200, "{}"),
+    );
+    client
+        .post("/san-mateo/proxy/")
+        .header("authorization", &bearer(DEV_SECRET))
+        .header("connection-id", &connection_id)
+        .header("provider-config-key", "keyed")
+        .json(&json!({}))
+        .send()
+        .await
+        .assert_status(200);
     // A path parameter reaches the core once.
     let r = api(
         &client,

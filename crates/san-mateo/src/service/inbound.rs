@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 use crate::inbound::{self, InboundRequest, SignatureFacts};
 use crate::model::ConnectionKey;
 use crate::policy::{self, WebhookCheck};
-use crate::provider::InboundWebhook;
+use crate::provider::{InboundWebhook, SignatureAlgorithm, WebhookSharedSecret};
 use crate::secret::Secret;
 use crate::store::{ConnectionFilter, ConnectionRow, IntegrationRow};
 use crate::webhook::{ForwardEvent, WebhookEvent};
@@ -21,7 +21,8 @@ pub const CONNECTION_QUERY: [&str; 2] = ["connectionId", "nangoConnectionId"];
 pub enum InboundReply {
     /// The webhook went to the product backend.
     Accepted(InboundReport),
-    /// The webhook was a URL check. Send this text back.
+    /// The webhook was a URL check. Send this text back. An empty text is a
+    /// 204 with no body.
     Challenge(String),
 }
 
@@ -38,6 +39,8 @@ pub struct InboundReport {
     pub handlers: usize,
     /// The event type, when the provider config tells where it is.
     pub event_type: Option<String>,
+    /// `true` when the provider wants an empty 204 as the reply.
+    pub empty_reply: bool,
 }
 
 /// Returns the payload for one use. With no use after this one
@@ -80,7 +83,7 @@ pub(super) struct PlannedTarget {
     /// The connection. `None` for one event with no connection id.
     pub(super) conn: Option<ConnectionRow>,
     /// The facts of the shared-secret check of this target. `None` when the
-    /// HMAC check of the integration covers the target.
+    /// signature check of the integration covers the target.
     pub(super) facts: Option<SignatureFacts>,
     /// The decision for this target.
     pub(super) check: WebhookCheck,
@@ -105,9 +108,9 @@ pub(super) struct WebhookPlan {
     pub(super) payload: Value,
     /// `true` when the body is JSON.
     pub(super) body_json: bool,
-    /// The facts and the decision of the HMAC check of the integration.
+    /// The algorithm, the facts and the decision of the signature check of the integration.
     /// `None` when the provider has no signature config.
-    pub(super) integration: Option<(SignatureFacts, WebhookCheck)>,
+    pub(super) integration: Option<(SignatureAlgorithm, SignatureFacts, WebhookCheck)>,
     /// The reply to a URL check.
     pub(super) challenge: Option<String>,
     /// How San Mateo found the targets. `None` when it stopped before the
@@ -117,22 +120,33 @@ pub(super) struct WebhookPlan {
     /// failed.
     pub(super) targets: Vec<PlannedTarget>,
     pub(super) event_type: Option<String>,
+    /// `true` when the provider wants an empty 204 as the reply.
+    pub(super) empty_reply: bool,
     /// The error that the webhook route gives. `None` when San Mateo takes
     /// the webhook.
     pub(super) refusal: Option<Error>,
 }
 
+/// Returns the webhook secret of a connection.
+fn connection_secret(conn: &ConnectionRow) -> Option<&str> {
+    conn.metadata
+        .get(inbound::SHARED_SECRET_METADATA)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
 /// Adds the checked targets to the plan. With a provider signature config,
-/// the HMAC check of the integration covers each target. Else each target
+/// the signature check of the integration covers each target. Else each target
 /// gets its shared-secret check, and all are checked before any event goes
 /// out. Returns `false` at the first refused target.
 fn plan_targets(
     plan: &mut WebhookPlan,
     targets: Vec<ConnectionRow>,
     request: &InboundRequest,
+    shared: Option<&WebhookSharedSecret>,
     allow: bool,
 ) -> bool {
-    if let Some((_, check)) = plan.integration {
+    if let Some((_, _, check)) = plan.integration {
         plan.targets
             .extend(targets.into_iter().map(|c| PlannedTarget {
                 conn: Some(c),
@@ -154,11 +168,8 @@ fn plan_targets(
         };
         // Check all connections before any event goes out.
         for conn in conns {
-            let secret = conn
-                .as_ref()
-                .and_then(|c| c.metadata.get(inbound::SHARED_SECRET_METADATA))
-                .and_then(Value::as_str);
-            let facts = inbound::shared_secret_facts(secret, request);
+            let secret = conn.as_ref().and_then(connection_secret);
+            let facts = inbound::shared_secret_facts(shared, secret, request, &plan.payload);
             let check = decide(facts, allow);
             plan.targets.push(PlannedTarget {
                 conn,
@@ -180,8 +191,9 @@ impl SanMateo {
     ///
     /// The steps:
     ///
-    /// 1. With a provider signature config, check the HMAC with the webhook
-    ///    secret of the integration.
+    /// 1. With a provider signature config, check the signature with the
+    ///    webhook secret of the integration, or of the connection when the
+    ///    config has `connection_secret`.
     /// 2. Answer a URL check of the provider.
     /// 3. Find the connections: the `connectionId` query parameter, else
     ///    the routing rules of the provider.
@@ -220,10 +232,12 @@ impl SanMateo {
             mut payload,
             targets,
             event_type,
+            empty_reply,
             ..
         } = plan;
         let mut report = InboundReport {
             event_type: event_type.clone(),
+            empty_reply,
             ..InboundReport::default()
         };
         let last = targets.len().saturating_sub(1);
@@ -314,15 +328,24 @@ impl SanMateo {
             routed_by: None,
             targets: Vec::new(),
             event_type: None,
+            empty_reply: config.empty_reply,
             refusal: None,
         };
 
+        let named = self.named_connection(env, &plan.row, request).await;
         if let Some(sig) = &config.signature {
-            let secret = self.webhook_secret(&plan.row)?;
-            let facts =
-                inbound::hmac_facts(sig, secret.as_ref().map(Secret::expose), request, now_ms);
+            let own = match &named {
+                Some(Ok(conn)) if sig.connection_secret => connection_secret(conn),
+                _ => None,
+            };
+            let shared = match own {
+                Some(_) => None,
+                None => self.webhook_secret(&plan.row)?,
+            };
+            let secret = own.or_else(|| shared.as_ref().map(Secret::expose));
+            let facts = inbound::signature_facts(sig, secret, request, &plan.payload, now_ms);
             let check = decide(facts, allow);
-            plan.integration = Some((facts, check));
+            plan.integration = Some((sig.algorithm, facts, check));
             if check == WebhookCheck::Reject {
                 plan.refusal = Some(Error::WebhookRejected);
                 return Ok(plan);
@@ -331,21 +354,25 @@ impl SanMateo {
         if let Some(reply) = config
             .challenge
             .as_ref()
-            .and_then(|c| inbound::challenge_reply(c, &plan.payload))
+            .and_then(|c| inbound::challenge_reply(c, request, &plan.payload))
         {
             plan.challenge = Some(reply);
             return Ok(plan);
         }
 
         let (routed_by, found) = self
-            .webhook_targets(env, &plan.row, &config, request, &plan.payload)
+            .webhook_targets(env, &plan.row, &config, named, &plan.payload)
             .await;
         plan.routed_by = Some(routed_by);
+        // With no signature, or with a secret for each connection, the caller
+        // is not known yet: an unknown connection gives the same error as a
+        // wrong secret, so the route does not tell which connection ids exist.
+        let caller_known = config.signature.as_ref().is_some_and(|sig| {
+            !sig.connection_secret
+                || matches!(plan.integration, Some((_, _, WebhookCheck::Verified)))
+        });
         let targets = match found {
-            // With no signature, the caller is not known yet: an unknown
-            // connection gives the same error as a wrong secret, so the
-            // route does not tell which connection ids exist.
-            Err(Error::UnknownConnection(_)) if config.signature.is_none() => {
+            Err(Error::UnknownConnection(_)) if !caller_known => {
                 plan.refusal = Some(Error::WebhookRejected);
                 return Ok(plan);
             }
@@ -355,32 +382,47 @@ impl SanMateo {
             }
             other => other?,
         };
-        if !plan_targets(&mut plan, targets, request, allow) {
+        if !plan_targets(
+            &mut plan,
+            targets,
+            request,
+            config.shared_secret.as_ref(),
+            allow,
+        ) {
             return Ok(plan);
         }
         plan.event_type = inbound::event_type(config.event_type.as_ref(), request, &plan.payload);
         Ok(plan)
     }
 
-    /// Finds the connections of an inbound webhook, and tells how.
+    /// Reads the connection that the query of an inbound webhook names.
+    /// `None` when the query names no connection.
+    async fn named_connection(
+        &self,
+        env: &str,
+        row: &IntegrationRow,
+        request: &InboundRequest,
+    ) -> Option<Result<ConnectionRow>> {
+        let id = CONNECTION_QUERY
+            .iter()
+            .find_map(|n| request.query(n))
+            .filter(|id| !id.is_empty())?;
+        let key = ConnectionKey::new(&row.unique_key, id);
+        Some(self.connection_row(env, &key).await)
+    }
+
+    /// Finds the connections of an inbound webhook, and tells how. `named`
+    /// is the connection of the query.
     async fn webhook_targets(
         &self,
         env: &str,
         row: &IntegrationRow,
         config: &InboundWebhook,
-        request: &InboundRequest,
+        named: Option<Result<ConnectionRow>>,
         payload: &Value,
     ) -> (RoutedBy, Result<Vec<ConnectionRow>>) {
-        if let Some(id) = CONNECTION_QUERY
-            .iter()
-            .find_map(|n| request.query(n))
-            .filter(|id| !id.is_empty())
-        {
-            let key = ConnectionKey::new(&row.unique_key, id);
-            return (
-                RoutedBy::Query,
-                self.connection_row(env, &key).await.map(|c| vec![c]),
-            );
+        if let Some(conn) = named {
+            return (RoutedBy::Query, conn.map(|c| vec![c]));
         }
         for route in &config.routing {
             let Some(value) = payload

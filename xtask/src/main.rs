@@ -73,6 +73,9 @@ enum Command {
     /// Follow the README section "Embed the core" in a new cargo project,
     /// run the app and ask it. Needs port 3003.
     QuickstartEmbed(embed::Args),
+    /// Follow the README section "autumn-web" in a new cargo project, run
+    /// the app and ask it. Needs port 3000.
+    QuickstartAutumn(embed::Args),
     /// Check the lock file and the crate versions of the harvest-camel
     /// example workspace.
     #[command(subcommand)]
@@ -182,7 +185,8 @@ fn run(command: Command) -> Result<()> {
         Command::SmokeAutumnApp => smoke::run(&root),
         Command::HarvestWorkflowTwice => workflow::run_twice(&root),
         Command::Quickstart => quickstart::run(&root),
-        Command::QuickstartEmbed(args) => embed::run(&root, &args),
+        Command::QuickstartEmbed(args) => embed::run(&root, &embed::EMBED, &args),
+        Command::QuickstartAutumn(args) => embed::run(&root, &embed::AUTUMN, &args),
         Command::Camel(check) => camel::run(&root, check),
         Command::NangoCatalog(args) => nango::run(&args),
         Command::Verus(args) => verus::run(&root, &args),

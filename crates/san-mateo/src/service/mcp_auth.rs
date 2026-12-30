@@ -366,6 +366,28 @@ fn pkce_text_ok(v: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
 }
 
+/// Returns `true` for a redirect URI that a client can use: `https`, or
+/// `http` to this computer (MCP 2026-07-28, "Communication Security").
+///
+/// Any person can be a client, and the app sends the browser to this URI
+/// after its decision. So the list has the permitted schemes only. With a
+/// `javascript:` URI, the client runs a script in the page of the app.
+fn redirect_uri_ok(uri: &str) -> bool {
+    let Ok(url) = url::Url::parse(uri) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => match url.host() {
+            Some(url::Host::Domain(d)) => d == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 /// Adds query pairs to a URL.
 fn with_query(base: &str, pairs: &[(&str, &str)]) -> Result<String> {
     let mut url = url::Url::parse(base).map_err(|_| invalid("the URL is not valid"))?;
@@ -548,9 +570,14 @@ impl SanMateo {
             .redirect_uri
             .ok_or_else(|| invalid("redirect_uri is required"))?;
         let doc = self.client_doc(&client_id).await?;
-        if !doc.redirect_uris.contains(&redirect_uri) || url::Url::parse(&redirect_uri).is_err() {
+        if !doc.redirect_uris.contains(&redirect_uri) {
             return Err(invalid(
                 "redirect_uri is not in the client metadata document",
+            ));
+        }
+        if !redirect_uri_ok(&redirect_uri) {
+            return Err(invalid(
+                "redirect_uri must be an https URL, or an http URL of localhost or a loopback address",
             ));
         }
         let iss = self.mcp_issuer(env);

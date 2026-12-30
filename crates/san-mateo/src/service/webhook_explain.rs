@@ -14,6 +14,7 @@ use super::inbound::RoutedBy;
 use crate::error::Result;
 use crate::inbound::{InboundRequest, SignatureFacts};
 use crate::policy::WebhookCheck;
+use crate::provider::SignatureAlgorithm;
 
 /// The result of an inbound webhook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -31,11 +32,23 @@ pub enum WebhookOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignatureMode {
-    /// An HMAC-SHA256 signature with the webhook secret of the integration.
+    /// An HMAC-SHA256 signature. The key is the webhook secret of the
+    /// integration, or of the connection when the provider config says so.
     Hmac,
+    /// An Ed25519 signature. The webhook secret is the public key.
+    Ed25519,
     /// The `webhookSecret` of the connection metadata, in a header or the
     /// query.
     SharedSecret,
+}
+
+impl From<SignatureAlgorithm> for SignatureMode {
+    fn from(a: SignatureAlgorithm) -> Self {
+        match a {
+            SignatureAlgorithm::HmacSha256 => Self::Hmac,
+            SignatureAlgorithm::Ed25519 => Self::Ed25519,
+        }
+    }
 }
 
 /// The decision of one signature check: [`WebhookCheck`] as text.
@@ -97,8 +110,8 @@ impl SignatureExplain {
 pub struct TargetExplain {
     /// The connection id. `None` for one event with no connection id.
     pub connection_id: Option<String>,
-    /// The shared-secret check of this connection. `None` when the HMAC
-    /// check of the integration covers it.
+    /// The shared-secret check of this connection. `None` when the
+    /// signature check of the integration covers it.
     pub check: Option<SignatureExplain>,
     /// `true` when the forward event has `unverified: true`.
     pub unverified: bool,
@@ -120,7 +133,7 @@ pub struct WebhookExplain {
     pub refusal: Option<ExplainRefusal>,
     /// The reply to a URL check. `None` unless `challenge`.
     pub challenge: Option<String>,
-    /// The HMAC check of the integration. `None` when the provider has no
+    /// The signature check of the integration. `None` when the provider has no
     /// signature config.
     pub signature: Option<SignatureExplain>,
     /// How San Mateo found the connections. `None` when it stopped before
@@ -199,7 +212,7 @@ impl SanMateo {
             challenge: plan.challenge,
             signature: plan
                 .integration
-                .map(|(f, c)| SignatureExplain::new(SignatureMode::Hmac, f, c)),
+                .map(|(a, f, c)| SignatureExplain::new(a.into(), f, c)),
             routed_by: plan.routed_by,
             connections,
             event_type: plan.event_type,

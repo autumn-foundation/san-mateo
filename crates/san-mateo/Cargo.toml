@@ -20,13 +20,13 @@ axum = { version = "0.8", default-features = false, features = ["json", "query",
 aes-gcm.workspace = true
 base64.workspace = true
 chrono.workspace = true
+fancy-regex.workspace = true
 futures.workspace = true
 hex.workspace = true
 hmac.workspace = true
 http.workspace = true
 percent-encoding.workspace = true
 rand.workspace = true
-regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
@@ -57,7 +57,9 @@ schemars = { version = "1.2", optional = true }
 # Feature `rustcrypto`: pure Rust signatures. `rsa` 0.10 has the
 # constant-time fix of RUSTSEC-2023-0071.
 rsa = { version = "0.10", optional = true, default-features = false, features = ["std", "encoding", "pkcs1v15"] }
-p256 = { version = "0.14", optional = true, default-features = false, features = ["alloc", "ecdsa"] }
+p256 = { version = "0.14", optional = true, default-features = false, features = ["alloc", "ecdsa", "pem"] }
+p384 = { version = "0.14", optional = true, default-features = false, features = ["alloc", "ecdsa", "pem"] }
+ed25519-dalek = { version = "3", optional = true, default-features = false, features = ["alloc"] }
 
 # A Worker runs `wasm32-unknown-unknown`. Randomness and time come from
 # JavaScript there (ADR 0028).
@@ -77,7 +79,7 @@ reqwest = ["dep:reqwest", "dep:rustls", "dep:webpki-roots", "aws-lc"]
 # Signatures with aws-lc-rs.
 aws-lc = ["dep:aws-lc-rs", "dep:rustls-pki-types"]
 # Signatures in pure Rust, for WebAssembly hosts (ADR 0028).
-rustcrypto = ["dep:rsa", "dep:p256"]
+rustcrypto = ["dep:rsa", "dep:p256", "dep:p384", "dep:ed25519-dalek"]
 # Syncs and actions as WASM guests (ADR 0032). It needs Rust 1.97, the
 # minimum of wasmtime 50. Off by default.
 wasm-functions = ["dep:autumn-harvest-wasm"]
@@ -151,6 +153,11 @@ harness = false
 
 [[bench]]
 name = "grant_mcp"
+harness = false
+
+# A workload for a profiler, not a clock benchmark. `cargo xtask bench mcp_session`.
+[[bench]]
+name = "mcp_session"
 harness = false
 
 # A workload for a profiler, not a clock benchmark. `cargo xtask bench sync_run`.

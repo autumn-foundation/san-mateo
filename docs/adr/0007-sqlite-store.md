@@ -53,6 +53,32 @@ version matches the harvest-camel lock file.
 `MemoryStore` and `PgStore` run. The concurrency tests of the Postgres store
 have SQLite twins. These tests need no service, so they run in every CI run.
 
+## Text that one store cannot hold
+
+Added 2026-12-28, issue #222.
+
+JSON text can have the character U+0000. SQLite stores it. Postgres `TEXT`
+and `JSONB` cannot. So a value that worked in development on SQLite gave
+500 in production on Postgres.
+
+- Each store refuses a row with U+0000 in a text, with `Error::Invalid`
+  (400). The checks are in `store/text.rs`, and the conformance suite has a
+  case for each row. A new field of a row does not compile until it is in
+  the list of checked fields or in the list of other fields.
+- A lookup with U+0000 finds nothing. No stored text can have it.
+- A bad record id refuses the full batch, as a missing id does. The sync
+  then fails, and its error names the record. To skip the record instead
+  loses data with no sign of it.
+- San Mateo puts U+FFFD in place of U+0000 where a refusal loses more than
+  the character: the call log of the grants, the last error of a sync, and
+  an old SQLite row that a refresh or a reconnect writes again.
+- Sealed values are base64 text, so record data and credentials can have
+  the character.
+
+The alternative was an escaped form in Postgres. Each SQL filter, the JSON
+operators and the route table (ADR 0037) then need the same escape, for a
+character that real data almost never has.
+
 ## Results
 
 - Good: an app embeds San Mateo with one file and no server.

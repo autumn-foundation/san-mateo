@@ -34,12 +34,39 @@ fn the_document_is_openapi_3_1_with_the_crate_version() {
     assert!(s["components"]["securitySchemes"]["bearerAuth"].is_object());
 }
 
+/// The routes with their own path in the document. The root route of a proxy
+/// (`/proxy/`) is `/proxy/{path}` with an empty path, so the document has
+/// one path for both.
+fn documented_routes() -> impl Iterator<Item = &'static san_mateo::api::RouteSpec> {
+    san_mateo::api::ROUTES
+        .iter()
+        .filter(|r| !r.path.ends_with('/'))
+}
+
+#[test]
+fn each_proxy_route_has_a_root_route_with_the_same_scope() {
+    let routes = san_mateo::api::ROUTES;
+    let mut roots: Vec<_> = routes.iter().filter(|r| r.path.ends_with('/')).collect();
+    for r in routes {
+        let Some(root) = r.path.strip_suffix("{*path}") else {
+            continue;
+        };
+        let at = roots
+            .iter()
+            .position(|x| x.path == root)
+            .unwrap_or_else(|| panic!("{} has no route for {root}", r.path));
+        let x = roots.remove(at);
+        assert_eq!((x.method, x.scope), (r.method, r.scope), "{root}");
+    }
+    assert!(roots.is_empty(), "no path route for {roots:?}");
+}
+
 #[test]
 fn each_route_is_in_the_document_and_no_other_path_is() {
     let s = spec();
     let paths = s["paths"].as_object().expect("paths");
     let mut want = BTreeSet::new();
-    for r in san_mateo::api::ROUTES {
+    for r in documented_routes() {
         for m in methods(r.method) {
             want.insert((r.path.replace("{*path}", "{path}"), m));
         }
@@ -62,7 +89,7 @@ fn each_route_is_in_the_document_and_no_other_path_is() {
 fn the_security_of_each_operation_matches_the_route_list() {
     let s = spec();
     let global = s["security"].clone();
-    for r in san_mateo::api::ROUTES {
+    for r in documented_routes() {
         let path = r.path.replace("{*path}", "{path}");
         for m in methods(r.method) {
             let op = &s["paths"][&path][&m];

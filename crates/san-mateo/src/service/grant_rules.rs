@@ -218,6 +218,26 @@ pub(super) fn overrides_method(request: &ProxyRequest) -> bool {
         .is_ok_and(|url| url.query_pairs().any(|(k, v)| differs(&k, &v)))
 }
 
+/// The headers that name another object to read, in the form of
+/// [`override_name`]: the copy source of S3, Google Cloud Storage and Azure
+/// Blob Storage, and the rename source of Azure Data Lake.
+const COPY_SOURCES: [&str; 4] = [
+    "x_amz_copy_source",
+    "x_goog_copy_source",
+    "x_ms_copy_source",
+    "x_ms_rename_source",
+];
+
+/// Returns `true` when `request` reads another object than its path names.
+/// The path list of a grant does not see that object, so a grant with a
+/// path list refuses the call.
+pub(super) fn reads_other_path(request: &ProxyRequest) -> bool {
+    request
+        .headers
+        .iter()
+        .any(|(name, _)| COPY_SOURCES.contains(&override_name(name).as_str()))
+}
+
 /// Gives each literal segment text one id, from 2 up. The wildcards are
 /// [`SEG_ONE`] and [`SEG_REST`].
 #[derive(Default)]
@@ -287,7 +307,10 @@ pub enum GrantCall<'a> {
     Proxy {
         /// The HTTP method.
         method: &'a str,
-        /// The path, without the query string.
+        /// The path, without the query string. Only
+        /// [`crate::SanMateo::grant_preflight_call`] also takes a path with
+        /// one: it cuts the query, and refuses one that asks for another
+        /// method.
         path: Option<&'a str>,
     },
     /// A tool (action) call. It counts as a call that can change
@@ -437,18 +460,22 @@ fn dedup_keep_order(list: &mut Vec<String>) {
 /// The rules of a child integration, narrowed from `parent` by `asked`.
 ///
 /// An omitted rule of the request keeps the rule of the parent. Write
-/// access needs both. Methods: those that both allow. Paths: each asked
+/// access needs both. Methods: those that both allow, and only the read
+/// methods when the child has no write access, because [`checked_rules`]
+/// refuses a read grant that names another one. Paths: each asked
 /// pattern that a pattern of the parent covers. Tools: those that both
 /// name, and none when the parent names none. Rate: the fewer calls in the
 /// longer window. The proxy checks each grant of the chain at each call,
 /// so the rules of the parent bind the child whatever the child stores.
 #[must_use]
 pub fn narrow_rules(parent: &GrantIntegration, asked: &GrantIntegration) -> GrantIntegration {
+    let write = parent.write && asked.write;
     let methods = match (&parent.methods, &asked.methods) {
         (None, None) => None,
         (p, a) => Some(mask_names(grant_narrow_methods(
             methods_mask(p.as_deref()),
             methods_mask(a.as_deref()),
+            write,
         ))),
     };
     let paths = match (&parent.paths, &asked.paths) {
@@ -471,7 +498,7 @@ pub fn narrow_rules(parent: &GrantIntegration, asked: &GrantIntegration) -> Gran
     };
     GrantIntegration {
         key: asked.key.clone(),
-        write: parent.write && asked.write,
+        write,
         methods,
         paths,
         tools,
@@ -871,7 +898,8 @@ mod tests {
         );
         // An omitted rule keeps the rule of the parent.
         let kept = narrow_rules(&parent, &GrantIntegration::new("k", false));
-        assert_eq!(kept.methods, parent.methods);
+        // A read child keeps only the read methods of that rule.
+        assert_eq!(kept.methods, s(&["GET"]));
         assert_eq!(kept.paths, parent.paths);
         assert_eq!(kept.tools, parent.tools);
         assert_eq!(kept.rate, parent.rate);
@@ -881,6 +909,11 @@ mod tests {
         assert_eq!(narrow_rules(&open, &asked).tools, None);
         assert_eq!(narrow_rules(&open, &asked).paths, asked.paths);
         assert_eq!(narrow_rules(&open, &open), open);
+        // A read parent gives a write request its read methods only.
+        let read = GrantIntegration::new("k", false);
+        assert_eq!(narrow_rules(&read, &asked).methods, s(&[]));
+        assert_eq!(narrow_rules(&read, &parent).methods, s(&["GET"]));
+        assert_eq!(narrow_rules(&open, &read).methods, None);
     }
 
     #[test]

@@ -21,6 +21,8 @@
 //! page of the environment. The retry is the same call: the proxy finds the
 //! approval by the call itself.
 
+use std::sync::LazyLock;
+
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, Request, header};
@@ -108,7 +110,7 @@ fn tools() -> Value {
                 "properties": {
                     "integration": {"type": "string", "description": "The integration key."},
                     "method": {"type": "string", "description": "The HTTP method. Default GET."},
-                    "path": {"type": "string", "description": "The provider path, to check the path rules of the grant too."},
+                    "path": {"type": "string", "description": "The provider path, with or without its query string, to check the path rules of the grant too."},
                     "tool": {"type": "string", "description": "A tool name, to check a tool call instead of a proxy call."},
                     "goal": {"type": "string", "maxLength": MAX_GOAL_CHARS, "description": GOAL_DESCRIPTION},
                     "intent": {"type": "string", "maxLength": MAX_INTENT_CHARS, "description": INTENT_DESCRIPTION},
@@ -590,10 +592,17 @@ fn initialize(params: &Value) -> Value {
     json!({
         "protocolVersion": version,
         "capabilities": {"tools": {"listChanged": false}},
-        "serverInfo": {"name": "san-mateo-grant", "version": env!("CARGO_PKG_VERSION")},
+        "serverInfo": {"name": SERVER, "version": env!("CARGO_PKG_VERSION")},
         "instructions": INSTRUCTIONS,
     })
 }
+
+/// The name of the server.
+const SERVER: &str = "san-mateo-grant";
+
+/// The JSON array of [`tools`] as text. The tools are constants, so the text
+/// is made one time.
+static LISTED: LazyLock<String> = LazyLock::new(|| tools()["tools"].to_string());
 
 const INSTRUCTIONS: &str = "Call the provider APIs of one end user through a San Mateo grant. The grant sets which integrations you can call and which of them you can write to.";
 
@@ -621,11 +630,11 @@ pub(super) async fn post_grant_mcp(
         ("initialize", false) => Ok(initialize(&env.params)),
         ("ping", false) => Ok(json!({})),
         ("server/discover", _) => Ok(mcp_protocol::discover(INSTRUCTIONS)),
-        ("tools/list", _) => Ok(tools()),
+        ("tools/list", _) => return Ok(mcp_protocol::finish_tools(&env, SERVER, &LISTED)),
         ("tools/call", _) => call_tool(&rest, token, &env).await,
         (other, _) => Err(mcp_protocol::unknown_method(other)),
     };
-    Ok(mcp_protocol::finish(&env, "san-mateo-grant", result))
+    Ok(mcp_protocol::finish(&env, SERVER, result))
 }
 
 #[cfg(test)]

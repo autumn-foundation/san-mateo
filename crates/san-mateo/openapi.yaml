@@ -58,7 +58,9 @@ paths:
       summary: Returns the connections that need a reconnect, a refresh or a review.
       description: >-
         Gives the health state of each connection, worst first: `exhausted`
-        (refresh stopped; make a reconnect session), `failing` (a refresh
+        (refresh stopped; make a reconnect session), `lapsed` (the stored
+        token is expired and no refresh can renew it, for example with no
+        refresh token; make a reconnect session), `failing` (a refresh
         failed; `failure_days_left` days of failures make it exhausted),
         `expired` (the stored token is expired; the next read refreshes it),
         `idle` (no caller read the credentials for `idle_days` days). Only
@@ -92,12 +94,13 @@ paths:
                       idle_days: { type: [integer, "null"] }
                       counts:
                         type: object
-                        required: [healthy, idle, expired, failing, exhausted]
+                        required: [healthy, idle, expired, failing, lapsed, exhausted]
                         properties:
                           healthy: { type: integer }
                           idle: { type: integer }
                           expired: { type: integer }
                           failing: { type: integer }
+                          lapsed: { type: integer }
                           exhausted: { type: integer }
                       attention:
                         type: array
@@ -108,7 +111,7 @@ paths:
                             connection_id: { type: string }
                             provider_config_key: { type: string }
                             provider: { type: string }
-                            state: { type: string, enum: [idle, expired, failing, exhausted] }
+                            state: { type: string, enum: [idle, expired, failing, lapsed, exhausted] }
                             next_step: { type: string, enum: [review, refresh, watch, reconnect] }
                             refresh_attempts: { type: integer }
                             failure_days_left: { type: integer }
@@ -206,7 +209,16 @@ paths:
                     of a GitHub App. `own_callback`: `"true"` gives the
                     integration its own OAuth callback URL,
                     `/oauth/callback/{key}`. Another value than `"true"` or
-                    `"false"` gives 400.
+                    `"false"` gives 400. For `MCP_OAUTH2`: `mcp_issuer` is
+                    the issuer of the authorization server that the
+                    `client_id` belongs to, `mcp_dynamic_registration`
+                    (`"true"` or `"false"`, the default) permits dynamic
+                    client registration, and `mcp_client_name` is the name
+                    that the authorization server shows. For
+                    `ATPROTO_OAUTH2`: `atproto_client_name` is the name that
+                    the sign-in server shows, `atproto_dns_url` is the
+                    DNS-over-HTTPS resolver of the handles, and
+                    `atproto_plc_url` is the directory of `did:plc`.
                   additionalProperties: { type: string }
                 allow_unverified_webhooks: { type: boolean, description: Forward provider webhooks that San Mateo cannot check. }
       responses:
@@ -267,7 +279,16 @@ paths:
                     of a GitHub App. `own_callback`: `"true"` gives the
                     integration its own OAuth callback URL,
                     `/oauth/callback/{key}`. Another value than `"true"` or
-                    `"false"` gives 400.
+                    `"false"` gives 400. For `MCP_OAUTH2`: `mcp_issuer` is
+                    the issuer of the authorization server that the
+                    `client_id` belongs to, `mcp_dynamic_registration`
+                    (`"true"` or `"false"`, the default) permits dynamic
+                    client registration, and `mcp_client_name` is the name
+                    that the authorization server shows. For
+                    `ATPROTO_OAUTH2`: `atproto_client_name` is the name that
+                    the sign-in server shows, `atproto_dns_url` is the
+                    DNS-over-HTTPS resolver of the handles, and
+                    `atproto_plc_url` is the directory of `did:plc`.
                   additionalProperties: { type: string }
                 allow_unverified_webhooks: { type: boolean, description: Forward provider webhooks that San Mateo cannot check. }
       responses:
@@ -472,7 +493,7 @@ paths:
     get:
       tags: [Connect]
       operationId: oauthConnect
-      summary: Starts an OAUTH2, OAUTH1 or APP (GitHub App install) flow. Replies 302 to the provider.
+      summary: Starts an OAUTH2, MCP_OAUTH2, ATPROTO_OAUTH2, OAUTH1 or APP (GitHub App install) flow. Replies 302 to the provider.
       security: []
       parameters:
         - $ref: "#/components/parameters/IntegrationKey"
@@ -493,7 +514,13 @@ paths:
           description: >-
             Redirect to the provider. The `Set-Cookie` header binds the flow
             to this browser (`HttpOnly`, `SameSite=Lax`, path
-            `/oauth/callback`). The callback requires the cookie.
+            `/oauth/callback`). The callback requires the cookie. For
+            `MCP_OAUTH2`, San Mateo first discovers the authorization server.
+            A failure gives 502 `discovery_failed` or
+            `client_registration_failed`. For `ATPROTO_OAUTH2`,
+            `params[handle]` is a handle, a DID or the URL of a server. A
+            failure gives 502 `discovery_failed`, or `authorization_failed`
+            when the server refuses the pushed request.
           headers:
             Set-Cookie: { schema: { type: string } }
         "400": { $ref: "#/components/responses/BrowserError" }
@@ -586,6 +613,126 @@ paths:
         "403": { $ref: "#/components/responses/ResultPageError" }
         "404": { $ref: "#/components/responses/ResultPageError" }
         "502": { $ref: "#/components/responses/ResultPageError" }
+  /oauth/callback/{key}/{issuer_tag}:
+    get:
+      tags: [Connect]
+      operationId: oauthCallbackOfIssuer
+      summary: The OAuth redirect of one authorization server of an MCP_OAUTH2 integration.
+      description: >-
+        The same as `GET /oauth/callback`, for one authorization server. An
+        `MCP_OAUTH2` flow with the published client document or with a
+        dynamic client ends here. It ends only a flow with that issuer, so a
+        hostile server does not get a code of another one (ADR 0064).
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/IntegrationKey"
+        - name: issuer_tag
+          in: path
+          required: true
+          description: The first 32 hex characters of the SHA-256 of the issuer.
+          schema: { type: string, pattern: "^[0-9a-f]{32}$" }
+        - { name: code, in: query, schema: { type: string } }
+        - { name: iss, in: query, description: The issuer (RFC 9207)., schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+        - { name: error, in: query, schema: { type: string } }
+        - name: sm_returned
+          in: query
+          description: Set by the redirect to the server URL. It stops a second redirect.
+          schema: { type: string }
+      responses:
+        "200":
+          description: The result page.
+          content:
+            text/html:
+              schema: { type: string }
+        "302":
+          description: >-
+            Redirect to the callback of the server URL, with the same query
+            and `sm_returned=1`.
+        "400": { $ref: "#/components/responses/ResultPageError" }
+        "401": { $ref: "#/components/responses/ResultPageError" }
+        "403": { $ref: "#/components/responses/ResultPageError" }
+        "404": { $ref: "#/components/responses/ResultPageError" }
+        "502": { $ref: "#/components/responses/ResultPageError" }
+  /oauth/client/{env}/{key}:
+    get:
+      tags: [Connect]
+      operationId: oauthAtprotoClientDocument
+      summary: The OAuth client metadata document of an ATPROTO_OAUTH2 integration.
+      description: >-
+        The sign-in server of an AT Protocol account gets the client of San
+        Mateo here. The URL is the `client_id`. The document has the public
+        key of the client and no secret.
+      security: []
+      parameters:
+        - name: env
+          in: path
+          required: true
+          description: The environment name.
+          schema: { type: string }
+        - $ref: "#/components/parameters/IntegrationKey"
+      responses:
+        "200":
+          description: The client metadata.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [client_id, client_name, redirect_uris, scope, jwks, dpop_bound_access_tokens]
+                properties:
+                  client_id: { type: string, format: uri }
+                  client_name: { type: string }
+                  client_uri: { type: string }
+                  application_type: { type: string, enum: [web, native] }
+                  redirect_uris: { type: array, items: { type: string } }
+                  grant_types: { type: array, items: { type: string } }
+                  response_types: { type: array, items: { type: string } }
+                  scope: { type: string }
+                  token_endpoint_auth_method: { type: string, enum: [private_key_jwt] }
+                  token_endpoint_auth_signing_alg: { type: string, enum: [ES256] }
+                  dpop_bound_access_tokens: { type: boolean }
+                  jwks: { type: object }
+        "404": { $ref: "#/components/responses/Error" }
+  /oauth/client/{env}/{key}/{issuer_tag}:
+    get:
+      tags: [Connect]
+      operationId: oauthClientDocument
+      summary: The OAuth client metadata document of an MCP_OAUTH2 integration.
+      description: >-
+        An authorization server that reads client metadata documents gets the
+        client of San Mateo here. The URL is the `client_id`. The document
+        has no secret.
+      security: []
+      parameters:
+        - name: env
+          in: path
+          required: true
+          description: The environment name.
+          schema: { type: string }
+        - $ref: "#/components/parameters/IntegrationKey"
+        - name: issuer_tag
+          in: path
+          required: true
+          description: The first 32 hex characters of the SHA-256 of the issuer.
+          schema: { type: string, pattern: "^[0-9a-f]{32}$" }
+      responses:
+        "200":
+          description: The client metadata.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [client_id, client_name, redirect_uris]
+                properties:
+                  client_id: { type: string, format: uri }
+                  client_name: { type: string }
+                  client_uri: { type: string }
+                  application_type: { type: string, enum: [web, native] }
+                  redirect_uris: { type: array, items: { type: string } }
+                  grant_types: { type: array, items: { type: string } }
+                  response_types: { type: array, items: { type: string } }
+                  token_endpoint_auth_method: { type: string }
+        "404": { $ref: "#/components/responses/Error" }
   /oauth2/auth/{key}:
     post:
       tags: [Connect]
@@ -667,6 +814,36 @@ paths:
               description: The credential fields of the provider, and connection_config.
               additionalProperties: true
               properties:
+                connection_config: { type: object }
+      responses:
+        "200": { $ref: "#/components/responses/AuthResult" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+  /auth/aws-sigv4/{key}:
+    post:
+      tags: [Connect]
+      operationId: connectAwsSigV4
+      summary: Makes an AWS_SIGV4 connection.
+      description: >-
+        When the integration has a client id, send `role_arn`. San Mateo
+        assumes the role, and refuses a role that does not require the
+        external ID (`aws_external_id` of `GET /connect/session`). Else send
+        `access_key_id` and `secret_access_key`.
+      security: [{ connectSession: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IntegrationKey"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                role_arn: { type: string }
+                access_key_id: { type: string }
+                secret_access_key: { type: string }
+                session_token: { type: string }
                 connection_config: { type: object }
       responses:
         "200": { $ref: "#/components/responses/AuthResult" }
@@ -896,7 +1073,7 @@ paths:
       - name: path
         in: path
         required: true
-        description: The upstream path. San Mateo adds the provider base URL.
+        description: The upstream path. San Mateo adds the provider base URL. It can be empty, for the root path of the provider.
         schema: { type: string }
       - $ref: "#/components/parameters/ConnectionIdHeader"
       - $ref: "#/components/parameters/ProviderConfigKeyHeader"
@@ -1004,7 +1181,7 @@ paths:
       - name: path
         in: path
         required: true
-        description: The upstream path, as for `/proxy/{path}`.
+        description: The upstream path, as for `/proxy/{path}`. It can be empty.
         schema: { type: string }
       - $ref: "#/components/parameters/ConnectionIdHeader"
       - $ref: "#/components/parameters/ProviderConfigKeyHeader"
@@ -1386,10 +1563,13 @@ paths:
       description: |
         The provider sends its webhooks to this URL. There is no secret key:
         the signature check is the auth. With a provider signature config,
-        San Mateo checks the HMAC with the webhook secret of the integration.
-        Else it checks the `webhookSecret` of the connection metadata, sent
-        in `X-Nango-Webhook-Secret` or the `nangoWebhookSecret` query
-        parameter. A wrong or stale signature is always refused. A webhook
+        San Mateo checks the signature with the webhook secret of the
+        integration. For Zendesk and Stripe, the `webhookSecret` in the
+        metadata of the connection that `connectionId` names comes first.
+        With no signature config, San Mateo checks that `webhookSecret`
+        against the place that the provider uses (the Telegram header, the
+        `clientState` of Microsoft Graph), `X-Nango-Webhook-Secret` or the
+        `nangoWebhookSecret` query parameter. A wrong or stale signature is always refused. A webhook
         with no signature or no secret goes through only when the
         integration has `allow_unverified_webhooks`. San Mateo then sends a
         `forward` event to the environment webhook URLs.
@@ -1429,6 +1609,8 @@ paths:
                   success: { type: boolean }
             text/plain:
               schema: { type: string }
+        "204":
+          description: As for 200, for a provider that wants an empty reply (Discord).
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
@@ -1975,7 +2157,7 @@ paths:
               properties:
                 integration: { type: string }
                 method: { type: string, default: GET }
-                path: { type: string, description: "The provider path. Omitted: the path rules are not checked." }
+                path: { type: string, description: "The provider path, with or without its query string. The path rules do not read the query. Omitted: the path rules are not checked." }
                 tool: { type: string, description: "A tool name. Not with path." }
                 goal: { type: string, maxLength: 500 }
                 intent: { type: string, maxLength: 255 }
@@ -2415,7 +2597,7 @@ paths:
       operationId: listGrantCalls
       x-scope: "environment:grants:read"
       summary: Lists the call log of a grant, newest first.
-      description: Each call, allowed or refused, has an entry. An entry never holds a body, a header or a query string.
+      description: Each call, allowed or refused, has an entry, also when the caller hangs up before the reply. An entry never holds a body, a header or a query string.
       responses:
         "200":
           description: The calls.
@@ -2829,7 +3011,7 @@ paths:
       - name: path
         in: path
         required: true
-        description: The upstream path. San Mateo adds the provider base URL.
+        description: The upstream path. San Mateo adds the provider base URL. It can be empty, for the root path of the provider.
         schema: { type: string }
       - name: Retries
         in: header
@@ -3069,8 +3251,9 @@ paths:
       description: |
         `client_id` is the https URL of a client metadata document. San
         Mateo fetches it with the SSRF checks of the proxy and no redirect.
-        The document must name the same `client_id` and list `redirect_uri`.
-        A bad client or redirect URI gives 400. Another bad parameter sends
+        The document must name the same `client_id` and list `redirect_uri`,
+        which must be an `https` URL or an `http` URL of `localhost` or a
+        loopback address. A bad client or redirect URI gives 400. Another bad parameter sends
         the browser back to the client with `error`, `state` and `iss`. A
         good request goes to the login page of the app with `request_id`.
       parameters:
@@ -3469,7 +3652,9 @@ components:
                   - { type: string }
                   - { type: array, items: { type: string } }
               provider_config_key: { type: string }
-              metadata: { type: object }
+              metadata:
+                type: object
+                description: A key or a text with the character U+0000 gives 400 `invalid_body`.
     Syncs:
       required: true
       content:
@@ -3603,7 +3788,7 @@ components:
                         name: { type: string }
                         value: { type: string }
                         source: { type: string, enum: [provider, auth, caller] }
-                  signature: { type: [string, "null"], enum: [oauth1, null] }
+                  signature: { type: [string, "null"], enum: [oauth1, aws-sigv4, null] }
                   refresh_first: { type: boolean, description: "False when a refresh is due but cannot start after a failed refresh." }
                   refresh_on_401: { type: boolean, description: "False when a refresh cannot start after a failed refresh." }
                   idempotent: { type: boolean }
@@ -3758,7 +3943,7 @@ components:
       type: object
       required: [mode, secret_set, signature_present, signature_valid, fresh, check]
       properties:
-        mode: { type: string, enum: [hmac, shared_secret] }
+        mode: { type: string, enum: [hmac, ed25519, shared_secret] }
         secret_set: { type: boolean }
         signature_present: { type: boolean }
         signature_valid: { type: boolean }
@@ -3954,7 +4139,9 @@ components:
         connection_id: { type: [string, "null"] }
         method: { type: string }
         path: { type: string }
-        status: { type: [integer, "null"] }
+        status:
+          type: [integer, "null"]
+          description: The status of the provider. Null when San Mateo did not see the final reply. The call did not go out, it failed on the network, or the caller hung up first. In the last two cases the provider possibly did the call.
         verdict:
           type: string
           enum: [allow, revoked, expired, other_end_user, no_integration, read_only, exhausted, no_purpose, policy_denied, policy_unavailable, method, path, tool, rate_limited, approval_pending, approval_denied, invalid_request]
@@ -4087,12 +4274,17 @@ components:
         tags: { $ref: "#/components/schemas/Tags" }
         webhook_url_override: { type: [string, "null"] }
         expires_at: { type: string, format: date-time }
+        aws_external_id:
+          type: string
+          description: >-
+            The external ID that the IAM role of the end user must require.
+            Only when an integration of the session assumes a role.
     Credentials:
       type: object
       required: [type]
       description: Nango-compatible credentials. The fields depend on `type`.
       properties:
-        type: { type: string, enum: [OAUTH2, OAUTH2_CC, API_KEY, BASIC, NONE] }
+        type: { type: string, enum: [OAUTH2, OAUTH2_CC, API_KEY, BASIC, NONE, TWO_STEP, JWT, APP, OAUTH1, AWS_SIGV4, MCP_OAUTH2, ATPROTO_OAUTH2] }
       additionalProperties: true
     ConnectionSummary:
       type: object

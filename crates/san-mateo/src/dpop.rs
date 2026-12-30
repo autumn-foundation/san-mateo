@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::clock::{Clock, Entropy};
 use crate::error::{Error, Result};
-use crate::jwt::{Jwt, PublicJwk};
+use crate::jwt::{Es256Key, Jwt, PublicJwk};
 use crate::policy::{
     DPOP_ACCEPT, DPOP_MAX_AGE_MS, DPOP_NOT_SIGNED, DPOP_SKEW_MS, DPOP_WRONG_REQUEST,
     dpop_proof_check,
@@ -32,6 +32,10 @@ use crate::secret::Secret;
 pub const DPOP_HEADER: &str = "DPoP";
 /// The `typ` of a DPoP proof.
 pub const DPOP_TYP: &str = "dpop+jwt";
+/// The reply header with the nonce for the next proof.
+pub const DPOP_NONCE_HEADER: &str = "DPoP-Nonce";
+/// The error code of a server that wants a proof with its nonce.
+pub const USE_DPOP_NONCE: &str = "use_dpop_nonce";
 /// The algorithms of a DPoP proof that San Mateo checks.
 pub const DPOP_ALGS: [&str; 2] = ["ES256", "RS256"];
 /// The longest `jti` that San Mateo takes.
@@ -147,10 +151,20 @@ pub fn check_proof(
     }
 }
 
-/// A key that makes DPoP proofs for a client: an RSA key for RS256.
+/// The private part of a [`DpopKey`].
+#[derive(Clone)]
+enum Signer {
+    /// A PEM RSA key.
+    Rs256(Secret),
+    /// A P-256 key.
+    Es256(Es256Key),
+}
+
+/// A key that makes DPoP proofs for a client: an RSA key for RS256, or a
+/// P-256 key for ES256.
 #[derive(Clone)]
 pub struct DpopKey {
-    pem: Secret,
+    signer: Signer,
     jwk: Value,
     jkt: String,
     clock: Arc<dyn Clock>,
@@ -191,8 +205,27 @@ impl DpopKey {
         }
         Ok(Self {
             jkt: public.thumbprint().to_owned(),
-            pem,
+            signer: Signer::Rs256(pem),
             jwk,
+            clock,
+            entropy,
+        })
+    }
+
+    /// Makes a key from a P-256 private key: the base64url of its 32 bytes,
+    /// as the `d` of a JWK. The clock gives `iat`, and the entropy gives
+    /// `jti`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a value that is not a P-256 private key.
+    pub fn from_p256(d: &Secret, clock: Arc<dyn Clock>, entropy: Arc<dyn Entropy>) -> Result<Self> {
+        let key = Es256Key::from_secret(d)
+            .ok_or_else(|| Error::Invalid("the DPoP key is not a P-256 private key".to_owned()))?;
+        Ok(Self {
+            jkt: key.thumbprint().to_owned(),
+            jwk: key.jwk().clone(),
+            signer: Signer::Es256(key),
             clock,
             entropy,
         })
@@ -217,21 +250,48 @@ impl DpopKey {
     ///
     /// [`Error::Invalid`] when the key does not sign.
     pub fn proof(&self, method: &str, url: &str, token: &str) -> Result<String> {
-        let header = json!({"typ": DPOP_TYP, "alg": "RS256", "jwk": self.jwk});
+        self.proof_with(method, url, Some(token), None)
+    }
+
+    /// Makes a proof for one request. A token endpoint request has no
+    /// `token`. `nonce` is the last `DPoP-Nonce` of the server (RFC 9449,
+    /// sections 8 and 9).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::proof`].
+    pub fn proof_with(
+        &self,
+        method: &str,
+        url: &str,
+        token: Option<&str>,
+        nonce: Option<&str>,
+    ) -> Result<String> {
         let htu = normalize_htu(url).unwrap_or_else(|| url.to_owned());
-        let claims = json!({
+        let mut claims = json!({
             "jti": self.entropy.hex(16),
             "htm": method.to_ascii_uppercase(),
             "htu": htu,
             "iat": self.clock.now_ms() / 1000,
-            "ath": token_hash(token),
         });
+        if let Some(token) = token {
+            claims["ath"] = token_hash(token).into();
+        }
+        if let Some(nonce) = nonce {
+            claims["nonce"] = nonce.into();
+        }
+        let mut header = json!({"typ": DPOP_TYP, "jwk": self.jwk});
+        let pem = match &self.signer {
+            Signer::Es256(key) => return key.sign(header, &claims),
+            Signer::Rs256(pem) => pem,
+        };
+        header["alg"] = "RS256".into();
         let input = format!(
             "{}.{}",
             URL_SAFE_NO_PAD.encode(header.to_string()),
             URL_SAFE_NO_PAD.encode(claims.to_string())
         );
-        let sig = crate::sig::rs256_sign(self.pem.expose(), input.as_bytes())
+        let sig = crate::sig::rs256_sign(pem.expose(), input.as_bytes())
             .map_err(|_| Error::Invalid("the DPoP key does not sign".to_owned()))?;
         Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig)))
     }
@@ -418,5 +478,42 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_p256_key_makes_proofs_with_a_nonce() {
+        let made = Es256Key::first(|_| rand::random()).unwrap();
+        let clock = Arc::new(ManualClock::new(crate::clock::from_ms(NOW)));
+        let key = DpopKey::from_p256(
+            made.secret(),
+            clock.clone(),
+            Arc::new(SeqEntropy::default()),
+        )
+        .unwrap();
+        let urls = urls();
+        let p = key.proof("GET", URL, "smg_t").unwrap();
+        let checked = check_proof(&p, &request(&urls, "smg_t")).unwrap();
+        assert_eq!(checked.jkt, key.jkt());
+        assert_eq!(Jwt::parse(&p).unwrap().claim_str("nonce"), None);
+        // A token endpoint proof: no `ath`, with the nonce of the server.
+        let p = key.proof_with("GET", URL, None, Some("n-1")).unwrap();
+        let at_token = ProofRequest {
+            token: None,
+            ..request(&urls, "smg_t")
+        };
+        assert!(check_proof(&p, &at_token).is_ok());
+        let jwt = Jwt::parse(&p).unwrap();
+        assert_eq!(jwt.claim_str("nonce"), Some("n-1"));
+        assert_eq!(jwt.header_str("alg"), Some("ES256"));
+        // The private part is in no output.
+        assert!(key.jwk().get("d").is_none());
+        assert!(!format!("{key:?} {made:?}").contains(made.secret().expose()));
+        for bad in ["", "AAAA", "not base64!"] {
+            let bad = Secret::new(bad.to_owned());
+            assert!(
+                DpopKey::from_p256(&bad, clock.clone(), Arc::new(SeqEntropy::default())).is_err()
+            );
+        }
+        assert!(Es256Key::first(|_| [0; 32]).is_err());
     }
 }
