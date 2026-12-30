@@ -55,6 +55,11 @@ cargo xtask camel msrv
 - A release is `cargo xtask release`, run by hand. Never add a release or
   publish job, or a publish token, to CI. The PyPI upload is
   `cargo xtask python publish`, also by hand.
+- A changelog entry is a new file in `changelog.d/` (see its README). Do
+  not edit `CHANGELOG.md`: only `cargo xtask changelog` writes there,
+  before a release.
+- Do not list bench or ledger workloads in `docs/xtask.md`. Describe a
+  workload in the header of its bench source.
 - The Python bindings wrap the Rust API. Do not change the core for them.
   A new binding needs a Python test. `.py` files go only in the package
   and its tests (ADR 0019).

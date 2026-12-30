@@ -2,7 +2,7 @@
 
 All notable changes to the San Mateo crates are in this file. The crates
 use [Semantic Versioning](https://semver.org/). Before 1.0, a minor
-version change can break the API.
+version change can break the API. New entries go in `changelog.d/`.
 
 ## Unreleased
 

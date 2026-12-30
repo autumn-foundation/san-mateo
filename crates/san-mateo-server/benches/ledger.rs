@@ -30,6 +30,8 @@
 //!   `sm_connections` indexes.
 //! - The reads with a `(time, id)` cursor: record pages, record prunes and
 //!   the audit export. See `ledger/cursor_reads.rs`.
+//! - `grants`: grant calls, `GET /grant`, `POST /grant/check` and the
+//!   connection list of an end user.
 //! - `grant reads` and `security events`: the reads of the grants of an end
 //!   user (`ledger/grant_reads.rs`).
 //! - `refresh sweep`: one hour of refresh ticks, with expired tokens that
