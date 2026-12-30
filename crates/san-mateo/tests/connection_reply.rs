@@ -14,6 +14,20 @@ use san_mateo::{NewIntegration, Registry};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
+/// Providers that the shared test catalog does not have.
+const MORE: &str = r"
+notes:
+    auth_mode: MCP_OAUTH2
+    proxy:
+        base_url: https://mcp.notes.example.com/mcp
+social:
+    auth_mode: ATPROTO_OAUTH2
+aws:
+    auth_mode: AWS_SIGV4
+    proxy:
+        base_url: https://sts.amazonaws.com
+";
+
 /// The body of a call that must succeed.
 async fn call(h: &Harness, method: &str, uri: &str, body: &Value) -> String {
     let req = Request::builder()
@@ -37,7 +51,7 @@ async fn call(h: &Harness, method: &str, uri: &str, body: &Value) -> String {
 
 /// A harness with an integration of `provider`.
 async fn harness_for(provider: &str) -> Harness {
-    let h = harness_with(Registry::new());
+    let h = harness_with_catalog(Registry::new(), &format!("{CATALOG}{MORE}"));
     let new = NewIntegration {
         unique_key: provider.to_owned(),
         provider: provider.to_owned(),
@@ -173,6 +187,67 @@ async fn a_two_step_connection_has_exact_bytes() {
         "nested": {"b": 1},
     });
     check("twostep", &full, &full, &hidden).await;
+}
+
+/// The plain reply has no secret of the dynamic client.
+#[tokio::test]
+async fn an_mcp_connection_has_exact_bytes() {
+    let full = json!({
+        "type": "MCP_OAUTH2",
+        "access_token": "at",
+        "refresh_token": "rt",
+        "expires_at": "2033-05-18T03:33:20Z",
+        "raw": {"refresh_token": "rt", "scope": "a", "client_secret": "raw"},
+        "client": {
+            "registration": "dynamic",
+            "issuer": "https://auth.notes.example.com",
+            "resource": "https://mcp.notes.example.com/mcp",
+            "client_id": "dyn-1",
+            "client_secret": "cs",
+            "auth_method": "client_secret_post",
+        },
+    });
+    let mut hidden = full.clone();
+    hidden["raw"] = json!({"scope": "a", "client_secret": "raw"});
+    hidden.as_object_mut().unwrap().remove("refresh_token");
+    let client = hidden["client"].as_object_mut().unwrap();
+    client.remove("client_secret");
+    check("notes", &full, &full, &hidden).await;
+}
+
+/// The plain reply has no private key of the `DPoP` proofs.
+#[tokio::test]
+async fn an_atproto_connection_has_exact_bytes() {
+    let full = json!({
+        "type": "ATPROTO_OAUTH2",
+        "access_token": "at",
+        "refresh_token": "rt",
+        "expires_at": "2033-05-18T03:33:20Z",
+        "raw": {"refresh_token": "rt", "scope": "atproto"},
+        "did": "did:web:alice.example.com",
+        "pds_url": "https://pds.example.com",
+        "issuer": "https://entry.example.com",
+        "client_id": "https://sm.example.com/c",
+        "dpop_key": "key",
+    });
+    let mut hidden = full.clone();
+    hidden["raw"] = json!({"scope": "atproto"});
+    let fields = hidden.as_object_mut().unwrap();
+    fields.remove("refresh_token");
+    fields.remove("dpop_key");
+    check("social", &full, &full, &hidden).await;
+}
+
+#[tokio::test]
+async fn an_aws_connection_has_exact_bytes() {
+    let keys = json!({
+        "type": "AWS_SIGV4",
+        "access_key_id": "id",
+        "secret_access_key": "s",
+        "session_token": "st",
+        "expires_at": "2033-05-18T03:33:20Z",
+    });
+    check("aws", &keys, &keys, &keys).await;
 }
 
 #[tokio::test]

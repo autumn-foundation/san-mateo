@@ -38,7 +38,7 @@ pub(super) fn check_model(model: &str) -> Result<()> {
     if model.is_empty() || model.len() > 255 {
         return Err(invalid("the model name must be 1 to 255 chars"));
     }
-    Ok(())
+    crate::store::check_text("the model name", model)
 }
 
 /// The key of the record metadata in each record of a page.

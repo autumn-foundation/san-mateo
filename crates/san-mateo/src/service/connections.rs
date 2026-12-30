@@ -12,6 +12,7 @@
 //! A refresh runs in a task of the service. When the caller goes away, the
 //! task still writes the new tokens.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -126,10 +127,15 @@ fn list_metadata(v: Value) -> Map<String, Value> {
 pub(super) fn refreshable(c: &Credentials) -> bool {
     match c {
         Credentials::OAuth2(o) => o.refresh_token.as_ref().is_some_and(|t| !t.is_empty()),
+        Credentials::McpOAuth2(m) => {
+            m.client.is_some() && m.refresh_token.as_ref().is_some_and(|t| !t.is_empty())
+        }
+        Credentials::AtprotoOAuth2(a) => a.refresh_token.as_ref().is_some_and(|t| !t.is_empty()),
         Credentials::OAuth2ClientCredentials(_)
         | Credentials::TwoStep(_)
         | Credentials::Jwt(_)
         | Credentials::App(_) => true,
+        Credentials::AwsSigV4(c) => c.role_arn.is_some(),
         _ => false,
     }
 }
@@ -692,8 +698,68 @@ impl SanMateo {
             return Ok(Write::Superseded);
         }
         change(&mut row);
-        let stored = self.inner.store.update_connection(&row).await?;
+        let stored = self
+            .inner
+            .store
+            .update_connection(&row.without_nul())
+            .await?;
         Ok(stored.map_or(Write::Lost, |r| Write::Stored(Box::new(r))))
+    }
+
+    /// Gets a new OAuth 2.0 token with the refresh token.
+    async fn oauth2_refresh_credentials(
+        &self,
+        row: &ConnectionRow,
+        provider: &Provider,
+        old: &OAuth2Credentials,
+    ) -> Result<Credentials> {
+        let cfg = as_map(&row.connection_config);
+        let refresh_token = old
+            .refresh_token
+            .as_ref()
+            .ok_or_else(|| invalid("the connection has no refresh token"))?;
+        let integration = self
+            .integration_row(&row.environment, &row.provider_config_key)
+            .await?;
+        let vars = json!({ "connectionConfig": cfg });
+        let url = provider
+            .refresh_url
+            .as_deref()
+            .or_else(|| provider.token_url_for(&AuthMode::OAuth2))
+            .ok_or_else(|| {
+                Error::Internal(format!("provider {} has no token URL", provider.name))
+            })?;
+        let url = crate::template::render_url(url, &vars)?;
+        crate::proxy::check_upstream(&url, None, false, &self.inner.config.proxy)?;
+        // `refresh_params` can render to nothing. The token parameters
+        // do not take their place then.
+        let token_params = if provider.refresh_params.is_empty() {
+            provider.render_params(&provider.token_params, &vars)?
+        } else {
+            BTreeMap::new()
+        };
+        let params = crate::oauth2::refresh_params(
+            refresh_token.expose(),
+            &provider.render_params(&provider.refresh_params, &vars)?,
+            &token_params,
+        );
+        let client_id = integration.client_id.clone().unwrap_or_default();
+        let client_secret = self.client_secret(&integration)?.unwrap_or_default();
+        let request = crate::oauth2::token_request(
+            provider,
+            &url,
+            &client_id,
+            client_secret.expose(),
+            params,
+        );
+        let reply = self.token_call(request, provider, "refresh_failed").await?;
+        Ok(Credentials::OAuth2(OAuth2Credentials {
+            access_token: reply.access_token,
+            // A provider that does not rotate the refresh token gives none.
+            refresh_token: reply.refresh_token.or_else(|| old.refresh_token.clone()),
+            expires_at: reply.expires_at,
+            raw: reply.raw,
+        }))
     }
 
     /// Asks the provider for new credentials.
@@ -705,49 +771,10 @@ impl SanMateo {
     ) -> Result<Credentials> {
         let cfg = as_map(&row.connection_config);
         match creds {
-            Credentials::OAuth2(old) => {
-                let refresh_token = old
-                    .refresh_token
-                    .as_ref()
-                    .ok_or_else(|| invalid("the connection has no refresh token"))?;
-                let integration = self
-                    .integration_row(&row.environment, &row.provider_config_key)
-                    .await?;
-                let vars = json!({ "connectionConfig": cfg });
-                let url = provider
-                    .refresh_url
-                    .as_deref()
-                    .or_else(|| provider.token_url_for(&AuthMode::OAuth2))
-                    .ok_or_else(|| {
-                        Error::Internal(format!("provider {} has no token URL", provider.name))
-                    })?;
-                let url = crate::template::render_url(url, &vars)?;
-                crate::proxy::check_upstream(&url, None, false, &self.inner.config.proxy)?;
-                let render = |m: &std::collections::BTreeMap<String, String>| -> Result<std::collections::BTreeMap<String, String>> {
-                    m.iter().map(|(k, v)| Ok((k.clone(), crate::template::render(v, &vars)?))).collect()
-                };
-                let params = crate::oauth2::refresh_params(
-                    refresh_token.expose(),
-                    &render(&provider.refresh_params)?,
-                    &render(&provider.token_params)?,
-                );
-                let client_id = integration.client_id.clone().unwrap_or_default();
-                let client_secret = self.client_secret(&integration)?.unwrap_or_default();
-                let request = crate::oauth2::token_request(
-                    provider,
-                    &url,
-                    &client_id,
-                    client_secret.expose(),
-                    params,
-                );
-                let reply = self.token_call(request, provider, "refresh_failed").await?;
-                Ok(Credentials::OAuth2(OAuth2Credentials {
-                    access_token: reply.access_token,
-                    // A provider that does not rotate the refresh token gives none.
-                    refresh_token: reply.refresh_token.or_else(|| old.refresh_token.clone()),
-                    expires_at: reply.expires_at,
-                    raw: reply.raw,
-                }))
+            Credentials::OAuth2(old) => self.oauth2_refresh_credentials(row, provider, old).await,
+            Credentials::McpOAuth2(old) => self.mcp_refresh_credentials(row, provider, old).await,
+            Credentials::AtprotoOAuth2(old) => {
+                self.atproto_refresh_credentials(row, provider, old).await
             }
             Credentials::OAuth2ClientCredentials(old) => {
                 let integration = self
@@ -767,8 +794,19 @@ impl SanMateo {
                 Ok(Credentials::OAuth2ClientCredentials(fresh))
             }
             Credentials::TwoStep(old) => {
-                self.two_step_credentials(provider, &cfg, old.fields.clone(), "refresh_failed")
-                    .await
+                let integration = self
+                    .integration_row(&row.environment, &row.provider_config_key)
+                    .await?;
+                let (fresh, _) = self
+                    .two_step_credentials(
+                        provider,
+                        &integration,
+                        &cfg,
+                        old.fields.clone(),
+                        "refresh_failed",
+                    )
+                    .await?;
+                Ok(fresh)
             }
             Credentials::Jwt(old) => self.jwt_credentials(provider, &cfg, old.fields.clone()),
             Credentials::App(_) => {
@@ -776,6 +814,13 @@ impl SanMateo {
                     .integration_row(&row.environment, &row.provider_config_key)
                     .await?;
                 self.app_credentials(provider, &integration, &cfg, "refresh_failed")
+                    .await
+            }
+            Credentials::AwsSigV4(old) => {
+                let integration = self
+                    .integration_row(&row.environment, &row.provider_config_key)
+                    .await?;
+                self.aws_refresh(&integration, &row.connection_id, old)
                     .await
             }
             _ => Err(invalid("these credentials do not refresh")),
@@ -974,7 +1019,7 @@ impl SanMateo {
         }
         let marked = ConnectionRow {
             refreshable: false,
-            ..row.clone()
+            ..row.clone().without_nul()
         };
         if let Err(e) = self.inner.store.update_connection(&marked).await {
             tracing::warn!(code = e.code(), "the sweep did not mark a connection");

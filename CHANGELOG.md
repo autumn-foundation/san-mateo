@@ -8,6 +8,81 @@ version change can break the API.
 
 ### Added
 
+- **Webhooks from Notion, Linear, Sentry, Zendesk, Stripe, Telegram,
+  Discord and Microsoft Graph.** The built-in providers check the webhook
+  signature, answer the URL check, and find the connection and the event
+  type. The `inbound_webhook` block takes Ed25519 signatures, a header with the send
+  time and many signatures, a send time in the body, in milliseconds or in
+  RFC 3339, a secret for each connection, a secret in the body, a URL check
+  in the query and an empty 204 reply. The new sync `GraphSubscription`
+  makes a Microsoft Graph subscription for each connection and renews it.
+  See "Provider webhooks" in the README. ADR 0063.
+- **Sign-in with an AT Protocol account.** New auth mode `ATPROTO_OAUTH2` and
+  built-in providers `bluesky` and `atproto`. The end user gives a handle, a
+  DID or a server URL. San Mateo finds the server of the account, signs the
+  end user in with PAR, PKCE and DPoP, keeps the session and refreshes it. It
+  publishes its client document at `/oauth/client/{env}/{key}`, so there is
+  no client to register. The proxy sends each call to the server of the
+  account with a DPoP proof. The enums `AuthMode` and `Credentials` have the
+  new variant `AtprotoOAuth2`: a `match` on them needs a new arm. New module
+  `atproto`, `SanMateo::oauth_start_flow` (the URL and the browser binding of
+  a flow), `DpopKey::from_p256` and `DpopKey::proof_with` (ES256 and nonces),
+  and `policy::atproto_session_check` (proved with Verus). ADR 0066.
+- **Sign-in to remote MCP servers.** New auth mode `MCP_OAUTH2` and built-in
+  provider `mcp-generic`. San Mateo discovers the authorization server of an
+  MCP server, signs the end user in with PKCE and `resource`, keeps the token
+  and refreshes it. The client is the one of the integration (pinned with
+  `custom.mcp_issuer`), else a client document that San Mateo publishes at
+  `/oauth/client/{env}/{key}/{issuer_tag}`, else a dynamic registration when
+  `custom.mcp_dynamic_registration` is `"true"` (default off). Each
+  authorization server has its own callback,
+  `/oauth/callback/{key}/{issuer_tag}`. In this mode `/proxy/` sends to the
+  exact server URL. The enums `AuthMode` and `Credentials` have the new
+  variant `McpOAuth2`: a `match` on them needs a new arm. New module
+  `discovery`, `oauth2::client_request`, `policy::iss_accepted` and
+  `policy::oauth_client_choice` (proved with Verus). ADR 0064.
+- **Signed token requests.** San Mateo signs the token that some
+  `TWO_STEP` providers of the Nango catalog need: `${token}` (Google
+  service accounts, Salesforce JWT, ServiceNow JWT) and the `assertion`
+  block of type `jwt` (Apple Business Manager, Microsoft with a
+  certificate, NetSuite client credentials, Workday Adaptive Planning,
+  Epic, eClinicalWorks, ModMed). Before, no person could connect them. New
+  algorithms: `RS384`, `PS256`, `ES256` and `ES384`, next to `RS256` and
+  `HS256`. `JWT` providers use them too, so Apple App Store connects. An
+  `alg` that San Mateo does not know is an error now, not HS256. San Mateo
+  also reads `assertion_option`, `integration_config` (the developer sets
+  these values on the integration), `additional_steps`,
+  `token_request_method` and, for `TWO_STEP`, `token_response_metadata`.
+  `tokens::JwtAlg` has new variants. SAML assertions (SAP SuccessFactors)
+  are not signed: the form asks for one. ADR 0012. (#225)
+- **AWS, Google Cloud and Azure.** New auth mode `AWS_SIGV4`: San Mateo
+  assumes an IAM role of the end user, or takes access keys, and signs each
+  proxy call (`POST /auth/aws-sigv4/{key}`, `SanMateo::connect_aws_sigv4`,
+  `aws::Signer`). A role must require the external ID that the connect page
+  shows. New providers: `aws-sigv4`, `aws-s3`, `aws-bedrock`,
+  `aws-iam-sigv4`, `google-cloud`, `google-cloud-storage`,
+  `google-service-account`, `google-cloud-service-account`, `azure`,
+  `azure-user`, `azure-certificate`, `azure-blob-storage` and
+  `azure-blob-storage-cc`. The Nango header template `awsSigV4(...)` works
+  too. A grant with a path list refuses a copy source header, such as
+  `x-amz-copy-source`. `AuthMode`, `Credentials` and `Provider` have a new
+  variant or field. ADR 0065.
+- **24 providers in the built-in catalog.** OAuth: `gmail`,
+  `google-drive`, `google-docs`, `google-sheets`, `outlook`, `sharepoint`,
+  `canva`, `cloudflare`, `figma`, `pagerduty-oauth`, `sentry`, `supabase`
+  and `zoom`. API key: `brave-search`, `exa`, `firecrawl`, `fly-machines`,
+  `gemini`, `mistral`, `openrouter`, `sprites`, `telegram` and `typesafe`.
+  Basic: `jira-scoped`, for a Jira API token with scopes, which does not
+  work with `jira-basic`. The entries come from the provider docs. The
+  tests use a fake transport, not a live account.
+- **Zendesk refresh tokens.** The `zendesk` token request sends
+  `expires_in` and `refresh_token_expires_in`. Without them, a Zendesk
+  OAuth client from before 2026-04-30 gets no refresh token. A connection
+  from before this change has no refresh token: the user must connect
+  again before Zendesk ends the old tokens (at the latest 2027-04-01). An
+  integration with no scopes now asks for `read`.
+- **Pagination ends at `results="false"`.** Link pagination stops at a next
+  link with `results="false"`, which Sentry sends on the last page.
 - **Integration delete impact.** `GET /integrations/{key}/delete-impact`
   (scope `environment:integrations:delete`, MCP tool
   `integrations_delete_impact`, `SanMateo::integration_delete_impact`)
@@ -102,6 +177,58 @@ version change can break the API.
 
 ### Fixed
 
+- **A catalog pattern with a look-ahead checks its values.** Each
+  connection with a value for such a field got 500 `server_error`. In the
+  Nango catalog these are the hostnames of `salesforce`,
+  `salesforce-sandbox` and `salesforce-cc`. Now the patterns run on
+  `fancy-regex`, and a value that costs too many match steps is refused.
+  The catalog load logs a warning with the provider, the field and the
+  pattern for a pattern that is not valid. That Nango pattern permits each
+  domain, so a hostname from an end user also needs `*.salesforce.com` in
+  the allowed hosts (ADR 0004). The host check now skips a URL that does
+  not read the value. Before, the allowed hosts had no effect for a
+  provider whose base URL comes from the token reply. (#245)
+- **An empty optional field does not stop a connection.** A token request,
+  a signed JWT or an authorization URL with a value from an optional
+  catalog field (`optional: true`) failed with `missing value` when the
+  person left the field empty. Now San Mateo leaves out that header,
+  parameter or claim, as the proxy does. A missing value of another kind
+  stays an error. New `Provider::render_params`. (#246)
+- **An empty optional field does not stop a connection.** A browser form
+  sends each empty field. When such a field sets the host of a provider
+  URL, for example "Login host" of Salesforce, the connect flow refused
+  the empty value with 400 `invalid_body`. Now an empty or null value in
+  the connection config of a connect call is the same as a value not sent:
+  the catalog default or the normal host applies, and the connection does
+  not store the empty value. An import with an empty or null host value
+  also works. The host rule for all other values does not change. (#244)
+- **Overlapping calls do not pass the rate window of a grant.** A call
+  that other calls overtook, for example while it waited for the policy
+  engine, set the window back to one use. Then the grant sent more calls
+  than its `rate`. Now such a call counts in the window that it finds
+  (`policy::rate_window_charge`, proved with Verus), and the charge reads
+  the time after the policy engine replies. `rate` is not in a release
+  yet. (#196)
+- **The health report asks for a reconnect when no refresh can help.**
+  `GET /health/connections` gave `expired` and the step `refresh` for an
+  expired token with no refresh token, but no read and no sweep can renew
+  it. Now such a connection has the new state `lapsed` and the step
+  `reconnect`, and it comes before `failing`. `counts` has the new field
+  `lapsed`. A row from before the `refreshable` column shows as `expired`
+  until the refresh sweep corrects it. `HealthState::Lapsed` and
+  `HealthCounts::lapsed` are new, so a `match` or a struct literal needs
+  them. `policy::connection_health` has the new argument `refreshable`,
+  and `HEALTH_EXHAUSTED` is now 5. (#216)
+- **U+0000 in stored text.** Postgres cannot hold the character U+0000 in a
+  text, so a value with it gave 500 `store_error` there and worked on
+  SQLite. Now each store refuses it: a write gives 400 `invalid_body` with
+  the name of the field, and a lookup with it finds nothing. A record id
+  with U+0000 still fails its batch, and the sync error now names the
+  record. Record data and credentials can have the character, because San
+  Mateo seals them. A SQLite row from before this rule stays readable, and
+  a refresh puts U+FFFD in its place. New `store::check_text`,
+  `store::check_records` and `check_text` on each row: a custom `Store`
+  must call them to pass the conformance suite. ADR 0007. (#222)
 - **The connect form asks only for what the provider needs.** The form
   marked each credential field as required and ignored the field rules of
   the catalog. A person with one API key could not submit the form of a
@@ -125,6 +252,15 @@ version change can break the API.
   (`bad header value`), and the proxy routes dropped such a header of the
   provider, for example a `Content-Disposition` with `résumé.pdf`. Now both
   accept it with each `http` 1.x release.
+- **A grant call whose client hangs up is in the call log.** The entry came
+  after the reply of the provider, in the task of the request, and the
+  server drops that task when the client goes away. Thus the write of an
+  agent with a short time-out reached the provider, but `GET
+  /grants/{id}/calls` and `GET /audit/ocsf` did not show it. Now a task
+  that `SanMateo::flush` waits for writes the entry when the call ends or
+  its caller drops it. A hang-up still stops the call to the provider, and
+  no retry goes out. The entry then has the verdict and a null `status`: the
+  provider possibly did the call. A tool runs to its end. (#190)
 - **A callback URL on another host or path connects again.** In an
   environment whose OAuth callback URL (`SAN_MATEO_<ENV>_CALLBACK_URL`,
   `callback_url`) is not below the server URL, each `OAUTH2`, `OAUTH1` and
@@ -156,6 +292,12 @@ version change can break the API.
   its own statement: up to some hundred for one page. Now it sends one
   statement for each level of the longest grant chain. The events do not
   change. New `Store::get_grants`, with a default for a store of your own.
+- **The grant check reads a path with a query string as the proxy does.**
+  `POST /grant/check` compared the query string with the path rules, so
+  `/issues?state=open` got `grant_path` while the grant proxy allowed the
+  call. Now the rules see the path only. A query that asks for another
+  method, for example `?_method=DELETE`, gives `grant_method`, as in the
+  proxy. The `path` of the check is not in a release yet. (#197)
 - **A read child of a grant names only the read methods.** A child grant
   or an exchanged grant with read access kept `POST` in `methods` when its
   parent had it. `POST /grants/narrow` then refused the
@@ -165,6 +307,12 @@ version change can break the API.
   `policy::grant_narrow_methods` takes the write access of the child, and
   the Verus spec proves the rule. Method lists are not in a release yet.
   (#198)
+- **HubSpot sign-ins and refreshes work after 2027-02-16.** HubSpot stops
+  its OAuth v1 API on that day, and the built-in entry `hubspot` used the
+  token URL `/oauth/v1/token`. Now it uses `/oauth/2026-03/token`. A
+  refresh reads the URL from the catalog, so a stored connection uses the
+  new URL at its next refresh. Update before that day. A catalog file of
+  your own that has a `hubspot` entry needs the same change.
 
 ### Security
 
@@ -301,6 +449,17 @@ version change can break the API.
 
 ### Upgrade
 
+- The built-in `notion`, `linear`, `zendesk`, `stripe` and `discord`
+  providers now check the signature of the provider. They no longer take the
+  `webhookSecret` of the connection in `X-Nango-Webhook-Secret`, in
+  `X-San-Mateo-Webhook-Secret` or in the query. Set the webhook secret that
+  the provider gives (README, "Provider webhooks").
+- In Rust, `inbound::hmac_facts` is now `inbound::signature_facts`, and it,
+  `shared_secret_facts`, `signed_bytes` and `challenge_reply` have new
+  parameters. The fields of `provider::WebhookChallenge` are optional.
+  `WebhookSignature`, `InboundWebhook` and `InboundReport` have new fields.
+  An empty `InboundReply::Challenge` is a 204. `SignatureMode` has the new
+  variant `Ed25519`.
 - If a provider in your integration list is not one that you trust, give
   each other `OAUTH2` integration its own callback URL. Register
   `<callback URL>/<integration key>` at the provider, set
@@ -633,8 +792,8 @@ version change can break the API.
   `POST /connections` copied each field into a JSON value, then wrote the
   value and dropped it. Now they write the reply from the connection. The
   replies keep their bytes, and refresh tokens stay hidden as before.
-  `cargo xtask bench connection_read`: instructions -32.9 %, heap blocks
-  -47.6 %, heap bytes -37.5 % (`docs/perf/connection_read/README.md`).
+  `cargo xtask bench connection_read`: instructions -33.6 %, heap blocks
+  -49.1 %, heap bytes -37.4 % (`docs/perf/connection_read/README.md`).
 - **The grant list, the grant tree and the call log make no JSON value for
   each item.** `GET /grants`, `GET /grants/{id}/tree`, `GET /grant/tree`,
   `GET /grants/access` and `GET /grants/{id}/calls` write each item from
@@ -801,6 +960,12 @@ version change can break the API.
   builds the index again, with a short lock on `sm_connections`. Stored
   rows start as refreshable, and the sweep corrects at most 100 a tick.
   ADR 0059.
+- **`san-mateo keys` reads only the start of each sealed value on
+  Postgres.** The count of the values of a key read all of each large
+  record to find the key id in its first characters. In the ledger profile
+  at 8,000 connections, with records of 0.3 to 100 KB, the command goes
+  from 50,039 to 22,809 buffers. `san-mateo reseal` ends with the same
+  count. No schema change.
 - **A small record prune no longer scans the records table on Postgres.**
   `PATCH /records/prune` joined its due records again to `sm_records`, with
   a scan of the records of all connections. `PgStore` now updates the rows

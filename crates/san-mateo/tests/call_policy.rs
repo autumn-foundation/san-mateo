@@ -19,10 +19,11 @@ use san_mateo::caller::{GrantCaller, ProviderCaller};
 use san_mateo::clock::ManualClock;
 use san_mateo::functions::Registry;
 use san_mateo::service::{GrantCall, GrantSpec, SanMateoBuilder};
-use san_mateo::store::{ApprovalMode, GrantIntegration};
+use san_mateo::store::{ApprovalMode, GrantIntegration, RateWindow};
 use san_mateo::transport::{HttpResponse, HttpTransport, MemoryTransport};
 use san_mateo::{CallPurpose, Error, MemoryStore, ProxyRequest, policy};
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use tower::ServiceExt as _;
 
 const PDP: &str = "https://pdp.example.com/access/v1/evaluation";
@@ -636,4 +637,143 @@ async fn the_grant_route_refuses_a_dot_segment() {
     }
     assert!(pdp_bodies(&h).is_empty());
     assert!(h.http.requests_to(NOTES).is_empty());
+}
+
+/// An engine that holds each call whose intent is `wait` until
+/// [`Gate::open`] lets it go. It permits each call.
+struct Gate {
+    held: tokio::sync::Semaphore,
+    open: tokio::sync::Semaphore,
+}
+
+#[async_trait]
+impl CallPolicy for Gate {
+    async fn decide(&self, call: &PolicyCall) -> Result<PolicyDecision, PolicyError> {
+        if call.intent.as_deref() == Some("wait") {
+            self.held.add_permits(1);
+            self.open.acquire().await.unwrap().forget();
+        }
+        Ok(PolicyDecision::Permit)
+    }
+}
+
+/// Issue 196: a call that waits in the policy engine, and that other calls
+/// overtake, counts in the rate window that they opened. It does not open
+/// the window again. The gap of 90 s is longer than the clock slack of the
+/// window, so the charge must also read the time after the wait.
+#[tokio::test]
+async fn an_overtaken_call_does_not_open_the_rate_window_again() {
+    for gap_secs in [0, 1, 90] {
+        let gate = Arc::new(Gate {
+            held: tokio::sync::Semaphore::new(0),
+            open: tokio::sync::Semaphore::new(0),
+        });
+        let engine = gate.clone();
+        let h = hooked(move |b| b.call_policy(engine)).await;
+        let mut integration = GrantIntegration::new("crm", false);
+        integration.rate = Some(RateWindow {
+            calls: 2,
+            window_ms: 80_000,
+        });
+        let created = h
+            .san
+            .create_grant(
+                "dev",
+                GrantSpec {
+                    display_name: "agent".to_owned(),
+                    end_user_id: "user-1".to_owned(),
+                    integrations: vec![integration],
+                    expires_in_ms: 86_400_000,
+                    max_uses: None,
+                    require_purpose: false,
+                    approval: ApprovalMode::None,
+                    require_dpop: false,
+                    dpop_jkt: None,
+                },
+            )
+            .await
+            .unwrap();
+        let token = created.token.expose().to_owned();
+        let send = |intent: &'static str| {
+            let (san, token) = (h.san.clone(), token.clone());
+            async move {
+                let mut req = ProxyRequest::new("GET", "/v3/notes");
+                req.purpose = CallPurpose::new("goal", intent);
+                match san.grant_proxy(&token, "crm", req).await {
+                    Ok(_) => "ok",
+                    Err(e) => e.code(),
+                }
+            }
+        };
+        let first = tokio::spawn(send("wait"));
+        gate.held.acquire().await.unwrap().forget();
+        h.clock.advance(chrono::Duration::seconds(gap_secs));
+        let mut replies = Vec::new();
+        for _ in 0..3 {
+            replies.push(send("go").await);
+        }
+        gate.open.add_permits(1);
+        replies.push(first.await.unwrap());
+        for _ in 0..2 {
+            replies.push(send("go").await);
+        }
+        let limited = "grant_rate_limited";
+        assert_eq!(
+            replies,
+            ["ok", "ok", limited, limited, limited, limited],
+            "gap {gap_secs} s"
+        );
+        assert_eq!(uses(&h, created.grant.id).await, 2);
+    }
+}
+
+/// A policy engine that is slow and then gives `decision`.
+struct SlowEngine {
+    asked: Arc<Semaphore>,
+    go: Arc<Semaphore>,
+    decision: PolicyDecision,
+}
+
+#[async_trait]
+impl CallPolicy for SlowEngine {
+    async fn decide(&self, _call: &PolicyCall) -> Result<PolicyDecision, PolicyError> {
+        self.asked.add_permits(1);
+        self.go.acquire().await.unwrap().forget();
+        Ok(self.decision)
+    }
+}
+
+/// The agent hangs up while the hook decides (issue 190). The checks go on,
+/// so the call log has the real verdict, also of a refused call. The call
+/// does not go out.
+#[tokio::test]
+async fn a_hang_up_during_the_checks_logs_the_verdict_and_sends_nothing() {
+    for (decision, verdict, uses) in [
+        (PolicyDecision::Permit, policy::GRANT_ALLOW, 1),
+        (PolicyDecision::Deny, policy::GRANT_POLICY_DENIED, 0),
+    ] {
+        let (asked, go) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let engine = Arc::new(SlowEngine {
+            asked: asked.clone(),
+            go: go.clone(),
+            decision,
+        });
+        let h = hooked(move |b| b.call_policy(engine)).await;
+        let (_, token) = grant(&h, true).await;
+        tokio::select! {
+            r = h.san.grant_proxy(&token, "crm", ProxyRequest::new("POST", "/v3/notes")) => {
+                panic!("the call ended: {}", r.is_ok())
+            }
+            asked = asked.acquire() => asked.unwrap().forget(),
+        }
+        go.add_permits(1);
+        h.san.flush().await;
+
+        let row = h.san.grant_by_token(&token).await.unwrap();
+        let calls = h.san.grant_calls("dev", row.id, 10).await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!((calls[0].verdict, calls[0].status), (verdict, None));
+        assert_eq!(row.uses, uses);
+        assert!(h.http.requests_to(NOTES).is_empty());
+    }
 }

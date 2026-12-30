@@ -63,3 +63,14 @@ The top costs after the change (inclusive, for each call):
 | `Credentials::into_json` | 6,760 | 5.7 % |
 
 The rest is the decryption, the parse of the credentials and the JSON text.
+
+## Again, after a merge of main (5232502)
+
+Main has three new auth modes and hides two more values in this reply. The
+workload is the same. Both columns are from the same session:
+
+| Counter | main @ 5232502 | With the change | Change |
+|---|---|---|---|
+| Instructions | 180,265 | 119,648 | -33.6 % |
+| Heap blocks | 212 | 108 | -49.1 % |
+| Heap bytes | 27,392 | 17,158 | -37.4 % |

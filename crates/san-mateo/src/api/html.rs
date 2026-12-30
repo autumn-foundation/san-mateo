@@ -14,7 +14,7 @@ use super::{query_get, query_pairs};
 use crate::crypto::constant_time_eq;
 use crate::error::Error;
 use crate::provider::{AuthMode, FieldSchema, Provider};
-use crate::service::SanMateo;
+use crate::service::{AWS_FIELDS, SanMateo, assumes_role};
 
 /// Escapes text for HTML content and attribute values.
 pub(crate) fn escape(s: &str) -> String {
@@ -214,17 +214,18 @@ const RETURNED_PARAM: &str = "sm_returned";
 /// when each callback URL is the one of `server_url`.
 fn return_to_server(
     san: &SanMateo,
-    key: Option<&str>,
+    place: &[&str],
     raw_query: &str,
     query: &BTreeMap<String, String>,
 ) -> Option<Response> {
     if query.contains_key(RETURNED_PARAM) || !san.has_other_callback_url() {
         return None;
     }
-    // The callback keeps its integration key: the service checks it.
-    let own = key
-        .map(|k| format!("/{}", crate::template::encode_component(k)))
-        .unwrap_or_default();
+    // The callback keeps its integration key and its issuer tag: the service
+    // checks them.
+    let own = place.iter().fold(String::new(), |path, part| {
+        path + "/" + &crate::template::encode_component(part)
+    });
     let to = format!(
         "{}{own}?{raw_query}&{RETURNED_PARAM}=1",
         san.server_callback_url()
@@ -250,7 +251,7 @@ pub(crate) async fn oauth_callback(
     RawQuery(q): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    callback(&san, None, q, &headers).await
+    callback(&san, &[], q, &headers).await
 }
 
 /// `GET /oauth/callback/{key}`: the callback of one integration, see
@@ -262,12 +263,25 @@ pub(crate) async fn oauth_callback_of(
     RawQuery(q): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    callback(&san, Some(&key), q, &headers).await
+    callback(&san, &[&key], q, &headers).await
 }
 
+/// `GET /oauth/callback/{key}/{issuer_tag}`: the callback of one issuer of an
+/// `MCP_OAUTH2` integration (ADR 0064).
+pub(crate) async fn oauth_callback_of_issuer(
+    State(san): State<SanMateo>,
+    Path((key, tag)): Path<(String, String)>,
+    RawQuery(q): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    callback(&san, &[&key, &tag], q, &headers).await
+}
+
+/// `place` is the callback path after `/oauth/callback`: nothing, the
+/// integration key, or the key and the issuer tag.
 async fn callback(
     san: &SanMateo,
-    key: Option<&str>,
+    place: &[&str],
     q: Option<String>,
     headers: &HeaderMap,
 ) -> Response {
@@ -276,7 +290,8 @@ async fn callback(
         return error_page(san, &Error::InvalidOAuthState, ErrorPlace::Result);
     };
     if !has_flow_cookie(headers, &binding) {
-        if let Some(redirect) = return_to_server(san, key, q.as_deref().unwrap_or_default(), &query)
+        if let Some(redirect) =
+            return_to_server(san, place, q.as_deref().unwrap_or_default(), &query)
         {
             return redirect;
         }
@@ -291,7 +306,7 @@ async fn callback(
         flow_cookie_name(&binding),
         flow_cookie_attributes(san)
     );
-    let mut res = callback_page(san, key, &query).await;
+    let mut res = callback_page(san, place, &query).await;
     if let Ok(v) = header::HeaderValue::from_str(&clear) {
         res.headers_mut().append(header::SET_COOKIE, v);
     }
@@ -300,12 +315,13 @@ async fn callback(
 
 async fn callback_page(
     san: &SanMateo,
-    key: Option<&str>,
+    place: &[&str],
     query: &BTreeMap<String, String>,
 ) -> Response {
-    let ended = match key {
-        Some(key) => san.oauth_callback_of(key, query).await,
-        None => san.oauth_callback(query).await,
+    let ended = match place {
+        [key, tag, ..] => san.oauth_callback_of_issuer(key, tag, query).await,
+        [key] => san.oauth_callback_of(key, query).await,
+        [] => san.oauth_callback(query).await,
     };
     match ended {
         Ok(c) => {
@@ -447,8 +463,12 @@ fn field_inputs(
         .map(|(name, label)| Field {
             name: (*name).to_owned(),
             label,
-            schema: provider.credentials.get(*name).unwrap_or(&no_rules),
-            masked: ["password", "secret", "apiKey"]
+            schema: provider
+                .credentials
+                .get(*name)
+                .or_else(|| provider.assertion_option.get(*name))
+                .unwrap_or(&no_rules),
+            masked: ["password", "secret", "apiKey", "privateKey"]
                 .iter()
                 .any(|n| name.contains(n)),
         })
@@ -495,12 +515,11 @@ fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provid
                 "auth/two-step"
             },
             provider
-                .credentials
-                .keys()
-                .map(|k| (k.as_str(), k.as_str()))
+                .person_fields()
+                .map(|(k, _)| (k.as_str(), k.as_str()))
                 .collect(),
         ),
-        AuthMode::OAuth2 => {
+        AuthMode::OAuth2 | AuthMode::McpOAuth2 | AuthMode::AtprotoOAuth2 => {
             if config_fields(provider).next().is_none() {
                 return format!(
                     "<section>{title}<a class=\"button\" href=\"{server}/oauth/connect/{}?{token_q}\">Connect</a></section>",
@@ -528,6 +547,13 @@ fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provid
                 ("client_secret", "Client secret"),
             ],
         ),
+        AuthMode::AwsSigV4 => (
+            "auth/aws-sigv4",
+            AWS_FIELDS
+                .into_iter()
+                .filter(|(name, _)| provider.credentials.contains_key(*name))
+                .collect(),
+        ),
         AuthMode::None => ("auth/unauthenticated", vec![]),
         AuthMode::Other(_) => return String::new(),
     };
@@ -541,6 +567,21 @@ fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provid
         escape(&result_id),
         action = format_args!("{server}/{path}/{}?{token_q}", escape(key)),
     )
+}
+
+/// Keeps the AWS fields that the integration uses: the role, or the access
+/// keys. Each one is then necessary.
+fn aws_fields(provider: &mut Provider, role: bool) {
+    let mut fields = BTreeMap::new();
+    for (name, _) in AWS_FIELDS {
+        if (name == "role_arn") == role {
+            let mut schema = provider.credentials.remove(name).unwrap_or_default();
+            schema.optional = None;
+            schema.secret = Some(name == "secret_access_key");
+            fields.insert(name.to_owned(), schema);
+        }
+    }
+    provider.credentials = fields;
 }
 
 /// Opens each `.sm-oauth` form as a link. Posts each `.sm-json` form as JSON
@@ -634,8 +675,22 @@ pub(crate) async fn connect_page(State(san): State<SanMateo>, RawQuery(q): RawQu
                     .connection_config
                     .retain(|name, _| !d.connection_config.contains_key(name));
             }
+            if shown.auth_mode == AuthMode::AwsSigV4 {
+                aws_fields(&mut shown, assumes_role(i.client_id.as_deref()));
+            }
             sections.push_str(&integration_section(&san, &token, &i.unique_key, &shown));
         }
+    }
+    match san.shown_external_id(&session).await {
+        Ok(Some(id)) => sections.insert_str(
+            0,
+            &format!(
+                "<p>AWS: the trust policy of your role must require this external ID: <code>{}</code></p>",
+                escape(&id)
+            ),
+        ),
+        Ok(None) => {}
+        Err(e) => return error_page(&san, &e, ErrorPlace::Result),
     }
     if sections.is_empty() {
         sections.push_str("<p>No integration is available for this session.</p>");
