@@ -45,6 +45,24 @@ pub const CLIPPY_SCHEMA: &[&str] = &[
     "warnings",
 ];
 
+/// Clippy on the SQLite crate for [`TARGET`], with `DoStore` and without
+/// `rusqlite` (ADR 0036).
+pub const CLIPPY_SQLITE: &[&str] = &[
+    "clippy",
+    "--locked",
+    "-p",
+    "san-mateo-sqlite",
+    "--lib",
+    "--target",
+    TARGET,
+    "--no-default-features",
+    "--features",
+    "exec",
+    "--",
+    "-D",
+    "warnings",
+];
+
 /// Clippy on the Workers crate for [`TARGET`]. Its Worker modules build
 /// only there (ADR 0029).
 pub const CLIPPY_WORKERS: &[&str] = &[
@@ -93,6 +111,7 @@ pub const SIG_TESTS: &[&str] = &[
 pub fn run() -> Result<()> {
     super::cargo(CLIPPY)?;
     super::cargo(CLIPPY_SCHEMA)?;
+    super::cargo(CLIPPY_SQLITE)?;
     super::cargo(CLIPPY_WORKERS)?;
     super::cargo(CLIPPY_EXAMPLE)?;
     super::cargo(SIG_TESTS)
@@ -104,7 +123,7 @@ mod tests {
 
     #[test]
     fn the_wasm_lint_has_no_native_feature() {
-        for lint in [CLIPPY, CLIPPY_SCHEMA] {
+        for lint in [CLIPPY, CLIPPY_SCHEMA, CLIPPY_SQLITE] {
             assert!(lint.contains(&"--no-default-features"));
             assert!(lint.contains(&TARGET));
             assert!(lint.ends_with(&["-D", "warnings"]));
