@@ -19,6 +19,9 @@ use crate::records::{Change, LastAction, RecordQuery};
 
 mod memory;
 pub use memory::MemoryStore;
+mod text;
+pub(crate) use text::replace_nul;
+pub use text::{check_records, check_text};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod conformance;
@@ -495,8 +498,9 @@ pub struct GrantWindowRow {
 /// Charges one rate window with [`crate::policy::rate_window_charge`].
 ///
 /// `row` is the stored window, if any. Returns the new state, or `None`
-/// when the window refuses the call. Each store calls this inside the
-/// transaction of the charge, so the proved kernel decides.
+/// when the window refuses the call. `at` can be before the start of the
+/// window, when another call overtook this one. Each store calls this
+/// inside the transaction of the charge, so the proved kernel decides.
 #[must_use]
 pub fn charge_window(
     row: Option<&GrantWindowRow>,
@@ -742,7 +746,9 @@ pub struct GrantCallRow {
     pub method: String,
     /// The path, without the query string.
     pub path: String,
-    /// The HTTP status of the provider. `None` when the call did not go out.
+    /// The HTTP status of the provider. `None` when San Mateo did not see
+    /// the final reply: the call did not go out, it failed on the network,
+    /// or its caller went away first.
     pub status: Option<u16>,
     /// The `GRANT_*` verdict of [`crate::policy::grant_check`].
     pub verdict: u8,
@@ -891,6 +897,12 @@ pub struct SealedChange {
 }
 
 /// Storage for San Mateo.
+///
+/// No stored text has U+0000, because Postgres cannot hold it. Each method
+/// that takes a row calls the `check_text` of the row first, and
+/// [`Store::upsert_records`] calls [`check_records`]. They give
+/// [`crate::Error::Invalid`] and write nothing. A lookup with U+0000 is not
+/// an error: it finds nothing.
 #[async_trait]
 pub trait Store: Send + Sync + 'static {
     /// Adds an integration. [`crate::Error::Conflict`] when the key exists.

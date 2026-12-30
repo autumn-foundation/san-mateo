@@ -16,13 +16,16 @@ use serde_json::{Map, Value, json};
 
 /// The auth modes, each with one provider and one integration of the same
 /// name in lower case.
-const MODES: [&str; 9] = [
+const MODES: [&str; 12] = [
     "OAUTH2",
     "OAUTH2_CC",
     "TWO_STEP",
     "JWT",
     "APP",
     "OAUTH1",
+    "AWS_SIGV4",
+    "MCP_OAUTH2",
+    "ATPROTO_OAUTH2",
     "API_KEY",
     "BASIC",
     "NONE",
@@ -86,9 +89,52 @@ async fn import(h: &Harness, credentials: Value) -> ConnectionKey {
     ConnectionKey::new(integration, "c-1")
 }
 
+fn aws(role_arn: Option<&str>) -> Value {
+    json!({
+        "type": "AWS_SIGV4", "access_key_id": "i", "secret_access_key": "s",
+        "role_arn": role_arn, "external_id": role_arn.map(|_| "e"),
+    })
+}
+
+fn mcp(refresh_token: Option<&str>, client: bool) -> Value {
+    let client = client.then(|| {
+        json!({
+            "registration": "document",
+            "issuer": "https://auth.mcp_oauth2.example.com",
+            "resource": "https://api.mcp_oauth2.example.com",
+            "client_id": "i",
+        })
+    });
+    json!({
+        "type": "MCP_OAUTH2", "access_token": "t", "refresh_token": refresh_token,
+        "client": client,
+    })
+}
+
+fn atproto(refresh_token: Option<&str>) -> Value {
+    json!({
+        "type": "ATPROTO_OAUTH2", "access_token": "t", "refresh_token": refresh_token,
+        "did": "did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+        "pds_url": "https://pds.example.com", "issuer": "https://auth.example.com",
+        "client_id": "i", "dpop_key": "k",
+    })
+}
+
 /// The answer of the store column and the answer of the proxy.
 async fn answers(credentials: Value) -> (bool, bool) {
     let h = harness_of_modes().await;
+    // An import with a role assumes it at AWS STS. Then the role must refuse
+    // a request with no external id.
+    let sts = "https://sts.us-east-1.amazonaws.com/";
+    let end = (now(&h) + chrono::Duration::hours(1)).format("%Y-%m-%dT%H:%M:%SZ");
+    let keys = format!(
+        "<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>i</AccessKeyId>\
+         <SecretAccessKey>s</SecretAccessKey><SessionToken>t</SessionToken>\
+         <Expiration>{end}</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>"
+    );
+    h.http.reply("POST", sts, HttpResponse::new(200, keys));
+    let denied = "<ErrorResponse><Error><Code>AccessDenied</Code><Message>no</Message></Error></ErrorResponse>";
+    h.http.reply("POST", sts, HttpResponse::new(403, denied));
     let key = import(&h, credentials).await;
     let row = h
         .store
@@ -123,6 +169,13 @@ async fn the_sweep_and_the_proxy_agree_on_each_auth_mode() {
             json!({"type": "OAUTH1", "oauth_token": "t", "oauth_token_secret": "s"}),
             false,
         ),
+        (aws(None), false),
+        (aws(Some("arn:aws:iam::123456789012:role/r")), true),
+        (mcp(Some("r"), true), true),
+        (mcp(Some("r"), false), false),
+        (mcp(None, true), false),
+        (atproto(Some("r")), true),
+        (atproto(None), false),
         (json!({"type": "API_KEY", "apiKey": "k"}), false),
         (
             json!({"type": "BASIC", "username": "u", "password": "p"}),
@@ -143,7 +196,14 @@ fn empty_refresh_token() -> Value {
 
 #[tokio::test]
 async fn an_empty_refresh_token_is_no_refresh_token() {
-    assert_eq!(answers(empty_refresh_token()).await, (false, false));
+    for credentials in [
+        empty_refresh_token(),
+        mcp(Some(""), true),
+        atproto(Some("")),
+    ] {
+        let mode = credentials["type"].as_str().unwrap().to_owned();
+        assert_eq!(answers(credentials).await, (false, false), "{mode}");
+    }
 }
 
 #[tokio::test]

@@ -105,7 +105,8 @@ use san_mateo_postgres::PgStore;
 /// The largest request body: 25 MiB.
 pub const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
 
-/// The longest wait at shutdown for webhooks, refreshes and syncs.
+/// The longest wait at shutdown for webhooks, refreshes, syncs and grant
+/// calls.
 pub const SHUTDOWN_DRAIN: Duration = Duration::from_secs(30);
 
 /// A key id and its base64 value.
@@ -733,7 +734,7 @@ pub async fn serve(
 
 /// Builds the service, starts the background loops, and serves until
 /// `shutdown` ends. Then it stops the loops and waits for webhooks,
-/// refreshes and syncs, for [`SHUTDOWN_DRAIN`] at most.
+/// refreshes, syncs and grant calls, for [`SHUTDOWN_DRAIN`] at most.
 ///
 /// # Errors
 ///
@@ -758,7 +759,7 @@ pub async fn run(
         bg.stop().await;
     }
     if !san.flush_within(SHUTDOWN_DRAIN).await {
-        tracing::warn!("webhooks, refreshes or syncs still ran at the drain time");
+        tracing::warn!("webhooks, refreshes, syncs or grant calls still ran at the drain time");
     }
     tracing::info!("san-mateo stopped");
     served

@@ -81,8 +81,14 @@ pub fn render_url(template: &str, vars: &Value) -> Result<String> {
 /// (`tenant.host`) gets the probe and not an object `tenant`. In an object,
 /// each value gets the probe, so the template uses the same `||` part as
 /// with the real value.
+///
+/// A template that does not read `path` gives `false`, also when it does
+/// not render: for example a base URL that comes from the token reply.
 #[must_use]
 pub fn value_sets_host(template: &str, vars: &Value, path: &str) -> bool {
+    if paths(template).is_ok_and(|read| !read.iter().any(|p| overlaps(p, path))) {
+        return false;
+    }
     let site = |probe: &str| -> Option<String> {
         let mut v = vars.clone();
         match lookup_mut(&mut v, path) {
@@ -97,6 +103,17 @@ pub fn value_sets_host(template: &str, vars: &Value, path: &str) -> bool {
     let (a, b) = (site("smprobea"), site("smprobeb"));
     // A probe that makes no URL can be a full URL in the real value.
     a.is_none() || b.is_none() || a != b
+}
+
+/// Returns `true` when one of two dotted paths is the other path, or holds
+/// it.
+fn overlaps(a: &str, b: &str) -> bool {
+    let holds = |outer: &str, inner: &str| {
+        inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    holds(a, b) || holds(b, a)
 }
 
 /// Replaces `value` with `probe`. An object keeps its keys, and each value
@@ -130,16 +147,68 @@ fn set_path(vars: &mut Value, path: &str, value: Value) {
 }
 
 fn render_with(template: &str, vars: &Value, url: bool) -> Result<String> {
-    let alts = alternatives(template)?;
+    render_or_missing(template, vars, url)?.map_err(|p| missing_value(&p))
+}
+
+fn missing_value(path: &str) -> Error {
+    Error::Template(format!("missing value: {path}"))
+}
+
+/// Renders a template. The inner error is a path with no value, when each
+/// alternative has one.
+fn render_or_missing(
+    template: &str,
+    vars: &Value,
+    url: bool,
+) -> Result<std::result::Result<String, String>> {
     let mut missing = String::new();
-    for nodes in &alts {
+    for nodes in &alternatives(template)? {
         match eval(nodes, vars, url) {
-            Ok(s) => return Ok(s),
+            Ok(s) => return Ok(Ok(s)),
             Err(Fail::Missing(p)) => missing = p,
             Err(Fail::Bad(m)) => return Err(Error::Template(m)),
         }
     }
-    Err(Error::Template(format!("missing value: {missing}")))
+    Ok(Err(missing))
+}
+
+/// Does [`render`], but gives `None` when values are missing and
+/// `optional` accepts the path of each missing value.
+///
+/// # Errors
+///
+/// The errors of [`render`].
+pub(crate) fn render_optional(
+    template: &str,
+    vars: &Value,
+    optional: impl Fn(&str) -> bool,
+) -> Result<Option<String>> {
+    match render_or_missing(template, vars, false)? {
+        Ok(s) => Ok(Some(s)),
+        Err(first) => {
+            if missing_paths(template, vars)?.iter().all(|p| optional(p)) {
+                Ok(None)
+            } else {
+                Err(missing_value(&first))
+            }
+        }
+    }
+}
+
+/// Returns the paths that the template reads and that are not in `vars`,
+/// are `null` or are empty.
+///
+/// # Errors
+///
+/// [`Error::Template`] when the syntax is wrong.
+pub(crate) fn missing_paths(template: &str, vars: &Value) -> Result<Vec<String>> {
+    let mut paths = paths(template)?;
+    paths.retain(|p| match lookup(vars, p) {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        Some(_) => false,
+    });
+    Ok(paths)
 }
 
 /// Returns `true` when the template has a `${` placeholder.
@@ -168,6 +237,104 @@ pub fn paths(template: &str) -> Result<Vec<String>> {
         walk(&nodes, &mut out);
     }
     Ok(out)
+}
+
+/// Returns the hosts that the URLs of `template` can go to: one for each
+/// `||` part. The text identifies the host. Two templates that give the same
+/// text go to the same host for the same values.
+///
+/// The host is the text of the authority after `http://` or `https://`, with
+/// no user part and no port. The text of the catalog is in lower case. A
+/// placeholder keeps its case, because a path is case-sensitive. A template
+/// that starts with a value, and then has a path or nothing, gives that
+/// value: it is a full URL.
+///
+/// An HTTP client does not read each URL as its text shows. It reads `\` as
+/// `/`, removes a tab, a line break or a space at the end, and accepts
+/// `https:/host`. For a part where the host is not clear from the text, the
+/// result is all of the part. Then no change of that part looks like the
+/// same host.
+pub(crate) fn url_hosts(template: &str) -> Vec<String> {
+    alternatives(template).map_or_else(
+        |_| vec![template.to_owned()],
+        |alts| {
+            alts.iter()
+                .map(|nodes| clear_host(nodes).unwrap_or_else(|| text_of(nodes)))
+                .collect()
+        },
+    )
+}
+
+/// The host of one `||` part, or `None` when the text does not show it. See
+/// [`url_hosts`].
+fn clear_host(nodes: &[Node]) -> Option<String> {
+    let (first, rest) = nodes.split_first()?;
+    let Node::Text(text) = first else {
+        // The value is a full URL. A `//`, a `:` or a `@` after it can make
+        // the text after it the host.
+        let full_url = match rest.first() {
+            None => true,
+            Some(Node::Text(t)) => t.starts_with(['/', '?', '#']) && !t.starts_with("//"),
+            Some(_) => false,
+        };
+        return full_url.then(|| text_of(std::slice::from_ref(first)));
+    };
+    let (scheme, start) = text.split_once("://")?;
+    if !["http", "https"]
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(scheme))
+    {
+        return None;
+    }
+    let mut host = String::new();
+    let mut literal = Some(start);
+    let mut rest = rest.iter();
+    loop {
+        if let Some(t) = literal {
+            let end = t.find(['/', '?', '#']);
+            let part = &t[..end.unwrap_or(t.len())];
+            if part.contains(|c: char| c == '\\' || c.is_whitespace() || c.is_control()) {
+                return None;
+            }
+            // The last `@` ends the user part.
+            let part = part.rsplit_once('@').map_or(part, |(_, h)| {
+                host.clear();
+                h
+            });
+            host.push_str(&part.to_ascii_lowercase());
+            if end.is_some() {
+                break;
+            }
+        }
+        let Some(node) = rest.next() else { break };
+        literal = match node {
+            Node::Text(t) => Some(t),
+            value => {
+                host.push_str(&text_of(std::slice::from_ref(value)));
+                None
+            }
+        };
+    }
+    if let Some((h, port)) = host.rsplit_once(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        host.truncate(h.len());
+    }
+    // The client skips a third `/`, so the host is then in the path.
+    (!host.is_empty()).then_some(host)
+}
+
+/// The template text of `nodes`.
+fn text_of(nodes: &[Node]) -> String {
+    nodes
+        .iter()
+        .map(|n| match n {
+            Node::Text(t) => t.clone(),
+            Node::Path(p) => format!("${{{p}}}"),
+            Node::Call(name, args) => format!("${{{name}({})}}", text_of(args)),
+        })
+        .collect()
 }
 
 /// Reads a dotted path from a JSON value. A key with dots (for example a
@@ -426,6 +593,12 @@ mod tests {
             p
         ));
         assert!(!value_sets_host("https://api.example.com/x", &v, p));
+        // The template does not read the value, and its own value is not
+        // known yet.
+        assert!(!value_sets_host("${connectionConfig.later}", &v, p));
+        assert!(!value_sets_host("${connectionConfig.dd}", &v, p));
+        // A nested read is a read.
+        assert!(value_sets_host("${connectionConfig.d.later}", &v, p));
         // The probe also works for a path that has no value.
         assert!(value_sets_host(
             "https://${connectionConfig.new}/x",
@@ -435,6 +608,62 @@ mod tests {
         let mut deep = json!({"a": 1});
         set_path(&mut deep, "a.b", json!("v"));
         assert_eq!(deep, json!({"a": {"b": "v"}}));
+    }
+
+    #[test]
+    fn a_clear_host_has_no_user_part_and_no_port() {
+        for (template, host) in [
+            ("https://a.example.com/x?y#z", "a.example.com"),
+            ("HTTPS://u:p@A.Example.com:8443", "a.example.com"),
+            ("http://u@v@a.example.com?q=@b", "a.example.com"),
+            ("https://[::1]:80/x", "[::1]"),
+            (r"https://a.example.com/x\y", "a.example.com"),
+            ("https://${c.Host}/token", "${c.Host}"),
+            ("https://${c.sub}.Example.com:80/t", "${c.sub}.example.com"),
+            ("https://${c.user}@a.example.com/t", "a.example.com"),
+            (
+                "https://a.example.com:${c.port}/t",
+                "a.example.com:${c.port}",
+            ),
+            (
+                "https://${ base64(x/y@${c.a}) }.example.com/t",
+                "${base64(x/y@${c.a})}.example.com",
+            ),
+            ("${c.url}/services", "${c.url}"),
+            ("${c.url}?a=b", "${c.url}"),
+            ("${c.url}", "${c.url}"),
+        ] {
+            assert_eq!(url_hosts(template), [host], "{template}");
+        }
+        assert_eq!(
+            url_hosts("https://${c.a}.example.com/t || https://b.example.com/t"),
+            ["${c.a}.example.com", "b.example.com"]
+        );
+    }
+
+    #[test]
+    fn a_host_that_the_text_does_not_show_gives_all_of_the_text() {
+        for template in [
+            r"http://b.test\@a.test/token",
+            r"https://${c.a}\@a.test/token",
+            "http:/b.test/token?x=://a.test/",
+            "https:b.test/token",
+            "https:///b.test/token",
+            "https://u@/b.test",
+            "https://b.\ttest/token",
+            " https://a.test/token",
+            "https://a.test ",
+            "ftp://a.test/token",
+            "a.test/token",
+            "${c.url}@a.test/token",
+            "${c.url}://a.test/token",
+            "${c.url}//a.test/token",
+            "${c.url}${c.path}",
+            "https://${",
+            "",
+        ] {
+            assert_eq!(url_hosts(template), [template], "{template:?}");
+        }
     }
 
     fn vars() -> Value {
@@ -534,6 +763,34 @@ mod tests {
             render("${base64(${missing})}", &v),
             Err(Error::Template(_))
         ));
+    }
+
+    #[test]
+    fn optional_values() {
+        let v = json!({"a": "1", "empty": "", "null": null, "list": []});
+        let render = |t| render_optional(t, &v, |p| p != "need");
+        assert_eq!(render("${a}"), Ok(Some("1".to_owned())));
+        for t in [
+            "${gone}",
+            "${empty}",
+            "${null}",
+            "x-${a}-${gone}",
+            "${base64(${gone})}",
+            "${gone} || ${empty}",
+        ] {
+            assert_eq!(render(t), Ok(None), "{t}");
+        }
+        assert_eq!(render("${gone} || ${a}"), Ok(Some("1".to_owned())));
+        // Each missing value must be optional.
+        for t in ["${need}", "${gone}${need}", "${need} || ${gone}"] {
+            assert!(
+                matches!(render(t), Err(Error::Template(m)) if m.starts_with("missing value: ")),
+                "{t}"
+            );
+        }
+        // A value of a wrong type is an error, also next to a missing value.
+        assert!(render("${list}${gone}").is_err());
+        assert!(render("${gone").is_err());
     }
 
     #[test]
@@ -792,6 +1049,31 @@ mod tests {
                 text(render_url(&template, &Value::Null)),
                 text(render_url(&template, &v))
             );
+        }
+
+        /// The text gives the host of the HTTP client, or it gives all of
+        /// the URL. It never gives another host.
+        #[test]
+        fn a_clear_host_is_the_host_of_the_client(
+            parts in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    "http", "https", "HTTPS", ":", "://", "/", "\\", "@", "?", "#", "a.test",
+                    "B.Test", "%62.test", "[::1]", ":80", "\t", "\n", " ", ".", "x",
+                ]),
+                0..8,
+            ),
+            scheme in proptest::sample::select(vec!["", "http:", "http://", "https://"]),
+        ) {
+            let url = format!("{scheme}{}", parts.concat());
+            let hosts = url_hosts(&url);
+            let parsed = url::Url::parse(&url).ok();
+            if let Some(host) = parsed.as_ref().and_then(url::Url::host_str)
+                && hosts != [url.as_str()]
+            {
+                proptest::prop_assert_eq!(hosts.len(), 1);
+                let read = url::Url::parse(&format!("http://{}/", hosts[0])).unwrap();
+                proptest::prop_assert_eq!(read.host_str(), Some(host), "{:?}", url);
+            }
         }
     }
 }

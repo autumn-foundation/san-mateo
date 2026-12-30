@@ -272,3 +272,29 @@ async fn a_free_host_value_is_still_good_for_a_subdomain_template() {
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+/// Issue #244: an empty value sets no host, so the import is as good as one
+/// with no value.
+#[tokio::test]
+async fn an_import_with_an_empty_host_uses_the_default_host() {
+    let h = harness().await;
+    let key = create_key(&h).await;
+    let token_url = "https://login.salesforce.com/services/oauth2/token";
+    h.http.reply(
+        "POST",
+        token_url,
+        token_reply("sentinel-at-2", Some("sentinel-rt-2"), Some(3600)),
+    );
+    for (id, hostname) in [("sf-empty", json!("")), ("sf-null", json!(null))] {
+        let body = import("sf", id, &json!({"hostname": hostname}));
+        let (status, _) = call(&h, "POST", "/connections", &key, body).await;
+        assert_eq!(status, StatusCode::OK, "{id}");
+    }
+    sweep(&h).await;
+    assert_eq!(h.http.requests_to(token_url).len(), 2);
+    assert!(
+        hosts_with_the_secret(&h)
+            .iter()
+            .all(|host| host == "login.salesforce.com")
+    );
+}

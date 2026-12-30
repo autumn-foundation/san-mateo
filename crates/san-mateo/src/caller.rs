@@ -614,6 +614,10 @@ fn remote_error(status: u16, code: &str, body: &[u8]) -> Error {
         "connection_test_failed" => {
             remote_provider_error("connection_test_failed", &body["error"], &message)
         }
+        "discovery_failed" => remote_provider_error("discovery_failed", &body["error"], &message),
+        "client_registration_failed" => {
+            remote_provider_error("client_registration_failed", &body["error"], &message)
+        }
         "refresh_failed" => remote_provider_error("refresh_failed", &body["error"], &message),
         "request_token_failed" => {
             remote_provider_error("request_token_failed", &body["error"], &message)
@@ -686,6 +690,8 @@ mod tests {
             Error::Conflict(m()),
             provider("authorization_denied"),
             provider("authorization_failed"),
+            provider("discovery_failed"),
+            provider("client_registration_failed"),
             provider("connection_test_failed"),
             provider("refresh_failed"),
             provider("request_token_failed"),
@@ -776,6 +782,8 @@ mod tests {
         ("forbidden_host", "forbidden_host"),
         ("authorization_denied", "authorization_denied"),
         ("authorization_failed", "authorization_failed"),
+        ("discovery_failed", "discovery_failed"),
+        ("client_registration_failed", "client_registration_failed"),
         ("connection_test_failed", "connection_test_failed"),
         ("refresh_failed", "refresh_failed"),
         ("request_token_failed", "request_token_failed"),

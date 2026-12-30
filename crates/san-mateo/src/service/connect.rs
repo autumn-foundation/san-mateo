@@ -9,18 +9,18 @@ use serde_json::{Map, Value, json};
 
 use super::{
     CONNECT_TOKEN_PREFIX, ConnectOptions, ConnectSession, ConnectSessionCreated,
-    ConnectSessionInput, Connection, ImportConnection, OWN_CALLBACK, SanMateo, invalid,
+    ConnectSessionInput, Connection, ImportConnection, OAuthStart, OWN_CALLBACK, SanMateo, invalid,
 };
 use crate::credentials::{ClientCredentials, Credentials, OAuth2Credentials};
 use crate::error::{Error, Result};
 use crate::model::{ConnectionKey, IntegrationDefaults};
 use crate::oauth2;
 use crate::policy::session_live;
-use crate::provider::{AuthMode, Provider};
+use crate::provider::{AuthMode, Provider, compile_pattern};
 use crate::secret::Secret;
 use crate::store::{ConnectSessionRow, ConnectionRow, IntegrationRow, OAuthSessionRow};
 use crate::template;
-use crate::transport::HttpRequest;
+use crate::transport::{HttpRequest, HttpResponse};
 use crate::webhook::{AuthEvent, AuthOperation, ErrorPayload, WebhookEvent};
 
 /// The largest length of a connection id.
@@ -53,13 +53,15 @@ const PROBE_HOSTS: &[&str] = &["san-mateo-probe.invalid", "sanmateoprobe"];
 /// probe host, but it accepts `https://san-mateo-probe.invalid`. Thus it
 /// does not fix the domain.
 fn pattern_fixes_domain(pattern: &str, value: &str) -> bool {
-    let Ok(re) = regex::Regex::new(pattern) else {
+    let Ok(re) = compile_pattern(pattern) else {
         return false;
     };
-    if PROBE_HOSTS.iter().any(|h| re.is_match(h)) {
+    // A match that stops at the step limit does not prove a refusal.
+    let accepts = |host: &str| re.is_match(host).unwrap_or(true);
+    if PROBE_HOSTS.iter().any(|h| accepts(h)) {
         return false;
     }
-    domain_probes(value).is_some_and(|probes| !probes.iter().any(|p| re.is_match(p)))
+    domain_probes(value).is_some_and(|probes| !probes.iter().any(|p| accepts(p)))
 }
 
 /// Returns `value` with another domain in it: once with its host replaced
@@ -105,7 +107,21 @@ fn domain_probes(value: &str) -> Option<Vec<String>> {
 }
 
 /// Returns the URL templates of a provider.
+///
+/// `MCP_OAUTH2` has none here: the end user can give any public MCP server.
+/// Its token goes only to that server, and the client secret of the
+/// integration goes only to the pinned issuer (ADR 0064).
+///
+/// `ATPROTO_OAUTH2` has none too: the server of an account is where its DID
+/// document says. A client assertion is good only for the server that gets
+/// it, and a token only with the key of its connection (ADR 0066).
 fn url_templates(provider: &Provider) -> Vec<&str> {
+    if matches!(
+        provider.auth_mode,
+        AuthMode::McpOAuth2 | AuthMode::AtprotoOAuth2
+    ) {
+        return Vec::new();
+    }
     let mut out: Vec<&str> = Vec::new();
     out.extend(provider.authorization_url.as_deref());
     match &provider.token_url {
@@ -114,6 +130,7 @@ fn url_templates(provider: &Provider) -> Vec<&str> {
         None => {}
     }
     out.extend(provider.refresh_url.as_deref());
+    out.extend(step_url_templates(provider));
     out.extend(provider.request_url.as_deref());
     out.extend(provider.base_url());
     if let Some(v) = provider
@@ -126,6 +143,15 @@ fn url_templates(provider: &Provider) -> Vec<&str> {
     out
 }
 
+/// The URL templates of the additional token calls. A URL that starts with a
+/// value of an earlier reply is not here: the provider sets its host.
+fn step_url_templates(provider: &Provider) -> impl Iterator<Item = &str> {
+    let steps = provider.additional_steps.iter();
+    steps
+        .map(|s| s.token_url.as_str())
+        .filter(|u| !u.starts_with("${step"))
+}
+
 /// Returns the URL templates that get a secret of the integration: the
 /// token URLs and the refresh URL. A token request sends the client
 /// secret, or a JWT signed with the app key, to them.
@@ -134,7 +160,7 @@ fn url_templates(provider: &Provider) -> Vec<&str> {
 /// consumer secret, and a `PLAINTEXT` signature is the consumer secret.
 /// Thus all URL templates get a secret of the integration.
 pub(super) fn secret_url_templates(provider: &Provider) -> Vec<&str> {
-    if provider.auth_mode == AuthMode::OAuth1 {
+    if matches!(provider.auth_mode, AuthMode::OAuth1 | AuthMode::McpOAuth2) {
         return url_templates(provider);
     }
     let mut out: Vec<&str> = Vec::new();
@@ -144,21 +170,24 @@ pub(super) fn secret_url_templates(provider: &Provider) -> Vec<&str> {
         None => {}
     }
     out.extend(provider.refresh_url.as_deref());
+    out.extend(step_url_templates(provider));
     out
 }
 
 /// Checks one connection config value against its catalog schema.
 fn check_field(name: &str, schema: &crate::provider::FieldSchema, value: &str) -> Result<()> {
     if let Some(pattern) = &schema.pattern {
-        let re = regex::Regex::new(pattern)
+        let re = compile_pattern(pattern)
             .map_err(|_| Error::Internal(format!("the catalog pattern of {name} is not valid")))?;
-        if !re.is_match(value) {
+        // A match that stops at the step limit is a refusal.
+        let fits = |text: &str| re.is_match(text).unwrap_or(false);
+        if !fits(value) {
             // The pattern is hard to read. Give the catalog example too, but
             // only one that passes.
             let example = schema
                 .example
                 .as_deref()
-                .filter(|e| re.is_match(e))
+                .filter(|e| fits(e))
                 .map(|e| format!(" (example: {e})"))
                 .unwrap_or_default();
             return Err(invalid(format!(
@@ -189,6 +218,12 @@ fn bound_key(provider: &Provider, key: &str) -> bool {
             .inbound_webhook
             .as_ref()
             .is_some_and(|w| w.routing.iter().any(|r| r.connection_config == key))
+}
+
+/// Returns `true` for a connection config value that is not given: null or
+/// an empty text. A template reads both as a missing value.
+fn is_blank(value: &Value) -> bool {
+    value.is_null() || value.as_str().is_some_and(str::is_empty)
 }
 
 /// Returns `true` for a valid connection id: 1 to 255 printable chars.
@@ -223,6 +258,17 @@ fn to_session(row: ConnectSessionRow) -> ConnectSession {
         reconnect: row.reconnect,
         expires_at: row.expires_at,
     }
+}
+
+/// The callback that a browser came to.
+#[derive(Clone, Copy)]
+enum Callback<'a> {
+    /// The callback of all integrations.
+    Shared,
+    /// The callback of one integration, by its key.
+    Integration(&'a str),
+    /// The callback of one issuer: the integration key and the issuer tag.
+    Issuer(&'a str, &'a str),
 }
 
 /// The parts of a connect call after the session and integration checks.
@@ -424,9 +470,12 @@ impl SanMateo {
     pub(super) fn connection_config(
         &self,
         provider: &Provider,
-        user: Map<String, Value>,
+        mut user: Map<String, Value>,
         defaults: &Map<String, Value>,
     ) -> Result<Map<String, Value>> {
+        // A browser form sends each empty field. Remove it before the
+        // checks, so that it gives the same result as a field not sent.
+        user.retain(|_, v| !is_blank(v));
         let user_keys: Vec<String> = user
             .keys()
             .filter(|k| !defaults.contains_key(*k))
@@ -511,7 +560,12 @@ impl SanMateo {
             };
             check_field(name, schema, &value)?;
         }
-        let keys: Vec<String> = cfg.keys().cloned().collect();
+        // A template reads a blank value as missing, so it sets no host.
+        let keys: Vec<String> = cfg
+            .iter()
+            .filter(|(_, v)| !is_blank(v))
+            .map(|(k, _)| k.clone())
+            .collect();
         self.check_hosts(provider, cfg, &keys, &secret_url_templates(provider))
     }
 
@@ -575,16 +629,6 @@ impl SanMateo {
         }
     }
 
-    pub(super) fn render_params(
-        params: &BTreeMap<String, String>,
-        vars: &Value,
-    ) -> Result<BTreeMap<String, String>> {
-        params
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), template::render(v, vars)?)))
-            .collect()
-    }
-
     /// The callback route below `server_url`. The browser holds the flow
     /// cookie for this URL.
     pub(crate) fn server_callback_url(&self) -> String {
@@ -615,6 +659,17 @@ impl SanMateo {
         Ok(url.into())
     }
 
+    /// The redirect URI for one issuer of an `MCP_OAUTH2` integration: the
+    /// callback of the integration with the issuer tag as one more segment.
+    pub(super) fn issuer_redirect_uri(&self, env: &str, key: &str, tag: &str) -> Result<String> {
+        let mut url = url::Url::parse(&self.own_redirect_uri(env, key)?)
+            .map_err(|_| invalid("the callback URL of the environment is not valid"))?;
+        url.path_segments_mut()
+            .map_err(|()| invalid("the callback URL of the environment has no path"))?
+            .push(tag);
+        Ok(url.into())
+    }
+
     /// The redirect URI that a flow of `integration` sends to the provider.
     pub(super) fn redirect_uri(&self, integration: &IntegrationRow) -> Result<String> {
         if integration
@@ -629,19 +684,28 @@ impl SanMateo {
     }
 
     /// True when a callback at `callback` can end the flow `row`.
-    /// `callback` is the integration key in the callback path, `None` for
-    /// the shared callback.
     ///
     /// The provider sends the code to the redirect URI of the flow that it
     /// saw. So a code that arrives at another callback than the one of `row`
     /// is a code of another flow, and the token endpoint of `row` must not
     /// get it (mix-up, RFC 9700, section 4.4).
-    fn callback_fits(&self, row: &OAuthSessionRow, callback: Option<&str>) -> bool {
-        let key = &row.provider_config_key;
-        let own = self
-            .own_redirect_uri(&row.environment, key)
-            .is_ok_and(|uri| uri == row.redirect_uri);
-        callback.map_or(!own, |c| own && c == key)
+    fn callback_fits(&self, row: &OAuthSessionRow, callback: Callback<'_>) -> bool {
+        let (env, key) = (&row.environment, &row.provider_config_key);
+        let is = |uri: Result<String>| uri.is_ok_and(|uri| uri == row.redirect_uri);
+        let own = || is(self.own_redirect_uri(env, key));
+        let of_issuer = |tag: &str| {
+            crate::discovery::is_issuer_tag(tag) && is(self.issuer_redirect_uri(env, key, tag))
+        };
+        match callback {
+            Callback::Shared => {
+                let last = url::Url::parse(&row.redirect_uri)
+                    .ok()
+                    .and_then(|u| u.path_segments()?.next_back().map(str::to_owned));
+                !own() && !last.is_some_and(|tag| of_issuer(&tag))
+            }
+            Callback::Integration(c) => c == key && own(),
+            Callback::Issuer(c, tag) => c == key && of_issuer(tag),
+        }
     }
 
     /// True when an environment has a callback URL on another origin or
@@ -661,7 +725,7 @@ impl SanMateo {
             .any(|url| place(url) != server)
     }
 
-    /// Starts an `OAuth2` flow. Returns the provider URL for the browser.
+    /// Starts a flow in the browser. Returns the provider URL for the browser.
     ///
     /// # Errors
     ///
@@ -669,18 +733,43 @@ impl SanMateo {
     /// [`Error::UnknownIntegration`], [`Error::UnsupportedAuthMode`],
     /// [`Error::MissingField`], [`Error::Template`]. [`Error::Invalid`] for a
     /// reserved authorization parameter, or for an end-user host value that
-    /// fails the host check.
+    /// fails the host check. [`Error::Provider`] when the discovery of an
+    /// MCP server or of an AT Protocol account fails, or when a server
+    /// refuses the client.
     pub async fn oauth_start(
         &self,
         token: &str,
         integration: &str,
         options: ConnectOptions,
     ) -> Result<String> {
+        let started = self.oauth_start_flow(token, integration, options).await?;
+        Ok(started.url)
+    }
+
+    /// Starts a flow as [`Self::oauth_start`], and gives its browser binding
+    /// too. The provider URL of an `ATPROTO_OAUTH2` flow has no state, so
+    /// [`Self::oauth_browser_binding`] cannot read the binding from it.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::oauth_start`].
+    pub async fn oauth_start_flow(
+        &self,
+        token: &str,
+        integration: &str,
+        options: ConnectOptions,
+    ) -> Result<OAuthStart> {
         let t = self
             .target(
                 token,
                 integration,
-                &[AuthMode::OAuth2, AuthMode::App, AuthMode::OAuth1],
+                &[
+                    AuthMode::OAuth2,
+                    AuthMode::App,
+                    AuthMode::OAuth1,
+                    AuthMode::McpOAuth2,
+                    AuthMode::AtprotoOAuth2,
+                ],
             )
             .await?;
         if let Some(k) = options
@@ -703,14 +792,41 @@ impl SanMateo {
             cfg.insert("user_scope".to_owned(), json!(us));
         }
         match t.provider.auth_mode {
-            AuthMode::App => return self.app_start(&t, cfg).await,
+            AuthMode::App => {
+                return self.app_start(&t, cfg).await.map(|url| self.started(url));
+            }
             AuthMode::OAuth1 => {
                 return self
                     .oauth1_start(&t, cfg, options.authorization_params)
+                    .await
+                    .map(|url| self.started(url));
+            }
+            AuthMode::McpOAuth2 => {
+                return self
+                    .mcp_start(&t, cfg, options.authorization_params)
+                    .await
+                    .map(|url| self.started(url));
+            }
+            AuthMode::AtprotoOAuth2 => {
+                return self
+                    .atproto_start(&t, cfg, options.authorization_params)
                     .await;
             }
             _ => {}
         }
+        self.oauth2_start(&t, cfg, options.authorization_params, user_scope)
+            .await
+            .map(|url| self.started(url))
+    }
+
+    /// Starts an `OAUTH2` flow. Returns the URL for the browser.
+    async fn oauth2_start(
+        &self,
+        t: &Target,
+        cfg: Map<String, Value>,
+        user_params: BTreeMap<String, String>,
+        user_scope: Option<String>,
+    ) -> Result<String> {
         let vars = json!({ "connectionConfig": cfg });
         let auth_url = t.provider.authorization_url.as_deref().ok_or_else(|| {
             Error::Internal(format!(
@@ -719,8 +835,10 @@ impl SanMateo {
             ))
         })?;
         let auth_url = template::render_url(auth_url, &vars)?;
-        let mut params = Self::render_params(&t.provider.authorization_params, &vars)?;
-        params.extend(options.authorization_params);
+        let mut params = t
+            .provider
+            .render_params(&t.provider.authorization_params, &vars)?;
+        params.extend(user_params);
         if let Some(us) =
             user_scope.filter(|_| USER_SCOPE_PROVIDERS.contains(&t.provider.name.as_str()))
         {
@@ -755,9 +873,20 @@ impl SanMateo {
                     .seal(v.as_bytes(), &crate::crypto::aad(&["oauth", &state_hash]))
             })
             .transpose()?;
-        self.insert_flow(&t, state_hash, code_verifier, cfg, redirect_uri)
+        self.insert_flow(t, state_hash, code_verifier, cfg, redirect_uri)
             .await?;
         Ok(url)
+    }
+
+    /// Adds the browser binding to a provider URL with a state.
+    fn started(&self, url: String) -> OAuthStart {
+        let browser_binding = url::Url::parse(&url)
+            .ok()
+            .and_then(|u| self.oauth_browser_binding(&u.query_pairs().into_owned().collect()));
+        OAuthStart {
+            url,
+            browser_binding,
+        }
     }
 
     /// Stores the state of a browser flow. The flow ends with its connect
@@ -825,7 +954,8 @@ impl SanMateo {
     ///
     /// `query` is the query of the provider URL that
     /// [`Self::oauth_start`] gives, or the query of the callback. Both give
-    /// the same value for one flow. The router keeps it in a cookie of the
+    /// the same value for one flow. The URL of an `ATPROTO_OAUTH2` flow has
+    /// none: see [`Self::oauth_start_flow`]. The router keeps it in a cookie of the
     /// browser that starts the flow, and the callback requires that cookie
     /// (RFC 9700, section 4.7.1). So a provider URL that an end user sends
     /// to another person cannot connect the account of that person to the
@@ -850,7 +980,7 @@ impl SanMateo {
     /// [`OWN_CALLBACK`]. [`Error::Provider`] when the provider gives an error
     /// or the code exchange fails.
     pub async fn oauth_callback(&self, query: &BTreeMap<String, String>) -> Result<Connection> {
-        self.end_flow(None, query).await
+        self.end_flow(Callback::Shared, query).await
     }
 
     /// Ends an `OAuth2` flow with the query of the callback of one
@@ -866,12 +996,29 @@ impl SanMateo {
         integration: &str,
         query: &BTreeMap<String, String>,
     ) -> Result<Connection> {
-        self.end_flow(Some(integration), query).await
+        self.end_flow(Callback::Integration(integration), query)
+            .await
+    }
+
+    /// Ends an `MCP_OAUTH2` flow with the query of the callback of one
+    /// issuer (`/oauth/callback/{key}/{issuer_tag}`, ADR 0064).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::oauth_callback_of`].
+    pub async fn oauth_callback_of_issuer(
+        &self,
+        integration: &str,
+        issuer_tag: &str,
+        query: &BTreeMap<String, String>,
+    ) -> Result<Connection> {
+        self.end_flow(Callback::Issuer(integration, issuer_tag), query)
+            .await
     }
 
     async fn end_flow(
         &self,
-        callback: Option<&str>,
+        callback: Callback<'_>,
         query: &BTreeMap<String, String>,
     ) -> Result<Connection> {
         let state = flow_state(query).ok_or(Error::InvalidOAuthState)?;
@@ -935,6 +1082,14 @@ impl SanMateo {
             }
             AuthMode::OAuth1 => {
                 self.oauth1_callback(&row, &integration, &provider, query, s)
+                    .await
+            }
+            AuthMode::McpOAuth2 => {
+                self.mcp_callback(&row, &integration, &provider, query, s)
+                    .await
+            }
+            AuthMode::AtprotoOAuth2 => {
+                self.atproto_callback(&row, &integration, &provider, query, s)
                     .await
             }
             _ => {
@@ -1004,7 +1159,7 @@ impl SanMateo {
                 String::from_utf8(bytes).map_err(|_| Error::Crypto)
             })
             .transpose()?;
-        let token_params = Self::render_params(&provider.token_params, &vars)?;
+        let token_params = provider.render_params(&provider.token_params, &vars)?;
         let params = oauth2::code_exchange_params(
             code,
             &row.redirect_uri,
@@ -1055,6 +1210,16 @@ impl SanMateo {
                 status: None,
                 message: e.to_string(),
             })?;
+        self.token_reply(&reply, provider, code)
+    }
+
+    /// Parses the reply of a token request.
+    pub(super) fn token_reply(
+        &self,
+        reply: &HttpResponse,
+        provider: &Provider,
+        code: &'static str,
+    ) -> Result<oauth2::TokenReply> {
         if !(200..300).contains(&reply.status) {
             return Err(Error::Provider {
                 code,
@@ -1089,7 +1254,8 @@ impl SanMateo {
             .inner
             .store
             .get_connection(env, &key.provider_config_key, &key.connection_id)
-            .await?;
+            .await?
+            .map(ConnectionRow::without_nul);
         let sealed = self.inner.keys.seal_json(
             &credentials,
             &Self::connection_aad(env, &key.provider_config_key, &key.connection_id),
@@ -1186,6 +1352,7 @@ impl SanMateo {
         credentials: &Credentials,
         cfg: &Map<String, Value>,
     ) -> Result<()> {
+        self.verify_aws_keys(provider, credentials, cfg).await?;
         let Some(check) = provider
             .proxy
             .as_ref()
@@ -1251,6 +1418,28 @@ impl SanMateo {
         })
     }
 
+    /// Fills an empty credential field from the catalog: its default, or
+    /// an empty value for an optional field.
+    fn credential_or_default(provider: &Provider, name: &str, value: String) -> Result<String> {
+        if !value.is_empty() {
+            return Ok(value);
+        }
+        provider
+            .credentials
+            .get(name)
+            .filter(|s| s.can_be_empty())
+            .map(|s| s.default_value.clone().unwrap_or_default())
+            .ok_or_else(|| Error::MissingField(name.to_owned()))
+    }
+
+    /// The same as [`Self::credential_or_default`], for a secret.
+    fn secret_or_default(provider: &Provider, name: &str, value: Secret) -> Result<Secret> {
+        if !value.is_empty() {
+            return Ok(value);
+        }
+        Self::credential_or_default(provider, name, String::new()).map(Secret::new)
+    }
+
     async fn connect_with(
         &self,
         token: &str,
@@ -1286,16 +1475,15 @@ impl SanMateo {
         api_key: Secret,
         options: ConnectOptions,
     ) -> Result<Connection> {
-        self.connect_with(token, integration, AuthMode::ApiKey, options, |_| {
-            if api_key.is_empty() {
-                return Err(Error::MissingField("apiKey".to_owned()));
-            }
+        self.connect_with(token, integration, AuthMode::ApiKey, options, |t| {
+            let api_key = Self::secret_or_default(&t.provider, "apiKey", api_key)?;
             Ok(Credentials::ApiKey { api_key })
         })
         .await
     }
 
-    /// Makes a Basic auth connection.
+    /// Makes a Basic auth connection. An empty user name or password gets
+    /// the default of the catalog.
     ///
     /// # Errors
     ///
@@ -1309,10 +1497,12 @@ impl SanMateo {
         password: Secret,
         options: ConnectOptions,
     ) -> Result<Connection> {
-        self.connect_with(token, integration, AuthMode::Basic, options, |_| {
-            if username.is_empty() {
-                return Err(Error::MissingField("username".to_owned()));
-            }
+        self.connect_with(token, integration, AuthMode::Basic, options, |t| {
+            let username = Self::credential_or_default(&t.provider, "username", username)?;
+            // An empty password with no default is valid: many providers
+            // take a key as the user name.
+            let password =
+                Self::secret_or_default(&t.provider, "password", password).unwrap_or_default();
             Ok(Credentials::Basic { username, password })
         })
         .await
@@ -1354,7 +1544,7 @@ impl SanMateo {
             })?;
         let url = template::render_url(url, &vars)?;
         crate::proxy::check_upstream(&url, None, false, &self.inner.config.proxy)?;
-        let token_params = Self::render_params(&provider.token_params, &vars)?;
+        let token_params = provider.render_params(&provider.token_params, &vars)?;
         let params =
             oauth2::client_credentials_params(scopes, provider.scope_separator(), &token_params);
         let request =
@@ -1385,12 +1575,8 @@ impl SanMateo {
         let t = self
             .target(token, integration, &[AuthMode::OAuth2ClientCredentials])
             .await?;
-        if client_id.is_empty() {
-            return Err(Error::MissingField("client_id".to_owned()));
-        }
-        if client_secret.is_empty() {
-            return Err(Error::MissingField("client_secret".to_owned()));
-        }
+        let client_id = Self::credential_or_default(&t.provider, "client_id", client_id)?;
+        let client_secret = Self::secret_or_default(&t.provider, "client_secret", client_secret)?;
         let cfg = self.connection_config(
             &t.provider,
             options.connection_config,
@@ -1488,11 +1674,14 @@ impl SanMateo {
                 "the connection exists: to replace it, the API key must have the scope environment:connections:update".to_owned(),
             ));
         }
+        let credentials = self
+            .import_aws_role(&integration, &key.connection_id, input.credentials.clone())
+            .await?;
         self.save_connection(
             env,
             &key,
             &provider,
-            input.credentials.clone(),
+            credentials,
             input.connection_config.clone(),
             None,
             Some(&input),
@@ -1577,5 +1766,33 @@ mod tests {
             "acme.my.salesforce.com"
         ));
         assert!(!pattern_fixes_domain("(", "acme.example.com"));
+        assert!(!pattern_fixes_domain(
+            "^(?!bad)[a-z0-9.-]+$",
+            "acme.my.salesforce.com"
+        ));
+    }
+
+    /// A pattern that backtracks past the step limit on a run of `a`.
+    const COSTLY: &str = "^(?:a|a)+(?!b)c$";
+
+    #[test]
+    fn a_value_that_costs_too_many_steps_is_refused() {
+        let schema = crate::provider::FieldSchema {
+            pattern: Some(COSTLY.to_owned()),
+            ..Default::default()
+        };
+        assert!(check_field("team", &schema, "aac").is_ok());
+        let e = check_field("team", &schema, &"a".repeat(64)).unwrap_err();
+        assert!(matches!(e, Error::Invalid(_)), "{e:?}");
+    }
+
+    #[test]
+    fn a_probe_that_costs_too_many_steps_does_not_fix_the_domain() {
+        // The swapped value reaches the limit. That is no proof that the
+        // pattern refuses the other domain.
+        let pattern = r"^(?:a|a)+(?!b)\.crm\.example$";
+        let value = format!("{}.crm.example", "a".repeat(64));
+        assert!(!pattern_fixes_domain(pattern, &value));
+        assert!(pattern_fixes_domain(pattern, "aa.crm.example"));
     }
 }

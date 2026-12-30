@@ -133,3 +133,32 @@ async fn no_secret_reaches_the_logs() {
         assert!(!logs.contains(secret), "{secret} is in the logs:\n{logs}");
     }
 }
+
+/// A pattern that does not compile fails each connection that has a value
+/// for its field. The log names it at the load (issue #245).
+#[test]
+fn a_bad_catalog_pattern_is_logged_at_the_load() {
+    let sink = Sink::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(sink.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let catalog = san_mateo::Catalog::from_yaml_str(
+        r"
+acme:
+    display_name: Acme
+    auth_mode: API_KEY
+    connection_config:
+        good: {type: string, pattern: '^(?!bad)[a-z]+$'}
+        broken: {type: string, pattern: '^([a-z]+$'}
+",
+    )
+    .unwrap();
+    assert!(catalog.get("acme").is_some());
+    let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    for want in ["WARN", "acme", "broken", "^([a-z]+$"] {
+        assert!(log.contains(want), "no {want} in {log}");
+    }
+}

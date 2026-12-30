@@ -377,10 +377,13 @@ impl SanMateo {
             return Ok(gaps);
         }
         for row in &rows {
-            let Credentials::OAuth2(creds) = self.open_credentials(row)? else {
-                continue;
+            let raw = match self.open_credentials(row)? {
+                Credentials::OAuth2(c) => c.raw,
+                Credentials::McpOAuth2(c) => c.raw,
+                Credentials::AtprotoOAuth2(c) => c.raw,
+                _ => continue,
             };
-            let Some(granted) = creds.raw.get("scope").and_then(|v| v.as_str()) else {
+            let Some(granted) = raw.get("scope").and_then(|v| v.as_str()) else {
                 gaps.unknown += 1;
                 continue;
             };

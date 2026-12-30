@@ -2034,12 +2034,16 @@ pub open spec fn function_grants_spec(is_sync: bool, declared: u8) -> u8 {
 pub const HEALTH_OK: u8 = 0;
 /// Health state: no caller read the credentials for the idle time.
 pub const HEALTH_IDLE: u8 = 1;
-/// Health state: the stored token is expired. The next read refreshes it.
+/// Health state: the stored token is expired, and a refresh can renew it.
+/// The next read refreshes it.
 pub const HEALTH_EXPIRED: u8 = 2;
 /// Health state: a refresh failed, and no refresh worked after it.
 pub const HEALTH_FAILING: u8 = 3;
+/// Health state: the stored token is expired, and no refresh can renew it.
+/// The end user must connect again.
+pub const HEALTH_LAPSED: u8 = 4;
 /// Health state: refresh stopped. The end user must connect again.
-pub const HEALTH_EXHAUSTED: u8 = 4;
+pub const HEALTH_EXHAUSTED: u8 = 5;
 
 /// Spec: no bad fact about the connection is true.
 pub open spec fn spec_healthy(exhausted: bool, attempts: int, expired: bool, idle: bool) -> bool {
@@ -2047,17 +2051,26 @@ pub open spec fn spec_healthy(exhausted: bool, attempts: int, expired: bool, idl
 }
 
 /// Returns the health state of one connection (ADR 0033).
-pub fn connection_health(exhausted: bool, attempts: u32, expired: bool, idle: bool) -> (r: u8)
+pub fn connection_health(
+    exhausted: bool,
+    attempts: u32,
+    expired: bool,
+    refreshable: bool,
+    idle: bool,
+) -> (r: u8)
     ensures
         r <= HEALTH_EXHAUSTED,
         (r == HEALTH_OK) == spec_healthy(exhausted, attempts as int, expired, idle),
         (r == HEALTH_EXHAUSTED) == exhausted,
-        (r == HEALTH_FAILING) == (!exhausted && attempts > 0),
-        r == HEALTH_EXPIRED ==> expired,
+        (r == HEALTH_LAPSED) == (!exhausted && expired && !refreshable),
+        (r == HEALTH_FAILING) == (!exhausted && !(expired && !refreshable) && attempts > 0),
+        r == HEALTH_EXPIRED ==> expired && refreshable,
         r == HEALTH_IDLE ==> idle,
 {
     if exhausted {
         HEALTH_EXHAUSTED
+    } else if expired && !refreshable {
+        HEALTH_LAPSED
     } else if attempts > 0 {
         HEALTH_FAILING
     } else if expired {
@@ -2292,6 +2305,8 @@ pub const METHOD_DELETE: u16 = 64;
 pub const METHOD_OTHER: u16 = 128;
 /// The method mask of a grant with no method list.
 pub const METHODS_ANY: u16 = 255;
+/// The method mask of the methods that only read.
+pub const METHODS_READ: u16 = 7;
 
 /// Spec: one integration allows the method and the path of a call.
 pub open spec fn spec_detail_allows(methods: u16, method: u16, path_ok: bool) -> bool {
@@ -2318,31 +2333,70 @@ pub fn grant_detail_check(methods: u16, method: u16, path_ok: bool) -> (r: u8)
     }
 }
 
+/// Spec: the method mask of a narrowed integration.
+pub open spec fn spec_narrow_methods(parent: u16, asked: u16, write: bool) -> u16 {
+    if write {
+        parent & asked
+    } else {
+        parent & asked & METHODS_READ
+    }
+}
+
 /// Returns the method mask of a narrowed integration (ADR 0047).
-pub fn grant_narrow_methods(parent: u16, asked: u16) -> (r: u16)
+pub fn grant_narrow_methods(parent: u16, asked: u16, write: bool) -> (r: u16)
     ensures
-        r == parent & asked,
+        r == spec_narrow_methods(parent, asked, write),
         r & !parent == 0,
         r & !asked == 0,
+        !write ==> r & !METHODS_READ == 0,
 {
     proof {
         assert((parent & asked) & !parent == 0) by (bit_vector);
         assert((parent & asked) & !asked == 0) by (bit_vector);
+        assert((parent & asked & 7u16) & !parent == 0) by (bit_vector);
+        assert((parent & asked & 7u16) & !asked == 0) by (bit_vector);
+        assert((parent & asked & 7u16) & !7u16 == 0) by (bit_vector);
     }
-    parent & asked
+    if write {
+        parent & asked
+    } else {
+        parent & asked & METHODS_READ
+    }
 }
 
 /// A narrowed method mask never widens: each call that the narrowed
 /// integration allows, the parent integration allows too.
-proof fn lemma_narrowed_methods_never_widen(parent: u16, asked: u16, method: u16, path_ok: bool)
+proof fn lemma_narrowed_methods_never_widen(
+    parent: u16,
+    asked: u16,
+    write: bool,
+    method: u16,
+    path_ok: bool,
+)
     requires
-        spec_detail_allows(parent & asked, method, path_ok),
+        spec_detail_allows(spec_narrow_methods(parent, asked, write), method, path_ok),
     ensures
         spec_detail_allows(parent, method, path_ok),
         spec_detail_allows(asked, method, path_ok),
 {
     assert((parent & asked) & method == method ==> parent & method == method) by (bit_vector);
     assert((parent & asked) & method == method ==> asked & method == method) by (bit_vector);
+    assert((parent & asked & 7u16) & method == method ==> parent & method == method)
+        by (bit_vector);
+    assert((parent & asked & 7u16) & method == method ==> asked & method == method)
+        by (bit_vector);
+}
+
+/// A narrowed read integration never allows a method that writes, whatever
+/// methods the parent and the request name.
+proof fn lemma_narrowed_read_never_writes(parent: u16, asked: u16, method: u16, path_ok: bool)
+    requires
+        spec_detail_allows(spec_narrow_methods(parent, asked, false), method, path_ok),
+    ensures
+        method & !METHODS_READ == 0,
+{
+    assert((parent & asked & 7u16) & !7u16 == 0) by (bit_vector);
+    lemma_read_methods_never_write(spec_narrow_methods(parent, asked, false), method, path_ok);
 }
 
 /// A method mask of reads only never allows a method that writes.
@@ -2604,9 +2658,17 @@ proof fn lemma_narrowed_tools_never_widen(parent: Set<int>, asked: Set<int>, t: 
 {
 }
 
-/// Spec: a running window holds the call at `now`.
+/// The least time that a call can be older than the start of a rate window
+/// and still count in it: 60 seconds.
+pub const RATE_CLOCK_SLACK_MS: u64 = 60_000;
+
+/// Spec: a running window holds the call at `now`. A call that is older
+/// than the start was overtaken, and the window holds it too. Only a call
+/// that is older by more than a window and the slack is outside: the clock
+/// went back.
 pub open spec fn spec_window_open(now: int, has_window: bool, start: int, window: int) -> bool {
-    has_window && now >= start && now - start < window
+    has_window && now - start < window && (start - now <= window || start - now
+        <= RATE_CLOCK_SLACK_MS)
 }
 
 /// Charges one call against a rate window, and returns `(allowed, start,
@@ -2622,7 +2684,10 @@ pub fn rate_window_charge(
     ensures
         !r.0 ==> r.1 == start_ms && r.2 == uses,
         r.0 ==> 1 <= r.2 <= calls,
-        r.0 ==> r.1 <= now_ms,
+        r.0 ==> r.1 == start_ms || r.1 == now_ms,
+        // An overtaken call never opens the window again.
+        has_window && now_ms < start_ms && start_ms - now_ms <= RATE_CLOCK_SLACK_MS ==> r.1
+            == start_ms && r.2 >= uses,
         spec_window_open(now_ms as int, has_window, start_ms as int, window_ms as int) && r.0
             ==> r.1 == start_ms && r.2 == uses + 1,
         spec_window_open(now_ms as int, has_window, start_ms as int, window_ms as int) && uses
@@ -2632,7 +2697,17 @@ pub fn rate_window_charge(
         !spec_window_open(now_ms as int, has_window, start_ms as int, window_ms as int) && r.0
             ==> r.1 == now_ms && r.2 == 1,
 {
-    if !has_window || now_ms < start_ms || now_ms - start_ms >= window_ms {
+    let slack = if window_ms > RATE_CLOCK_SLACK_MS {
+        window_ms
+    } else {
+        RATE_CLOCK_SLACK_MS
+    };
+    let ended = if now_ms < start_ms {
+        start_ms - now_ms > slack
+    } else {
+        now_ms - start_ms >= window_ms
+    };
+    if !has_window || ended {
         if calls == 0 {
             (false, start_ms, uses)
         } else {
@@ -2674,7 +2749,17 @@ pub open spec fn rate_window_charge_spec(
     calls: u64,
     window_ms: u64,
 ) -> (bool, u64, u64) {
-    if !has_window || now_ms < start_ms || now_ms - start_ms >= window_ms {
+    let slack = if window_ms > RATE_CLOCK_SLACK_MS {
+        window_ms
+    } else {
+        RATE_CLOCK_SLACK_MS
+    };
+    let ended = if now_ms < start_ms {
+        start_ms - now_ms > slack
+    } else {
+        now_ms - start_ms >= window_ms
+    };
+    if !has_window || ended {
         if calls == 0 {
             (false, start_ms, uses)
         } else {
@@ -4482,6 +4567,230 @@ proof fn lemma_catalog_blocks_exactly_the_dangerous_facts(
     ensures
         spec_catalog_blocks(spec_catalog_change(gone, egress, mode, changed)) == (gone || egress
             || mode),
+{
+}
+
+/// OAuth client choice: no way to get a client. The developer must act.
+pub const OAUTH_CLIENT_NONE: u8 = 0;
+/// OAuth client choice: the client of the integration.
+pub const OAUTH_CLIENT_REGISTERED: u8 = 1;
+/// OAuth client choice: refused. The client of the integration belongs to
+/// another authorization server.
+pub const OAUTH_CLIENT_WRONG_ISSUER: u8 = 2;
+/// OAuth client choice: the published client document.
+pub const OAUTH_CLIENT_DOCUMENT: u8 = 3;
+/// OAuth client choice: dynamic client registration.
+pub const OAUTH_CLIENT_DYNAMIC: u8 = 4;
+
+/// The `iss` rule of RFC 9207: a value must be the issuer of the flow, and
+/// a server that says it sends one must send one.
+pub open spec fn spec_iss_accepted(supported: bool, present: bool, equal: bool) -> bool {
+    (present ==> equal) && (supported ==> present)
+}
+
+pub fn iss_accepted(supported: bool, present: bool, equal: bool) -> (r: bool)
+    ensures
+        r == spec_iss_accepted(supported, present, equal),
+{
+    if present {
+        equal
+    } else {
+        !supported
+    }
+}
+
+/// The client choice of a flow with a discovered authorization server.
+pub open spec fn spec_oauth_client_choice(
+    registered: bool,
+    issuer_match: bool,
+    document: bool,
+    dynamic_on: bool,
+    dynamic_offered: bool,
+) -> u8 {
+    if registered {
+        if issuer_match {
+            OAUTH_CLIENT_REGISTERED
+        } else {
+            OAUTH_CLIENT_WRONG_ISSUER
+        }
+    } else if document {
+        OAUTH_CLIENT_DOCUMENT
+    } else if dynamic_on && dynamic_offered {
+        OAUTH_CLIENT_DYNAMIC
+    } else {
+        OAUTH_CLIENT_NONE
+    }
+}
+
+pub fn oauth_client_choice(
+    registered: bool,
+    issuer_match: bool,
+    document: bool,
+    dynamic_on: bool,
+    dynamic_offered: bool,
+) -> (r: u8)
+    ensures
+        r == spec_oauth_client_choice(
+            registered,
+            issuer_match,
+            document,
+            dynamic_on,
+            dynamic_offered,
+        ),
+        r <= OAUTH_CLIENT_DYNAMIC,
+{
+    if registered {
+        if issuer_match {
+            OAUTH_CLIENT_REGISTERED
+        } else {
+            OAUTH_CLIENT_WRONG_ISSUER
+        }
+    } else if document {
+        OAUTH_CLIENT_DOCUMENT
+    } else if dynamic_on && dynamic_offered {
+        OAUTH_CLIENT_DYNAMIC
+    } else {
+        OAUTH_CLIENT_NONE
+    }
+}
+
+/// A callback that names another issuer never ends a flow, whatever the
+/// server says about `iss`.
+proof fn lemma_wrong_iss_is_refused(supported: bool)
+    ensures
+        !spec_iss_accepted(supported, true, false),
+{
+}
+
+/// A server that promises `iss` cannot lose it: an attacker who removes it
+/// from the callback gains nothing.
+proof fn lemma_missing_iss_is_refused_when_promised(equal: bool)
+    ensures
+        !spec_iss_accepted(true, false, equal),
+{
+}
+
+/// San Mateo never registers a client dynamically with the setting off.
+proof fn lemma_no_dynamic_client_when_off(
+    registered: bool,
+    issuer_match: bool,
+    document: bool,
+    dynamic_offered: bool,
+)
+    ensures
+        spec_oauth_client_choice(registered, issuer_match, document, false, dynamic_offered)
+            != OAUTH_CLIENT_DYNAMIC,
+{
+}
+
+/// The client of the integration goes only to its own authorization server,
+/// and a wrong server never falls back to another client.
+proof fn lemma_registered_client_stays_with_its_issuer(
+    document: bool,
+    dynamic_on: bool,
+    dynamic_offered: bool,
+)
+    ensures
+        spec_oauth_client_choice(true, false, document, dynamic_on, dynamic_offered)
+            == OAUTH_CLIENT_WRONG_ISSUER,
+        spec_oauth_client_choice(true, true, document, dynamic_on, dynamic_offered)
+            == OAUTH_CLIENT_REGISTERED,
+{
+}
+
+/// AT Protocol session: accepted.
+pub const ATPROTO_ACCEPT: u8 = 0;
+/// AT Protocol session: refused. The token is not bound to a key.
+pub const ATPROTO_NOT_DPOP: u8 = 1;
+/// AT Protocol session: refused. The token has no `atproto` scope, so its
+/// account id has no meaning.
+pub const ATPROTO_NO_SCOPE: u8 = 2;
+/// AT Protocol session: refused. The token is for another account than the
+/// one that the flow or the connection is for.
+pub const ATPROTO_WRONG_ACCOUNT: u8 = 3;
+/// AT Protocol session: refused. The server that gave the token is not the
+/// server of the account.
+pub const ATPROTO_WRONG_SERVER: u8 = 4;
+
+/// The verdict on a token reply of an AT Protocol server.
+pub open spec fn spec_atproto_session_check(
+    dpop: bool,
+    scope: bool,
+    expected: bool,
+    same_account: bool,
+    own_server: bool,
+) -> u8 {
+    if !dpop {
+        ATPROTO_NOT_DPOP
+    } else if !scope {
+        ATPROTO_NO_SCOPE
+    } else if expected && !same_account {
+        ATPROTO_WRONG_ACCOUNT
+    } else if !own_server {
+        ATPROTO_WRONG_SERVER
+    } else {
+        ATPROTO_ACCEPT
+    }
+}
+
+pub fn atproto_session_check(
+    dpop: bool,
+    scope: bool,
+    expected: bool,
+    same_account: bool,
+    own_server: bool,
+) -> (r: u8)
+    ensures
+        r == spec_atproto_session_check(dpop, scope, expected, same_account, own_server),
+        r <= ATPROTO_WRONG_SERVER,
+{
+    if !dpop {
+        ATPROTO_NOT_DPOP
+    } else if !scope {
+        ATPROTO_NO_SCOPE
+    } else if expected && !same_account {
+        ATPROTO_WRONG_ACCOUNT
+    } else if !own_server {
+        ATPROTO_WRONG_SERVER
+    } else {
+        ATPROTO_ACCEPT
+    }
+}
+
+/// An accepted token is bound to the key, has the `atproto` scope, comes from
+/// the server of its account, and is for the expected account when there is
+/// one. No other token is accepted, and each such token is.
+proof fn lemma_atproto_accepts_exactly_the_account_of_the_server(
+    dpop: bool,
+    scope: bool,
+    expected: bool,
+    same_account: bool,
+    own_server: bool,
+)
+    ensures
+        spec_atproto_session_check(dpop, scope, expected, same_account, own_server)
+            == ATPROTO_ACCEPT <==> dpop && scope && own_server && (expected ==> same_account),
+{
+}
+
+/// A server that signs in the account of another server never makes a
+/// connection, also when the flow started at that server and expects no
+/// account.
+proof fn lemma_atproto_foreign_server_is_refused(
+    dpop: bool,
+    scope: bool,
+    expected: bool,
+    same_account: bool,
+)
+    ensures
+        spec_atproto_session_check(dpop, scope, expected, same_account, false) != ATPROTO_ACCEPT,
+{
+}
+
+/// A connection never changes its account: a refresh expects the stored one.
+proof fn lemma_atproto_account_is_stable(dpop: bool, scope: bool, own_server: bool)
+    ensures
+        spec_atproto_session_check(dpop, scope, true, false, own_server) != ATPROTO_ACCEPT,
 {
 }
 

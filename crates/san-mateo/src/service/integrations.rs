@@ -16,18 +16,23 @@ pub(crate) fn valid_key(key: &str) -> bool {
 }
 
 impl SanMateo {
+    /// The URL that takes the provider webhooks of an integration.
+    pub(super) fn inbound_webhook_url(&self, env: &str, key: &str) -> String {
+        format!(
+            "{}/webhook/{}/{}",
+            self.inner.config.server_url.trim_end_matches('/'),
+            crate::template::encode_component(env),
+            crate::template::encode_component(key),
+        )
+    }
+
     fn to_integration(&self, row: IntegrationRow) -> Integration {
         let display_name = row.display_name.clone().unwrap_or_else(|| {
             self.catalog()
                 .get(&row.provider)
                 .map_or_else(|| row.provider.clone(), |p| p.display_name.clone())
         });
-        let webhook_url = format!(
-            "{}/webhook/{}/{}",
-            self.inner.config.server_url.trim_end_matches('/'),
-            crate::template::encode_component(&row.environment),
-            crate::template::encode_component(&row.unique_key),
-        );
+        let webhook_url = self.inbound_webhook_url(&row.environment, &row.unique_key);
         Integration {
             unique_key: row.unique_key,
             provider: row.provider,
@@ -139,6 +144,9 @@ impl SanMateo {
             ));
         }
         super::modes::check_own_callback(&input.custom)?;
+        super::aws::check_custom(&input.custom)?;
+        super::mcp_connect::check_custom(&input.custom)?;
+        super::atproto_connect::check_custom(&input.custom)?;
         self.catalog().require(&input.provider)?;
         let now = self.now();
         let webhook_secret =
@@ -189,7 +197,8 @@ impl SanMateo {
     /// # Errors
     ///
     /// [`Error::UnknownIntegration`]. [`Error::Invalid`] for a wrong
-    /// [`OWN_CALLBACK`](super::OWN_CALLBACK) value.
+    /// [`OWN_CALLBACK`](super::OWN_CALLBACK) value or a wrong MCP sign-in
+    /// value.
     pub async fn update_integration(
         &self,
         env: &str,
@@ -211,6 +220,9 @@ impl SanMateo {
         }
         if let Some(custom) = patch.custom {
             super::modes::check_own_callback(&custom)?;
+            super::aws::check_custom(&custom)?;
+            super::mcp_connect::check_custom(&custom)?;
+            super::atproto_connect::check_custom(&custom)?;
             row.custom = custom;
         }
         if let Some(secret) = patch.webhook_secret {

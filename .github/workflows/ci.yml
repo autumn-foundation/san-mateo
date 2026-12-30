@@ -153,6 +153,8 @@ jobs:
         run: cargo xtask quickstart
       - name: "README: embed the core in a new project (clean room)"
         run: cargo xtask quickstart-embed
+      - name: "README: the autumn-web plugin in a new project (clean room)"
+        run: cargo xtask quickstart-autumn
 
   # The harvest-camel example is a separate workspace (ADR 0006). The root
   # jobs do not see it, so this job has its own gates.

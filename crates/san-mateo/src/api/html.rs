@@ -4,7 +4,6 @@
 //! only the inline script and style of the page.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -14,8 +13,8 @@ use serde_json::json;
 use super::{query_get, query_pairs};
 use crate::crypto::constant_time_eq;
 use crate::error::Error;
-use crate::provider::{AuthMode, Provider};
-use crate::service::SanMateo;
+use crate::provider::{AuthMode, FieldSchema, Provider};
+use crate::service::{AWS_FIELDS, SanMateo, assumes_role};
 
 /// Escapes text for HTML content and attribute values.
 pub(crate) fn escape(s: &str) -> String {
@@ -43,10 +42,12 @@ fn script_json(v: &serde_json::Value) -> String {
 
 const STYLE: &str = "body{font-family:system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem;color:#222}\
 section{border:1px solid #ddd;border-radius:8px;padding:1rem;margin:1rem 0}\
-label{display:block;margin:.5rem 0}input{width:100%;padding:.4rem;box-sizing:border-box}\
+label{display:block;margin:.5rem 0}input,select{width:100%;padding:.4rem;box-sizing:border-box;font:inherit}\
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:.25rem}.row input,.row select{flex:1 1 8rem;width:auto;min-width:0}\
+.hint{margin:-.25rem 0 .75rem;font-size:.875rem;color:#555}\
 button,a.button{display:inline-block;margin-top:.5rem;padding:.5rem 1rem;border-radius:6px;border:0;background:#222;color:#fff;text-decoration:none;cursor:pointer}\
 .error{color:#a00}.error::first-letter{text-transform:uppercase}.ok{color:#070}\
-input[aria-invalid]{outline:2px solid #a00}";
+[aria-invalid]{outline:2px solid #a00}";
 
 fn page(san: &SanMateo, status: StatusCode, title: &str, body: &str, script: &str) -> Response {
     let nonce = san.random_token(16);
@@ -213,17 +214,18 @@ const RETURNED_PARAM: &str = "sm_returned";
 /// when each callback URL is the one of `server_url`.
 fn return_to_server(
     san: &SanMateo,
-    key: Option<&str>,
+    place: &[&str],
     raw_query: &str,
     query: &BTreeMap<String, String>,
 ) -> Option<Response> {
     if query.contains_key(RETURNED_PARAM) || !san.has_other_callback_url() {
         return None;
     }
-    // The callback keeps its integration key: the service checks it.
-    let own = key
-        .map(|k| format!("/{}", crate::template::encode_component(k)))
-        .unwrap_or_default();
+    // The callback keeps its integration key and its issuer tag: the service
+    // checks them.
+    let own = place.iter().fold(String::new(), |path, part| {
+        path + "/" + &crate::template::encode_component(part)
+    });
     let to = format!(
         "{}{own}?{raw_query}&{RETURNED_PARAM}=1",
         san.server_callback_url()
@@ -249,7 +251,7 @@ pub(crate) async fn oauth_callback(
     RawQuery(q): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    callback(&san, None, q, &headers).await
+    callback(&san, &[], q, &headers).await
 }
 
 /// `GET /oauth/callback/{key}`: the callback of one integration, see
@@ -261,12 +263,25 @@ pub(crate) async fn oauth_callback_of(
     RawQuery(q): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    callback(&san, Some(&key), q, &headers).await
+    callback(&san, &[&key], q, &headers).await
 }
 
+/// `GET /oauth/callback/{key}/{issuer_tag}`: the callback of one issuer of an
+/// `MCP_OAUTH2` integration (ADR 0064).
+pub(crate) async fn oauth_callback_of_issuer(
+    State(san): State<SanMateo>,
+    Path((key, tag)): Path<(String, String)>,
+    RawQuery(q): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    callback(&san, &[&key, &tag], q, &headers).await
+}
+
+/// `place` is the callback path after `/oauth/callback`: nothing, the
+/// integration key, or the key and the issuer tag.
 async fn callback(
     san: &SanMateo,
-    key: Option<&str>,
+    place: &[&str],
     q: Option<String>,
     headers: &HeaderMap,
 ) -> Response {
@@ -275,7 +290,8 @@ async fn callback(
         return error_page(san, &Error::InvalidOAuthState, ErrorPlace::Result);
     };
     if !has_flow_cookie(headers, &binding) {
-        if let Some(redirect) = return_to_server(san, key, q.as_deref().unwrap_or_default(), &query)
+        if let Some(redirect) =
+            return_to_server(san, place, q.as_deref().unwrap_or_default(), &query)
         {
             return redirect;
         }
@@ -290,7 +306,7 @@ async fn callback(
         flow_cookie_name(&binding),
         flow_cookie_attributes(san)
     );
-    let mut res = callback_page(san, key, &query).await;
+    let mut res = callback_page(san, place, &query).await;
     if let Ok(v) = header::HeaderValue::from_str(&clear) {
         res.headers_mut().append(header::SET_COOKIE, v);
     }
@@ -299,12 +315,13 @@ async fn callback(
 
 async fn callback_page(
     san: &SanMateo,
-    key: Option<&str>,
+    place: &[&str],
     query: &BTreeMap<String, String>,
 ) -> Response {
-    let ended = match key {
-        Some(key) => san.oauth_callback_of(key, query).await,
-        None => san.oauth_callback(query).await,
+    let ended = match place {
+        [key, tag, ..] => san.oauth_callback_of_issuer(key, tag, query).await,
+        [key] => san.oauth_callback_of(key, query).await,
+        [] => san.oauth_callback(query).await,
     };
     match ended {
         Ok(c) => {
@@ -334,50 +351,146 @@ async fn callback_page(
     }
 }
 
-/// Writes the inputs of a form. `described_by` is the id of the element
-/// that shows the form result, so a screen reader reads the result with
-/// each field.
-fn field_inputs(provider: &Provider, names: &[(&str, &str)], described_by: Option<&str>) -> String {
-    let described = described_by
-        .map(|id| format!(" aria-describedby=\"{}\"", escape(id)))
-        .unwrap_or_default();
-    let mut out = String::new();
-    for (name, label) in names {
-        let _ = write!(
-            out,
-            "<label>{}<input name=\"{}\" type=\"{}\" required{described}></label>",
-            escape(label),
-            escape(name),
-            if name.contains("password") || name.contains("secret") || name.contains("apiKey") {
-                "password"
-            } else {
-                "text"
-            }
-        );
-    }
-    for (name, schema) in &provider.connection_config {
-        if schema.automated.unwrap_or(false) {
-            continue;
+/// One field of a form.
+struct Field<'a> {
+    /// The name of the control.
+    name: String,
+    /// The label when the catalog has no title.
+    label: &'a str,
+    /// The field rules of the catalog.
+    schema: &'a FieldSchema,
+    /// Hides the text with no secret mark in the catalog.
+    masked: bool,
+}
+
+impl Field<'_> {
+    /// Writes the label, the control and the help text. `key` is the
+    /// integration key. `result_id` is the id of the element that shows the
+    /// form result: a screen reader reads the help and the result with the
+    /// field.
+    fn html(&self, key: &str, result_id: Option<&str>) -> String {
+        let text = |t: &Option<String>| {
+            let t = t.as_deref().map(str::trim).filter(|t| !t.is_empty());
+            t.map(str::to_owned)
+        };
+        let label = text(&self.schema.title).unwrap_or_else(|| self.label.to_owned());
+        let help = text(&self.schema.description).filter(|h| *h != label);
+        let help_id = format!("hint-{key}-{}", self.name);
+        let ids: Vec<&str> = help
+            .is_some()
+            .then_some(help_id.as_str())
+            .into_iter()
+            .chain(result_id)
+            .collect();
+        let described = if ids.is_empty() {
+            String::new()
+        } else {
+            format!(" aria-describedby=\"{}\"", escape(&ids.join(" ")))
+        };
+        let fixed = |t: &Option<String>| {
+            text(t)
+                .map(|t| format!("<span>{}</span>", escape(&t)))
+                .unwrap_or_default()
+        };
+        let (before, after) = (fixed(&self.schema.prefix), fixed(&self.schema.suffix));
+        let mut control = self.control(&described);
+        if !before.is_empty() || !after.is_empty() {
+            control = format!("<span class=\"row\">{before}{control}{after}</span>");
         }
-        let label = schema.title.clone().unwrap_or_else(|| name.clone());
-        let _ = write!(
-            out,
-            "<label>{}<input name=\"params[{}]\" type=\"text\"{}{}{described}></label>",
-            escape(&label),
-            escape(name),
-            schema
+        let help = help
+            .map(|h| {
+                let id = escape(&help_id);
+                format!("<p class=\"hint\" id=\"{id}\">{}</p>", escape(&h))
+            })
+            .unwrap_or_default();
+        format!("<label>{}{control}</label>{help}", escape(&label))
+    }
+
+    /// Writes the control: a list for a closed set of values, else an input.
+    fn control(&self, described: &str) -> String {
+        let schema = self.schema;
+        let name = escape(&self.name);
+        let can_be_empty = schema.can_be_empty();
+        let required = if can_be_empty { "" } else { " required" };
+        if schema.allowed.is_empty() {
+            let secret = self.masked || schema.secret.unwrap_or(false);
+            let kind = if secret { "password" } else { "text" };
+            let placeholder = schema
                 .example
                 .as_deref()
                 .map(|e| format!(" placeholder=\"{}\"", escape(e)))
-                .unwrap_or_default(),
-            if schema.optional.unwrap_or(false) {
-                ""
-            } else {
-                " required"
-            }
-        );
+                .unwrap_or_default();
+            return format!(
+                "<input name=\"{name}\" type=\"{kind}\"{placeholder}{required}{described}>"
+            );
+        }
+        let default = schema.default_value.as_ref();
+        let has_default = default.is_some_and(|d| schema.allowed.contains(d));
+        let empty = match (has_default, can_be_empty) {
+            (true, _) => "",
+            (false, true) => "<option value=\"\">No value</option>",
+            (false, false) => "<option value=\"\">Choose a value</option>",
+        };
+        let options: Vec<String> = schema
+            .allowed
+            .iter()
+            .map(|value| {
+                let selected = if default == Some(value) {
+                    " selected"
+                } else {
+                    ""
+                };
+                format!("<option{selected}>{}</option>", escape(value))
+            })
+            .collect();
+        let options = options.concat();
+        format!("<select name=\"{name}\"{required}{described}>{empty}{options}</select>")
     }
-    out
+}
+
+/// Writes the fields of a form: the credentials `names` with their labels,
+/// then the connection config. See [`Field::html`] for `key` and
+/// `result_id`.
+fn field_inputs(
+    provider: &Provider,
+    names: &[(&str, &str)],
+    key: &str,
+    result_id: Option<&str>,
+) -> String {
+    let no_rules = FieldSchema::default();
+    let credentials = names
+        .iter()
+        .map(|(name, label)| Field {
+            name: (*name).to_owned(),
+            label,
+            schema: provider
+                .credentials
+                .get(*name)
+                .or_else(|| provider.assertion_option.get(*name))
+                .unwrap_or(&no_rules),
+            masked: ["password", "secret", "apiKey", "privateKey"]
+                .iter()
+                .any(|n| name.contains(n)),
+        })
+        .filter(|f| f.schema.on_form());
+    let config = config_fields(provider).map(|(name, schema)| Field {
+        name: format!("params[{name}]"),
+        label: name,
+        schema,
+        masked: false,
+    });
+    credentials
+        .chain(config)
+        .map(|f| f.html(key, result_id))
+        .collect()
+}
+
+/// The connection config fields that the person fills.
+fn config_fields(provider: &Provider) -> impl Iterator<Item = (&String, &FieldSchema)> {
+    provider
+        .connection_config
+        .iter()
+        .filter(|(_, s)| !s.automated.unwrap_or(false) && s.on_form())
 }
 
 fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provider) -> String {
@@ -402,17 +515,12 @@ fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provid
                 "auth/two-step"
             },
             provider
-                .credentials
-                .iter()
-                .map(|(k, f)| (k.as_str(), f.title.as_deref().unwrap_or(k.as_str())))
+                .person_fields()
+                .map(|(k, _)| (k.as_str(), k.as_str()))
                 .collect(),
         ),
-        AuthMode::OAuth2 => {
-            if provider
-                .connection_config
-                .values()
-                .all(|s| s.automated.unwrap_or(false))
-            {
+        AuthMode::OAuth2 | AuthMode::McpOAuth2 | AuthMode::AtprotoOAuth2 => {
+            if config_fields(provider).next().is_none() {
                 return format!(
                     "<section>{title}<a class=\"button\" href=\"{server}/oauth/connect/{}?{token_q}\">Connect</a></section>",
                     escape(key)
@@ -423,7 +531,7 @@ fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provid
             return format!(
                 "<section>{title}<form class=\"sm-oauth\" method=\"get\" action=\"{server}/oauth/connect/{key}\" data-action=\"{server}/oauth/connect/{key}?{token_q}\"><input type=\"hidden\" name=\"connect_session_token\" value=\"{}\">{}<button type=\"submit\">Connect</button></form></section>",
                 escape(token),
-                field_inputs(provider, &[], None),
+                field_inputs(provider, &[], key, None),
                 key = escape(key),
             );
         }
@@ -439,6 +547,13 @@ fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provid
                 ("client_secret", "Client secret"),
             ],
         ),
+        AuthMode::AwsSigV4 => (
+            "auth/aws-sigv4",
+            AWS_FIELDS
+                .into_iter()
+                .filter(|(name, _)| provider.credentials.contains_key(*name))
+                .collect(),
+        ),
         AuthMode::None => ("auth/unauthenticated", vec![]),
         AuthMode::Other(_) => return String::new(),
     };
@@ -448,10 +563,25 @@ fn integration_section(san: &SanMateo, token: &str, key: &str, provider: &Provid
     let result_id = format!("result-{key}");
     format!(
         "<section>{title}<form class=\"sm-json\" method=\"post\" action=\"{action}\" data-action=\"{action}\">{}<button type=\"submit\">Connect</button><p class=\"result\" id=\"{}\" role=\"status\"></p></form></section>",
-        field_inputs(provider, &fields, Some(&result_id)),
+        field_inputs(provider, &fields, key, Some(&result_id)),
         escape(&result_id),
         action = format_args!("{server}/{path}/{}?{token_q}", escape(key)),
     )
+}
+
+/// Keeps the AWS fields that the integration uses: the role, or the access
+/// keys. Each one is then necessary.
+fn aws_fields(provider: &mut Provider, role: bool) {
+    let mut fields = BTreeMap::new();
+    for (name, _) in AWS_FIELDS {
+        if (name == "role_arn") == role {
+            let mut schema = provider.credentials.remove(name).unwrap_or_default();
+            schema.optional = None;
+            schema.secret = Some(name == "secret_access_key");
+            fields.insert(name.to_owned(), schema);
+        }
+    }
+    provider.credentials = fields;
 }
 
 /// Opens each `.sm-oauth` form as a link. Posts each `.sm-json` form as JSON
@@ -479,7 +609,7 @@ document.querySelectorAll('form.sm-json').forEach(function (f) {\
     body.connection_config = cfg;\
     var out = f.querySelector('.result');\
     var fail = function (text, step) { out.className = 'result error'; out.textContent = text + '. ' + step; };\
-    f.querySelectorAll('input').forEach(function (i) { i.removeAttribute('aria-invalid'); });\
+    f.querySelectorAll('input,select').forEach(function (i) { i.removeAttribute('aria-invalid'); });\
     try {\
       var r = await fetch(f.dataset.action, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });\
       var j = await r.json();\
@@ -492,7 +622,7 @@ document.querySelectorAll('form.sm-json').forEach(function (f) {\
       }\
       var err = j.error || {}; var code = err.code; var text = err.message || 'The connection failed';\
       fail(text.replace('provider error (' + code + '): ', ''), STEPS[code] || TRY_AGAIN);\
-      f.querySelectorAll('input').forEach(function (i) {\
+      f.querySelectorAll('input,select').forEach(function (i) {\
         var m = /^params\\[(.+)\\]$/.exec(i.name);\
         if (m ? text.includes('connection config ' + m[1] + ' ') : code === 'connection_test_failed') { i.setAttribute('aria-invalid', 'true'); }\
       });\
@@ -538,8 +668,29 @@ pub(crate) async fn connect_page(State(san): State<SanMateo>, RawQuery(q): RawQu
         if let Some(p) = san.catalog().get(&i.provider) {
             let mut shown = (*p).clone();
             shown.display_name.clone_from(&i.display_name);
+            // A session default wins over the value of the person, so the
+            // form does not ask for one.
+            if let Some(d) = session.integrations_config_defaults.get(&i.unique_key) {
+                shown
+                    .connection_config
+                    .retain(|name, _| !d.connection_config.contains_key(name));
+            }
+            if shown.auth_mode == AuthMode::AwsSigV4 {
+                aws_fields(&mut shown, assumes_role(i.client_id.as_deref()));
+            }
             sections.push_str(&integration_section(&san, &token, &i.unique_key, &shown));
         }
+    }
+    match san.shown_external_id(&session).await {
+        Ok(Some(id)) => sections.insert_str(
+            0,
+            &format!(
+                "<p>AWS: the trust policy of your role must require this external ID: <code>{}</code></p>",
+                escape(&id)
+            ),
+        ),
+        Ok(None) => {}
+        Err(e) => return error_page(&san, &e, ErrorPlace::Result),
     }
     if sections.is_empty() {
         sections.push_str("<p>No integration is available for this session.</p>");
