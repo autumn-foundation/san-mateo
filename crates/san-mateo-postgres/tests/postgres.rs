@@ -589,8 +589,23 @@ async fn terminate(url: &str, pid: i32) {
         .await
         .unwrap();
     assert!(d.done, "the backend did not stop");
-    // Let the server close the socket.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // The function only sends a signal. On a slow machine the backend can
+    // stop much later. A call that comes before that gets the stop message,
+    // and the next call finds the socket closed: then two calls fail.
+    for _ in 0..1_000 {
+        let gone = diesel::sql_query(
+            "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1) AS done",
+        )
+        .bind::<Integer, _>(pid)
+        .get_result::<Done>(&mut admin)
+        .await
+        .unwrap();
+        if gone.done {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the backend {pid} did not stop in 20 seconds");
 }
 
 /// A connection that was idle for the check limit or longer gets a check
