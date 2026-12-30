@@ -116,6 +116,22 @@ discord:
         retry:
             after: [retry-after]
     docs: https://discord.com/developers/docs/topics/oauth2
+    # Webhook Events of the app. The webhook secret of the integration is
+    # the public key of the app. The retries of Discord take up to 10
+    # minutes, and its docs do not say that a retry has a new signed time.
+    inbound_webhook:
+        signature:
+            header: x-signature-ed25519
+            algorithm: ed25519
+            signed: ${timestamp}${body}
+            timestamp_header: x-signature-timestamp
+            tolerance_secs: 900
+        challenge:
+            pointer: /type
+            equals: '0'
+        event_type:
+            pointer: /event/type
+        empty_reply: true
 
 dropbox:
     display_name: Dropbox
@@ -369,6 +385,21 @@ linear:
     proxy:
         base_url: https://api.linear.app
     docs: https://developers.linear.app/docs/oauth/authentication
+    # The time in the body is signed. The `linear-timestamp` header is not.
+    # Set `organizationId` in the connection config: the token reply does
+    # not have it.
+    inbound_webhook:
+        signature:
+            header: linear-signature
+            timestamp_pointer: /webhookTimestamp
+            timestamp_format: milliseconds
+            tolerance_secs: 60
+        routing:
+            - pointer: /organizationId
+              connection_config: organizationId
+        event_type:
+            header: linear-event
+            pointer: /type
 
 microsoft:
     display_name: Microsoft (Graph)
@@ -386,6 +417,14 @@ microsoft:
             link_path_in_response_body: '@odata.nextLink'
             response_path: value
     docs: https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow
+    # Change notifications of Graph. Use `clientState` = the `webhookSecret`
+    # of the connection metadata, and add `?connectionId=` to the URL. One
+    # request can have many change types, so there is no event type.
+    inbound_webhook:
+        shared_secret:
+            pointer: /value/*/clientState
+        challenge:
+            query: validationToken
 
 notion:
     display_name: Notion
@@ -397,6 +436,7 @@ notion:
         owner: user
     token_request_auth_method: basic
     body_format: json
+    token_response_metadata: [workspace_id]
     disable_pkce: true
     proxy:
         base_url: https://api.notion.com
@@ -405,6 +445,17 @@ notion:
         retry:
             after: [retry-after]
     docs: https://developers.notion.com/docs/authorization
+    # The webhook secret of the integration is the `verification_token` that
+    # Notion sends one time at the setup. Notion signs no send time.
+    inbound_webhook:
+        signature:
+            header: x-notion-signature
+            prefix: sha256=
+        routing:
+            - pointer: /workspace_id
+              connection_config: workspace_id
+        event_type:
+            pointer: /type
 
 # Keep offline_access when you set the scopes of the integration. Without
 # it, Microsoft gives no refresh token.
@@ -466,6 +517,18 @@ sentry:
             type: link
             link_rel_in_response_header: next
     docs: https://docs.sentry.io/api/guides/oauth/
+    # Webhooks of an integration in the Sentry Integration Platform. The
+    # webhook secret is its client secret. Sentry does not sign the
+    # `sentry-hook-timestamp` header, so there is no age check. Set
+    # `installation_uuid` in the connection config.
+    inbound_webhook:
+        signature:
+            header: sentry-hook-signature
+        routing:
+            - pointer: /installation/uuid
+              connection_config: installation_uuid
+        event_type:
+            header: sentry-hook-resource
 
 sharepoint:
     alias: microsoft
@@ -582,6 +645,19 @@ zendesk:
         retry:
             after: [retry-after]
     docs: https://developer.zendesk.com/documentation/ticketing/working-with-oauth/creating-and-using-oauth-tokens-with-the-api/
+    # Each Zendesk account makes its own webhook with its own secret. Add
+    # `?connectionId=` to the URL and put the secret in the `webhookSecret`
+    # of the connection metadata.
+    inbound_webhook:
+        signature:
+            header: x-zendesk-webhook-signature
+            encoding: base64
+            signed: ${timestamp}${body}
+            timestamp_header: x-zendesk-webhook-signature-timestamp
+            timestamp_format: rfc3339
+            connection_secret: true
+        event_type:
+            pointer: /type
 
 zoom:
     display_name: Zoom
@@ -845,6 +921,22 @@ stripe:
             method: GET
             endpoints: [/v1/balance]
     docs: https://docs.stripe.com/api/authentication
+    # For one endpoint for each connection, add `?connectionId=` to the URL
+    # and put the endpoint secret in the `webhookSecret` of the connection
+    # metadata. For one Connect endpoint, use the webhook secret of the
+    # integration and set `account_id` in the connection config.
+    inbound_webhook:
+        signature:
+            header: stripe-signature
+            signature_key: v1
+            timestamp_key: t
+            signed: ${timestamp}.${body}
+            connection_secret: true
+        routing:
+            - pointer: /account
+              connection_config: account_id
+        event_type:
+            pointer: /type
 
 telegram:
     display_name: Telegram (bot)
@@ -863,6 +955,11 @@ telegram:
             method: GET
             endpoints: [/getMe]
     docs: https://core.telegram.org/bots/api#making-requests
+    # Give `setWebhook` a `secret_token`: the `webhookSecret` of the
+    # connection metadata. Add `?connectionId=` to the URL.
+    inbound_webhook:
+        shared_secret:
+            header: x-telegram-bot-api-secret-token
 
 typesafe:
     display_name: TypeSafe

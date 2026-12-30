@@ -60,8 +60,9 @@ transport, a Worker runtime and the example) is a second change.
    `Error::Invalid` when no transport is set.
 
 3. **Two signature backends** (`sig.rs`). The core needs RS256 signing
-   and RS256 and ES256 checks. `aws-lc` uses aws-lc-rs, as today.
-   `rustcrypto` uses `rsa` 0.10 and `p256`. Both are pure Rust.
+   and RS256, ES256 and Ed25519 checks. `aws-lc` uses aws-lc-rs, as today.
+   `rustcrypto` uses `rsa` 0.10, `p256` and `ed25519-dalek`. All are pure
+   Rust.
    `rsa` 0.10 has the constant-time fix of RUSTSEC-2023-0071 (the
    Marvin attack). When both features are on, `aws-lc` signs and checks.
    The crate fails to compile when neither is on. RSA PKCS#1 v1.5 is
