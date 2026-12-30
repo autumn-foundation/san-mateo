@@ -854,6 +854,13 @@ version change can break the API.
   `proxy` tool call with a 4 KiB reply uses 37.1 % fewer instructions and
   52.0 % fewer heap blocks. The replies do not change. See
   `docs/perf/grant_mcp/`.
+- **`tools/list` of the two MCP servers builds no JSON tree.** The names,
+  descriptions and schemas of the tools are constants, but each request of
+  `POST /mcp` and `POST /grant/mcp` built them again. Now each server makes
+  the JSON text of its tools one time. `POST /mcp` still shows only the
+  tools that the key can call. The start of an MCP session on both servers
+  uses 54.3 % fewer instructions and 72.1 % fewer heap blocks. The replies
+  do not change. See `docs/perf/mcp_session/`.
 - **The connect pages tell the person what to do next.** Each error page
   and each form error has a next step, such as "Go back to the app to get
   a new link". A provider error shows no developer text, and the code has
