@@ -525,6 +525,32 @@ pub struct WebhookEventType {
     pub pointer: Option<String>,
 }
 
+/// A rule for the webhooks that tell of an uninstall (ADR 0068).
+///
+/// San Mateo acts on it only for an integration with
+/// `custom.webhook_ends_access`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookAccessEnded {
+    /// The event type, for example `app_uninstalled`.
+    pub event: String,
+    /// A JSON pointer to a second value that must match, for example
+    /// `/action`.
+    #[serde(default)]
+    pub pointer: Option<String>,
+    /// The value at `pointer`, for example `deleted`.
+    #[serde(default)]
+    pub equals: Option<String>,
+    /// A JSON pointer to the time of the event. An event that is not later
+    /// than the last change of the connection ends nothing, so a late event
+    /// cannot stop a reconnected connection. Leave it out only when each new
+    /// install gets a new value for the `routing` rule.
+    #[serde(default)]
+    pub time_pointer: Option<String>,
+    /// The format of the event time. Default Unix seconds.
+    #[serde(default)]
+    pub time_format: TimestampFormat,
+}
+
 /// The inbound webhook block of a provider. It is a San Mateo extension of
 /// the Nango file format.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -547,6 +573,9 @@ pub struct InboundWebhook {
     /// Where the event type is. Webhook handlers subscribe to event types.
     #[serde(default, deserialize_with = "de_lenient")]
     pub event_type: Option<WebhookEventType>,
+    /// The webhooks that say that the access of a connection ended.
+    #[serde(default)]
+    pub access_ended: Vec<WebhookAccessEnded>,
     /// `true` when the provider wants an empty 204 for each webhook that San
     /// Mateo takes. Default: a 200 with a JSON body.
     #[serde(default)]

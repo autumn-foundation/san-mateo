@@ -9,6 +9,7 @@
 use serde::Serialize;
 
 use super::SanMateo;
+use super::access_end::AccessEnd;
 use super::explain::ExplainRefusal;
 use super::inbound::RoutedBy;
 use crate::error::Result;
@@ -121,6 +122,9 @@ pub struct TargetExplain {
     /// `true` when the forward event goes to the webhook URL of the
     /// connection, not of the environment.
     pub url_override: bool,
+    /// What the webhook does to the access of this connection. `None` when
+    /// it does not tell of an uninstall.
+    pub access_end: Option<AccessEnd>,
 }
 
 /// What San Mateo would do with an inbound webhook. See
@@ -200,6 +204,7 @@ impl SanMateo {
                         .conn
                         .as_ref()
                         .is_some_and(|c| c.webhook_url_override.is_some()),
+                    access_end: plan.access_end(t),
                 }
             })
             .collect();

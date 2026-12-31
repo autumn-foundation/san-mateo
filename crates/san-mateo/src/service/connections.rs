@@ -32,7 +32,7 @@ use crate::store::{ConnectionFilter, ConnectionRow};
 use crate::webhook::{AuthEvent, AuthOperation, ErrorPayload, WebhookEvent};
 
 /// The largest number of compare-and-set tries for one write.
-const CAS_TRIES: usize = 5;
+pub(super) const CAS_TRIES: usize = 5;
 /// The time between checks while another process holds the refresh lease.
 const LEASE_POLL: Duration = Duration::from_millis(250);
 

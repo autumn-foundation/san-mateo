@@ -91,8 +91,8 @@ pub use runtime::Runtime;
 pub use runtime::TokioRuntime;
 pub use secret::Secret;
 pub use service::{
-    AgentAccess, AgentGrant, ApiKey, ApiKeyCreated, Background, BackgroundSettings, BlockedCall,
-    CatalogDiff, CatalogVerdict, CheckVerdict, Config, ConnectOptions, ConnectSession,
+    AccessEnd, AgentAccess, AgentGrant, ApiKey, ApiKeyCreated, Background, BackgroundSettings,
+    BlockedCall, CatalogDiff, CatalogVerdict, CheckVerdict, Config, ConnectOptions, ConnectSession,
     ConnectSessionCreated, ConnectSessionInput, Connection, ConnectionHealth, ConnectionHealthItem,
     ConnectionPatch, ConnectionSummary, DeleteImpact, EnvironmentConfig, ExplainRefusal,
     ExplainedHeader, GRANT_TOKEN_PREFIX, GetOptions, Grant, GrantCreated, GrantIntegrationView,
@@ -107,7 +107,8 @@ pub use service::{
     RehearsedChange, ResealReport, RoutedBy, SanMateo, SanMateoBuilder, ScopeGaps, SecretPlan,
     ShortConnection, SignatureExplain, SignatureMode, SyncRehearsal, SyncRehearsalOptions,
     SyncRunReport, SyncStatusEntry, TXN_TOKEN_HEADER, TargetExplain, TokenPresentation,
-    TriggerOptions, TxnTokenAudience, TxnTokenConfig, WebhookExplain, WebhookOutcome,
+    TriggerOptions, TxnTokenAudience, TxnTokenConfig, WEBHOOK_ENDS_ACCESS, WebhookExplain,
+    WebhookOutcome,
 };
 pub use settings::{Applied, IntegrationSettings, RemoteSettings, Settings};
 pub use store::{MemoryStore, Store};

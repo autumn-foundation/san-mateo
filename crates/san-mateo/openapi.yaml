@@ -219,6 +219,9 @@ paths:
                     the sign-in server shows, `atproto_dns_url` is the
                     DNS-over-HTTPS resolver of the handles, and
                     `atproto_plc_url` is the directory of `did:plc`.
+                    `webhook_ends_access` (`"true"` or `"false"`, the
+                    default) lets a verified webhook that tells of an
+                    uninstall stop the refresh of its connections.
                   additionalProperties: { type: string }
                 allow_unverified_webhooks: { type: boolean, description: Forward provider webhooks that San Mateo cannot check. }
       responses:
@@ -289,6 +292,9 @@ paths:
                     the sign-in server shows, `atproto_dns_url` is the
                     DNS-over-HTTPS resolver of the handles, and
                     `atproto_plc_url` is the directory of `did:plc`.
+                    `webhook_ends_access` (`"true"` or `"false"`, the
+                    default) lets a verified webhook that tells of an
+                    uninstall stop the refresh of its connections.
                   additionalProperties: { type: string }
                 allow_unverified_webhooks: { type: boolean, description: Forward provider webhooks that San Mateo cannot check. }
       responses:
@@ -3822,7 +3828,7 @@ components:
                     type: array
                     items:
                       type: object
-                      required: [connection_id, check, unverified, handlers, url_override]
+                      required: [connection_id, check, unverified, handlers, url_override, access_end]
                       properties:
                         connection_id: { type: [string, "null"] }
                         check:
@@ -3832,6 +3838,13 @@ components:
                         unverified: { type: boolean }
                         handlers: { type: array, items: { type: string } }
                         url_override: { type: boolean }
+                        access_end:
+                          type: [string, "null"]
+                          enum: ["off", unverified, other_account, stale, ends, null]
+                          description: >-
+                            What a webhook that tells of an uninstall does to
+                            this connection. `ends`: it needs a reconnect.
+                            `null`: the webhook does not tell of an uninstall.
                   event_type: { type: [string, "null"] }
                   body_json: { type: boolean }
   schemas:

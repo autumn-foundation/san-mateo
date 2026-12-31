@@ -213,7 +213,8 @@ flowchart LR
 2. San Mateo answers a URL check (`challenge`), if the body is one.
 3. San Mateo finds the connections with the `routing` rules, or with `connectionId` in the query.
 4. San Mateo checks the signature (integration secret) or the shared secret of the connection. `policy::webhook_check` gives verified, unverified or reject.
-5. For each connection: a `forward` webhook to the product, and the `on_webhook` handlers of the syncs that subscribe to the event type.
+5. When a verified webhook tells of an uninstall and the integration has `custom.webhook_ends_access`, `policy::access_end_check` decides if the connection needs a reconnect (ADR 0068).
+6. For each connection: a `forward` webhook to the product, and the `on_webhook` handlers of the syncs that subscribe to the event type.
 
 ### 6.7 Data flow: MCP tool call
 

@@ -506,6 +506,48 @@ A webhook handler for Graph subscribes to `*`: one Graph request can have
 many change types. See
 [ADR 0063](docs/adr/0063-provider-webhook-blocks.md).
 
+### Uninstall at the provider
+
+A user can remove your app in Slack, GitHub or Sentry. Set
+`custom.webhook_ends_access` to `"true"` on the integration, and San Mateo
+acts on the webhook that tells of it:
+
+- The connection is `exhausted` in `GET /health/connections`. The next step
+  is `reconnect`.
+- `GET /grant` tells the agent that the integration is not connected, and
+  gives the connect link.
+- Your backend gets an `auth` event with `operation: refresh`,
+  `success: false` and the error type `provider_access_ended`.
+
+| Provider | The webhook |
+| --- | --- |
+| Slack | `app_uninstalled`. Subscribe to it in the Slack app. |
+| GitHub App | `installation` with the action `deleted` |
+| Sentry | `installation` with the action `deleted` |
+
+Only a verified webhook ends an access. A webhook that comes late or two
+times does not stop a connection that the user connected again. To see the
+decision with no change, send the webhook to `POST /explain/webhook/{key}`
+and read `access_end`.
+
+For another provider, add rules to its block:
+
+```toml
+[acme]
+display_name = "Acme"
+auth_mode = "API_KEY"
+proxy = { base_url = "https://api.acme.example" }
+
+[acme.inbound_webhook]
+signature = { header = "x-acme-signature", prefix = "sha256=" }
+routing = [{ pointer = "/account/id", connection_config = "account_id" }]
+event_type = { pointer = "/type" }
+access_ended = [{ event = "app.removed", time_pointer = "/created_at", time_format = "rfc3339" }]
+```
+
+Leave out `time_pointer` only when each new install gets a new value for the
+`routing` rule. See [ADR 0068](docs/adr/0068-webhook-ends-access.md).
+
 ### Providers in TOML
 
 A provider catalog file can be TOML or the Nango `providers.yaml` format.

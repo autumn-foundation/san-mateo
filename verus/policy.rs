@@ -1103,6 +1103,110 @@ proof fn lemma_stale_stays_stale(t1: int, t2: int, at: int, tolerance: int)
 {
 }
 
+// ---------------------------------------------------------------- access end
+
+/// Access end: the integration does not have the option.
+pub const ACCESS_OFF: u8 = 0;
+/// Access end: San Mateo did not verify the webhook.
+pub const ACCESS_UNVERIFIED: u8 = 1;
+/// Access end: the webhook is about another account.
+pub const ACCESS_OTHER_ACCOUNT: u8 = 2;
+/// Access end: the event is not later than the stored credentials, or its
+/// time is not known. The end user can have connected again after it.
+pub const ACCESS_STALE: u8 = 3;
+/// Access end: the access of the connection ended.
+pub const ACCESS_ENDS: u8 = 4;
+
+/// Spec: the decision of [`access_end_check`].
+pub open spec fn spec_access_end(
+    enabled: bool,
+    verified: bool,
+    same_account: bool,
+    timed: bool,
+    time_known: bool,
+    event_ms: int,
+    stored_ms: int,
+) -> u8 {
+    if !enabled {
+        ACCESS_OFF
+    } else if !verified {
+        ACCESS_UNVERIFIED
+    } else if !same_account {
+        ACCESS_OTHER_ACCOUNT
+    } else if timed && (!time_known || event_ms <= stored_ms) {
+        ACCESS_STALE
+    } else {
+        ACCESS_ENDS
+    }
+}
+
+/// Decides if a webhook that tells of an uninstall ends the access of one
+/// connection.
+pub fn access_end_check(
+    enabled: bool,
+    verified: bool,
+    same_account: bool,
+    timed: bool,
+    time_known: bool,
+    event_ms: u64,
+    stored_ms: u64,
+) -> (r: u8)
+    ensures
+        r == spec_access_end(enabled, verified, same_account, timed, time_known, event_ms as int, stored_ms as int),
+{
+    if !enabled {
+        ACCESS_OFF
+    } else if !verified {
+        ACCESS_UNVERIFIED
+    } else if !same_account {
+        ACCESS_OTHER_ACCOUNT
+    } else if timed && (!time_known || event_ms <= stored_ms) {
+        ACCESS_STALE
+    } else {
+        ACCESS_ENDS
+    }
+}
+
+/// The access ends only with the option on, for a verified webhook of the
+/// same account.
+proof fn lemma_access_ends_only_for_a_verified_event_of_the_account(e: bool, v: bool, s: bool, t: bool, k: bool, at: int, stored: int)
+    ensures
+        spec_access_end(e, v, s, t, k, at, stored) == ACCESS_ENDS ==> e && v && s,
+{
+}
+
+/// A timed event never ends the access of credentials that are stored at
+/// its time or later. So a replay or a late delivery cannot stop a
+/// connection after a reconnect.
+proof fn lemma_a_reconnect_survives_an_old_uninstall(e: bool, v: bool, s: bool, k: bool, at: int, stored: int)
+    requires
+        stored >= at,
+    ensures
+        spec_access_end(e, v, s, true, k, at, stored) != ACCESS_ENDS,
+{
+}
+
+/// A decision that does not end the access never changes to one that does
+/// when newer credentials are stored.
+proof fn lemma_newer_credentials_never_lose(e: bool, v: bool, s: bool, t: bool, k: bool, at: int, s1: int, s2: int)
+    requires
+        s2 >= s1,
+        spec_access_end(e, v, s, t, k, at, s1) != ACCESS_ENDS,
+    ensures
+        spec_access_end(e, v, s, t, k, at, s2) != ACCESS_ENDS,
+{
+}
+
+/// A verified, later event of the account does end the access.
+proof fn lemma_a_later_uninstall_ends_the_access(k: bool, at: int, stored: int)
+    requires
+        at > stored,
+    ensures
+        spec_access_end(true, true, true, true, true, at, stored) == ACCESS_ENDS,
+        spec_access_end(true, true, true, false, k, at, stored) == ACCESS_ENDS,
+{
+}
+
 // ---------------------------------------------------------------- API key scopes
 
 /// The wildcard code: any resource or any action.

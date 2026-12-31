@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::SanMateo;
+use super::access_end::{AccessEnd, EndEvent};
 use crate::error::{Error, Result};
 use crate::inbound::{self, InboundRequest, SignatureFacts};
 use crate::model::ConnectionKey;
@@ -39,6 +40,10 @@ pub struct InboundReport {
     pub handlers: usize,
     /// The event type, when the provider config tells where it is.
     pub event_type: Option<String>,
+    /// The connection ids whose access this webhook ended: the provider
+    /// told of an uninstall. See
+    /// [`WEBHOOK_ENDS_ACCESS`](super::WEBHOOK_ENDS_ACCESS).
+    pub access_ended: Vec<String>,
     /// `true` when the provider wants an empty 204 as the reply.
     pub empty_reply: bool,
 }
@@ -120,11 +125,22 @@ pub(super) struct WebhookPlan {
     /// failed.
     pub(super) targets: Vec<PlannedTarget>,
     pub(super) event_type: Option<String>,
+    /// Set when the webhook tells of the end of an access.
+    pub(super) end_event: Option<EndEvent>,
     /// `true` when the provider wants an empty 204 as the reply.
     pub(super) empty_reply: bool,
     /// The error that the webhook route gives. `None` when San Mateo takes
     /// the webhook.
     pub(super) refusal: Option<Error>,
+}
+
+impl WebhookPlan {
+    /// What the webhook does to the access of a target. `None` when it does
+    /// not tell of the end of an access.
+    pub(super) fn access_end(&self, target: &PlannedTarget) -> Option<AccessEnd> {
+        let conn = target.conn.as_ref()?;
+        Some(self.end_event.as_ref()?.decide(conn, target.check))
+    }
 }
 
 /// Returns the webhook secret of a connection.
@@ -199,7 +215,10 @@ impl SanMateo {
     ///    the routing rules of the provider.
     /// 4. With no provider signature config, check the shared secret of each
     ///    connection (`webhookSecret` in its metadata).
-    /// 5. Send one `forward` event for each connection. For a verified
+    /// 5. When a verified webhook tells of an uninstall and the integration
+    ///    has [`WEBHOOK_ENDS_ACCESS`](super::WEBHOOK_ENDS_ACCESS), stop the
+    ///    refresh of each connection. Each one then needs a reconnect.
+    /// 6. Send one `forward` event for each connection. For a verified
     ///    webhook, start the webhook handlers of the syncs that subscribe to
     ///    the event type. An unverified webhook starts no handler.
     ///
@@ -213,7 +232,8 @@ impl SanMateo {
     ///
     /// [`Error::UnknownIntegration`], [`Error::UnknownConnection`] for an
     /// unknown `connectionId` after a signature check,
-    /// [`Error::WebhookRejected`].
+    /// [`Error::WebhookRejected`]. Store errors: then no `forward` event went
+    /// out, and the provider can send the webhook again.
     pub async fn receive_webhook(
         &self,
         env: &str,
@@ -232,6 +252,7 @@ impl SanMateo {
             mut payload,
             targets,
             event_type,
+            end_event,
             empty_reply,
             ..
         } = plan;
@@ -240,6 +261,17 @@ impl SanMateo {
             empty_reply,
             ..InboundReport::default()
         };
+        // Before any forward event: a store error then has no effect that a
+        // second delivery repeats.
+        if let Some(event) = &end_event {
+            for target in &targets {
+                if let Some(conn) = &target.conn
+                    && self.end_access(conn, event, target.check).await?
+                {
+                    report.access_ended.push(conn.connection_id.clone());
+                }
+            }
+        }
         let last = targets.len().saturating_sub(1);
         for (i, target) in targets.into_iter().enumerate() {
             let unverified = matches!(target.check, WebhookCheck::Unverified);
@@ -328,6 +360,7 @@ impl SanMateo {
             routed_by: None,
             targets: Vec::new(),
             event_type: None,
+            end_event: None,
             empty_reply: config.empty_reply,
             refusal: None,
         };
@@ -392,6 +425,12 @@ impl SanMateo {
             return Ok(plan);
         }
         plan.event_type = inbound::event_type(config.event_type.as_ref(), request, &plan.payload);
+        plan.end_event = EndEvent::of(
+            &plan.row,
+            &config,
+            plan.event_type.as_deref(),
+            &plan.payload,
+        );
         Ok(plan)
     }
 
@@ -424,13 +463,7 @@ impl SanMateo {
         if let Some(conn) = named {
             return (RoutedBy::Query, conn.map(|c| vec![c]));
         }
-        for route in &config.routing {
-            let Some(value) = payload
-                .pointer(&route.pointer)
-                .and_then(inbound::scalar_text)
-            else {
-                continue;
-            };
+        if let Some((route, value)) = inbound::routed_account(&config.routing, payload) {
             let filter = ConnectionFilter {
                 provider_config_key: Some(row.unique_key.clone()),
                 connection_config: Some((route.connection_config.clone(), value)),
