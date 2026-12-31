@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 use crate::model::{ConnectionKey, IntegrationDefaults};
 use crate::oauth2;
 use crate::policy::session_live;
-use crate::provider::{AuthMode, Provider, compile_pattern};
+use crate::provider::{AuthMode, Catalog, Provider};
 use crate::secret::Secret;
 use crate::store::{ConnectSessionRow, ConnectionRow, IntegrationRow, OAuthSessionRow};
 use crate::template;
@@ -52,8 +52,8 @@ const PROBE_HOSTS: &[&str] = &["san-mateo-probe.invalid", "sanmateoprobe"];
 /// host. A pattern for a full URL, such as `^https://.*$`, rejects a bare
 /// probe host, but it accepts `https://san-mateo-probe.invalid`. Thus it
 /// does not fix the domain.
-fn pattern_fixes_domain(pattern: &str, value: &str) -> bool {
-    let Ok(re) = compile_pattern(pattern) else {
+fn pattern_fixes_domain(catalog: &Catalog, pattern: &str, value: &str) -> bool {
+    let Ok(re) = catalog.pattern(pattern) else {
         return false;
     };
     // A match that stops at the step limit does not prove a refusal.
@@ -175,9 +175,15 @@ pub(super) fn secret_url_templates(provider: &Provider) -> Vec<&str> {
 }
 
 /// Checks one connection config value against its catalog schema.
-fn check_field(name: &str, schema: &crate::provider::FieldSchema, value: &str) -> Result<()> {
+fn check_field(
+    catalog: &Catalog,
+    name: &str,
+    schema: &crate::provider::FieldSchema,
+    value: &str,
+) -> Result<()> {
     if let Some(pattern) = &schema.pattern {
-        let re = compile_pattern(pattern)
+        let re = catalog
+            .pattern(pattern)
             .map_err(|_| Error::Internal(format!("the catalog pattern of {name} is not valid")))?;
         // A match that stops at the step limit is a refusal.
         let fits = |text: &str| re.is_match(text).unwrap_or(false);
@@ -509,7 +515,7 @@ impl SanMateo {
                 }
                 continue;
             };
-            check_field(name, schema, &value)?;
+            check_field(self.catalog(), name, schema, &value)?;
         }
         self.check_user_hosts(provider, &cfg, &user_keys)?;
         Ok(cfg)
@@ -558,7 +564,7 @@ impl SanMateo {
                 Some(Value::Bool(b)) => b.to_string(),
                 Some(_) => return Err(invalid(format!("connection config {name} must be text"))),
             };
-            check_field(name, schema, &value)?;
+            check_field(self.catalog(), name, schema, &value)?;
         }
         // A template reads a blank value as missing, so it sets no host.
         let keys: Vec<String> = cfg
@@ -589,7 +595,7 @@ impl SanMateo {
                 !s.allowed.is_empty()
                     || s.pattern
                         .as_deref()
-                        .is_some_and(|p| pattern_fixes_domain(p, &value))
+                        .is_some_and(|p| pattern_fixes_domain(self.catalog(), p, &value))
             });
             if safe {
                 continue;
@@ -1135,7 +1141,7 @@ impl SanMateo {
         for name in &provider.redirect_uri_metadata {
             if let Some(v) = query.get(name).filter(|v| !v.is_empty()) {
                 if let Some(schema) = provider.connection_config.get(name) {
-                    check_field(name, schema, v)?;
+                    check_field(self.catalog(), name, schema, v)?;
                 }
                 cfg.insert(name.clone(), json!(v));
                 from_callback.push(name.clone());
@@ -1693,6 +1699,14 @@ impl SanMateo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_field(name: &str, schema: &crate::provider::FieldSchema, value: &str) -> Result<()> {
+        super::check_field(&Catalog::default(), name, schema, value)
+    }
+
+    fn pattern_fixes_domain(pattern: &str, value: &str) -> bool {
+        super::pattern_fixes_domain(&Catalog::default(), pattern, value)
+    }
 
     #[test]
     fn a_refused_config_value_shows_what_is_right() {
