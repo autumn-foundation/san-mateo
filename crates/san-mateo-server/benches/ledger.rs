@@ -1719,6 +1719,9 @@ struct Counts {
     grant_cost: u64,
     /// The pages of the refresh sweep: statements and cost.
     sweep_pages: (u64, u64),
+    /// The refresh sweep: reads of one connection, their cost, and the
+    /// writes of new tokens.
+    sweep_rows: (u64, u64, u64),
     /// The lists of the `approval inbox` workload: statements and cost.
     inbox_lists: (u64, u64),
     /// The record counts of `san-mateo keys`: statements and cost.
@@ -1793,6 +1796,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     let sweep_m = measure(probe, &san, || refresh_sweep::sweep(&san, &clock)).await;
     let sweep_state = refresh_sweep::state(&san).await;
     let sweep_pages = refresh_sweep::pages(&sweep_m.profile);
+    let sweep_rows = refresh_sweep::row_reads(&sweep_m.profile);
     let sweep_plan = refresh_sweep::plan(probe, &sweep_m.profile).await;
     let cursor = cursor_reads::run(probe, &san, &clock, total, unit).await;
     let approvals = approvals::run(probe, &san, &clock, total, unit).await;
@@ -1950,9 +1954,10 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         out,
         "\nsweep fixture: {sweep_note}\n\
          connection state digest after the workload: {sweep_state}\n\
-         sweep pages: {} statements, {} {unit}\n\n\
+         sweep pages: {} statements, {} {unit}\n\
+         connection reads by key: {} statements, {} {unit}, for {} refreshes\n\n\
          ## plan of a sweep page with a cursor\n{sweep_plan}",
-        sweep_pages.0, sweep_pages.1
+        sweep_pages.0, sweep_pages.1, sweep_rows.0, sweep_rows.1, sweep_rows.2
     )
     .unwrap();
     out.push_str(&cursor.report);
@@ -1981,6 +1986,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         grant_lists,
         grant_cost: grant_reads_m.profile.values().map(|s| s.cost).sum(),
         sweep_pages,
+        sweep_rows,
         inbox_lists: approvals.inbox,
         rotation_reads: rotation.counts,
         sealed_records: rotation.records,
@@ -2071,6 +2077,7 @@ async fn main() {
                 grant_lists,
                 grant_cost,
                 sweep_pages,
+                sweep_rows,
                 inbox_lists,
                 rotation_reads,
                 sealed_records,
@@ -2188,6 +2195,15 @@ async fn main() {
                 probe.name(),
                 sweep_pages.0,
                 sweep_pages.1
+            );
+            // A refresh reads the connection before the lease and under the
+            // lease. The write of the new token uses the second read.
+            assert!(
+                sweep_rows.2 > 0 && sweep_rows.0 <= sweep_rows.2 * 2,
+                "{}: {} connection reads for {} refreshes",
+                probe.name(),
+                sweep_rows.0,
+                sweep_rows.2
             );
             // A poll of the pending approval requests reads the requests
             // that can still be pending, not all requests of the year.
