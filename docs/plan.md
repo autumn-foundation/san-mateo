@@ -194,7 +194,7 @@ flowchart LR
 3. `policy::refresh_gate` blocks a refresh in cooldown or after exhaustion (unless forced by the API). A 401 from the proxy does not force.
 4. Single flight: one refresh for each connection key in the process. A forced refresh uses the result of a refresh that started after the call.
 5. The store lease blocks other processes. After the lease, read the row again. If it is fresh, use it.
-6. Write with a version check, and only when the stored credentials are the credentials that the refresh started from.
+6. Write with a version check, and only when the stored credentials are the credentials that the refresh started from. The first write uses the row of step 5. When its version is old, read the row again and write again.
 7. When an automatic refresh fails, a token that is still valid comes back. The failure is stored.
 
 ### 6.5 Data flow: proxy

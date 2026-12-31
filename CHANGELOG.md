@@ -807,6 +807,11 @@ version change can break the API.
 
 ### Changed
 
+- **A token refresh reads the connection two times, not three.** The first
+  write of a new token uses the row that the refresh read under the lease.
+  The version check finds a change during the token call, and then the
+  refresh reads the row again. Statements of one hour of refresh sweeps:
+  -14 % on Postgres and on SQLite.
 - **One body for the two SQLite stores.** `SqliteStore` and `DoStore`
   compile the same file, `crates/san-mateo-sqlite/src/store.rs`, so a
   store change is one edit. `san-mateo-sqlite` has a new feature `exec`
