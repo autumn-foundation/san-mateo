@@ -3,12 +3,13 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use rusqlite::types::ToSql;
 use san_mateo::model::{ConnectionKey, EndUser, IntegrationDefaults, Organization, Tags};
 use san_mateo::store::{ConnectSessionRow, ConnectionRow, SyncCounts, SyncStateRow, SyncStatus};
 use san_mateo::{Error, Result};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use super::sql::ToSql;
 
 /// Returns a value as JSON text.
 pub fn json<T: Serialize>(v: &T) -> Result<String> {

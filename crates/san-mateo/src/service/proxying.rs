@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::connections::RefreshMode;
+use super::connections::{RefreshMode, refreshable};
 use super::txn_token::{TXN_TOKEN_HEADER, TxnCall, TxnTokens};
 use super::{Connection, GetOptions, SanMateo, invalid};
 use crate::error::{Error, Result};
@@ -133,20 +133,6 @@ impl SanMateo {
         );
         let headers = px::strip_hop_by_hop(px::merge_headers(headers, request.headers.clone()));
         Ok(Prepared { url, headers })
-    }
-
-    pub(super) const fn can_refresh(conn: &Connection) -> bool {
-        match &conn.credentials {
-            crate::Credentials::OAuth2(o) => o.refresh_token.is_some(),
-            crate::Credentials::McpOAuth2(m) => m.refresh_token.is_some() && m.client.is_some(),
-            crate::Credentials::AtprotoOAuth2(a) => a.refresh_token.is_some(),
-            crate::Credentials::OAuth2ClientCredentials(_)
-            | crate::Credentials::TwoStep(_)
-            | crate::Credentials::Jwt(_)
-            | crate::Credentials::App(_) => true,
-            crate::Credentials::AwsSigV4(c) => c.role_arn.is_some(),
-            _ => false,
-        }
     }
 
     /// Returns the integration client that the proxy uses for a connection:
@@ -278,7 +264,7 @@ impl SanMateo {
                         && !wants_nonce
                         && !refreshed
                         && attempt < policy::MAX_ATTEMPTS
-                        && Self::can_refresh(&conn)
+                        && refreshable(&conn.credentials)
                     {
                         refreshed = true;
                         nonced = false;

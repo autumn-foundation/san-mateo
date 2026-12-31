@@ -1,8 +1,8 @@
 //! A small statement API over an [`Exec`].
 //!
-//! The API has the shape of the part of `rusqlite` that `SqliteStore` uses.
-//! So [`crate::DoStore`] keeps the SQL of `SqliteStore` statement for
-//! statement. An [`Exec`] runs one statement: in a Worker, on the SQL
+//! The API has the shape of the part of `rusqlite` that the body of the
+//! store uses. So [`crate::DoStore`] and `SqliteStore` compile the same body
+//! (ADR 0036). An [`Exec`] runs one statement: in a Worker, on the SQL
 //! storage of a Durable Object.
 
 use std::cell::Cell;
@@ -328,10 +328,10 @@ where
 #[macro_export]
 macro_rules! params {
     () => {
-        &[] as &[&dyn $crate::sql::ToSql]
+        &[] as &[&dyn $crate::exec::ToSql]
     };
     ($($v:expr),+ $(,)?) => {
-        &[$(&$v as &dyn $crate::sql::ToSql),+] as &[&dyn $crate::sql::ToSql]
+        &[$(&$v as &dyn $crate::exec::ToSql),+] as &[&dyn $crate::exec::ToSql]
     };
 }
 
@@ -363,7 +363,7 @@ impl Row<'_> {
     /// [`Error::InvalidColumnIndex`], or the error of the conversion.
     #[expect(
         clippy::needless_pass_by_value,
-        reason = "the shape of rusqlite, so the statements of SqliteStore stay as they are"
+        reason = "the shape of rusqlite, so the two stores compile one body"
     )]
     pub fn get<I: RowIndex, T: FromSql>(&self, idx: I) -> Result<T> {
         let idx = idx.index();

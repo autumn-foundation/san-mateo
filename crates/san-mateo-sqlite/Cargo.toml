@@ -11,9 +11,11 @@ readme = "../../README.md"
 keywords = ["oauth", "integration", "sqlite", "embedded"]
 categories = ["database", "authentication"]
 
-# Feature `store`. Without it, the crate holds only the schema.
+# Features `store` and `exec`. Without them, the crate holds only the schema.
 [dependencies]
-san-mateo = { workspace = true, optional = true }
+# No default features: a Worker has no Tokio, no reqwest and no aws-lc
+# (ADR 0028). The feature `store` turns them on.
+san-mateo = { version = "0.3.0", path = "../san-mateo", default-features = false, optional = true }
 async-trait = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 # The same `rusqlite` as `autumn-harvest-sqlite` 0.12. The crate has
@@ -22,21 +24,35 @@ chrono = { workspace = true, optional = true }
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
 [features]
 default = ["store"]
-# `SqliteStore` on `rusqlite`. Without it, the crate holds only the schema
-# (ADR 0028).
+# `SqliteStore` on `rusqlite`.
 store = [
     "dep:san-mateo",
+    "san-mateo/native",
     "dep:async-trait",
     "dep:chrono",
     "dep:rusqlite",
     "dep:serde",
     "dep:serde_json",
     "dep:tokio",
+    "dep:uuid",
+]
+# `DoStore` on an `Exec`, for a Durable Object. It compiles the same body as
+# `SqliteStore` (ADR 0036). It builds for `wasm32-unknown-unknown`, so its
+# signatures are pure Rust.
+exec = [
+    "dep:san-mateo",
+    "san-mateo/rustcrypto",
+    "dep:async-trait",
+    "dep:chrono",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:thiserror",
     "dep:uuid",
 ]
 # Turns on the `trace` feature of the re-exported `rusqlite`: statement
