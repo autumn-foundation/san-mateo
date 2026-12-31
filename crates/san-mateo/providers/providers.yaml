@@ -955,6 +955,42 @@ telegram:
             method: GET
             endpoints: [/getMe]
     docs: https://core.telegram.org/bots/api#making-requests
+    # The Bot API runs each call also as a GET. Not in this list:
+    # `getUpdates`, because its offset deletes updates, and
+    # `getManagedBotToken`, because it gives a token.
+    read_calls:
+        - getMe
+        - getWebhookInfo
+        - getFile
+        - getChat
+        - getChatAdministrators
+        - getChatGifts
+        - getChatMember
+        - getChatMemberCount
+        - getChatMenuButton
+        - getChatShareThemeBackdrops
+        - getAvailableGifts
+        - getBusinessAccountGifts
+        - getBusinessAccountStarBalance
+        - getBusinessConnection
+        - getCustomEmojiStickers
+        - getForumTopicIconStickers
+        - getGameHighScores
+        - getManagedBotAccessSettings
+        - getMyCommands
+        - getMyDefaultAdministratorRights
+        - getMyDescription
+        - getMyName
+        - getMyShortDescription
+        - getMyStarBalance
+        - getStarTransactions
+        - getStickerSet
+        - getUniqueGift
+        - getUserChatBoosts
+        - getUserGifts
+        - getUserPersonalChatMessages
+        - getUserProfileAudios
+        - getUserProfilePhotos
     # Give `setWebhook` a `secret_token`: the `webhookSecret` of the
     # connection metadata. Add `?connectionId=` to the URL.
     inbound_webhook:

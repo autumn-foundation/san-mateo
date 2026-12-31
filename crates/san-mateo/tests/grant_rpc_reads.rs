@@ -214,7 +214,9 @@ async fn a_read_grant_cannot_run_a_call_that_writes() {
 #[tokio::test]
 async fn a_get_that_writes_does_not_pass_the_approval_step() {
     let b = bot(Registry::new()).await;
-    let agent = b.grant(json!({"key": "bot", "write": true}), "writes").await;
+    let agent = b
+        .grant(json!({"key": "bot", "write": true}), "writes")
+        .await;
     let uri = format!("/grant/proxy/bot{SEND}");
     let (_, r) = call(&b.h, "GET", &uri, &agent, None).await;
     assert_eq!(b.sent(), Vec::<String>::new());
