@@ -798,6 +798,34 @@ token: send a reconnect link), `failing` (a refresh failed:
 
 See [ADR 0033](docs/adr/0033-connection-health.md).
 
+That report cannot see an API key that the end user revoked: a key has no
+refresh that fails. `POST /connections/{id}/check` (scope
+`environment:proxy`, MCP tool `connections_check`, or
+`SanMateo::check_connection`) asks the provider. It sends the
+`proxy.verification` call of the catalog, the same call that checks a new
+key on the connect page:
+
+```bash
+curl -s -X POST "$SM/connections/u-9/check?provider_config_key=stripe" \
+  -H "Authorization: Bearer $KEY"
+```
+
+```json
+{ "data": {
+  "connection_id": "u-9", "provider_config_key": "stripe", "provider": "stripe",
+  "checked_at": "2026-12-29T09:00:00Z",
+  "verdict": "rejected", "next_step": "reconnect",
+  "calls": [{ "method": "GET", "endpoint": "/v1/balance", "status": 401 }]
+} }
+```
+
+`rejected` comes only when each call got 401, so an outage of the provider
+never tells you to send a reconnect link. A 403 gives `forbidden` (look at
+the key), another status or no reply gives `unknown` (check again later),
+and a provider with no check in the catalog gives `unsupported`. The check
+does not count as a read of the connection. See
+[ADR 0062](docs/adr/0062-connection-check.md).
+
 Why does a proxy call go to the wrong place, or fail the host check? Put
 `/explain` in front of the proxy path: `GET /explain/proxy/v3/contacts`
 with the same `Connection-Id`, `Provider-Config-Key`, `Base-Url-Override`,
@@ -1987,6 +2015,11 @@ See [ADR 0022](docs/adr/0022-ocsf-audit-export.md).
   catalog `pattern` that fixes the domain, or a host in
   `SAN_MATEO_ALLOWED_HOSTS`. Values in the session defaults come from you
   and need no check.
+- **Session defaults.** The end user holds the connect session token, so
+  `GET /connect/session` shows `REDACTED` for a `connection_config` default
+  that the catalog marks `secret` or `automated`, or does not have. Do not
+  put a secret in `authorization_params`: these values go in the provider
+  URL in the browser.
 - **OAuth parameters.** An end user cannot set `client_id`,
   `client_secret`, `redirect_uri`, `state`, `scope`, `response_type` or the
   PKCE parameters. Session defaults can set them.
