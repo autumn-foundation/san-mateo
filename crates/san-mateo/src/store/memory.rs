@@ -800,6 +800,22 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    async fn set_syncs_paused(&self, rows: Vec<SyncStateRow>) -> Result<()> {
+        let mut g = self.lock();
+        for row in &rows {
+            row.check_text()?;
+            g.require_connection(row.connection)?;
+        }
+        for row in rows {
+            let paused = row.paused;
+            g.sync_states
+                .entry((row.connection, row.sync_name.clone()))
+                .and_modify(|s| s.paused = paused)
+                .or_insert(row);
+        }
+        Ok(())
+    }
+
     async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
         row.check_text()?;
         let mut g = self.lock();

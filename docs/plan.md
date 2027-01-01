@@ -194,7 +194,7 @@ flowchart LR
 3. `policy::refresh_gate` blocks a refresh in cooldown or after exhaustion (unless forced by the API). A 401 from the proxy does not force.
 4. Single flight: one refresh for each connection key in the process. A forced refresh uses the result of a refresh that started after the call.
 5. The store lease blocks other processes. After the lease, read the row again. If it is fresh, use it.
-6. Write with a version check, and only when the stored credentials are the credentials that the refresh started from.
+6. Write with a version check, and only when the stored credentials are the credentials that the refresh started from. The first write uses the row of step 5. When its version is old, read the row again and write again.
 7. When an automatic refresh fails, a token that is still valid comes back. The failure is stored.
 
 ### 6.5 Data flow: proxy
@@ -249,7 +249,8 @@ San Mateo adds `/environments/:env/api-keys/reach` and
 `/environments/:env/api-keys/:id/reach` (the reach of key scopes, ADR 0025),
 `/integrations/:key/scope-gaps` (the connections that lack a scope of
 the integration, ADR 0031), `/integrations/:key/delete-impact` (what a delete of
-the integration ends, ADR 0051), `/health/connections` (the connections
+the integration ends, ADR 0051), `/connections/:id/check` (does the provider
+still accept the credentials, ADR 0062), `/health/connections` (the connections
 that need a reconnect, a refresh or a review, ADR 0033),
 `/explain/proxy/:path` (what a proxy call would send, with no send, ADR
 0034), `/explain/webhook/:key` (what San Mateo would do with a provider

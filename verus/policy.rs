@@ -2248,6 +2248,150 @@ proof fn lemma_a_failed_refresh_is_never_healthy(attempts: int, expired: bool, i
 {
 }
 
+// ------------------------------------------------------- connection check
+
+/// Check verdict: no call went out. The catalog has no check.
+pub const CHECK_UNSUPPORTED: u8 = 0;
+/// Check verdict: the provider refused the credentials on each call (401).
+pub const CHECK_REJECTED: u8 = 1;
+/// Check verdict: each call got 401 or 403, and at least one got 403. The
+/// credentials are dead, or they lack a permission.
+pub const CHECK_FORBIDDEN: u8 = 2;
+/// Check verdict: a call got no clear reply, so nothing is known.
+pub const CHECK_UNKNOWN: u8 = 3;
+/// Check verdict: the provider accepted the credentials (2xx).
+pub const CHECK_ACCEPTED: u8 = 4;
+
+/// Spec: the verdict of one reply.
+pub open spec fn spec_check_seen(status: u16) -> u8 {
+    if 200 <= status < 300 {
+        CHECK_ACCEPTED
+    } else if status == 401 {
+        CHECK_REJECTED
+    } else if status == 403 {
+        CHECK_FORBIDDEN
+    } else {
+        CHECK_UNKNOWN
+    }
+}
+
+/// Spec: the larger verdict wins.
+pub open spec fn spec_check_verdict(so_far: u8, status: u16) -> u8 {
+    if spec_check_seen(status) > so_far {
+        spec_check_seen(status)
+    } else {
+        so_far
+    }
+}
+
+/// Adds the reply of one check call to the verdict on the credentials of a
+/// connection (ADR 0062).
+pub fn check_verdict(so_far: u8, status: u16) -> (r: u8)
+    ensures
+        r == spec_check_verdict(so_far, status),
+        r >= so_far,
+{
+    let seen = if status >= 200 && status < 300 {
+        CHECK_ACCEPTED
+    } else if status == 401 {
+        CHECK_REJECTED
+    } else if status == 403 {
+        CHECK_FORBIDDEN
+    } else {
+        CHECK_UNKNOWN
+    };
+    if seen > so_far {
+        seen
+    } else {
+        so_far
+    }
+}
+
+/// Spec: the verdict of a list of replies, in order.
+pub open spec fn spec_check_all(replies: Seq<u16>) -> u8
+    decreases replies.len(),
+{
+    if replies.len() == 0 {
+        CHECK_UNSUPPORTED
+    } else {
+        spec_check_verdict(spec_check_all(replies.drop_last()), replies.last())
+    }
+}
+
+/// The verdict is at least the verdict of each reply, and it is the
+/// verdict of one of them.
+proof fn lemma_check_is_the_largest_reply(replies: Seq<u16>)
+    ensures
+        spec_check_all(replies) <= CHECK_ACCEPTED,
+        forall|i: int|
+            0 <= i < replies.len() ==> #[trigger] spec_check_seen(replies[i]) <= spec_check_all(
+                replies,
+            ),
+        replies.len() > 0 ==> exists|i: int|
+            0 <= i < replies.len() && #[trigger] spec_check_seen(replies[i]) == spec_check_all(
+                replies,
+            ),
+    decreases replies.len(),
+{
+    if replies.len() > 0 {
+        let before = replies.drop_last();
+        let last = replies.len() - 1;
+        lemma_check_is_the_largest_reply(before);
+        assert forall|i: int| 0 <= i < replies.len() implies #[trigger] spec_check_seen(replies[i])
+            <= spec_check_all(replies) by {
+            if i < last {
+                assert(before[i] == replies[i]);
+                assert(spec_check_seen(before[i]) <= spec_check_all(before));
+            }
+        }
+        if spec_check_seen(replies.last()) > spec_check_all(before) {
+            assert(spec_check_seen(replies[last]) == spec_check_all(replies));
+        } else {
+            assert(before.len() > 0);
+            let i = choose|i: int|
+                0 <= i < before.len() && #[trigger] spec_check_seen(before[i]) == spec_check_all(
+                    before,
+                );
+            assert(spec_check_seen(replies[i]) == spec_check_all(replies));
+        }
+    }
+}
+
+/// The verdict is "rejected" exactly when there is a reply and each reply
+/// is 401. A call with no reply, a 429 or a 5xx never gives it.
+proof fn lemma_check_rejects_only_on_each_401(replies: Seq<u16>)
+    ensures
+        (spec_check_all(replies) == CHECK_REJECTED) == (replies.len() > 0 && forall|i: int|
+            0 <= i < replies.len() ==> #[trigger] replies[i] == 401),
+{
+    lemma_check_is_the_largest_reply(replies);
+    if spec_check_all(replies) == CHECK_REJECTED {
+        assert forall|i: int| 0 <= i < replies.len() implies #[trigger] replies[i] == 401 by {
+            assert(spec_check_seen(replies[i]) <= CHECK_REJECTED);
+        }
+    }
+}
+
+/// The verdict is "accepted" exactly when one reply is 2xx.
+proof fn lemma_check_accepts_exactly_on_a_2xx(replies: Seq<u16>)
+    ensures
+        (spec_check_all(replies) == CHECK_ACCEPTED) == (exists|i: int|
+            0 <= i < replies.len() && 200 <= #[trigger] replies[i] < 300),
+{
+    lemma_check_is_the_largest_reply(replies);
+    if spec_check_all(replies) == CHECK_ACCEPTED {
+        let i = choose|i: int|
+            0 <= i < replies.len() && #[trigger] spec_check_seen(replies[i]) == spec_check_all(
+                replies,
+            );
+        assert(200 <= replies[i] < 300);
+    }
+    if exists|i: int| 0 <= i < replies.len() && 200 <= #[trigger] replies[i] < 300 {
+        let i = choose|i: int| 0 <= i < replies.len() && 200 <= #[trigger] replies[i] < 300;
+        assert(spec_check_seen(replies[i]) <= spec_check_all(replies));
+    }
+}
+
 // ---------------------------------------------------------------- grant fit
 
 /// Grant fit: no past call used the integration. Remove it.

@@ -1055,6 +1055,46 @@ pub const fn failure_days_left(attempts: u32, max_days: u32) -> u32 {
     }
 }
 
+// ------------------------------------------------------- connection check
+
+/// Check verdict: no call went out. The catalog has no check.
+pub const CHECK_UNSUPPORTED: u8 = 0;
+/// Check verdict: the provider refused the credentials on each call (401).
+pub const CHECK_REJECTED: u8 = 1;
+/// Check verdict: each call got 401 or 403, and at least one got 403. The
+/// credentials are dead, or they lack a permission.
+pub const CHECK_FORBIDDEN: u8 = 2;
+/// Check verdict: a call got no clear reply, so nothing is known.
+pub const CHECK_UNKNOWN: u8 = 3;
+/// Check verdict: the provider accepted the credentials (2xx).
+pub const CHECK_ACCEPTED: u8 = 4;
+
+/// Adds the reply of one check call to the verdict on the credentials of a
+/// connection (ADR 0062).
+///
+/// Start with [`CHECK_UNSUPPORTED`]. A `status` of 0 is a call with no
+/// reply. The verdicts are in order: the larger one wins.
+///
+/// The Verus spec proves, for each list of replies, that the verdict is
+/// [`CHECK_REJECTED`] exactly when there is a reply and each one is 401.
+/// Thus an outage or a rate limit never asks an end user to reconnect. It
+/// is [`CHECK_ACCEPTED`] exactly when one reply is 2xx.
+#[must_use]
+// The body is the same text as in the Verus spec.
+#[allow(clippy::manual_range_contains)]
+pub const fn check_verdict(so_far: u8, status: u16) -> u8 {
+    let seen = if status >= 200 && status < 300 {
+        CHECK_ACCEPTED
+    } else if status == 401 {
+        CHECK_REJECTED
+    } else if status == 403 {
+        CHECK_FORBIDDEN
+    } else {
+        CHECK_UNKNOWN
+    };
+    if seen > so_far { seen } else { so_far }
+}
+
 // ---------------------------------------------------------------- grant fit
 
 /// Grant fit: no past call used the integration. Remove it.
@@ -2666,6 +2706,7 @@ mod tests {
             "function_may",
             "connection_health",
             "failure_days_left",
+            "check_verdict",
             "grant_fit",
             "grant_standing",
             "grant_chain_standing",
@@ -2824,6 +2865,24 @@ mod tests {
             if now < chain && ttl > 0 {
                 prop_assert!(exp > now);
             }
+        }
+    }
+
+    #[test]
+    fn a_check_rejects_only_when_each_reply_is_401() {
+        let all = |replies: &[u16]| {
+            replies
+                .iter()
+                .fold(CHECK_UNSUPPORTED, |v, s| check_verdict(v, *s))
+        };
+        assert_eq!(all(&[]), CHECK_UNSUPPORTED);
+        assert_eq!(all(&[401, 401]), CHECK_REJECTED);
+        assert_eq!(all(&[403, 401]), CHECK_FORBIDDEN);
+        for unclear in [0, 199, 300, 400, 429, 500] {
+            assert_eq!(all(&[401, unclear, 403]), CHECK_UNKNOWN, "{unclear}");
+        }
+        for good in [200, 299] {
+            assert_eq!(all(&[good, 401, 0]), CHECK_ACCEPTED, "{good}");
         }
     }
 

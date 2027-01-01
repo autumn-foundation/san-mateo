@@ -589,8 +589,23 @@ async fn terminate(url: &str, pid: i32) {
         .await
         .unwrap();
     assert!(d.done, "the backend did not stop");
-    // Let the server close the socket.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // The function only sends a signal. On a slow machine the backend can
+    // stop much later. A call that comes before that gets the stop message,
+    // and the next call finds the socket closed: then two calls fail.
+    for _ in 0..1_000 {
+        let gone = diesel::sql_query(
+            "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1) AS done",
+        )
+        .bind::<Integer, _>(pid)
+        .get_result::<Done>(&mut admin)
+        .await
+        .unwrap();
+        if gone.done {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the backend {pid} did not stop in 20 seconds");
 }
 
 /// A connection that was idle for the check limit or longer gets a check
@@ -917,6 +932,76 @@ async fn a_sync_state_write_is_one_statement_and_does_not_lock_the_connection() 
         s.put_sync_state(missing).await,
         Err(san_mateo::Error::UnknownConnection(_))
     ));
+}
+
+/// A pause of up to 50 syncs is one statement. It changes all states or
+/// none, and the error names the connection that does not exist. A longer
+/// list changes each state one time, and keeps the order of a repeated state.
+#[tokio::test]
+async fn a_pause_of_many_syncs_is_one_statement() {
+    use san_mateo::store::{SyncCounts, SyncStateRow, SyncStatus};
+    let Ok(url) = std::env::var("SAN_MATEO_TEST_DATABASE_URL") else {
+        eprintln!("SAN_MATEO_TEST_DATABASE_URL is not set: Postgres tests do nothing");
+        return;
+    };
+    let s =
+        PgStore::connect_with_idle_check(&url, 1, std::time::Duration::from_secs(3_600)).unwrap();
+    s.migrate().await.unwrap();
+    let conns = [new_connection(&s).await, new_connection(&s).await];
+    let state = |connection, name: &str, paused| SyncStateRow {
+        connection,
+        sync_name: name.to_owned(),
+        status: SyncStatus::Success,
+        frequency_ms: 60_000,
+        paused,
+        last_started_at: None,
+        last_finished_at: None,
+        last_success_at: None,
+        last_error: None,
+        last_counts: SyncCounts::default(),
+        frequency_override_ms: None,
+        checkpoint: None,
+    };
+    let pid = pool_pid(&s).await;
+    let batch = conns
+        .into_iter()
+        .flat_map(|conn| ["contacts", "deals"].map(|name| state(conn, name, true)))
+        .collect();
+    s.set_syncs_paused(batch).await.unwrap();
+    let q = last_query(&url, pid).await;
+    assert!(
+        q.starts_with("INSERT INTO sm_sync_states") && q.contains("unnest("),
+        "{q}"
+    );
+    let gone = Uuid::new_v4();
+    let batch = vec![
+        state(conns[0], "contacts", false),
+        state(conns[1], "contacts", false),
+        state(gone, "contacts", false),
+    ];
+    let r = s.set_syncs_paused(batch).await;
+    assert!(
+        matches!(&r, Err(san_mateo::Error::UnknownConnection(id)) if *id == gone.to_string()),
+        "{r:?}"
+    );
+    for conn in conns {
+        let states = s.list_sync_states(conn).await.unwrap();
+        assert_eq!(states.len(), 2);
+        assert!(states.iter().all(|r| r.paused), "the batch changed a state");
+    }
+    // 121 states in three statements. The first state comes again as the
+    // last one, with the other value.
+    let conn = conns[0];
+    let mut long: Vec<_> = (0..121)
+        .map(|n| state(conn, &format!("sync-{n:03}"), true))
+        .collect();
+    long.push(state(conn, "sync-000", false));
+    s.set_syncs_paused(long).await.unwrap();
+    let states = s.list_sync_states(conn).await.unwrap();
+    assert_eq!(states.len(), 2 + 121);
+    let running: Vec<_> = states.iter().filter(|r| !r.paused).collect();
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].sync_name, "sync-000");
 }
 
 /// `GET /records?filter=added,updated` with the key of one environment

@@ -27,7 +27,12 @@ const DOCTESTED: &[&str] = &["README.md"];
 
 /// Paths that the scan skips, relative to the repository root. Decision
 /// records keep the versions that were current when they were written.
-const SKIPPED: &[&str] = &["docs/adr", "docs/ac-evidence.md", "CHANGELOG.md"];
+const SKIPPED: &[&str] = &[
+    "docs/adr",
+    "docs/ac-evidence.md",
+    "CHANGELOG.md",
+    "changelog.d",
+];
 
 // End of repository settings.
 
