@@ -33,6 +33,7 @@ pub(super) struct GrantItem<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     children: Option<usize>,
     created_at: String,
+    decoy: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     depth: Option<usize>,
     display_name: &'a str,
@@ -171,6 +172,7 @@ impl<'a> From<&'a Grant> for GrantItem<'a> {
             calls_left: None,
             children: None,
             created_at: rfc3339(*created_at),
+            decoy: g.is_decoy(),
             depth: None,
             display_name,
             dpop_jkt: dpop_jkt.as_deref(),

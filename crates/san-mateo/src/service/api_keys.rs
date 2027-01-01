@@ -8,7 +8,7 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use super::{SanMateo, invalid};
+use super::{GRANT_TOKEN_PREFIX, SanMateo, TokenUse, invalid};
 use crate::error::{Error, Result};
 use crate::scopes::{FULL_ACCESS, ScopeSet};
 use crate::secret::Secret;
@@ -100,14 +100,15 @@ impl SanMateo {
     /// [`Error::DpopRefused`] for a key from a DPoP sign-in: it needs
     /// [`Self::authorize_sender`] with a proof.
     pub async fn authorize(&self, secret_key: &str) -> Result<Principal> {
-        match self.authorize_key(secret_key).await? {
+        match self.authorize_key(secret_key, TokenUse::IN_PROCESS).await? {
             (p, None) => Ok(p),
             (_, Some(_)) => Err(Error::DpopRefused(crate::policy::SENDER_NEEDS_DPOP)),
         }
     }
 
     /// Finds the caller of a secret key. Returns the principal and the
-    /// DPoP key thumbprint of the key, if it has one (ADR 0046).
+    /// DPoP key thumbprint of the key, if it has one (ADR 0046). The token
+    /// of a decoy grant alerts the owner, with the request `used` (ADR 0069).
     ///
     /// # Errors
     ///
@@ -115,6 +116,7 @@ impl SanMateo {
     pub(super) async fn authorize_key(
         &self,
         secret_key: &str,
+        used: TokenUse<'_>,
     ) -> Result<(Principal, Option<String>)> {
         if let Ok(env) = self.authenticate(secret_key) {
             return Ok((
@@ -128,6 +130,9 @@ impl SanMateo {
             ));
         }
         let deny = || Error::Unauthorized("the secret key is not valid".to_owned());
+        if secret_key.starts_with(GRANT_TOKEN_PREFIX) {
+            self.watch_for_decoy(secret_key, used).await?;
+        }
         if !secret_key.starts_with(API_KEY_PREFIX) {
             return Err(deny());
         }

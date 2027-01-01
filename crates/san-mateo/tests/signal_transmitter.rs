@@ -239,6 +239,26 @@ async fn a_stop_of_all_agents_sends_a_set_for_each_live_grant() {
     }
 }
 
+/// A SET of an owner names the person, and a receiver ends each grant of
+/// that person. The end of a decoy (ADR 0069) must not do that.
+#[tokio::test]
+async fn the_end_of_a_decoy_sends_no_set() {
+    let h = ready_harness().await;
+    let decoy = san_mateo::DecoySpec {
+        display_name: "decoy".to_owned(),
+        end_user_id: "u1".to_owned(),
+        expires_in_ms: 60_000,
+    };
+    let d = h.san.create_decoy_grant("dev", decoy).await.unwrap();
+    assert_eq!(h.san.revoke_agent_access("dev", "u1").await.unwrap(), 0);
+    let kept = h.san.get_grant("dev", d.grant.id).await.unwrap();
+    assert_eq!(kept.revoked_at, None);
+    h.san.revoke_grant("dev", d.grant.id).await.unwrap();
+    let ended = h.san.get_grant("dev", d.grant.id).await.unwrap();
+    assert!(ended.revoked_at.is_some());
+    assert_eq!(sets(&h, RP).await, [] as [Value; 0]);
+}
+
 #[tokio::test]
 async fn a_release_sends_one_set_and_a_second_release_none() {
     let h = ready_harness().await;

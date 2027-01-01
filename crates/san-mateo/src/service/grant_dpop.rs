@@ -15,7 +15,7 @@
 //! (`GrantCaller`) has no network sender to prove, so it does not call
 //! them.
 
-use super::{Principal, SanMateo};
+use super::{Principal, SanMateo, TokenUse};
 use crate::dpop::{CheckedProof, ProofRequest, check_proof};
 use crate::error::{Error, Result};
 use crate::policy::{SENDER_ALLOW, SENDER_BIND, SENDER_WRONG_KEY, sender_check};
@@ -99,7 +99,21 @@ impl SanMateo {
     /// [`Error::DpopRefused`] with the `SENDER_*` verdict when the check
     /// fails.
     pub async fn grant_sender(&self, p: &TokenPresentation<'_>) -> Result<GrantRow> {
-        let grant = self.grant_by_token(p.token).await?;
+        self.grant_sender_at(p, "").await
+    }
+
+    /// Does [`Self::grant_sender`] for a request to `path`. The call log of
+    /// a decoy shows the path (ADR 0069).
+    pub(crate) async fn grant_sender_at(
+        &self,
+        p: &TokenPresentation<'_>,
+        path: &str,
+    ) -> Result<GrantRow> {
+        let used = TokenUse {
+            method: p.method,
+            path,
+        };
+        let grant = self.grant_by_token_at(p.token, used).await?;
         let checked = self.presented_proof(p).await?;
         let jkt = checked.as_ref().map(|c| c.jkt.as_str());
         let (grant, v) = self.check_or_bind(grant, p.dpop_scheme, jkt).await?;
@@ -169,7 +183,21 @@ impl SanMateo {
     /// [`Error::DpopRefused`] with the `SENDER_*` verdict when the check
     /// fails.
     pub async fn authorize_sender(&self, p: &TokenPresentation<'_>) -> Result<Principal> {
-        let (principal, jkt) = self.authorize_key(p.token).await?;
+        self.authorize_sender_at(p, "").await
+    }
+
+    /// Does [`Self::authorize_sender`] for a request to `path`. The call log
+    /// of a decoy shows the path (ADR 0069).
+    pub(crate) async fn authorize_sender_at(
+        &self,
+        p: &TokenPresentation<'_>,
+        path: &str,
+    ) -> Result<Principal> {
+        let used = TokenUse {
+            method: p.method,
+            path,
+        };
+        let (principal, jkt) = self.authorize_key(p.token, used).await?;
         let checked = self.presented_proof(p).await?;
         let key_match = checked
             .as_ref()

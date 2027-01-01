@@ -94,7 +94,7 @@ pub use service::{
     AgentAccess, AgentGrant, ApiKey, ApiKeyCreated, Background, BackgroundSettings, BlockedCall,
     CatalogDiff, CatalogVerdict, CheckVerdict, Config, ConnectOptions, ConnectSession,
     ConnectSessionCreated, ConnectSessionInput, Connection, ConnectionHealth, ConnectionHealthItem,
-    ConnectionPatch, ConnectionSummary, DeleteImpact, EnvironmentConfig, ExplainRefusal,
+    ConnectionPatch, ConnectionSummary, DecoySpec, DeleteImpact, EnvironmentConfig, ExplainRefusal,
     ExplainedHeader, GRANT_TOKEN_PREFIX, GetOptions, Grant, GrantCreated, GrantIntegrationView,
     GrantLoss, GrantSpec, GrantView, GraphSubscription, HeaderSource, HealthCounts, HealthQuery,
     HealthState, ImportConnection, InboundReply, InboundReport, Integration, IntegrationAccess,

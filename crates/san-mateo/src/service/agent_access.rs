@@ -92,7 +92,8 @@ impl SanMateo {
         let now = ms(self.now());
         let mut grants = Vec::new();
         let mut integrations: BTreeMap<&str, (u8, Vec<Uuid>)> = BTreeMap::new();
-        for row in &rows {
+        // A decoy reaches nothing (ADR 0069).
+        for row in rows.iter().filter(|r| !r.is_decoy()) {
             let (parent, parent_left) = above(&by_id, row, now)?;
             let (own_standing, own_left) = own(row, now);
             let standing = grant_chain_standing(parent, own_standing);

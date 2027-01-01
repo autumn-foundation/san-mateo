@@ -26,9 +26,9 @@ use super::{
 use crate::error::Error;
 use crate::purpose::{CallPurpose, GOAL_HEADER, INTENT_HEADER};
 use crate::service::{
-    AuditRows, AuthorizationDetail, DEFAULT_RUNWAY_WINDOW_MS, Grant, GrantCall, GrantCreated,
-    GrantRunway, GrantSpec, GrantTree, NarrowSpec, RehearsalSpec, SanMateo, TokenPresentation,
-    from_authorization_details, verdict_name,
+    AuditRows, AuthorizationDetail, DEFAULT_RUNWAY_WINDOW_MS, DecoySpec, Grant, GrantCall,
+    GrantCreated, GrantRunway, GrantSpec, GrantTree, NarrowSpec, RehearsalSpec, SanMateo,
+    TokenPresentation, from_authorization_details, verdict_name,
 };
 use crate::store::{ApprovalMode, GrantIntegration};
 
@@ -80,13 +80,16 @@ impl FromRequestParts<SanMateo> for GrantHolder {
         }
         let proof = one_proof(&parts.headers)?;
         let urls = request_urls(san, parts, proof.filter(|_| dpop_scheme));
-        san.grant_sender(&TokenPresentation {
-            token,
-            dpop_scheme,
-            proof,
-            method: parts.method.as_str(),
-            urls: &urls,
-        })
+        san.grant_sender_at(
+            &TokenPresentation {
+                token,
+                dpop_scheme,
+                proof,
+                method: parts.method.as_str(),
+                urls: &urls,
+            },
+            parts.uri.path(),
+        )
         .await?;
         Ok(Self(token.to_owned()))
     }
@@ -178,6 +181,32 @@ pub(super) async fn create_grant(
             },
         )
         .await?;
+    Ok(axum::Json(created_json(&created)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateDecoyBody {
+    display_name: String,
+    end_user_id: String,
+    expires_in_ms: u64,
+}
+
+/// `POST /grants/decoy`: a token that opens nothing and alerts the owner
+/// when somebody uses it (ADR 0069).
+pub(super) async fn create_decoy_grant(
+    Env(_): Env,
+    Caller(caller): Caller,
+    State(san): State<SanMateo>,
+    body: Bytes,
+) -> ApiResult<axum::Json<Value>> {
+    let b: CreateDecoyBody = body_json(&body)?;
+    let spec = DecoySpec {
+        display_name: b.display_name,
+        end_user_id: b.end_user_id,
+        expires_in_ms: b.expires_in_ms,
+    };
+    let created = san.create_decoy_grant_as(&caller, spec).await?;
     Ok(axum::Json(created_json(&created)))
 }
 

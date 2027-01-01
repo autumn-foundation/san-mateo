@@ -17,7 +17,9 @@ use uuid::Uuid;
 use super::grant_rules::{mask_names, method_bit, methods_mask};
 use super::{MAX_GRANT_CALLS, SanMateo, TOOL_CALL_METHOD, method_needs_write, verdict_name};
 use crate::error::{Error, Result};
-use crate::policy::{FIT_DROP, FIT_WRITE, GRANT_ALLOW, METHOD_OTHER, grant_fit, grant_fit_methods};
+use crate::policy::{
+    FIT_DROP, FIT_WRITE, GRANT_ALLOW, GRANT_DECOY, METHOD_OTHER, grant_fit, grant_fit_methods,
+};
 use crate::store::{GrantCallRow, GrantIntegration, GrantRow};
 
 /// The most integration keys in [`GrantFit::not_granted`].
@@ -250,7 +252,10 @@ impl SanMateo {
                     *refused.entry(verdict_name(c.verdict)).or_default() += 1;
                     // With no connection, the verdict is `other_end_user`,
                     // not `no_integration`. Thus look at the key.
-                    if !grant.integrations.iter().any(|i| i.key == c.integration) {
+                    // The use of a decoy names no integration.
+                    if c.verdict != GRANT_DECOY
+                        && !grant.integrations.iter().any(|i| i.key == c.integration)
+                    {
                         not_granted.insert(c.integration.clone());
                     }
                 }

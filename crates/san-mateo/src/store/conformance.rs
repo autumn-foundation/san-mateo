@@ -93,6 +93,7 @@ where
     environment_grant_calls_page_in_order(make().await).await;
     grant_purpose_round_trips(make().await).await;
     grant_dpop_binds_once(make().await).await;
+    a_grant_with_no_integration_round_trips(make().await).await;
     dpop_keys_round_trip(make().await).await;
     grant_actor_round_trips(make().await).await;
     grant_approval_mode_round_trips(make().await).await;
@@ -2641,6 +2642,29 @@ pub async fn grant_calls(s: Arc<dyn Store>) {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A decoy (ADR 0069) is a grant with no integration.
+pub async fn a_grant_with_no_integration_round_trips(s: Arc<dyn Store>) {
+    let e = env();
+    let decoy = GrantRow {
+        integrations: Vec::new(),
+        ..grant(&e, None, 1, None)
+    };
+    s.insert_grant(decoy.clone()).await.unwrap();
+    assert_eq!(
+        s.get_grant_by_hash(&decoy.token_hash).await.unwrap(),
+        Some(decoy.clone())
+    );
+    let charge = [GrantCharge {
+        id: decoy.id,
+        rate: None,
+    }];
+    assert!(s.charge_grants(&charge, t(5)).await.unwrap());
+    let got = s.get_grant(&e, decoy.id).await.unwrap().unwrap();
+    assert_eq!((got.uses, got.last_used_at), (1, Some(t(5))));
+    assert!(s.revoke_grant(&e, decoy.id, t(6)).await.unwrap());
+    assert!(!s.charge_grants(&charge, t(7)).await.unwrap());
 }
 
 pub async fn grant_dpop_binds_once(s: Arc<dyn Store>) {

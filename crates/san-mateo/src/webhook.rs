@@ -11,6 +11,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::Sha256;
+use uuid::Uuid;
 
 use crate::model::{EndUser, Tags};
 use crate::secret::Secret;
@@ -173,6 +174,27 @@ impl ForwardEvent {
     }
 }
 
+/// A `grant_decoy` event: somebody used the token of a decoy grant
+/// (ADR 0069).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecoyEvent {
+    /// The environment id.
+    pub environment: String,
+    /// The id of the decoy.
+    pub grant_id: Uuid,
+    /// The name of the decoy.
+    pub display_name: String,
+    /// The end user of the decoy.
+    pub end_user_id: String,
+    /// The method of the request that had the token, or
+    /// [`crate::service::TOKEN_USE_METHOD`]. Text of the caller.
+    pub method: String,
+    /// The path of that request, with no query string. Text of the caller.
+    pub path: String,
+    /// The time of the use.
+    pub used_at: DateTime<Utc>,
+}
+
 /// The header on a `forward` event that San Mateo did not check.
 pub const UNVERIFIED_HEADER: &str = "x-san-mateo-webhook-unverified";
 /// The Nango-compatible header on a `forward` event that San Mateo did not
@@ -188,6 +210,8 @@ pub enum WebhookEvent {
     Sync(SyncEvent),
     /// A provider webhook.
     Forward(ForwardEvent),
+    /// A use of a decoy grant. No setting turns it off.
+    Decoy(DecoyEvent),
 }
 
 impl WebhookEvent {
@@ -257,6 +281,17 @@ impl WebhookEvent {
                 }
                 v
             }
+            Self::Decoy(e) => json!({
+                "from": "san-mateo",
+                "type": "grant_decoy",
+                "environment": e.environment,
+                "grantId": e.grant_id,
+                "displayName": e.display_name,
+                "endUserId": e.end_user_id,
+                "method": e.method,
+                "path": e.path,
+                "usedAt": e.used_at.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+            }),
         };
         if let Value::Object(m) = &mut v {
             m.retain(|_, x| !x.is_null());
@@ -279,7 +314,7 @@ impl WebhookEvent {
     pub fn body(&self) -> Vec<u8> {
         match self {
             Self::Forward(e) => e.body().into_bytes(),
-            Self::Auth(_) | Self::Sync(_) => {
+            Self::Auth(_) | Self::Sync(_) | Self::Decoy(_) => {
                 crate::records::canonical_json(&self.to_json()).into_bytes()
             }
         }
@@ -296,6 +331,7 @@ impl WebhookEvent {
             Self::Auth(_) => settings.send_auth,
             Self::Sync(_) => settings.send_sync,
             Self::Forward(_) => settings.send_forward,
+            Self::Decoy(_) => true,
         }
     }
 }

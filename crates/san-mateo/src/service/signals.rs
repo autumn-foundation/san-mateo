@@ -530,6 +530,9 @@ impl SanMateo {
     /// no new grant only when the current one is revoked (ADR 0044). A
     /// narrowed grant has no refresh token, so an expired one stays as it
     /// is. The live grants are first.
+    ///
+    /// A decoy stays (ADR 0069): it gives no access, and a sign-out of the
+    /// person must not switch the alarm off.
     pub(super) async fn revoke_end_user_grants(
         &self,
         env: &str,
@@ -545,7 +548,7 @@ impl SanMateo {
             .list_end_user_grants(env, end_user_id)
             .await?
             .into_iter()
-            .filter(|g| g.revoked_at.is_none())
+            .filter(|g| g.revoked_at.is_none() && !g.is_decoy())
             .partition(|g| g.expires_at > now);
         for g in live {
             if self.inner.store.revoke_grant(env, g.id, now).await? {
