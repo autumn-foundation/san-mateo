@@ -13,6 +13,7 @@ use smop::prelude::*;
 
 mod bench;
 mod camel;
+mod changelog;
 mod ci_cache;
 mod deps;
 mod embed;
@@ -88,6 +89,9 @@ enum Command {
     /// Profile the database work of the background tick and of
     /// `GET /sync/status` on SQLite and Postgres, at three fixture sizes.
     Ledger(ledger::Args),
+    /// Move the entries of `changelog.d` to `CHANGELOG.md`, before a
+    /// release.
+    Changelog,
     /// Tag a release commit, draft its GitHub release and publish the
     /// crates. A manual local command: it refuses to run in CI.
     Release(release::Args),
@@ -191,6 +195,7 @@ fn run(command: Command) -> Result<()> {
         Command::NangoCatalog(args) => nango::run(&args),
         Command::Verus(args) => verus::run(&root, &args),
         Command::Ledger(args) => ledger::run(&root, &args),
+        Command::Changelog => changelog::run(&root),
         Command::Release(args) => release::run(&root, &args),
         Command::Python(command) => python::run(&root, command),
         Command::Wasm => wasm::run(),

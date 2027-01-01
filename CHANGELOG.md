@@ -2,21 +2,20 @@
 
 All notable changes to the San Mateo crates are in this file. The crates
 use [Semantic Versioning](https://semver.org/). Before 1.0, a minor
-version change can break the API.
+version change can break the API. New entries go in `changelog.d/`.
 
 ## Unreleased
 
 ### Added
 
-- **Decoy grants.** `POST /grants/decoy` (scope
-  `environment:grants:create`) and `SanMateo::create_decoy_grant` make a
-  grant token that opens nothing. Each route answers it as an unknown token.
-  Each use is in the call log with the new verdict `decoy`, and sends a
-  `grant_decoy` webhook, at most one in 5 minutes for each decoy. Each
-  grant in a reply has the new field `decoy`. The enum
-  `WebhookEvent` has the new variant `Decoy`: a `match` on it needs a new
-  arm. New `policy::decoy_use`: `verus/policy.rs` proves that a grant that
-  can allow a call is never a decoy. ADR 0069.
+- **Check a stored connection.** `POST /connections/{id}/check` (scope
+  `environment:proxy`, MCP tool `connections_check`,
+  `SanMateo::check_connection`) asks the provider if it still accepts the
+  credentials, with the `proxy.verification` call of the catalog. It finds
+  a revoked API key, which `GET /health/connections` cannot see. The
+  verdict is `accepted`, `rejected`, `forbidden`, `unknown` or
+  `unsupported`. New `policy::check_verdict`: the Verus spec proves that an
+  outage or a rate limit never gives `rejected`. ADR 0062.
 - **Webhooks from Notion, Linear, Sentry, Zendesk, Stripe, Telegram,
   Discord and Microsoft Graph.** The built-in providers check the webhook
   signature, answer the URL check, and find the connection and the event
@@ -74,7 +73,9 @@ version change can break the API.
   `azure-user`, `azure-certificate`, `azure-blob-storage` and
   `azure-blob-storage-cc`. The Nango header template `awsSigV4(...)` works
   too. A grant with a path list refuses a copy source header, such as
-  `x-amz-copy-source`. `AuthMode`, `Credentials` and `Provider` have a new
+  `x-amz-copy-source`. AWS runs a `GET` for each `Action`, so a grant and a
+  sync rehearsal refuse a `GET` with an `Action` that is not a read, such as
+  `DeleteUser`: send it as a `POST`. `AuthMode`, `Credentials` and `Provider` have a new
   variant or field. ADR 0065.
 - **24 providers in the built-in catalog.** OAuth: `gmail`,
   `google-drive`, `google-docs`, `google-sheets`, `outlook`, `sharepoint`,
@@ -390,6 +391,15 @@ version change can break the API.
   call whose grant expires before the first send gets `grant_expired`. A
   grant with transaction tokens (ADR 0045) had the expiry check, but not
   the check for a revocation.
+- **An end user cannot read a secret of the session defaults.** The connect
+  link has the token of the connect session, and `GET /connect/session` gave
+  the holder of that token each value of `integrations_config_defaults`.
+  Some fields of a Nango catalog are a secret of the developer that only
+  the session defaults can set, such as `developer_token` of `google-ads`.
+  Thus an end user could read it. Now a `connection_config` value is
+  `REDACTED` when the catalog marks its field `secret` or `automated`, or
+  does not have the field. The connect flow and the proxy use the real
+  value. The built-in catalog has no such secret field.
 - **An import cannot send the client secret to a host of the caller.**
   `POST /connections` and `SanMateo::import_connection` now check the
   connection config as the connect flow does. Each value must fit its
@@ -496,6 +506,10 @@ version change can break the API.
   the provider. While the shared URL stays registered there, the attack
   still works. `PATCH /integrations/{key}` replaces all of `custom`: send
   the other keys too.
+- A frontend that reads `integrations_config_defaults` from
+  `GET /connect/session` gets `REDACTED` for the values above. The keys do
+  not change. If an end user had a connect link with a secret in its
+  defaults, replace that secret at the provider.
 - A URL host that comes from a path with dots now needs what each other
   host value needs: an `allowed` list or a pattern that fixes the domain in
   the catalog, a value in the session defaults, or a host in the allowed
@@ -816,11 +830,32 @@ version change can break the API.
 
 ### Changed
 
+- **A token refresh reads the connection two times, not three.** The first
+  write of a new token uses the row that the refresh read under the lease.
+  The version check finds a change during the token call, and then the
+  refresh reads the row again. Statements of one hour of refresh sweeps:
+  -14 % on Postgres and on SQLite.
+- **A connect compiles the pattern of a catalog field one time.** Each check
+  of a value of the end user compiled its pattern again, two times for a
+  value that can set a host. Now the catalog keeps each compiled pattern.
+  The checks do not change. `cargo xtask bench connect_flow` (one Zendesk sign-in, from the
+  session to the callback): instructions -21.2 %, heap blocks -20.2 %, heap
+  bytes -22.7 % (`docs/perf/connect_flow/README.md`).
 - **One body for the two SQLite stores.** `SqliteStore` and `DoStore`
   compile the same file, `crates/san-mateo-sqlite/src/store.rs`, so a
   store change is one edit. `san-mateo-sqlite` has a new feature `exec`
   with `DoStore` and its statement API. `san-mateo-workers` exports them
   again: its public paths and its behaviour do not change. ADR 0036.
+- **A pause of all syncs of an integration writes in batches.** `POST
+  /sync/pause` and `POST /sync/start` with no `connection_id` sent one
+  write and one commit for each connection and sync. Now a store changes
+  many states with one statement: up to 1,000 on SQLite and 50 on Postgres.
+  The states do not change. With 8,814 sync states: Postgres 8,814 to 177
+  statements, SQLite 8,814 to 9 statements and 8,814 to 1,332 page writes
+  (`docs/perf/ledger/README.md`). `Store` has the new method
+  `set_syncs_paused`, with a default. When a connection goes away during the
+  request, the error is the same, but other states can be changed than
+  before.
 - **The grant list, the grant tree and the call log make no JSON value for
   each item.** `GET /grants`, `GET /grants/{id}/tree`, `GET /grant/tree`,
   `GET /grants/access` and `GET /grants/{id}/calls` write each item from

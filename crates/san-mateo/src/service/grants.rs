@@ -28,6 +28,7 @@
 //! [`SanMateo::narrow_grant`].
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use futures::channel::oneshot;
@@ -53,6 +54,7 @@ use crate::policy::{
     grant_narrow_approval, grant_narrow_purpose, policy_hook_verdict, purpose_check,
     rate_window_charge,
 };
+use crate::provider::Provider;
 use crate::proxy::{ProxyRequest, ProxyResponse};
 use crate::purpose::CallPurpose;
 use crate::secret::Secret;
@@ -1141,7 +1143,11 @@ impl SanMateo {
         }
         // The grant allows the method of the request. A provider that obeys
         // a method override runs another one (ADR 0047).
-        if request.as_deref().is_some_and(overrides_method) {
+        let provider = self.connection_provider(connection.as_ref());
+        if request
+            .as_deref()
+            .is_some_and(|r| overrides_method(r, provider.as_deref()))
+        {
             return refuse(log, GRANT_METHOD).await;
         }
         let has_paths = chain
@@ -1355,7 +1361,8 @@ impl SanMateo {
                     path: Some(&path),
                 };
                 let request = ProxyRequest::new(method, endpoint);
-                (call, overrides_method(&request))
+                let provider = self.connection_provider(connection.as_ref());
+                (call, overrides_method(&request, provider.as_deref()))
             }
             other => (other, false),
         };
@@ -1446,6 +1453,11 @@ impl SanMateo {
             .into_iter()
             .filter(|c| !c.refresh_exhausted)
             .max_by_key(|c| (c.created_at, c.id)))
+    }
+
+    /// The catalog entry of a connection, if both exist.
+    fn connection_provider(&self, connection: Option<&ConnectionRow>) -> Option<Arc<Provider>> {
+        self.catalog().get(&connection?.provider)
     }
 
     /// The approval step of a held call. `Ok` when a live approval of the
