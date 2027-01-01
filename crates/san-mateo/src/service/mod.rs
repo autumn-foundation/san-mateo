@@ -51,6 +51,7 @@ pub use grant_rules::{
     path_sent_unchanged, to_authorization_details,
 };
 mod grants;
+pub(crate) use grants::TOOL_LIST_CALL;
 mod inbound;
 pub use api_keys::{API_KEY_PREFIX, ApiKey, ApiKeyCreated, Principal};
 pub use grants::{
@@ -116,6 +117,8 @@ mod webhook_explain;
 pub use webhook_explain::{
     CheckVerdict, SignatureExplain, SignatureMode, TargetExplain, WebhookExplain, WebhookOutcome,
 };
+mod remote_tools;
+pub use remote_tools::{ConnectionTool, ToolSource};
 mod scope_gaps;
 pub use scope_gaps::IntegrationScopeGaps;
 mod agent_access;

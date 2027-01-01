@@ -607,6 +607,43 @@ curl -X POST "$SAN_MATEO_URL/proxy/" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
+To call one tool, you do not need MCP messages. San Mateo does the MCP
+handshake and reads the reply:
+
+```bash
+curl "$SAN_MATEO_URL/connections/$CONNECTION_ID/tools" \
+  -H "Authorization: Bearer $SAN_MATEO_SECRET_KEY" \
+  -H "Provider-Config-Key: acme-mcp"
+curl -X POST "$SAN_MATEO_URL/connections/$CONNECTION_ID/tools/search_notes/calls" \
+  -H "Authorization: Bearer $SAN_MATEO_SECRET_KEY" \
+  -H "Provider-Config-Key: acme-mcp" \
+  -H "Content-Type: application/json" -d '{"input": {"query": "roadmap"}}'
+```
+
+Both routes need the scope `environment:tools:call`. The list has the name,
+the description and the input schema of each tool. The texts come from the
+server: do not trust them. San Mateo sends a tool call one time only.
+
+**Give an agent some tools of a server.** Name them in the grant:
+
+```json
+{"key": "acme-mcp", "write": true, "tools": ["search_notes"]}
+```
+
+- `POST /grant/tools/acme-mcp/search_notes` calls the tool.
+  `GET /grant/tools/acme-mcp` lists the tools that the grant can call, and
+  uses one call of the grant. `/grant/mcp` has both as `tool_call` and
+  `tool_list`.
+- Another tool gets 403 `grant_tool`. A `POST` to `/grant/proxy/acme-mcp/`
+  gets it too, because the body of an MCP message can name any tool.
+- A grant with `write: true` and no `tools` can send each MCP message, so it
+  can call each tool of the server. A grant narrowed from it cannot add a
+  tool list: name the tools in the root grant.
+- The approval mode, the call limit, the rate window, the call log and the
+  policy hook work as for each other tool call.
+
+See [ADR 0067](docs/adr/0067-mcp-server-tools-in-grants.md).
+
 The proxy reads the full reply before it answers, so it does not fit a
 long-lived event stream. When a server answers 403 with `insufficient_scope`,
 make a reconnect session with more scopes: set them in
@@ -1414,8 +1451,9 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
 - **Finer rules.** Each integration can carry `methods` (from `GET`,
   `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, `DELETE`), `paths` (patterns
   such as `/repos/acme/*/issues/**`: `*` is one segment, a last `**` the
-  rest), `tools` (the actions that `POST /grant/tools/{key}/{name}` can
-  call; no list, no tool) and `rate` (`{"calls": 10, "window_ms": 60000}`).
+  rest), `tools` (the actions, and the
+  [tools of a remote MCP server](#connect-a-remote-mcp-server), that
+  `POST /grant/tools/{key}/{name}` can call; no list, no tool) and `rate` (`{"calls": 10, "window_ms": 60000}`).
   Each rule only takes calls away: refusals are `grant_method`,
   `grant_path`, `grant_tool` (403) and `grant_rate_limited` (429). A path
   with a dot segment or an encoded dot, slash or backslash matches no
@@ -1456,7 +1494,7 @@ A refusal of San Mateo has the error code in `error.code` and in the
 | 403 | `grant_read_only` | The grant has read access, and the call can write. | Get a grant with `write: true`. |
 | 403 | `grant_method` | The rules do not allow the method, or the request asks the provider for another method. | Use an allowed method. |
 | 403 | `grant_path` | The rules do not allow the path, or the URL parser changes the path (for example `..`). Or the rules have a path list and the call has a copy source header (`x-amz-copy-source`). | Use an allowed path. |
-| 403 | `grant_tool` | The integration of the grant does not name the tool. | Use a named tool. |
+| 403 | `grant_tool` | The integration of the grant does not name the tool. Or the grant names tools of a remote MCP server, and the call is a raw message to it. | Use a named tool, with `/grant/tools/`. |
 | 403 | `grant_policy_denied` | The [policy engine](#an-outside-policy-engine) refused the call. | Do not retry. |
 | 403 | `approval_pending` | A person must [approve](#approval-gated-grants) the call. | Wait for the decision, then send the same call again. |
 | 403 | `approval_denied` | A person denied the call. | Do not retry. |

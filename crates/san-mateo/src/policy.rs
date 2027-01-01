@@ -771,6 +771,23 @@ pub const fn tool_check(listed: bool) -> u8 {
     if listed { GRANT_ALLOW } else { GRANT_TOOL }
 }
 
+/// Checks a proxy call to a provider that can be a tool server (ADR 0067).
+///
+/// A tool server takes each tool call as one `POST` to one path, with the
+/// name of the tool in the body. The proxy does not read the body. So when a
+/// grant of the chain names tools for the server (`names_tools`), a proxy
+/// call that can write is refused: the tool route is the only way. The
+/// Verus spec proves that such a call never goes through, and that no other
+/// call is refused.
+#[must_use]
+pub const fn tool_server_check(tool_server: bool, names_tools: bool, needs_write: bool) -> u8 {
+    if tool_server && names_tools && needs_write {
+        GRANT_TOOL
+    } else {
+        GRANT_ALLOW
+    }
+}
+
 /// The least time that a call can be older than the start of a rate window
 /// and still count in it: 60 seconds.
 ///

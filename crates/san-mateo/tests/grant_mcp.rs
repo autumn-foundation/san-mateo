@@ -220,6 +220,7 @@ async fn the_grant_mcp_server_lists_its_tools_and_needs_a_grant_token() {
         [
             "grant_get",
             "proxy",
+            "tool_list",
             "tool_call",
             "grant_check",
             "grant_narrow",

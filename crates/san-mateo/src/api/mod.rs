@@ -170,6 +170,7 @@ pub const ROUTES: &[RouteSpec] = &[
         "environment:syncs:update",
     ),
     r("POST", "/action/trigger", TOOLS_CALL),
+    r("GET", "/connections/{id}/tools", TOOLS_CALL),
     r("POST", "/connections/{id}/tools/{name}/calls", TOOLS_CALL),
     open("POST", "/webhook/{env}/{key}"),
     r("POST", "/explain/webhook/{key}", CONNECTIONS_LIST),
@@ -226,6 +227,7 @@ pub const ROUTES: &[RouteSpec] = &[
     open("POST", "/grants/narrow"),
     open("ANY", "/grant/proxy/{key}/"),
     open("ANY", "/grant/proxy/{key}/{*path}"),
+    open("GET", "/grant/tools/{key}"),
     open("POST", "/grant/tools/{key}/{name}"),
     open("GET", "/grant"),
     open("POST", "/grant/check"),
@@ -343,12 +345,22 @@ fn grant_holder_routes() -> Router<SanMateo> {
     Router::new()
         .route("/grant/proxy/{key}/", any(grants::grant_proxy))
         .route("/grant/proxy/{key}/{*path}", any(grants::grant_proxy))
+        .route("/grant/tools/{key}", get(grants::grant_tools))
         .route("/grant/tools/{key}/{name}", post(grants::grant_tool))
         .route("/grant", get(grants::view_grant))
         .route("/grant/check", post(grants::check_grant))
         .route("/grant/release", post(grants::release_grant))
         .route("/grant/tree", get(grants::holder_tree))
         .route("/grant/runway", get(grants::holder_runway))
+}
+
+/// The routes that call the actions of the app and the tools of remote MCP
+/// servers with an API key.
+fn tool_routes() -> Router<SanMateo> {
+    Router::new()
+        .route("/action/trigger", post(trigger_action))
+        .route("/connections/{id}/tools", get(list_tools))
+        .route("/connections/{id}/tools/{name}/calls", post(call_tool))
 }
 
 /// Returns the API router.
@@ -416,8 +428,7 @@ pub fn router(san: SanMateo) -> Router {
             "/sync/update-connection-frequency",
             put(update_connection_frequency),
         )
-        .route("/action/trigger", post(trigger_action))
-        .route("/connections/{id}/tools/{name}/calls", post(call_tool))
+        .merge(tool_routes())
         .route("/webhook/{env}/{key}", post(receive_webhook))
         .route("/explain/webhook/{key}", post(explain_webhook))
         .route(
@@ -2462,6 +2473,18 @@ struct ActionBody {
 struct ToolCallBody {
     #[serde(default)]
     input: Value,
+}
+
+/// The tools that [`call_tool`] takes for a connection (ADR 0067).
+async fn list_tools(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<axum::Json<Value>> {
+    let key = header_str(&headers, "provider-config-key");
+    let tools = san.connection_tools(&env, &id, key).await?;
+    Ok(axum::Json(json!({ "data": tools })))
 }
 
 async fn call_tool(

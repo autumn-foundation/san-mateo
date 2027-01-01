@@ -2791,6 +2791,51 @@ pub fn tool_check(listed: bool) -> (r: u8)
     }
 }
 
+/// Checks a proxy call to a provider that can be a tool server (ADR 0067).
+pub fn tool_server_check(tool_server: bool, names_tools: bool, needs_write: bool) -> (r: u8)
+    ensures
+        r == spec_tool_server_check(tool_server, names_tools, needs_write),
+        (r == GRANT_ALLOW) == !(tool_server && names_tools && needs_write),
+        r == GRANT_ALLOW || r == GRANT_TOOL,
+{
+    if tool_server && names_tools && needs_write {
+        GRANT_TOOL
+    } else {
+        GRANT_ALLOW
+    }
+}
+
+pub open spec fn spec_tool_server_check(
+    tool_server: bool,
+    names_tools: bool,
+    needs_write: bool,
+) -> u8 {
+    if tool_server && names_tools && needs_write {
+        GRANT_TOOL
+    } else {
+        GRANT_ALLOW
+    }
+}
+
+/// Whether a grant of the chain names tools. `lists[i]` is true when grant
+/// `i` has a tool list for the integration.
+pub open spec fn spec_chain_names_tools(lists: Seq<bool>) -> bool {
+    exists|i: int| 0 <= i < lists.len() && #[trigger] lists[i]
+}
+
+/// A grant that names the tools of a tool server closes the raw proxy for
+/// each grant below it: no longer chain opens it again.
+proof fn lemma_named_tools_close_the_raw_proxy(chain: Seq<bool>, below: Seq<bool>)
+    requires
+        spec_chain_names_tools(chain),
+    ensures
+        spec_chain_names_tools(chain + below),
+        spec_tool_server_check(true, spec_chain_names_tools(chain + below), true) == GRANT_TOOL,
+{
+    let i = choose|i: int| 0 <= i < chain.len() && #[trigger] chain[i];
+    assert((chain + below)[i]);
+}
+
 /// A narrowed tool list names only tools that both lists name. A grant
 /// with no tool list names no tool, so it is the empty set here.
 proof fn lemma_narrowed_tools_never_widen(parent: Set<int>, asked: Set<int>, t: int)

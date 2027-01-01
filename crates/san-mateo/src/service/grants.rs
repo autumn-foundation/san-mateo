@@ -40,6 +40,7 @@ use super::grant_rules::{
     rules_verdict,
 };
 use super::proxying::PayingGrants;
+use super::remote_tools::ConnectionTool;
 use super::transmitter::GrantEnd;
 use super::txn_token::{SignedTxnToken, TXN_TOKEN_HEADER, TxnCall, TxnTokens};
 use super::{GetOptions, Principal, SanMateo, invalid};
@@ -51,7 +52,7 @@ use crate::policy::{
     GRANT_INVALID_REQUEST, GRANT_METHOD, GRANT_OTHER_END_USER, GRANT_PATH, GRANT_RATE_LIMITED,
     PDP_DENY, PDP_ERROR, PDP_PERMIT, approval_check, approval_live, approval_needed, grant_check,
     grant_narrow_approval, grant_narrow_purpose, policy_hook_verdict, purpose_check,
-    rate_window_charge,
+    rate_window_charge, tool_server_check,
 };
 use crate::provider::Provider;
 use crate::proxy::{ProxyRequest, ProxyResponse};
@@ -65,6 +66,12 @@ use crate::store::{
 /// The method that the call log shows for a tool call. Its path is the
 /// name of the tool.
 pub const TOOL_CALL_METHOD: &str = "TOOL";
+
+/// The call that a grant checks for [`SanMateo::grant_tools`].
+pub(crate) const TOOL_LIST_CALL: GrantCall<'static> = GrantCall::Proxy {
+    method: "GET",
+    path: Some("/"),
+};
 
 /// The prefix of a grant token.
 pub const GRANT_TOKEN_PREFIX: &str = "smg_";
@@ -907,7 +914,8 @@ impl SanMateo {
 
     /// Calls the tool (action) `tool` of `integration` for the end user of
     /// the grant of `token`, with the newest connection of that end user
-    /// that still works (ADR 0047).
+    /// that still works (ADR 0047). For a connection to a remote MCP server,
+    /// a name that is no action is a tool of that server (ADR 0067).
     ///
     /// The integration must name the tool in each grant of the chain. A tool
     /// call counts as a call that can change something, so a read grant
@@ -927,7 +935,7 @@ impl SanMateo {
     ///
     /// [`Error::Unauthorized`] for an unknown token, [`Error::GrantRefused`]
     /// when a grant of the chain refuses the call, [`Error::Invalid`] for a
-    /// bad purpose, and the errors of [`SanMateo::run_action`].
+    /// bad purpose, and the errors of [`SanMateo::call_tool`].
     pub async fn grant_tool(
         &self,
         token: &str,
@@ -968,10 +976,66 @@ impl SanMateo {
             .admit_grant_call(grant, integration, &call, purpose, (None, Some(&input)))
             .await?;
         let key = ConnectionKey::new(integration, &connection.connection_id);
-        let result = self.run_action(&log.environment, &key, tool, input).await;
+        let result = self.run_tool(&log.environment, &key, tool, input).await;
         log.status = Some(if result.is_ok() { 200 } else { 500 });
         self.log_grant_call(log).await;
         result
+    }
+
+    /// Lists the tools of `integration` that the holder of `token` can call
+    /// now with [`SanMateo::grant_tool`]: each grant of the chain names the
+    /// tool and has write access (ADR 0067). It does not show the name of
+    /// another tool.
+    ///
+    /// The list of a remote MCP server comes from the server, so this is a
+    /// call of the grant for each integration: the chain checks it and pays
+    /// for it as `GET /`, and the call log has it with that method and path.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`SanMateo::grant_proxy`] before the send, and those of
+    /// [`SanMateo::connection_tools`].
+    pub async fn grant_tools(
+        &self,
+        token: &str,
+        integration: &str,
+        purpose: CallPurpose,
+    ) -> Result<Vec<ConnectionTool>> {
+        let grant = self.grant_by_token(token).await?;
+        let san = self.clone();
+        let integration = integration.to_owned();
+        self.spawn_tracked_with_result(async move {
+            san.grant_tools_task(grant, &integration, purpose).await
+        })
+        .await
+        .map_err(|_| grant_task_stopped())?
+    }
+
+    /// The task of [`Self::grant_tools`].
+    async fn grant_tools_task(
+        &self,
+        grant: GrantRow,
+        integration: &str,
+        purpose: CallPurpose,
+    ) -> Result<Vec<ConnectionTool>> {
+        let call = TOOL_LIST_CALL;
+        let purpose = self
+            .purpose_or_log(&grant, integration, &call, purpose)
+            .await?;
+        let Admitted {
+            connection,
+            mut log,
+            chain,
+            ..
+        } = self
+            .admit_grant_call(grant, integration, &call, purpose, (None, None))
+            .await?;
+        let result = self.tools_of(&connection).await;
+        log.status = Some(if result.is_ok() { 200 } else { 500 });
+        self.log_grant_call(log).await;
+        let mut tools = result?;
+        tools.retain(|t| chain_names_tool(&chain, integration, &t.name));
+        Ok(tools)
     }
 
     /// Writes the call log entry of a call that the app refuses before
@@ -1119,6 +1183,12 @@ impl SanMateo {
             .any(|i| i.key == integration && i.paths.is_some());
         if has_paths && request.as_deref().is_some_and(reads_other_path) {
             return refuse(log, GRANT_PATH).await;
+        }
+        let verdict = connection.as_ref().map_or(GRANT_ALLOW, |c| {
+            raw_call_verdict(&chain, integration, self.is_tool_server(&c.provider), call)
+        });
+        if verdict != GRANT_ALLOW {
+            return refuse(log, verdict).await;
         }
         let Some(connection) = connection else {
             return refuse(log, GRANT_OTHER_END_USER).await;
@@ -1341,8 +1411,10 @@ impl SanMateo {
         if verdict == GRANT_ALLOW && overrides {
             verdict = GRANT_METHOD;
         }
-        if verdict == GRANT_ALLOW && connection.is_none() {
-            verdict = GRANT_OTHER_END_USER;
+        if verdict == GRANT_ALLOW {
+            verdict = connection.as_ref().map_or(GRANT_OTHER_END_USER, |c| {
+                raw_call_verdict(&chain, integration, self.is_tool_server(&c.provider), &call)
+            });
         }
         // The same check as the call: a proxy call needs a live transaction
         // token (ADR 0045).
@@ -1622,6 +1694,36 @@ pub(super) fn chain_verdict(
         }
     }
     GRANT_ALLOW
+}
+
+/// The verdict for a proxy call to a provider that can be a remote MCP
+/// server (`tool_server`). When a grant of the chain names tools for it, the
+/// tool route is the only way to its tools (ADR 0067).
+pub(super) fn raw_call_verdict(
+    chain: &[GrantRow],
+    integration: &str,
+    tool_server: bool,
+    call: &GrantCall<'_>,
+) -> u8 {
+    if matches!(call, GrantCall::Tool { .. }) {
+        return GRANT_ALLOW;
+    }
+    let names_tools = chain
+        .iter()
+        .flat_map(|g| &g.integrations)
+        .any(|i| i.key == integration && i.tools.is_some());
+    tool_server_check(tool_server, names_tools, call.needs_write())
+}
+
+/// Whether each grant of the chain lets the holder call the tool `name`.
+fn chain_names_tool(chain: &[GrantRow], integration: &str, name: &str) -> bool {
+    chain.iter().all(|g| {
+        g.integrations.iter().any(|i| {
+            i.key == integration
+                && i.write
+                && rules_verdict(i, &GrantCall::Tool { name }) == GRANT_ALLOW
+        })
+    })
 }
 
 /// The calls left now in the rate window of `grant` for `integration`.
