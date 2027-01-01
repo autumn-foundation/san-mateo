@@ -378,7 +378,7 @@ the three parts that the portable core (ADR 0028) needs there:
 
 | Part | What it does |
 |---|---|
-| `DoStore` | The store, on the SQLite of a Durable Object. It runs the SQL and the migrations of `SqliteStore`, and each write in `transactionSync`. |
+| `DoStore` | The store, on the SQLite of a Durable Object. It has the same code and the same migrations as `SqliteStore`, and it runs each write in `transactionSync`. |
 | `FetchTransport` | Outbound calls with `fetch`. It never follows a redirect. It has a time limit and a body size limit. |
 | `WorkerRuntime` | Tasks with `spawn_local`, and Worker timers. |
 
@@ -921,6 +921,18 @@ See [the package README](crates/san-mateo-python/README.md) and
 
 ### autumn-web
 
+In your autumn-web app, or in a new cargo project, add the plugin and make
+two secrets. An app that has `autumn-web` does not need the second line:
+
+```sh
+cargo add autumn-plugin-san-mateo
+cargo add autumn-web --no-default-features
+export SAN_MATEO_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+export SAN_MATEO_DEV_SECRET_KEY="sk_dev_$(openssl rand -hex 16)"
+```
+
+This is a full `src/main.rs`. autumn needs one or more routes of the app:
+
 ```rust,no_run
 use autumn_plugin_san_mateo::SanMateoPlugin;
 use autumn_web::prelude::*;
@@ -940,28 +952,50 @@ async fn main() {
 }
 ```
 
-autumn needs one or more routes of the app. The
-[`autumn_app`](crates/autumn-plugin-san-mateo/examples/autumn_app/main.rs)
-example is a full app that you can run.
+Put the config in `autumn.toml`, next to `Cargo.toml`. It holds env var
+names, never secrets:
 
 ```toml
 [san_mateo]
-server_url = "https://app.example.com"
+server_url = "http://localhost:3000"
 encryption_key_env = "SAN_MATEO_ENCRYPTION_KEY"
 
-[san_mateo.environments.prod]
-secret_key_env = "SM_PROD_SK"
+[san_mateo.environments.dev]
+secret_key_env = "SAN_MATEO_DEV_SECRET_KEY"
 
+# San Mateo clients send a key, not a cookie. The prod profile has CSRF on.
 [security.csrf]
 exempt_paths = ["/san-mateo"]
+
+# The connect page has a script, and the autumn CSP needs its nonce.
+[security.headers.csp_nonce]
+enabled = true
 ```
 
-- The config holds env var names, never secrets.
-- Handlers and jobs get the service with `SanMateoService`.
+Start it with `cargo run`. Then ask it, from a second terminal with the
+same `SAN_MATEO_DEV_SECRET_KEY`:
+
+```sh
+curl -s localhost:3000/san-mateo/integrations \
+  -H "Authorization: Bearer $SAN_MATEO_DEV_SECRET_KEY"
+```
+
+The reply is `{"data":[]}`. Go on from step 4 of
+[Quick start: the server](#quick-start-the-server), with
+`localhost:3000/san-mateo` in place of `localhost:3003`.
+
+- In production, set `server_url` to the public URL of the app, for example
+  `https://app.example.com`. The plugin adds the prefix.
+- Data stays in memory. To keep it, give the plugin a store with
+  `.store(..)`, for example the `open_store` of
+  [Embed the core](#embed-the-core).
+- Handlers and jobs get the service with `SanMateoService`. The
+  [`autumn_app`](crates/autumn-plugin-san-mateo/examples/autumn_app/main.rs)
+  example shows a route that uses it.
 - The plugin adds a `san_mateo` health indicator. It stops the loops and
   waits for webhooks at shutdown.
-- See [`autumn-plugin-san-mateo`](crates/autumn-plugin-san-mateo) for the
-  CSRF, CSP and root-prefix notes.
+- See the [docs of the plugin](crates/autumn-plugin-san-mateo/src/lib.rs)
+  for the CSRF, CSP and root-prefix notes.
 
 ### autumn-harvest
 
@@ -1689,7 +1723,9 @@ so the app signs in the person and approves each request.
 3. The client sends the browser to `/oauth2/<env>/authorize`. Its
    `client_id` is the https URL of its Client ID Metadata Document. San
    Mateo fetches the document with the SSRF checks of the proxy and no
-   redirect, and checks `client_id` and `redirect_uri`. PKCE S256 and
+   redirect, and checks `client_id` and `redirect_uri`. The redirect URI
+   must be an `https` URL, or an `http` URL of this computer (`localhost`,
+   `127.0.0.1` or `[::1]`). PKCE S256 and
    `resource` are required. San Mateo sends the browser to the login page
    with `request_id` only.
 4. The login page signs in the person and reads the request with

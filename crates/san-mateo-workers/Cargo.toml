@@ -14,14 +14,10 @@ categories = ["authentication", "wasm", "web-programming"]
 [dependencies]
 # The portable core: no Tokio, no reqwest, no aws-lc (ADR 0028).
 san-mateo = { version = "0.3.0", path = "../san-mateo", default-features = false, features = ["rustcrypto"] }
-# The schema only: the same migrations as `SqliteStore`.
-san-mateo-sqlite = { version = "0.5.0", path = "../san-mateo-sqlite", default-features = false }
+# `DoStore`: the same body and the same migrations as `SqliteStore`. The
+# feature `exec` links no SQLite (ADR 0036).
+san-mateo-sqlite = { version = "0.5.0", path = "../san-mateo-sqlite", default-features = false, features = ["exec"] }
 async-trait.workspace = true
-chrono.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-uuid.workspace = true
 
 # The Worker parts build only for a Worker.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

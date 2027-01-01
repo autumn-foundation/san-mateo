@@ -93,6 +93,7 @@ A new crate, `san-mateo-workers`, and a new example, `examples/workers`.
   call, and the SSRF checks refuse a loopback upstream. The `http` module
   tests the method, size and length rules on the host. The alarm path
   is not checked by the gate.
-- `DoStore` and `SqliteStore` have the same SQL in two files. A change
-  to one needs the same change in the other. The conformance suite runs
-  on both.
+- `DoStore` and `SqliteStore` had the same SQL in two files. Since
+  2026-12-28 they compile one body, and `DoStore` and the module `sql` are
+  in `san-mateo-sqlite` (feature `exec`). See ADR 0036. The conformance
+  suite runs on both.

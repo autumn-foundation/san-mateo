@@ -177,6 +177,13 @@ version change can break the API.
 
 ### Fixed
 
+- **An empty refresh token is no refresh token for the proxy too.** An
+  import can store an `OAUTH2`, `MCP_OAUTH2` or `ATPROTO_OAUTH2` connection
+  whose `refresh_token` is the empty text. After a 401 of the provider, the proxy sent that empty token
+  to the token URL, stored a refresh failure and sent a failed `refresh`
+  webhook. `refresh_on_401` of the proxy explain was `true`. Now the proxy
+  uses the rule of the refresh sweep (ADR 0059): it starts no refresh and
+  gives the 401 back.
 - **A catalog pattern with a look-ahead checks its values.** Each
   connection with a value for such a field got 500 `server_error`. In the
   Nango catalog these are the hostnames of `salesforce`,
@@ -446,9 +453,22 @@ version change can break the API.
   finds the value where the template reads it. This needs a custom catalog
   entry: the built-in catalog has no such URL, and the Nango catalog has one
   only as a proxy base URL (`teamwork`).
+- **An MCP client cannot run a script in the login page of the app.** Any
+  person can be an MCP client: the client is a URL with a metadata
+  document. San Mateo took each redirect URI in that document, also a
+  `javascript:` URI, and gave it to the app as `redirect_to` after an
+  approval or a denial. An app that opens `redirect_to` from a script or a
+  link then ran the script of the client in its own page, with the session
+  of the person. An app that sends an HTTP redirect was safe: browsers do
+  not run a script from a `Location` header. Now a redirect URI must be an
+  `https` URL, or an `http` URL of `localhost` or a loopback address, as
+  MCP 2026-07-28 says. ADR 0018.
 
 ### Upgrade
 
+- An MCP client with a redirect URI of its own scheme (`agent://...`), or
+  of `http` on another host, now gets 400 at `/oauth2/{env}/authorize`. The
+  client must list an `https` or a loopback URI in its metadata document.
 - The built-in `notion`, `linear`, `zendesk`, `stripe` and `discord`
   providers now check the signature of the provider. They no longer take the
   `webhookSecret` of the connection in `X-Nango-Webhook-Secret`, in
@@ -794,6 +814,11 @@ version change can break the API.
   replies keep their bytes, and refresh tokens stay hidden as before.
   `cargo xtask bench connection_read`: instructions -33.6 %, heap blocks
   -49.1 %, heap bytes -37.4 % (`docs/perf/connection_read/README.md`).
+- **One body for the two SQLite stores.** `SqliteStore` and `DoStore`
+  compile the same file, `crates/san-mateo-sqlite/src/store.rs`, so a
+  store change is one edit. `san-mateo-sqlite` has a new feature `exec`
+  with `DoStore` and its statement API. `san-mateo-workers` exports them
+  again: its public paths and its behaviour do not change. ADR 0036.
 - **The grant list, the grant tree and the call log make no JSON value for
   each item.** `GET /grants`, `GET /grants/{id}/tree`, `GET /grant/tree`,
   `GET /grants/access` and `GET /grants/{id}/calls` write each item from
@@ -861,6 +886,13 @@ version change can break the API.
   `proxy` tool call with a 4 KiB reply uses 37.1 % fewer instructions and
   52.0 % fewer heap blocks. The replies do not change. See
   `docs/perf/grant_mcp/`.
+- **`tools/list` of the two MCP servers builds no JSON tree.** The names,
+  descriptions and schemas of the tools are constants, but each request of
+  `POST /mcp` and `POST /grant/mcp` built them again. Now each server makes
+  the JSON text of its tools one time. `POST /mcp` still shows only the
+  tools that the key can call. The start of an MCP session on both servers
+  uses 54.3 % fewer instructions and 72.1 % fewer heap blocks. The replies
+  do not change. See `docs/perf/mcp_session/`.
 - **The connect pages tell the person what to do next.** Each error page
   and each form error has a next step, such as "Go back to the app to get
   a new link". A provider error shows no developer text, and the code has
