@@ -373,6 +373,51 @@ pub const fn webhook_fresh(now_ms: u64, at_ms: u64, tolerance_ms: u64) -> bool {
     }
 }
 
+/// Access end: the integration does not have the option.
+pub const ACCESS_OFF: u8 = 0;
+/// Access end: San Mateo did not verify the webhook.
+pub const ACCESS_UNVERIFIED: u8 = 1;
+/// Access end: the webhook is about another account.
+pub const ACCESS_OTHER_ACCOUNT: u8 = 2;
+/// Access end: the event is not later than the stored credentials, or its
+/// time is not known. The end user can have connected again after it.
+pub const ACCESS_STALE: u8 = 3;
+/// Access end: the access of the connection ended.
+pub const ACCESS_ENDS: u8 = 4;
+
+/// Decides if a webhook that tells of an uninstall ends the access of one
+/// connection (ADR 0068).
+///
+/// `timed` is `true` when the provider config tells where the event time is.
+/// `stored_ms` is the last write of the row by a sign-in, a refresh or an
+/// owner. The Verus spec proves that an unverified webhook, a webhook of
+/// another account and a timed event from before the credentials never end
+/// the access.
+// Each argument is one fact, as in the Verus spec.
+#[allow(clippy::fn_params_excessive_bools)]
+#[must_use]
+pub const fn access_end_check(
+    enabled: bool,
+    verified: bool,
+    same_account: bool,
+    timed: bool,
+    time_known: bool,
+    event_ms: u64,
+    stored_ms: u64,
+) -> u8 {
+    if !enabled {
+        ACCESS_OFF
+    } else if !verified {
+        ACCESS_UNVERIFIED
+    } else if !same_account {
+        ACCESS_OTHER_ACCOUNT
+    } else if timed && (!time_known || event_ms <= stored_ms) {
+        ACCESS_STALE
+    } else {
+        ACCESS_ENDS
+    }
+}
+
 // ---------------------------------------------------------------- API key scopes
 
 /// The wildcard code: any resource or any action.
@@ -2035,6 +2080,24 @@ mod tests {
     }
 
     #[test]
+    fn an_uninstall_ends_only_older_credentials_of_its_account() {
+        // (enabled, verified, same_account, timed, time_known, event, stored)
+        let c = access_end_check;
+        assert_eq!(c(true, true, true, true, true, 11, 10), ACCESS_ENDS);
+        assert_eq!(c(true, true, true, false, false, 0, 10), ACCESS_ENDS);
+        // The same instant is not later.
+        assert_eq!(c(true, true, true, true, true, 10, 10), ACCESS_STALE);
+        assert_eq!(c(true, true, true, true, true, 9, 10), ACCESS_STALE);
+        assert_eq!(c(true, true, true, true, false, 11, 10), ACCESS_STALE);
+        assert_eq!(
+            c(true, true, false, true, true, 11, 10),
+            ACCESS_OTHER_ACCOUNT
+        );
+        assert_eq!(c(true, false, true, true, true, 11, 10), ACCESS_UNVERIFIED);
+        assert_eq!(c(false, true, true, true, true, 11, 10), ACCESS_OFF);
+    }
+
+    #[test]
     fn scope_grant_rules() {
         const CONN: u8 = 2;
         const INTEG: u8 = 1;
@@ -2628,6 +2691,7 @@ mod tests {
             "decide",
             "webhook_check",
             "webhook_fresh",
+            "access_end_check",
             "scope_grants",
             "grant_check",
             "grant_narrow_limits",

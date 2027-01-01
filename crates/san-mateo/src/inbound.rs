@@ -9,8 +9,8 @@ use base64::Engine as _;
 use serde_json::Value;
 
 use crate::provider::{
-    SignatureAlgorithm, SignatureEncoding, TimestampFormat, WebhookChallenge, WebhookEventType,
-    WebhookSharedSecret, WebhookSignature,
+    SignatureAlgorithm, SignatureEncoding, TimestampFormat, WebhookAccessEnded, WebhookChallenge,
+    WebhookEventType, WebhookRoute, WebhookSharedSecret, WebhookSignature,
 };
 
 /// The default largest age of a signed webhook, in seconds.
@@ -327,6 +327,49 @@ pub fn event_type(
                 .and_then(|p| body.pointer(p))
                 .and_then(scalar_text)
         })
+}
+
+/// Returns the first routing rule that has a value in the body, with the
+/// value.
+#[must_use]
+pub fn routed_account<'a>(
+    routing: &'a [WebhookRoute],
+    body: &Value,
+) -> Option<(&'a WebhookRoute, String)> {
+    routing.iter().find_map(|route| {
+        let value = body.pointer(&route.pointer).and_then(scalar_text)?;
+        Some((route, value))
+    })
+}
+
+/// Returns the first rule that says that this webhook tells of the end of
+/// an access. A rule with only one of `pointer` and `equals` never matches.
+#[must_use]
+pub fn access_ended<'a>(
+    rules: &'a [WebhookAccessEnded],
+    event: Option<&str>,
+    body: &Value,
+) -> Option<&'a WebhookAccessEnded> {
+    rules.iter().find(|rule| {
+        event == Some(rule.event.as_str())
+            && match (&rule.pointer, &rule.equals) {
+                (None, None) => true,
+                (Some(pointer), Some(equals)) => {
+                    body.pointer(pointer).and_then(scalar_text).as_ref() == Some(equals)
+                }
+                _ => false,
+            }
+    })
+}
+
+/// Returns the event time of a webhook that [`access_ended`] matched, in
+/// Unix milliseconds.
+#[must_use]
+pub fn access_ended_ms(rule: &WebhookAccessEnded, body: &Value) -> Option<u64> {
+    let text = body
+        .pointer(rule.time_pointer.as_deref()?)
+        .and_then(scalar_text)?;
+    time_ms(rule.time_format, &text)
 }
 
 /// Returns `true` when a handler with `subscriptions` takes `event`. `*`

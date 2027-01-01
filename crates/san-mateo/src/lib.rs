@@ -91,14 +91,14 @@ pub use runtime::Runtime;
 pub use runtime::TokioRuntime;
 pub use secret::Secret;
 pub use service::{
-    AgentAccess, AgentGrant, ApiKey, ApiKeyCreated, Background, BackgroundSettings, BlockedCall,
-    CatalogDiff, CatalogVerdict, CheckCall, CheckVerdict, Config, ConnectOptions, ConnectSession,
-    ConnectSessionCreated, ConnectSessionInput, Connection, ConnectionCheck, ConnectionHealth,
-    ConnectionHealthItem, ConnectionPatch, ConnectionSummary, CredentialVerdict, DeleteImpact,
-    EnvironmentConfig, ExplainRefusal, ExplainedHeader, GRANT_TOKEN_PREFIX, GetOptions, Grant,
-    GrantCreated, GrantIntegrationView, GrantLoss, GrantSpec, GrantView, GraphSubscription,
-    HeaderSource, HealthCounts, HealthQuery, HealthState, ImportConnection, InboundReply,
-    InboundReport, Integration, IntegrationAccess, IntegrationPatch, IntegrationPlan,
+    AccessEnd, AgentAccess, AgentGrant, ApiKey, ApiKeyCreated, Background, BackgroundSettings,
+    BlockedCall, CatalogDiff, CatalogVerdict, CheckCall, CheckVerdict, Config, ConnectOptions,
+    ConnectSession, ConnectSessionCreated, ConnectSessionInput, Connection, ConnectionCheck,
+    ConnectionHealth, ConnectionHealthItem, ConnectionPatch, ConnectionSummary, CredentialVerdict,
+    DeleteImpact, EnvironmentConfig, ExplainRefusal, ExplainedHeader, GRANT_TOKEN_PREFIX,
+    GetOptions, Grant, GrantCreated, GrantIntegrationView, GrantLoss, GrantSpec, GrantView,
+    GraphSubscription, HeaderSource, HealthCounts, HealthQuery, HealthState, ImportConnection,
+    InboundReply, InboundReport, Integration, IntegrationAccess, IntegrationPatch, IntegrationPlan,
     IntegrationScopeGaps, IntegrationsPlan, KeyReport, KeyState, KeyUse, MAX_BLOCKED_CALLS,
     MAX_GRANT_CALLS, MAX_GRANT_DEPTH, MAX_GRANT_TTL_MS, MAX_IMPACT_GRANTS, MAX_REHEARSED_CHANGES,
     McpApproval, McpAuthorizeOutcome, McpAuthorizeRequest, McpEndpoint, McpSignIn, McpSignInStatus,
@@ -107,8 +107,8 @@ pub use service::{
     RefreshReport, RehearsedChange, ResealReport, RoutedBy, SanMateo, SanMateoBuilder, ScopeGaps,
     SecretPlan, ShortConnection, SignatureExplain, SignatureMode, SyncRehearsal,
     SyncRehearsalOptions, SyncRunReport, SyncStatusEntry, TXN_TOKEN_HEADER, TargetExplain,
-    TokenPresentation, TriggerOptions, TxnTokenAudience, TxnTokenConfig, WebhookExplain,
-    WebhookOutcome,
+    TokenPresentation, TriggerOptions, TxnTokenAudience, TxnTokenConfig, WEBHOOK_ENDS_ACCESS,
+    WebhookExplain, WebhookOutcome,
 };
 pub use settings::{Applied, IntegrationSettings, RemoteSettings, Settings};
 pub use store::{MemoryStore, Store};

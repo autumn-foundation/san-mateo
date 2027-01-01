@@ -230,6 +230,10 @@ github-app:
               connection_config: installation_id
         event_type:
             header: x-github-event
+        access_ended:
+            - event: installation
+              pointer: /action
+              equals: deleted
 
 gitlab:
     display_name: GitLab
@@ -529,6 +533,10 @@ sentry:
               connection_config: installation_uuid
         event_type:
             header: sentry-hook-resource
+        access_ended:
+            - event: installation
+              pointer: /action
+              equals: deleted
 
 sharepoint:
     alias: microsoft
@@ -575,6 +583,9 @@ slack:
             reply: /challenge
         event_type:
             pointer: /event/type
+        access_ended:
+            - event: app_uninstalled
+              time_pointer: /event_time
 
 spotify:
     display_name: Spotify
