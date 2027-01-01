@@ -744,23 +744,38 @@ fn integration_json(i: &Integration, provider_mode: Option<&str>, credentials: b
     v
 }
 
-fn connection_json(c: &Connection) -> Value {
-    json!({
-        "id": c.id,
-        "connection_id": c.connection_id,
-        "provider_config_key": c.provider_config_key,
-        "provider": c.provider,
-        "connection_config": c.connection_config,
-        "metadata": c.metadata,
-        "created_at": rfc3339(c.created_at),
-        "updated_at": rfc3339(c.updated_at),
-        "last_fetched_at": c.last_fetched_at.map(rfc3339),
-        "credentials": c.credentials,
-        "end_user": end_user_json(c.end_user.as_ref(), None),
-        "tags": c.tags,
-        "errors": [],
-        "webhook_url_override": c.webhook_url_override,
+/// Makes the JSON reply of one connection. It moves the values of `c`. With
+/// `hide_refresh_tokens`, the credentials and the connection config have no
+/// refresh token keys, and the credentials have no `client.client_secret` and
+/// no `dpop_key`.
+fn connection_reply(c: Connection, hide_refresh_tokens: bool) -> ApiResult<Response> {
+    let end_user = c.end_user.as_ref().map(list_items::EndUserItem::from);
+    let mut connection_config = c.connection_config;
+    let mut credentials = c
+        .credentials
+        .into_json()
+        .map_err(|e| ApiError(Error::Internal(format!("serialize: {e}"))))?;
+    if hide_refresh_tokens {
+        strip_refresh_token_keys(&mut connection_config);
+        hide_refresh_values(&mut credentials);
+    }
+    Ok(axum::Json(list_items::ConnectionReply {
+        connection_config,
+        connection_id: &c.connection_id,
+        created_at: rfc3339(c.created_at),
+        credentials,
+        end_user,
+        errors: [],
+        id: c.id,
+        last_fetched_at: c.last_fetched_at.map(rfc3339),
+        metadata: &c.metadata,
+        provider: &c.provider,
+        provider_config_key: &c.provider_config_key,
+        tags: &c.tags,
+        updated_at: rfc3339(c.updated_at),
+        webhook_url_override: c.webhook_url_override.as_deref(),
     })
+    .into_response())
 }
 
 /// Returns `true` for a refresh token key. Only the letters count, in any
@@ -775,13 +790,31 @@ fn is_refresh_token_key(key: &str) -> bool {
 /// Removes the refresh token keys at all depths.
 fn strip_refresh_tokens(v: &mut Value) {
     match v {
-        Value::Object(map) => {
-            map.retain(|k, _| !is_refresh_token_key(k));
-            map.values_mut().for_each(strip_refresh_tokens);
-        }
+        Value::Object(map) => strip_refresh_token_keys(map),
         Value::Array(items) => items.iter_mut().for_each(strip_refresh_tokens),
         _ => {}
     }
+}
+
+/// Removes the values of the credentials that an app does not need to call the
+/// provider: the refresh tokens, and the secrets of the client.
+fn hide_refresh_values(credentials: &mut Value) {
+    strip_refresh_tokens(credentials);
+    let Value::Object(map) = credentials else {
+        return;
+    };
+    // The secret of a dynamic client only helps to refresh.
+    if let Some(Value::Object(client)) = map.get_mut("client") {
+        client.remove("client_secret");
+    }
+    // With this key, a copy of the access token works at any place.
+    map.remove("dpop_key");
+}
+
+/// Does [`strip_refresh_tokens`] for the fields of an object.
+fn strip_refresh_token_keys(map: &mut Map<String, Value>) {
+    map.retain(|k, _| !is_refresh_token_key(k));
+    map.values_mut().for_each(strip_refresh_tokens);
 }
 
 fn session_json(s: &ConnectSession) -> Value {
@@ -1782,34 +1815,15 @@ async fn get_connection(
     State(san): State<SanMateo>,
     Path(id): Path<String>,
     RawQuery(q): RawQuery,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<Response> {
     let (key, pairs) = key_from_query(id, q.as_deref())?;
     let options = GetOptions {
         refresh_if_needed: true,
         force_refresh: query_flag(&pairs, "force_refresh"),
     };
     let c = san.get_connection(&env, &key, options).await?;
-    let mut body = connection_json(&c);
     // As in Nango, the reply hides refresh tokens unless `refresh_token=true`.
-    if !query_flag(&pairs, "refresh_token") {
-        for field in ["credentials", "connection_config"] {
-            if let Some(v) = body.get_mut(field) {
-                strip_refresh_tokens(v);
-            }
-        }
-        // The secret of a dynamic client only helps to refresh.
-        if let Some(client) = body
-            .pointer_mut("/credentials/client")
-            .and_then(Value::as_object_mut)
-        {
-            client.remove("client_secret");
-        }
-        // With this key, a copy of the access token works at any place.
-        if let Some(creds) = body.get_mut("credentials").and_then(Value::as_object_mut) {
-            creds.remove("dpop_key");
-        }
-    }
-    Ok(axum::Json(body))
+    connection_reply(c, !query_flag(&pairs, "refresh_token"))
 }
 
 #[derive(Deserialize)]
@@ -1889,7 +1903,7 @@ async fn import_connection(
     Caller(caller): Caller,
     State(san): State<SanMateo>,
     body: Bytes,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<Response> {
     let b: ImportBody = body_json(&body)?;
     // The route scope is `connections:create`. To replace a connection that
     // exists is an update, so it needs `connections:update` too.
@@ -1916,7 +1930,7 @@ async fn import_connection(
             may_replace,
         )
         .await?;
-    Ok(axum::Json(connection_json(&c)))
+    connection_reply(c, false)
 }
 
 #[derive(Deserialize)]

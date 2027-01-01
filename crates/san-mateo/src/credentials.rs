@@ -323,6 +323,29 @@ impl Credentials {
         }
     }
 
+    /// Turns the credentials into their JSON shape: the value of
+    /// `serde_json::to_value`, with no copy of the token reply (`raw`).
+    pub(crate) fn into_json(mut self) -> serde_json::Result<Value> {
+        let raw = match &mut self {
+            Self::OAuth2(c) => Some(c.raw.take()),
+            Self::OAuth2ClientCredentials(c) => Some(c.raw.take()),
+            Self::TwoStep(c) | Self::Jwt(c) => Some(c.raw.take()),
+            Self::App(c) => Some(c.raw.take()),
+            Self::OAuth1(c) => Some(c.raw.take()),
+            Self::McpOAuth2(c) => Some(c.raw.take()),
+            Self::AtprotoOAuth2(c) => Some(c.raw.take()),
+            Self::ApiKey { .. }
+            | Self::Basic { .. }
+            | Self::Unauthenticated
+            | Self::AwsSigV4(_) => None,
+        };
+        let mut json = serde_json::to_value(&self)?;
+        if let (Some(raw), Value::Object(map)) = (raw, &mut json) {
+            map.insert("raw".to_owned(), raw);
+        }
+        Ok(json)
+    }
+
     /// Returns the template variables of the mode: `apiKey`, `accessToken`,
     /// `clientId`, `clientSecret` and `credentials.*`. For `OAuth2`,
     /// [`add_client_vars`] adds the integration client.
@@ -447,6 +470,68 @@ mod tests {
         let back: Credentials =
             serde_json::from_value(serde_json::to_value(oauth()).unwrap()).unwrap();
         assert_eq!(back, oauth());
+    }
+
+    #[test]
+    fn into_json_gives_the_serde_value_of_each_mode() {
+        let raw = json!({"scope": "a b", "n": {"refresh_token": "rt-1"}});
+        let expires_at = Some(Utc.timestamp_opt(1_700_000_000, 0).unwrap());
+        let Credentials::TwoStep(token) = two_step() else {
+            unreachable!()
+        };
+        let parse = |v: Value| serde_json::from_value::<Credentials>(v).unwrap();
+        for c in [
+            parse(json!({
+                "type": "MCP_OAUTH2", "access_token": "at", "refresh_token": "rt", "raw": raw,
+                "client": {
+                    "registration": "registered", "issuer": "https://a.example.com",
+                    "resource": "https://m.example.com/mcp", "client_id": "id",
+                },
+            })),
+            parse(json!({
+                "type": "ATPROTO_OAUTH2", "access_token": "at", "raw": raw,
+                "did": "did:web:alice.example.com", "pds_url": "https://pds.example.com",
+                "issuer": "https://a.example.com", "client_id": "id", "dpop_key": "k",
+            })),
+            parse(json!({
+                "type": "AWS_SIGV4", "access_key_id": "id", "secret_access_key": "s",
+            })),
+            oauth(),
+            Credentials::OAuth2ClientCredentials(ClientCredentials {
+                token: "t".into(),
+                expires_at: None,
+                client_id: "id".to_owned(),
+                client_secret: "s".into(),
+                raw: raw.clone(),
+            }),
+            Credentials::ApiKey {
+                api_key: "k".into(),
+            },
+            Credentials::Basic {
+                username: "u".to_owned(),
+                password: "p".into(),
+            },
+            Credentials::Unauthenticated,
+            Credentials::TwoStep(token.clone()),
+            Credentials::Jwt(TokenCredentials {
+                raw: Value::Null,
+                ..token
+            }),
+            Credentials::App(AppCredentials {
+                access_token: "at".into(),
+                expires_at,
+                raw: raw.clone(),
+            }),
+            Credentials::OAuth1(OAuth1Credentials {
+                oauth_token: "ot".into(),
+                oauth_token_secret: "os".into(),
+                raw,
+            }),
+        ] {
+            let mode = c.auth_mode();
+            let want = serde_json::to_value(&c).unwrap();
+            assert!(c.into_json().unwrap() == want, "{mode:?}");
+        }
     }
 
     fn two_step() -> Credentials {

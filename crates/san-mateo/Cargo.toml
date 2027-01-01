@@ -113,6 +113,11 @@ workspace = true
 name = "audit_export"
 harness = false
 
+# A workload for a profiler, not a clock benchmark. `cargo xtask bench connection_read`.
+[[bench]]
+name = "connection_read"
+harness = false
+
 # A workload for a profiler, not a clock benchmark. `cargo xtask bench connect_flow`.
 [[bench]]
 name = "connect_flow"
