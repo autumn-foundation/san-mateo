@@ -807,6 +807,11 @@ version change can break the API.
 
 ### Changed
 
+- **A token refresh reads the connection two times, not three.** The first
+  write of a new token uses the row that the refresh read under the lease.
+  The version check finds a change during the token call, and then the
+  refresh reads the row again. Statements of one hour of refresh sweeps:
+  -14 % on Postgres and on SQLite.
 - **A connect compiles the pattern of a catalog field one time.** Each check
   of a value of the end user compiled its pattern again, two times for a
   value that can set a host. Now the catalog keeps each compiled pattern.
