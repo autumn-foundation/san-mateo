@@ -3098,7 +3098,8 @@ paths:
         A header or a query parameter that asks the provider for another
         method, for example `X-HTTP-Method-Override` or `_method`, gives 403
         `grant_method` (ADR 0047). So does a read method with an AWS `Action`
-        that is not a read (ADR 0065).
+        that is not a read (ADR 0065), or with a call that is not in the
+        `read_calls` of the provider, such as `sendMessage` of Telegram.
       responses:
         default:
           description: The upstream reply, with the hop-by-hop headers removed.
@@ -3126,7 +3127,8 @@ paths:
         A header or a query parameter that asks the provider for another
         method, for example `X-HTTP-Method-Override` or `_method`, gives 403
         `grant_method` (ADR 0047). So does a read method with an AWS `Action`
-        that is not a read (ADR 0065).
+        that is not a read (ADR 0065), or with a call that is not in the
+        `read_calls` of the provider, such as `sendMessage` of Telegram.
       responses:
         default:
           description: The upstream reply, with the hop-by-hop headers removed.
@@ -3154,7 +3156,8 @@ paths:
         A header or a query parameter that asks the provider for another
         method, for example `X-HTTP-Method-Override` or `_method`, gives 403
         `grant_method` (ADR 0047). So does a read method with an AWS `Action`
-        that is not a read (ADR 0065).
+        that is not a read (ADR 0065), or with a call that is not in the
+        `read_calls` of the provider, such as `sendMessage` of Telegram.
       responses:
         default:
           description: The upstream reply, with the hop-by-hop headers removed.
@@ -3182,7 +3185,8 @@ paths:
         A header or a query parameter that asks the provider for another
         method, for example `X-HTTP-Method-Override` or `_method`, gives 403
         `grant_method` (ADR 0047). So does a read method with an AWS `Action`
-        that is not a read (ADR 0065).
+        that is not a read (ADR 0065), or with a call that is not in the
+        `read_calls` of the provider, such as `sendMessage` of Telegram.
       responses:
         default:
           description: The upstream reply, with the hop-by-hop headers removed.
@@ -3210,7 +3214,8 @@ paths:
         A header or a query parameter that asks the provider for another
         method, for example `X-HTTP-Method-Override` or `_method`, gives 403
         `grant_method` (ADR 0047). So does a read method with an AWS `Action`
-        that is not a read (ADR 0065).
+        that is not a read (ADR 0065), or with a call that is not in the
+        `read_calls` of the provider, such as `sendMessage` of Telegram.
       responses:
         default:
           description: The upstream reply, with the hop-by-hop headers removed.

@@ -828,6 +828,13 @@ pub struct Provider {
     /// out.
     #[serde(default, deserialize_with = "de_lenient")]
     pub aws_sigv4: Option<AwsSigning>,
+    /// The calls that change nothing, for a provider that names the call in
+    /// the path and runs each call also as a `GET`, such as Telegram. A
+    /// grant and a sync rehearsal refuse a `GET` of each other call. `None`
+    /// for a provider whose method tells if a call writes. It is a San
+    /// Mateo extension of the Nango file format.
+    #[serde(default, deserialize_with = "de_present_string_vec")]
+    pub read_calls: Option<Vec<String>>,
 }
 
 impl Provider {
@@ -1279,6 +1286,13 @@ fn de_string_vec<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Str
     })
 }
 
+/// A list that is present, but bad or empty, is an empty list, not `None`.
+fn de_present_string_vec<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    de_string_vec(d).map(Some)
+}
+
 fn de_string_or_vec<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
     de_string_vec(d)
 }
@@ -1286,6 +1300,23 @@ fn de_string_or_vec<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bad_list_of_read_calls_names_no_read() {
+        let read = |list: &str| {
+            let yaml = format!("x:\n    auth_mode: API_KEY\n{list}");
+            let cat = Catalog::from_yaml_str(&yaml).unwrap();
+            cat.get("x").unwrap().read_calls.clone()
+        };
+        assert_eq!(read(""), None);
+        assert_eq!(
+            read("    read_calls: [getMe]\n"),
+            Some(vec!["getMe".into()])
+        );
+        for bad in ["", " []", " {a: b}"] {
+            assert_eq!(read(&format!("    read_calls:{bad}\n")), Some(vec![]));
+        }
+    }
 
     #[test]
     fn builtin_inbound_webhooks_parse() {

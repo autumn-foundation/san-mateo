@@ -204,7 +204,8 @@ fn override_name(name: &str) -> String {
 /// body.
 ///
 /// A `provider` with AWS signatures also gets the check of
-/// [`runs_aws_write`].
+/// [`runs_aws_write`], and one with a list of read calls the check of
+/// [`runs_named_write`].
 pub(super) fn overrides_method(request: &ProxyRequest, provider: Option<&Provider>) -> bool {
     let differs = |name: &str, value: &str| {
         METHOD_OVERRIDES.contains(&override_name(name).as_str())
@@ -218,6 +219,9 @@ pub(super) fn overrides_method(request: &ProxyRequest, provider: Option<&Provide
         .any(|(name, value)| differs(name, value))
         || (provider.is_some_and(|p| crate::aws::signing(p).is_some())
             && runs_aws_write(&request.method, &query))
+        || provider
+            .and_then(|p| p.read_calls.as_deref())
+            .is_some_and(|reads| runs_named_write(request, reads))
 }
 
 /// The query parameters of `request`: those of its list and those of its
@@ -241,6 +245,20 @@ fn runs_aws_write(method: &str, query: &[(String, String)]) -> bool {
         && query.iter().any(|(name, value)| {
             override_name(name) == "action" && !crate::aws::is_read_action(value)
         })
+}
+
+/// Returns `true` when a read method runs a call that is not in `reads`.
+///
+/// Such a provider names the call in the path and takes a `GET` for each
+/// call, so `GET /sendMessage` sends a message. The full path must be the
+/// name of a read, with no other form: an encoded letter, a dot segment or
+/// one more `/` can be another call for the provider. The case of a name
+/// does not matter to Telegram.
+fn runs_named_write(request: &ProxyRequest, reads: &[String]) -> bool {
+    let path = request.endpoint.split('?').next().unwrap_or_default();
+    let call = path.strip_prefix('/').unwrap_or(path);
+    !super::method_needs_write(&request.method)
+        && !reads.iter().any(|read| read.eq_ignore_ascii_case(call))
 }
 
 /// The headers that name another object to read, in the form of

@@ -63,6 +63,14 @@ verdicts: `GRANT_METHOD` (403 `grant_method`), `GRANT_PATH` (403
   a method from the body needs a path rule or a tool in place of a method
   rule. An AWS `Action` in the query of a `GET` has the same rule (ADR
   0065).
+- The Telegram Bot API names the call in the path and runs each call also
+  as a `GET`: `GET /sendMessage` sends a message, and `GET /setWebhook`
+  sends the later messages of the bot to another server. The catalog entry
+  of such a provider has the list `read_calls`. A read method with a path
+  that is not exactly one of these names gets `GRANT_METHOD`, and a sync
+  rehearsal (ADR 0061) does not send it. The list names the reads, not the
+  writes, so a call that is new or not known is not a read. `getUpdates` is
+  not in the list, because its offset deletes updates.
 - A tool call counts as a call that can change something, so a read
   grant never calls a tool, and the proof that a read grant never writes
   still holds. The calls that the action makes run as the connection, as
