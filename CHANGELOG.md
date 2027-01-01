@@ -812,6 +812,14 @@ version change can break the API.
   store change is one edit. `san-mateo-sqlite` has a new feature `exec`
   with `DoStore` and its statement API. `san-mateo-workers` exports them
   again: its public paths and its behaviour do not change. ADR 0036.
+- **The sync status makes no JSON value for each state, and the scheduler
+  asks each sync for its description one time.** `GET /sync/status` writes
+  each item from its state. The reply keeps its bytes. The scheduler and
+  the status called `SyncFunction::spec` again for each connection; now a
+  tick calls it a fixed number of times for each sync. `cargo xtask bench
+  sync_schedule` (one tick and one status read for 500 connections with
+  three syncs): instructions -65.8 %, heap blocks -85.1 %, heap bytes
+  -41.0 % (`docs/perf/sync_schedule/README.md`).
 - **The grant list, the grant tree and the call log make no JSON value for
   each item.** `GET /grants`, `GET /grants/{id}/tree`, `GET /grant/tree`,
   `GET /grants/access` and `GET /grants/{id}/calls` write each item from

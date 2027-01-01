@@ -1,10 +1,13 @@
 //! The exact bytes of the reply of `GET /sync/status`: the fields, their
-//! order and the JSON escapes.
+//! order and the JSON escapes. And the cost of the schedule: how often it
+//! asks a sync for its description.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,6 +16,7 @@ use axum::http::{Request, StatusCode};
 use common::*;
 use san_mateo::functions::{SyncContext, SyncFunction, SyncSpec};
 use san_mateo::model::ConnectionKey;
+use san_mateo::service::BackgroundSettings;
 use san_mateo::{Credentials, Error, ImportConnection, Registry, Result, Secret};
 use serde_json::{Map, json};
 use tower::ServiceExt as _;
@@ -26,11 +30,13 @@ struct Job {
     frequency: Duration,
     auto_start: bool,
     works: bool,
+    specs: Arc<AtomicUsize>,
 }
 
 #[async_trait]
 impl SyncFunction for Job {
     fn spec(&self) -> SyncSpec {
+        self.specs.fetch_add(1, Ordering::SeqCst);
         SyncSpec {
             name: self.name.to_owned(),
             integration: "keyed".to_owned(),
@@ -50,12 +56,13 @@ impl SyncFunction for Job {
     }
 }
 
-fn job(name: &'static str, seconds: u64) -> Job {
+fn job(name: &'static str, seconds: u64, specs: &Arc<AtomicUsize>) -> Job {
     Job {
         name,
         frequency: Duration::from_secs(seconds),
         auto_start: true,
         works: true,
+        specs: specs.clone(),
     }
 }
 
@@ -101,17 +108,18 @@ async fn status(h: &Harness) -> (String, String) {
 
 #[tokio::test]
 async fn the_sync_status_has_exact_bytes() {
+    let specs = Arc::default();
     let registry = Registry::new()
-        .sync(job("a\"b", 3_600))
+        .sync(job("a\"b", 3_600, &specs))
         .sync(Job {
             works: false,
-            ..job("bad", 90)
+            ..job("bad", 90, &specs)
         })
         .sync(Job {
             auto_start: false,
-            ..job("manual", 172_800)
+            ..job("manual", 172_800, &specs)
         })
-        .sync(job("paused", 300));
+        .sync(job("paused", 300, &specs));
     let h = ready_with(registry).await;
     let (content_type, body) = status(&h).await;
     assert_eq!(content_type, "application/json");
@@ -156,4 +164,41 @@ async fn the_sync_status_has_exact_bytes() {
     let paused = item("paused", "PAUSED", "every 5m");
     let want = json!({"syncs": [good, bad, manual, paused]});
     assert_eq!(status(&h).await.1, want.to_string());
+}
+
+/// The number of `spec` calls of one tick and of one status read, when the
+/// syncs ran for none of `size` connections (`ran` is false) or for each.
+async fn specs_of(size: usize, ran: bool) -> (usize, usize) {
+    let specs = Arc::default();
+    let h = ready_with(Registry::new().sync(job("items", 3_600, &specs))).await;
+    for i in 0..size {
+        connect(&h, &format!("c-{i}")).await;
+    }
+    let tick = || async {
+        specs.store(0, Ordering::SeqCst);
+        // A tick with no sync run: the runs are not a cost of the schedule.
+        h.san
+            .background_tick(BackgroundSettings {
+                run_syncs: ran,
+                ..BackgroundSettings::default()
+            })
+            .await;
+        specs.load(Ordering::SeqCst)
+    };
+    if ran {
+        assert_eq!(h.san.run_due_syncs().await.unwrap().len(), size);
+    }
+    let of_tick = tick().await;
+    specs.store(0, Ordering::SeqCst);
+    let (_, body) = status(&h).await;
+    assert_eq!(body.matches("INCREMENTAL").count(), size);
+    (of_tick, specs.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn the_schedule_asks_a_sync_for_its_description_a_fixed_number_of_times() {
+    for ran in [false, true] {
+        let few = specs_of(2, ran).await;
+        assert_eq!(specs_of(20, ran).await, few, "syncs ran: {ran}");
+    }
 }

@@ -41,3 +41,28 @@ state as a tree, copies the tree, writes the copy and drops both. The
 scheduler and the status read also ask the sync for its description again
 for each connection, only to read the default frequency. A description has
 four heap blocks.
+
+## After: each item borrows its state, and one description for all connections
+
+`api::sync_items` has a struct for the item, which holds references to the
+state. `axum::Json` writes the items with no tree. The id and the frequency
+go into the reply with no `String`. The fields are in the order of their
+names, as in a `Value`, so the bytes of the reply do not change. The test
+`the_sync_status_has_exact_bytes` is from before the change.
+
+The scheduler and the status read call `SyncFunction::spec` a fixed number
+of times for each sync, not one or more times for each connection. The test
+`the_schedule_asks_a_sync_for_its_description_a_fixed_number_of_times`
+checks this.
+
+| Counter | Before | After | Change |
+|---|---|---|---|
+| Instructions | 73,060,727 | 25,007,212 | -65.8 % |
+| Heap blocks | 105,714 | 15,723 | -85.1 % |
+| Heap bytes | 11,024,844 | 6,500,385 | -41.0 % |
+| `GET /sync/status` only, instructions | 65,133,550 | 18,617,073 | -71.4 % |
+| `due_syncs` only, instructions | 7,657,746 | 6,338,500 | -17.2 % |
+
+The write of the reply is now 34.0 % of the call. The reads of the
+`MemoryStore` are 35.4 %. A database store has other costs: `cargo xtask
+ledger` measures them.

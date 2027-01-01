@@ -8,7 +8,7 @@
 //! 2. `GET /sync/status` for the integration, through the REST router: the
 //!    poll of a monitor.
 //!
-//! The store is a `MemoryStore` with 500 OAuth2 connections of one
+//! The store is a `MemoryStore` with 500 `OAuth2` connections of one
 //! integration. Three hourly syncs are registered for it. Each ran one time
 //! for each connection before the measured calls, so no sync is due and no
 //! token expires soon. `SAN_MATEO_BENCH_SIZE` changes the number of
