@@ -1426,7 +1426,8 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   not a read, such as `/sendMessage` or `/getUpdates`: send it as a `POST`.
   A provider of your own catalog that runs each call also as a `GET` needs
   the list `read_calls`: the names of the calls that change nothing. A
-  narrowing keeps the rule of the parent where the request omits it. `POST /grants` also takes the integrations as RFC 9396
+  narrowing keeps the rule of the parent where the request omits it.
+  `POST /grants` also takes the integrations as RFC 9396
   `authorization_details`, and each grant reply has both. Verus proves
   that a narrowed rule never widens and that a rate window never holds
   more than its calls. See [ADR 0047](docs/adr/0047-finer-grants.md).

@@ -84,11 +84,7 @@ version change can break the API. New entries go in `changelog.d/`.
   `gemini`, `mistral`, `openrouter`, `sprites`, `telegram` and `typesafe`.
   Basic: `jira-scoped`, for a Jira API token with scopes, which does not
   work with `jira-basic`. The entries come from the provider docs. The
-  tests use a fake transport, not a live account. Telegram runs each call
-  also as a `GET`, so its entry has the new list `read_calls`: a grant and a
-  sync rehearsal refuse a `GET` of each other call, such as `sendMessage` or
-  `getUpdates`. Send it as a `POST`. `Provider` has the new field
-  `read_calls`. ADR 0047.
+  tests use a fake transport, not a live account.
 - **Zendesk refresh tokens.** The `zendesk` token request sends
   `expires_in` and `refresh_token_expires_in`. Without them, a Zendesk
   OAuth client from before 2026-04-30 gets no refresh token. A connection
