@@ -18,8 +18,8 @@
 //! An entry with `alias: base` starts from the `base` entry. Its own keys
 //! replace the keys of the base (a shallow merge).
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -292,6 +292,34 @@ pub(crate) fn compile_pattern(
     pattern: &str,
 ) -> std::result::Result<fancy_regex::Regex, Box<fancy_regex::Error>> {
     fancy_regex::Regex::new(pattern).map_err(Box::new)
+}
+
+/// The compiled patterns of a catalog, by pattern text. A compile and the
+/// first match cost much more than the matches after it, and each connect
+/// checks the same few patterns.
+///
+/// Only a pattern of the catalog comes here, so the catalog limits the size.
+/// The copies of a catalog share the map.
+#[derive(Debug, Clone, Default)]
+struct Patterns(Arc<Mutex<HashMap<String, Arc<fancy_regex::Regex>>>>);
+
+impl Patterns {
+    fn get(
+        &self,
+        pattern: &str,
+    ) -> std::result::Result<Arc<fancy_regex::Regex>, Box<fancy_regex::Error>> {
+        let known = self.lock().get(pattern).cloned();
+        if let Some(re) = known {
+            return Ok(re);
+        }
+        // Compile with no lock: another connect must not wait for it.
+        let re = Arc::new(compile_pattern(pattern)?);
+        Ok(self.lock().entry(pattern.to_owned()).or_insert(re).clone())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<fancy_regex::Regex>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Logs each connection config pattern of `provider` that does not compile.
@@ -944,6 +972,7 @@ impl Provider {
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     providers: BTreeMap<String, Arc<Provider>>,
+    patterns: Patterns,
 }
 
 impl Catalog {
@@ -1015,7 +1044,10 @@ impl Catalog {
             warn_bad_patterns(&p);
             providers.insert(name.clone(), Arc::new(p));
         }
-        Ok(Self { providers })
+        Ok(Self {
+            providers,
+            patterns: Patterns::default(),
+        })
     }
 
     /// Reads a catalog file in YAML.
@@ -1076,6 +1108,15 @@ impl Catalog {
     pub fn require(&self, name: &str) -> Result<Arc<Provider>> {
         self.get(name)
             .ok_or_else(|| Error::UnknownProvider(name.to_owned()))
+    }
+
+    /// Returns the compiled form of a pattern of this catalog. Only the first
+    /// call for a pattern compiles it.
+    pub(crate) fn pattern(
+        &self,
+        pattern: &str,
+    ) -> std::result::Result<Arc<fancy_regex::Regex>, Box<fancy_regex::Error>> {
+        self.patterns.get(pattern)
     }
 
     /// Returns all providers, sorted by name.
@@ -1530,6 +1571,22 @@ two-step:
                 assert!(p.token_url_for(&AuthMode::OAuth2).is_some(), "{}", p.name);
             }
         }
+    }
+
+    #[test]
+    fn a_catalog_compiles_a_pattern_one_time() {
+        let c = Catalog::default();
+        let first = c.pattern("^[a-z]+$").unwrap();
+        assert!(first.is_match("acme").unwrap());
+        assert!(!first.is_match("ACME").unwrap());
+        assert!(Arc::ptr_eq(&first, &c.pattern("^[a-z]+$").unwrap()));
+        assert!(!Arc::ptr_eq(&first, &c.pattern("^[0-9]+$").unwrap()));
+        // A copy and a merge keep the compiled patterns.
+        let merged = c.clone().merge(Catalog::default());
+        assert!(Arc::ptr_eq(&first, &merged.pattern("^[a-z]+$").unwrap()));
+        // A bad pattern stays an error.
+        assert!(c.pattern("(").is_err());
+        assert!(c.pattern("(").is_err());
     }
 
     /// Reads the full Nango catalog when `SAN_MATEO_NANGO_PROVIDERS` names it.

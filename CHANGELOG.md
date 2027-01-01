@@ -807,6 +807,12 @@ version change can break the API.
 
 ### Changed
 
+- **A connect compiles the pattern of a catalog field one time.** Each check
+  of a value of the end user compiled its pattern again, two times for a
+  value that can set a host. Now the catalog keeps each compiled pattern.
+  The checks do not change. `cargo xtask bench connect_flow` (one Zendesk sign-in, from the
+  session to the callback): instructions -21.2 %, heap blocks -20.2 %, heap
+  bytes -22.7 % (`docs/perf/connect_flow/README.md`).
 - **One body for the two SQLite stores.** `SqliteStore` and `DoStore`
   compile the same file, `crates/san-mateo-sqlite/src/store.rs`, so a
   store change is one edit. `san-mateo-sqlite` has a new feature `exec`
