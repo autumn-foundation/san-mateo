@@ -8,9 +8,12 @@ mod common;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::*;
+use san_mateo::credentials::OAuth2Credentials;
 use san_mateo::store::GrantIntegration;
 use san_mateo::transport::HttpResponse;
-use san_mateo::{GrantSpec, NewIntegration};
+use san_mateo::{
+    Credentials, EndUser, GrantSpec, ImportConnection, NewIntegration, Secret, Store as _,
+};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
@@ -150,6 +153,128 @@ async fn the_grant_view_shows_access_connections_and_connect_links() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     let (status, _) = send(&h, "GET", "/grant", "smg_wrong", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// Each integration looks only at the connections of its own key, of the
+/// end user of the grant, that still work.
+#[tokio::test]
+async fn the_grant_view_takes_each_integration_on_its_own() {
+    let h = ready().await;
+    let connect = async |key: &str, user: Option<&str>, works: bool| {
+        let conn = h
+            .san
+            .import_connection(
+                "dev",
+                ImportConnection {
+                    connection_id: None,
+                    provider_config_key: key.to_owned(),
+                    credentials: if matches!(key, "crm" | "zen") {
+                        Credentials::OAuth2(OAuth2Credentials {
+                            access_token: Secret::new(random_secret()),
+                            refresh_token: None,
+                            expires_at: None,
+                            raw: json!({}),
+                        })
+                    } else {
+                        Credentials::ApiKey {
+                            api_key: Secret::new(random_secret()),
+                        }
+                    },
+                    connection_config: serde_json::Map::new(),
+                    metadata: serde_json::Map::new(),
+                    tags: std::collections::BTreeMap::new(),
+                    end_user: user.map(|id| EndUser {
+                        id: id.to_owned(),
+                        ..EndUser::default()
+                    }),
+                    webhook_url_override: None,
+                },
+            )
+            .await
+            .unwrap();
+        if !works {
+            let mut row = h
+                .store
+                .get_connections("dev", &[conn.id])
+                .await
+                .unwrap()
+                .remove(0);
+            row.refresh_exhausted = true;
+            h.store.update_connection(&row).await.unwrap().unwrap();
+        }
+    };
+    let me = Some("user-1");
+    // `crm`: one connection is exhausted, one works.
+    connect("crm", me, false).await;
+    connect("crm", me, true).await;
+    // `zen`: the only one is exhausted.
+    connect("zen", me, false).await;
+    // `keyed`: of another end user, and of no end user.
+    connect("keyed", Some("user-2"), true).await;
+    connect("keyed", None, true).await;
+
+    let view = async |keys: &[&str]| -> Vec<(String, bool, bool)> {
+        let list: Vec<(&str, bool)> = keys.iter().map(|k| (*k, false)).collect();
+        let token = grant_in(&h, "dev", &list).await;
+        let (_, body) = send(&h, "GET", "/grant", &token, None).await;
+        body["data"]["integrations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["key"].as_str().unwrap().to_owned(),
+                    i["connected"].as_bool().unwrap(),
+                    i["connect_url"].is_string(),
+                )
+            })
+            .collect()
+    };
+    let row = |key: &str, connected: bool| (key.to_owned(), connected, !connected);
+    let mut got = view(&["zen", "crm", "keyed", "basic"]).await;
+    got.sort();
+    let want = [
+        row("basic", false),
+        row("crm", true),
+        row("keyed", false),
+        row("zen", false),
+    ];
+    assert_eq!(got, want);
+    // The connection of `crm` is not in this grant.
+    assert_eq!(
+        view(&["keyed", "zen"]).await,
+        [row("keyed", false), row("zen", false)]
+    );
+    // A grant with one integration.
+    assert_eq!(view(&["crm"]).await, [row("crm", true)]);
+    assert_eq!(view(&["zen"]).await, [row("zen", false)]);
+    assert_eq!(view(&["keyed"]).await, [row("keyed", false)]);
+}
+
+/// A message checks the token before its method, and a grant that ended
+/// still answers the messages that call no provider.
+#[tokio::test]
+async fn each_grant_mcp_message_checks_the_token() {
+    let h = ready().await;
+    let token = grant_in(&h, "dev", &[("crm", false), ("zen", false)]).await;
+    let message = |method: &str| Some(json!({"jsonrpc": "2.0", "id": 1, "method": method}));
+    for method in ["initialize", "ping", "tools/list", "no/such"] {
+        for wrong in ["smg_wrong", SECRET] {
+            let (status, body) = send(&h, "POST", "/grant/mcp", wrong, message(method)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method}: {body}");
+        }
+    }
+    let (_, body) = send(&h, "GET", "/grant", &token, None).await;
+    let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+    h.san.revoke_grant("dev", id).await.unwrap();
+    for method in ["ping", "tools/list"] {
+        let r = rpc(&h, &token, method, json!({})).await;
+        assert!(r["result"].is_object(), "{method}: {r}");
+    }
+    let call = json!({"name": "proxy", "arguments": proxy_args()});
+    let r = rpc(&h, &token, "tools/call", call).await;
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    assert!(h.http.requests_to(NOTES).is_empty());
 }
 
 #[tokio::test]
