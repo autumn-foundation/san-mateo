@@ -587,6 +587,25 @@ const SYNC_STATE_FREQUENCY: &str = "json_set(sm_sync_states.data, \
 const SYNC_STATE_CHECKPOINT: &str =
     "json_set(sm_sync_states.data, '$.checkpoint', json(excluded.data -> '$.checkpoint'))";
 
+/// The rows of a batch of sync states (`?1`, see [`sync_states_json`]) whose
+/// connection does not exist. A `LEFT JOIN` makes SQLite read the array
+/// first, then each connection with the primary key.
+const UNKNOWN_CONNECTIONS: &str = "FROM json_each(?1) AS k \
+     LEFT JOIN sm_connections ON sm_connections.id = k.value ->> 0 \
+     WHERE sm_connections.id IS NULL";
+
+/// A batch of sync states as a JSON array of `[connection, name, data]`.
+/// `data` is the text of the column.
+fn sync_states_json(states: &[SyncStateRow]) -> Result<String> {
+    let mut out = Vec::with_capacity(states.len());
+    for row in states {
+        row.check_text()?;
+        let data = rows::json(&SyncData::of(row))?;
+        out.push((row.connection.to_string(), &row.sync_name, data));
+    }
+    rows::json(&out)
+}
+
 /// Adds a sync state, or changes the stored one with `update` (one of the
 /// `SYNC_STATE_*` expressions). Returns `false` when the connection does not
 /// exist.
@@ -1574,6 +1593,44 @@ impl Store for Db {
         } else {
             Err(unknown_connection(id))
         }
+    }
+
+    async fn set_syncs_paused(&self, rows: Vec<SyncStateRow>) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let states = sync_states_json(&rows)?;
+        let batch = states.clone();
+        let written = self
+            .write(move |c| {
+                // One connection that does not exist stops the full batch.
+                // The condition also removes the parse ambiguity of an
+                // upsert after `INSERT ... SELECT`.
+                c.execute(
+                    &format!(
+                        "INSERT INTO sm_sync_states (connection, sync_name, data) \
+                         SELECT j.value ->> 0, j.value ->> 1, j.value ->> 2 \
+                         FROM json_each(?1) AS j \
+                         WHERE NOT EXISTS (SELECT 1 {UNKNOWN_CONNECTIONS}) \
+                         ON CONFLICT (connection, sync_name) DO UPDATE SET data = {SYNC_STATE_PAUSED}"
+                    ),
+                    params![batch],
+                )
+            })
+            .await?;
+        if written > 0 {
+            return Ok(());
+        }
+        let unknown: Vec<String> = self
+            .read(move |c| {
+                c.prepare(&format!(
+                    "SELECT k.value ->> 0 {UNKNOWN_CONNECTIONS} LIMIT 1"
+                ))?
+                .query_map(params![states], |r| r.get(0))?
+                .collect()
+            })
+            .await?;
+        Err(Error::UnknownConnection(unknown.concat()))
     }
 
     async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {

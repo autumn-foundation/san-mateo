@@ -592,6 +592,34 @@ fn raw_sync_data(dir: &tempfile::TempDir, conn: Uuid) -> serde_json::Value {
     serde_json::from_str(&text).unwrap()
 }
 
+/// A pause of many syncs changes all states or none, and `paused` stays a
+/// JSON boolean.
+async fn a_pause_of_many_syncs_changes_all_or_none(kind: Kind) {
+    let (s, dir) = store(kind).await;
+    let conn = new_connection(&s).await;
+    s.put_sync_state(sync_state(conn)).await.unwrap();
+    let state = |connection, name: &str, paused| san_mateo::store::SyncStateRow {
+        sync_name: name.to_owned(),
+        paused,
+        ..sync_state(connection)
+    };
+    s.set_syncs_paused(vec![state(conn, "s", true), state(conn, "t", true)])
+        .await
+        .unwrap();
+    assert_eq!(raw_sync_data(&dir, conn)["paused"], json!(true));
+    let gone = Uuid::new_v4();
+    let r = s
+        .set_syncs_paused(vec![state(conn, "s", false), state(gone, "s", false)])
+        .await;
+    assert!(
+        matches!(&r, Err(san_mateo::Error::UnknownConnection(id)) if *id == gone.to_string()),
+        "{r:?}"
+    );
+    let states = s.list_sync_states(conn).await.unwrap();
+    assert_eq!(states.len(), 2);
+    assert!(states.iter().all(|r| r.paused), "the batch changed a state");
+}
+
 async fn sync_state_writes_keep_json_types_and_old_rows(kind: Kind) {
     let (s, dir) = store(kind).await;
     let conn = new_connection(&s).await;
@@ -678,6 +706,7 @@ on_each_kind!(
     the_schema_cascades_connection_deletes,
     the_service_runs_on_sqlite,
     sync_state_writes_keep_json_types_and_old_rows,
+    a_pause_of_many_syncs_changes_all_or_none,
 );
 
 /// The `seq` migration keeps the order `(at, id)` for the rows that exist,

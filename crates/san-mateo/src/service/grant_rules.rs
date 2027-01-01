@@ -19,6 +19,7 @@ use crate::policy::{
     METHOD_POST, METHOD_PUT, METHODS_ANY, SEG_ONE, SEG_REST, grant_detail_check,
     grant_narrow_methods, path_glob_covers, path_glob_matches, tool_check,
 };
+use crate::provider::Provider;
 use crate::proxy::ProxyRequest;
 use crate::store::{GrantIntegration, RateWindow};
 
@@ -229,21 +230,45 @@ fn override_name(name: &str) -> String {
 /// parser reads the query here, because it removes tabs and line ends from
 /// the endpoint before the provider gets it. The check does not read the
 /// body.
-pub(super) fn overrides_method(request: &ProxyRequest) -> bool {
+///
+/// A `provider` with AWS signatures also gets the check of
+/// [`runs_aws_write`].
+pub(super) fn overrides_method(request: &ProxyRequest, provider: Option<&Provider>) -> bool {
     let differs = |name: &str, value: &str| {
         METHOD_OVERRIDES.contains(&override_name(name).as_str())
             && !value.trim().eq_ignore_ascii_case(&request.method)
     };
-    let pair_differs = |(name, value): &(String, String)| differs(name, value);
-    if request.headers.iter().any(pair_differs) || request.params.iter().any(pair_differs) {
-        return true;
-    }
-    let Some((_, query)) = request.endpoint.split_once('?') else {
-        return false;
-    };
+    let query = query_pairs(request);
+    request
+        .headers
+        .iter()
+        .chain(&query)
+        .any(|(name, value)| differs(name, value))
+        || (provider.is_some_and(|p| crate::aws::signing(p).is_some())
+            && runs_aws_write(&request.method, &query))
+}
+
+/// The query parameters of `request`: those of its list and those of its
+/// endpoint, as the provider reads them.
+fn query_pairs(request: &ProxyRequest) -> Vec<(String, String)> {
+    let query = request.endpoint.split_once('?').map(|(_, query)| query);
     // A query that does not parse never goes upstream.
-    url::Url::parse(&format!("https://upstream.invalid/?{query}"))
-        .is_ok_and(|url| url.query_pairs().any(|(k, v)| differs(&k, &v)))
+    let url = query.and_then(|q| url::Url::parse(&format!("https://upstream.invalid/?{q}")).ok());
+    let mut pairs = request.params.clone();
+    pairs.extend(url.iter().flat_map(|u| u.query_pairs().into_owned()));
+    pairs
+}
+
+/// Returns `true` when a read method runs an AWS action that is not a read.
+///
+/// The Query API of AWS (IAM, STS, SQS, SNS, EC2) names the action in the
+/// `Action` parameter and takes a `GET` for each action, so
+/// `GET /?Action=DeleteUser` deletes a user.
+fn runs_aws_write(method: &str, query: &[(String, String)]) -> bool {
+    !super::method_needs_write(method)
+        && query.iter().any(|(name, value)| {
+            override_name(name) == "action" && !crate::aws::is_read_action(value)
+        })
 }
 
 /// The headers that name another object to read, in the form of
@@ -778,7 +803,7 @@ mod tests {
                 .header("x-method-override", "POST")
                 .header("x-method-override", "DELETE"),
         ] {
-            assert!(overrides_method(&bad), "{bad:?}");
+            assert!(overrides_method(&bad, None), "{bad:?}");
         }
         for good in [
             post("/a"),
@@ -787,7 +812,7 @@ mod tests {
             post("/_method=DELETE"),
             post("/a").header("x-method", "DELETE"),
         ] {
-            assert!(!overrides_method(&good), "{good:?}");
+            assert!(!overrides_method(&good, None), "{good:?}");
         }
     }
 

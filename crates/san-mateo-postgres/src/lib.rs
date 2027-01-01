@@ -376,6 +376,65 @@ impl PgStore {
     }
 }
 
+/// The change of a stored sync state for a pause: only `paused`.
+const SYNC_STATE_PAUSED: &str =
+    "jsonb_set(sm_sync_states.data, '{paused}', EXCLUDED.data -> 'paused')";
+
+/// The rows of one statement of [`PgStore::set_syncs_paused`].
+///
+/// Postgres reuses the space of an old row version only after its
+/// transaction ends. The states of connections that are near each other in
+/// the list are in the same page. A statement that changes all rows of a page
+/// finds no space in it: each update then goes to another page and writes new
+/// index entries, and the table grows. So a statement takes rows that are far
+/// from each other in the list, and not many of them
+/// (`docs/perf/ledger/sync-pause-after/write-cost.md`).
+const PAUSE_ROWS: usize = 50;
+
+/// Sets `paused` of sync states with one statement: all of them or none. The
+/// states are different.
+async fn pause_syncs(c: &mut AsyncPgConnection, states: &[&SyncStateRow]) -> Result<()> {
+    use schema::sm_connections::dsl as cn;
+    let ids: Vec<Uuid> = states.iter().map(|r| r.connection).collect();
+    let names: Vec<&str> = states.iter().map(|r| r.sync_name.as_str()).collect();
+    let data = states
+        .iter()
+        .map(|r| rows::sync_data(r))
+        .collect::<Result<Vec<Value>>>()?;
+    let written = diesel::sql_query(format!(
+        "INSERT INTO sm_sync_states (connection, sync_name, data) \
+         SELECT u.connection, u.sync_name, u.data \
+         FROM unnest($1, $2, $3) AS u (connection, sync_name, data) \
+         ON CONFLICT (connection, sync_name) DO UPDATE SET data = {SYNC_STATE_PAUSED}"
+    ))
+    .bind::<UuidArray, _>(&ids)
+    .bind::<TextArray, _>(&names)
+    .bind::<diesel::sql_types::Array<diesel::sql_types::Jsonb>, _>(&data)
+    .execute(c)
+    .await;
+    match written {
+        Ok(_) => Ok(()),
+        Err(
+            e @ diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::ForeignKeyViolation,
+                _,
+            ),
+        ) => {
+            let known: Vec<Uuid> = cn::sm_connections
+                .filter(cn::id.eq_any(&ids))
+                .select(cn::id)
+                .load(c)
+                .await
+                .map_err(db)?;
+            Err(ids
+                .into_iter()
+                .find(|id| !known.contains(id))
+                .map_or_else(|| db(e), unknown_connection))
+        }
+        Err(e) => Err(db(e)),
+    }
+}
+
 /// Deletes connections and their records and sync states, in one transaction.
 async fn delete_connections(c: &mut AsyncPgConnection, ids: &[Uuid]) -> diesel::QueryResult<()> {
     use schema::{sm_connections, sm_records, sm_sync_states};
@@ -1771,11 +1830,34 @@ impl Store for PgStore {
 
     async fn set_sync_paused(&self, row: SyncStateRow) -> Result<()> {
         row.check_text()?;
-        self.write_sync_state(
-            &row,
-            "jsonb_set(sm_sync_states.data, '{paused}', EXCLUDED.data -> 'paused')",
-        )
-        .await
+        self.write_sync_state(&row, SYNC_STATE_PAUSED).await
+    }
+
+    async fn set_syncs_paused(&self, rows: Vec<SyncStateRow>) -> Result<()> {
+        // One statement cannot change a row two times: a repeated state
+        // keeps its first row, with the last `paused`.
+        let mut states: Vec<SyncStateRow> = Vec::with_capacity(rows.len());
+        let mut places = std::collections::HashMap::new();
+        for row in rows {
+            row.check_text()?;
+            let place = *places
+                .entry((row.connection, row.sync_name.clone()))
+                .or_insert(states.len());
+            match states.get_mut(place) {
+                Some(first) => first.paused = row.paused,
+                None => states.push(row),
+            }
+        }
+        let mut c = self.conn().await?;
+        let step = states.len().div_ceil(PAUSE_ROWS);
+        for first in 0..step {
+            let mut batch: Vec<&SyncStateRow> = states.iter().skip(first).step_by(step).collect();
+            // One lock order: two pauses do not wait for each other in a
+            // circle.
+            batch.sort_unstable_by_key(|r| (r.connection, r.sync_name.as_str()));
+            pause_syncs(&mut c, &batch).await?;
+        }
+        Ok(())
     }
 
     async fn set_sync_frequency(&self, row: SyncStateRow) -> Result<()> {
