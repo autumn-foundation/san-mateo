@@ -333,16 +333,6 @@ version change can break the API. New entries go in `changelog.d/`.
 
 ### Security
 
-- **A path parameter cannot hide a dot segment from a grant.** A servlet
-  server such as Apache Tomcat cuts the path parameters (`;name=value`)
-  before it resolves the dot segments. It serves `/v3/notes/..;/admin` as
-  `/v3/admin`. The path list of a grant took `..;` as the name of a segment.
-  Thus an agent with the path list `/v3/notes/**` could call other paths of
-  such a provider, and the policy hook, the approval request and the call
-  log had a path that the provider did not serve. Now a grant call with such
-  a segment gets 403 `grant_path`, with or without a path list. With a path
-  list, an empty segment with path parameters (`/;a=1/`) gets it too. The
-  path list is not in a release yet. ADR 0047.
 - **An integration can have its own OAuth callback URL.** All integrations
   share `/oauth/callback`. Thus a malicious provider in the integration
   list could send the browser of a person to the consent page of another
@@ -530,7 +520,7 @@ version change can break the API. New entries go in `changelog.d/`.
 - A grant call with a method override that differs from its method now gets
   403 `grant_method`. Send the call with the method that the provider must
   run. `SanMateo::proxy` and `/proxy` do not change.
-- A grant call with a dot segment (also `..;`), a `\` or a `#` in its path now gets 403
+- A grant call with a dot segment, a `\` or a `#` in its path now gets 403
   `grant_path`. Send the resolved path. In Rust, the endpoint of
   `SanMateo::grant_proxy` must be a path, not a full URL.
 - Run the new migration `20261220053945_grant_windows` (Postgres and
