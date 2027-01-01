@@ -2,25 +2,12 @@
 
 All notable changes to the San Mateo crates are in this file. The crates
 use [Semantic Versioning](https://semver.org/). Before 1.0, a minor
-version change can break the API.
+version change can break the API. New entries go in `changelog.d/`.
 
 ## Unreleased
 
 ### Added
 
-- **The tools of a remote MCP server, and grants that name them.** `GET
-  /connections/{id}/tools` (scope `environment:tools:call`,
-  `SanMateo::connection_tools`) lists the actions of a connection and, for
-  `MCP_OAUTH2`, the tools of the MCP server. `POST
-  /connections/{id}/tools/{name}/calls` and `POST /grant/tools/{key}/{name}`
-  call a tool of the server when no action has the name. San Mateo does the
-  handshake, or none for MCP 2026-07-28, and sends the call one time. `GET
-  /grant/tools/{key}` (`SanMateo::grant_tools`, tool `tool_list` of
-  `/grant/mcp`) shows an agent only the tools that it can call. A grant that
-  names tools of an MCP server refuses raw `POST` messages to it with
-  `grant_tool`, because the body can name any tool. New
-  `policy::tool_server_check`, proved with Verus. New error code
-  `mcp_request_failed`. ADR 0067.
 - **Check a stored connection.** `POST /connections/{id}/check` (scope
   `environment:proxy`, MCP tool `connections_check`,
   `SanMateo::check_connection`) asks the provider if it still accepts the
@@ -86,7 +73,9 @@ version change can break the API.
   `azure-user`, `azure-certificate`, `azure-blob-storage` and
   `azure-blob-storage-cc`. The Nango header template `awsSigV4(...)` works
   too. A grant with a path list refuses a copy source header, such as
-  `x-amz-copy-source`. `AuthMode`, `Credentials` and `Provider` have a new
+  `x-amz-copy-source`. AWS runs a `GET` for each `Action`, so a grant and a
+  sync rehearsal refuse a `GET` with an `Action` that is not a read, such as
+  `DeleteUser`: send it as a `POST`. `AuthMode`, `Credentials` and `Provider` have a new
   variant or field. ADR 0065.
 - **24 providers in the built-in catalog.** OAuth: `gmail`,
   `google-drive`, `google-docs`, `google-sheets`, `outlook`, `sharepoint`,
@@ -857,6 +846,16 @@ version change can break the API.
   store change is one edit. `san-mateo-sqlite` has a new feature `exec`
   with `DoStore` and its statement API. `san-mateo-workers` exports them
   again: its public paths and its behaviour do not change. ADR 0036.
+- **A pause of all syncs of an integration writes in batches.** `POST
+  /sync/pause` and `POST /sync/start` with no `connection_id` sent one
+  write and one commit for each connection and sync. Now a store changes
+  many states with one statement: up to 1,000 on SQLite and 50 on Postgres.
+  The states do not change. With 8,814 sync states: Postgres 8,814 to 177
+  statements, SQLite 8,814 to 9 statements and 8,814 to 1,332 page writes
+  (`docs/perf/ledger/README.md`). `Store` has the new method
+  `set_syncs_paused`, with a default. When a connection goes away during the
+  request, the error is the same, but other states can be changed than
+  before.
 - **The grant list, the grant tree and the call log make no JSON value for
   each item.** `GET /grants`, `GET /grants/{id}/tree`, `GET /grant/tree`,
   `GET /grants/access` and `GET /grants/{id}/calls` write each item from
