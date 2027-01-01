@@ -82,13 +82,33 @@ pub(super) fn mask_names(mask: u16) -> Vec<String> {
         .collect()
 }
 
-/// Returns `true` when a segment has a form that a URL parser can change
-/// into another path: a dot segment, a percent-encoded dot, slash or
-/// backslash, a backslash, a `#`, or a control character.
+/// The name of a segment that has path parameters (`name;a=1`), percent-decoded.
+/// `None` for a segment with no `;`.
+///
+/// A servlet server such as Apache Tomcat cuts the parameters first, and
+/// only then resolves the dot segments and joins the slashes. So it serves
+/// `/a/..;/b` as `/b`, and `/a/;/b` as `/a/b`.
+fn name_before_params(segment: &str) -> Option<Cow<'_, [u8]>> {
+    let (name, _) = segment.split_once(';')?;
+    Some(percent_decode_str(name).into())
+}
+
+/// Returns `true` when a path parameter hides a dot segment: `..;`, `.;a=1`
+/// or `%2e%2e;`. See [`name_before_params`].
+fn hides_dot_segment(segment: &str) -> bool {
+    name_before_params(segment).is_some_and(|name| matches!(&*name, b"." | b".."))
+}
+
+/// Returns `true` when a segment has a form that a URL parser or the
+/// provider can change into another path: a dot segment, a percent-encoded
+/// dot, slash or backslash, a backslash, a `#`, a control character, or a
+/// dot segment or an empty segment with path parameters.
 fn segment_unsafe(segment: &str) -> bool {
     let lower = segment.to_ascii_lowercase();
     segment == "."
         || segment == ".."
+        || hides_dot_segment(segment)
+        || name_before_params(segment).is_some_and(|name| name.is_empty())
         || ["%2e", "%2f", "%5c"].iter().any(|e| lower.contains(e))
         || segment
             .chars()
@@ -100,10 +120,11 @@ fn segment_unsafe(segment: &str) -> bool {
 ///
 /// The proxy joins the path to the base URL after it cuts the leading
 /// slashes, so the segments here start after them. A dot segment, an
-/// encoded dot or slash, a backslash, a `#`, a control character or an
-/// empty segment before the last one is not plain: a URL parser can turn
-/// it into a path that no pattern allowed. A grant with a path list refuses
-/// such a call.
+/// encoded dot or slash, a backslash, a `#`, a control character, an empty
+/// segment before the last one, or a dot segment or an empty segment with
+/// path parameters (`..;`, `;a=1`) is not plain: a URL parser or the
+/// provider can turn it into a path that no pattern allowed. A grant with a
+/// path list refuses such a call.
 #[must_use]
 pub fn call_segments(path: &str) -> Option<Vec<&str>> {
     let rest = path.trim_start_matches('/');
@@ -142,7 +163,8 @@ fn is_full_url(path: &str) -> bool {
     !path.starts_with('/') && path.contains("://")
 }
 
-/// Returns `true` when the URL parser sends `path` as the same path.
+/// Returns `true` when the URL parser sends `path` as the same path, and no
+/// path parameter hides a dot segment in it.
 ///
 /// The parser removes dot segments (also `%2e`) and tabs, reads `\` as `/`,
 /// and ends the path at a `#`. After such a change, the call policy hook,
@@ -151,12 +173,18 @@ fn is_full_url(path: &str) -> bool {
 /// check has no list of forms that can miss one. The check compares the
 /// percent-decoded paths, because the parser also encodes characters such
 /// as a space. That does not change the resource.
+///
+/// The parser keeps `/a/..;/b`, but a servlet server serves it as `/b`. So
+/// a dot segment with path parameters gives `false` too.
 #[must_use]
 pub fn path_sent_unchanged(path: &str) -> bool {
     if is_full_url(path) {
         return false;
     }
     let path = call_path(path);
+    if path.split('/').any(hides_dot_segment) {
+        return false;
+    }
     url::Url::parse(&format!("https://upstream.invalid{path}"))
         .is_ok_and(|url| percent_decode_str(url.path()).eq(percent_decode_str(&path)))
 }
@@ -377,7 +405,7 @@ fn check_pattern(pattern: &str) -> Result<()> {
             s if s.contains('*') => return Err(bad("has * inside a segment")),
             s if segment_unsafe(s) => {
                 return Err(bad(
-                    "has a dot segment, an encoded dot, slash or backslash, a \\, a # or a control character",
+                    "has a dot segment, an encoded dot, slash or backslash, a \\, a #, a control character or a path parameter with no name before it",
                 ));
             }
             _ => {}
@@ -668,10 +696,15 @@ mod tests {
             "/repos/acme/x#/../../b",
             "/repos/acme//x",
             "/repos/acme/a\tb",
+            "/repos/acme/..;/x",
+            "/repos/acme/.;a=1/x",
+            "/repos/acme/;/x",
+            "/repos/acme/;a=1",
         ] {
             assert!(!path_allowed(p.as_deref(), bad), "{bad}");
         }
         assert!(path_allowed(p.as_deref(), "/repos/acme/x/"));
+        assert!(path_allowed(p.as_deref(), "/repos/acme/x;a=..;b=1/y"));
         assert!(path_allowed(p.as_deref(), "/repos/acme"));
     }
 
@@ -689,6 +722,9 @@ mod tests {
             "/a/.\t./b",
             "/a/.. ",
             "/a ",
+            "/a/..;/b",
+            "/a/.;v=1/b",
+            "/a/%2e%2E;",
             "https://api.example.com/a",
         ] {
             assert_eq!(
@@ -710,6 +746,9 @@ mod tests {
             "/a b/c",
             "/caf\u{e9}",
             "/a;v=1",
+            "/a..;v=1/b",
+            "/a;v=../b",
+            "/a/..%3b/b",
             "/a:b",
             "/%zz",
             "/%00",
