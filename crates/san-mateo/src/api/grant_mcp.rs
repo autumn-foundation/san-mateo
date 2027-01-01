@@ -619,9 +619,9 @@ pub(super) async fn post_grant_mcp(
             "the Origin is not allowed".to_owned(),
         )));
     }
+    // The `GrantHolder` checked the token, so a wrong token got 401 before
+    // any method. The message itself reads nothing from the store.
     let token = holder.0.as_str();
-    // Check the token before any method, so that a wrong token gets 401.
-    san.grant_view(token).await?;
     let env = match mcp_protocol::parse(&headers, &body) {
         mcp_protocol::Parsed::Done(reply) => return Ok(reply),
         mcp_protocol::Parsed::Request(env) => env,

@@ -1,6 +1,7 @@
 //! Concurrency. Token refresh: leases, fences, lost callers, store errors,
 //! the sweep, 401 storms and short tokens. Approvals: equal held calls. The
-//! call log: a caller that goes away during the write of its entry.
+//! call log: a caller that goes away during the write of its entry. The store
+//! reads of a grant message.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
@@ -137,6 +138,8 @@ impl HttpTransport for Net {
 struct Flaky {
     inner: Arc<MemoryStore>,
     fail_updates: AtomicUsize,
+    /// The lists of connections.
+    connection_lists: AtomicUsize,
     /// The reads of one connection by its key.
     connection_reads: AtomicUsize,
     /// The number of the next approval lookups to hold after their read.
@@ -157,6 +160,7 @@ impl Flaky {
         Self {
             inner,
             fail_updates: AtomicUsize::new(0),
+            connection_lists: AtomicUsize::new(0),
             connection_reads: AtomicUsize::new(0),
             hold_lookups: AtomicUsize::new(0),
             hold_entries: AtomicBool::new(false),
@@ -219,6 +223,7 @@ impl Store for Flaky {
         env: &str,
         filter: &ConnectionFilter,
     ) -> Result<Vec<ConnectionRow>> {
+        self.connection_lists.fetch_add(1, Ordering::SeqCst);
         self.inner.list_connections(env, filter).await
     }
     async fn update_connection(&self, row: &ConnectionRow) -> Result<Option<ConnectionRow>> {
@@ -1551,4 +1556,80 @@ async fn a_caller_that_goes_away_leaves_the_entry_of_a_call_that_nobody_can_read
     let calls = h.san.grant_calls("dev", grant.id, 10).await.unwrap();
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0].verdict, policy::GRANT_INVALID_REQUEST);
+}
+
+// ------------------------------------------- the reads of a grant message
+
+/// Sends a request with a grant token. Returns the number of connection
+/// lists that it read.
+async fn lists_of(h: &Harness, flaky: &Flaky, token: &str, req: (&str, &str, String)) -> usize {
+    use tower::ServiceExt as _;
+    let (method, uri, body) = req;
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    flaky.connection_lists.store(0, Ordering::SeqCst);
+    let res = san_mateo::api::router(h.san.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "{uri}: {}", res.status());
+    flaky.connection_lists.load(Ordering::SeqCst)
+}
+
+/// The number of integrations in the grant must not change the number of
+/// reads.
+#[tokio::test]
+async fn a_grant_message_reads_the_connections_at_most_one_time() {
+    let mut flaky = None;
+    let h = harness_on(
+        Registry::new(),
+        |http| Arc::new(http) as Arc<dyn HttpTransport>,
+        |memory| {
+            let f = Arc::new(Flaky::new(memory));
+            flaky = Some(f.clone());
+            f as Arc<dyn Store>
+        },
+    );
+    let flaky = flaky.unwrap();
+    add_integrations(&h).await;
+    for keys in [&["crm"][..], &["crm", "zen", "keyed", "basic"]] {
+        let grant = h
+            .san
+            .create_grant(
+                "dev",
+                GrantSpec {
+                    display_name: "agent".into(),
+                    end_user_id: end_user().id,
+                    integrations: keys
+                        .iter()
+                        .map(|k| GrantIntegration::new(*k, false))
+                        .collect(),
+                    expires_in_ms: 60_000,
+                    max_uses: None,
+                    require_purpose: false,
+                    approval: ApprovalMode::None,
+                    require_dpop: false,
+                    dpop_jkt: None,
+                },
+            )
+            .await
+            .unwrap();
+        let token = grant.token.expose();
+        for method in ["initialize", "notifications/initialized", "tools/list"] {
+            let mut body = json!({"jsonrpc": "2.0", "method": method, "params": {}});
+            if !method.starts_with("notifications/") {
+                body["id"] = json!(1);
+            }
+            let message = ("POST", "/grant/mcp", body.to_string());
+            let n = lists_of(&h, &flaky, token, message).await;
+            assert_eq!(n, 0, "{method} with {} integrations", keys.len());
+        }
+        let n = lists_of(&h, &flaky, token, ("GET", "/grant", String::new())).await;
+        assert_eq!(n, 1, "GET /grant with {} integrations", keys.len());
+    }
 }

@@ -40,6 +40,8 @@
 //!   ten held calls (`ledger/approvals.rs`).
 //! - `keys` and `reseal`: the end of an encryption key rotation, with
 //!   records of up to 100 KB (`ledger/key_rotation.rs`).
+//! - `agent sessions`: the MCP messages of an agent with a grant, from the
+//!   session start to three provider calls (`ledger/agent_sessions.rs`).
 //! - `sync pause` and `sync start`: an operator pauses the syncs of the
 //!   largest integration and starts them again (`ledger/sync_pause.rs`).
 //!
@@ -99,6 +101,8 @@ use san_mateo_sqlite::rusqlite::{self, Connection, StatementStatus};
 use serde_json::{Map, json};
 use tower::ServiceExt as _;
 
+#[path = "ledger/agent_sessions.rs"]
+mod agent_sessions;
 #[path = "ledger/approvals.rs"]
 mod approvals;
 #[path = "ledger/cursor_reads.rs"]
@@ -266,6 +270,7 @@ fn service(
     }
     let mut prod = EnvironmentConfig::new(PROD, PROD_SECRET);
     prod.signal_issuers = vec![idp.issuer()];
+    prod.grant_connect_url = Some("https://app.example.com/connect".to_owned());
     SanMateo::builder()
         .server_url("https://sm.example.com")
         .environment(prod)
@@ -1734,6 +1739,8 @@ struct Counts {
     rotation_reads: (u64, u64),
     /// The records that these counts read.
     sealed_records: u64,
+    /// The connection lists of the `agent sessions` workload.
+    session_lists: u64,
     /// The writes of a pause and a start of the syncs of an integration:
     /// statements and cost.
     pause_writes: (u64, u64),
@@ -1811,6 +1818,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     let sweep_plan = refresh_sweep::plan(probe, &sweep_m.profile).await;
     let cursor = cursor_reads::run(probe, &san, &clock, total, unit).await;
     let approvals = approvals::run(probe, &san, &clock, total, unit).await;
+    let agents = agent_sessions::run(probe, &san, &clock, unit).await;
     let rotated = service(store, clock.clone(), &idp, true);
     let rotation = key_rotation::run(probe, &san, &rotated, &clock, total, unit).await;
     let pause = sync_pause::run(probe, &san, unit).await;
@@ -1975,6 +1983,8 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     out.push_str(&cursor.report);
     out.push_str(&approvals.report);
     out.push('\n');
+    out.push_str(&agents.report);
+    out.push('\n');
     out.push_str(&rotation.report);
     out.push_str(&pause.report);
     writeln!(
@@ -2003,6 +2013,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         inbox_lists: approvals.inbox,
         rotation_reads: rotation.counts,
         sealed_records: rotation.records,
+        session_lists: agents.lists,
         pause_writes: pause.writes,
         pause_states: pause.states,
     };
@@ -2096,6 +2107,7 @@ async fn main() {
                 inbox_lists,
                 rotation_reads,
                 sealed_records,
+                session_lists,
                 pause_writes,
                 pause_states,
             } = counts;
@@ -2199,6 +2211,17 @@ async fn main() {
                 probe.name(),
                 audit_grants.calls,
                 audit_pages.calls
+            );
+            // Of the messages of an agent session, only `grant_get` and the
+            // `proxy` calls read the connections of the end user, with one
+            // statement for all integrations of the grant.
+            assert!(
+                session_lists <= agent_sessions::LISTS,
+                "{} read the connections of an end user {session_lists} times in {} agent \
+                 sessions, the limit is {}",
+                probe.name(),
+                agent_sessions::SESSIONS,
+                agent_sessions::LISTS
             );
             // A page of the refresh sweep costs its own rows (up to 100),
             // not the rows before its cursor.
