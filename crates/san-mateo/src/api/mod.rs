@@ -30,7 +30,7 @@ use crate::service::{
     APP_LINK, ApiKey, CONNECT_TOKEN_PREFIX, ConnectOptions, ConnectSession, ConnectSessionCreated,
     ConnectSessionInput, Connection, ConnectionPatch, GetOptions, HealthQuery, ImportConnection,
     InboundReply, Integration, IntegrationPatch, NewIntegration, Principal, RecordsRequest,
-    SanMateo, SyncRehearsalOptions, SyncStatusEntry, TriggerOptions,
+    SanMateo, SyncRehearsalOptions, TriggerOptions,
 };
 use crate::store::ConnectionFilter;
 
@@ -46,6 +46,7 @@ mod mcp_oauth;
 mod mcp_protocol;
 pub mod reach;
 mod ssf;
+mod sync_items;
 mod tool_router;
 mod txn_token;
 
@@ -2370,7 +2371,7 @@ async fn update_connection_frequency(
     let now = san
         .set_sync_frequency(&env, &key, &b.sync_name, frequency)
         .await?;
-    Ok(axum::Json(json!({"frequency": frequency_text(now)})))
+    Ok(axum::Json(json!({"frequency": sync_items::Every(now)})))
 }
 
 #[derive(Deserialize)]
@@ -2400,35 +2401,11 @@ async fn prune_records(
     ))
 }
 
-fn frequency_text(d: std::time::Duration) -> String {
-    let s = d.as_secs();
-    match s {
-        s if s % 86_400 == 0 => format!("every {}d", s / 86_400),
-        s if s % 3_600 == 0 => format!("every {}h", s / 3_600),
-        s if s % 60 == 0 => format!("every {}m", s / 60),
-        s => format!("every {s}s"),
-    }
-}
-
-fn status_json(e: &SyncStatusEntry) -> Value {
-    json!({
-        "id": format!("{}:{}", e.connection_id, e.name),
-        "connection_id": e.connection_id,
-        "name": e.name,
-        "status": e.status,
-        "type": "INCREMENTAL",
-        "frequency": frequency_text(e.frequency),
-        "finishedAt": e.finished_at.map(rfc3339),
-        "nextScheduledSyncAt": e.next_scheduled_at.map(rfc3339),
-        "latestResult": e.latest_result,
-    })
-}
-
 async fn sync_status(
     Env(env): Env,
     State(san): State<SanMateo>,
     RawQuery(q): RawQuery,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<Response> {
     let pairs = query_pairs(q.as_deref());
     let key = query_get(&pairs, "provider_config_key")
         .ok_or_else(|| ApiError(Error::MissingField("provider_config_key".to_owned())))?;
@@ -2444,9 +2421,8 @@ async fn sync_status(
     let list = san
         .sync_status(&env, key, query_get(&pairs, "connection_id"), &syncs)
         .await?;
-    Ok(axum::Json(
-        json!({"syncs": list.iter().map(status_json).collect::<Vec<_>>()}),
-    ))
+    let syncs = list.iter().map(sync_items::SyncItem::from).collect();
+    Ok(axum::Json(sync_items::SyncList { syncs }).into_response())
 }
 
 #[derive(Deserialize)]

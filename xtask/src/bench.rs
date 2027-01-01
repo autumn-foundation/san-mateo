@@ -36,6 +36,7 @@ const WORKLOADS: &[(&str, &str)] = &[
     ("mcp_session", "san-mateo"),
     ("grant_reads", "san-mateo"),
     ("sync_run", "san-mateo"),
+    ("sync_schedule", "san-mateo"),
 ];
 
 /// Arguments of `cargo xtask bench`.

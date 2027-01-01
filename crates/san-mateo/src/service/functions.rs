@@ -20,7 +20,7 @@ use super::{
     Background, BackgroundSettings, SanMateo, SyncRunReport, SyncStatusEntry, TriggerOptions,
 };
 use crate::error::{Error, Result};
-use crate::functions::{ActionContext, SyncContext, SyncFunction};
+use crate::functions::{ActionContext, SyncContext, SyncFunction, SyncSpec};
 use crate::model::ConnectionKey;
 use crate::policy;
 use crate::records::BatchOutcome;
@@ -68,14 +68,21 @@ fn counts(outcome: &BatchOutcome) -> SyncCounts {
 }
 
 pub(super) fn frequency_ms(sync: &dyn SyncFunction) -> u64 {
-    policy::sync_frequency_ms(u64::try_from(sync.spec().frequency.as_millis()).unwrap_or(u64::MAX))
+    spec_frequency_ms(&sync.spec())
 }
 
-/// The frequency for one connection: its own value, else the sync default.
-fn effective_frequency_ms(state: &SyncStateRow, sync: &dyn SyncFunction) -> u64 {
+/// The default frequency of a sync. `SyncFunction::spec` makes a new
+/// description on each call, so a loop over connections calls it one time.
+fn spec_frequency_ms(spec: &SyncSpec) -> u64 {
+    policy::sync_frequency_ms(u64::try_from(spec.frequency.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The frequency for one connection: its own value, else `default_ms`, the
+/// value of [`spec_frequency_ms`].
+fn effective_frequency_ms(state: &SyncStateRow, default_ms: u64) -> u64 {
     state
         .frequency_override_ms
-        .map_or_else(|| frequency_ms(sync), policy::sync_frequency_ms)
+        .map_or(default_ms, policy::sync_frequency_ms)
 }
 
 fn checkpoint_aad(connection: Uuid, sync_name: &str) -> Vec<u8> {
@@ -99,11 +106,16 @@ impl SanMateo {
     }
 
     fn default_state(connection: Uuid, sync: &dyn SyncFunction) -> SyncStateRow {
+        Self::spec_state(connection, &sync.spec())
+    }
+
+    /// The state of a sync that has not run, from its description.
+    fn spec_state(connection: Uuid, spec: &SyncSpec) -> SyncStateRow {
         SyncStateRow {
             connection,
-            sync_name: sync.spec().name,
+            sync_name: spec.name.clone(),
             status: SyncStatus::Stopped,
-            frequency_ms: frequency_ms(sync),
+            frequency_ms: spec_frequency_ms(spec),
             paused: false,
             last_started_at: None,
             last_finished_at: None,
@@ -159,7 +171,7 @@ impl SanMateo {
                     .map(|c| {
                         found
                             .remove(c)
-                            .unwrap_or_else(|| Self::default_state(*c, sync))
+                            .unwrap_or_else(|| Self::spec_state(*c, &spec))
                     })
                     .collect())
             }
@@ -313,7 +325,8 @@ impl SanMateo {
         // stays `RUNNING`, so the store must not refuse it.
         state.last_error = result.as_ref().err().map(|e| replace_nul(e.to_string()));
         state.last_counts = run_counts;
-        let frequency = Duration::from_millis(effective_frequency_ms(&state, sync.as_ref()));
+        let frequency =
+            Duration::from_millis(effective_frequency_ms(&state, spec_frequency_ms(&spec)));
         // The store keeps a pause that a caller set during the run.
         self.inner.store.put_sync_state(state).await?;
         self.spawn_webhook(
@@ -578,7 +591,7 @@ impl SanMateo {
         self.inner.store.set_sync_frequency(state.clone()).await?;
         Ok(Duration::from_millis(effective_frequency_ms(
             &state,
-            sync.as_ref(),
+            state.frequency_ms,
         )))
     }
 
@@ -691,17 +704,18 @@ impl SanMateo {
         let ids: Vec<Uuid> = conns.iter().map(|(id, _)| *id).collect();
         let mut states = Vec::with_capacity(picked.len());
         for sync in &picked {
-            states.push(self.states_of(env, &ids, sync.as_ref()).await?.into_iter());
+            let spec = sync.spec();
+            let column = self.states_of(env, &ids, sync.as_ref()).await?.into_iter();
+            states.push((spec.auto_start, spec_frequency_ms(&spec), column));
         }
         let mut out = Vec::new();
         for (_, connection_id) in &conns {
-            for (sync, column) in picked.iter().zip(states.iter_mut()) {
+            for (auto_start, default_ms, column) in &mut states {
                 let Some(state) = column.next() else {
                     continue;
                 };
-                let frequency =
-                    Duration::from_millis(effective_frequency_ms(&state, sync.as_ref()));
-                let next = (sync.spec().auto_start && !state.paused).then(|| {
+                let frequency = Duration::from_millis(effective_frequency_ms(&state, *default_ms));
+                let next = (*auto_start && !state.paused).then(|| {
                     state.last_started_at.map_or_else(
                         || self.now(),
                         |t| {
@@ -711,7 +725,7 @@ impl SanMateo {
                     )
                 });
                 out.push(SyncStatusEntry {
-                    name: state.sync_name.clone(),
+                    name: state.sync_name,
                     connection_id: connection_id.clone(),
                     status: if state.paused {
                         SyncStatus::Paused
@@ -837,10 +851,11 @@ impl SanMateo {
                     continue;
                 };
                 let states = self.states_of(&env.id, ids, sync.as_ref()).await?;
+                let default_ms = spec_frequency_ms(&spec);
                 for (id, state) in ids.iter().zip(states) {
                     let next = state.last_started_at.map_or(0, |t| {
                         crate::clock::to_ms(t)
-                            .saturating_add(effective_frequency_ms(&state, sync.as_ref()))
+                            .saturating_add(effective_frequency_ms(&state, default_ms))
                     });
                     if !state.paused && now_ms >= next && !self.is_running(*id, &spec.name) {
                         found.push((*id, sync.clone()));
