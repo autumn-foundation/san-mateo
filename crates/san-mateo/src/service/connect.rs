@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 use crate::model::{ConnectionKey, IntegrationDefaults};
 use crate::oauth2;
 use crate::policy::session_live;
-use crate::provider::{AuthMode, Provider, compile_pattern};
+use crate::provider::{AuthMode, Catalog, Provider};
 use crate::secret::Secret;
 use crate::store::{ConnectSessionRow, ConnectionRow, IntegrationRow, OAuthSessionRow};
 use crate::template;
@@ -52,8 +52,8 @@ const PROBE_HOSTS: &[&str] = &["san-mateo-probe.invalid", "sanmateoprobe"];
 /// host. A pattern for a full URL, such as `^https://.*$`, rejects a bare
 /// probe host, but it accepts `https://san-mateo-probe.invalid`. Thus it
 /// does not fix the domain.
-fn pattern_fixes_domain(pattern: &str, value: &str) -> bool {
-    let Ok(re) = compile_pattern(pattern) else {
+fn pattern_fixes_domain(catalog: &Catalog, pattern: &str, value: &str) -> bool {
+    let Ok(re) = catalog.pattern(pattern) else {
         return false;
     };
     // A match that stops at the step limit does not prove a refusal.
@@ -175,9 +175,15 @@ pub(super) fn secret_url_templates(provider: &Provider) -> Vec<&str> {
 }
 
 /// Checks one connection config value against its catalog schema.
-fn check_field(name: &str, schema: &crate::provider::FieldSchema, value: &str) -> Result<()> {
+fn check_field(
+    catalog: &Catalog,
+    name: &str,
+    schema: &crate::provider::FieldSchema,
+    value: &str,
+) -> Result<()> {
     if let Some(pattern) = &schema.pattern {
-        let re = compile_pattern(pattern)
+        let re = catalog
+            .pattern(pattern)
             .map_err(|_| Error::Internal(format!("the catalog pattern of {name} is not valid")))?;
         // A match that stops at the step limit is a refusal.
         let fits = |text: &str| re.is_match(text).unwrap_or(false);
@@ -224,6 +230,18 @@ fn bound_key(provider: &Provider, key: &str) -> bool {
 /// an empty text. A template reads both as a missing value.
 fn is_blank(value: &Value) -> bool {
     value.is_null() || value.as_str().is_some_and(str::is_empty)
+}
+
+/// Returns `true` when the holder of a connect session token can read a
+/// session default for the connection config key `key`.
+///
+/// A person can type a value for a declared field that is not `secret` and
+/// not `automated`, so its value is no secret of the developer. Only the
+/// developer can set the other keys.
+fn default_is_readable(provider: Option<&Provider>, key: &str) -> bool {
+    provider
+        .and_then(|p| p.connection_config.get(key))
+        .is_some_and(|s| !s.secret.unwrap_or(false) && !s.automated.unwrap_or(false))
 }
 
 /// Returns `true` for a valid connection id: 1 to 255 printable chars.
@@ -408,6 +426,39 @@ impl SanMateo {
         Ok(to_session(row))
     }
 
+    /// Reads a live connect session for the holder of its token: the end
+    /// user has the token in the connect link.
+    ///
+    /// The session defaults can hold a secret that the developer sends to
+    /// the provider, such as the developer token of an ads API. Such a value
+    /// is [`REDACTED`](super::REDACTED). Its key stays, so a frontend knows
+    /// that the field is set. The connect calls use
+    /// [`Self::connect_session`], which has the values.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::connect_session`], and store errors.
+    pub(crate) async fn connect_session_for_holder(&self, token: &str) -> Result<ConnectSession> {
+        let mut session = self.connect_session(token).await?;
+        for (integration, defaults) in &mut session.integrations_config_defaults {
+            if defaults.connection_config.is_empty() {
+                continue;
+            }
+            let row = self
+                .inner
+                .store
+                .get_integration(&session.environment, integration)
+                .await?;
+            let provider = row.and_then(|r| self.catalog().get(&r.provider));
+            for (key, value) in &mut defaults.connection_config {
+                if !default_is_readable(provider.as_deref(), key) {
+                    *value = json!(super::REDACTED);
+                }
+            }
+        }
+        Ok(session)
+    }
+
     /// Deletes a connect session.
     ///
     /// # Errors
@@ -509,7 +560,7 @@ impl SanMateo {
                 }
                 continue;
             };
-            check_field(name, schema, &value)?;
+            check_field(self.catalog(), name, schema, &value)?;
         }
         self.check_user_hosts(provider, &cfg, &user_keys)?;
         Ok(cfg)
@@ -558,7 +609,7 @@ impl SanMateo {
                 Some(Value::Bool(b)) => b.to_string(),
                 Some(_) => return Err(invalid(format!("connection config {name} must be text"))),
             };
-            check_field(name, schema, &value)?;
+            check_field(self.catalog(), name, schema, &value)?;
         }
         // A template reads a blank value as missing, so it sets no host.
         let keys: Vec<String> = cfg
@@ -589,7 +640,7 @@ impl SanMateo {
                 !s.allowed.is_empty()
                     || s.pattern
                         .as_deref()
-                        .is_some_and(|p| pattern_fixes_domain(p, &value))
+                        .is_some_and(|p| pattern_fixes_domain(self.catalog(), p, &value))
             });
             if safe {
                 continue;
@@ -1135,7 +1186,7 @@ impl SanMateo {
         for name in &provider.redirect_uri_metadata {
             if let Some(v) = query.get(name).filter(|v| !v.is_empty()) {
                 if let Some(schema) = provider.connection_config.get(name) {
-                    check_field(name, schema, v)?;
+                    check_field(self.catalog(), name, schema, v)?;
                 }
                 cfg.insert(name.clone(), json!(v));
                 from_callback.push(name.clone());
@@ -1342,80 +1393,6 @@ impl SanMateo {
             }),
         );
         Ok(conn)
-    }
-
-    /// Checks new credentials with the provider `proxy.verification`. One
-    /// endpoint with a 2xx reply is enough.
-    pub(super) async fn verify_credentials(
-        &self,
-        provider: &Provider,
-        credentials: &Credentials,
-        cfg: &Map<String, Value>,
-    ) -> Result<()> {
-        self.verify_aws_keys(provider, credentials, cfg).await?;
-        let Some(check) = provider
-            .proxy
-            .as_ref()
-            .and_then(|p| p.verification.as_ref())
-        else {
-            return Ok(());
-        };
-        if check.endpoints.is_empty() {
-            return Ok(());
-        }
-        let vars = Self::vars_for(credentials, cfg, &Map::new());
-        let base = match check
-            .base_url_override
-            .as_deref()
-            .or_else(|| provider.base_url())
-        {
-            Some(b) => template::render_url(b, &vars)?,
-            None => return Ok(()),
-        };
-        let mut headers = crate::proxy::merge_headers(
-            crate::proxy::auth_headers(credentials, provider),
-            crate::proxy::provider_headers(provider, &vars)?,
-        );
-        headers = crate::proxy::merge_headers(
-            headers,
-            check
-                .headers
-                .iter()
-                .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-                .collect(),
-        );
-        let body = check
-            .data
-            .as_ref()
-            .map(serde_json::to_vec)
-            .transpose()
-            .map_err(|e| Error::Internal(format!("verification data: {e}")))?;
-        let mut last = None;
-        for endpoint in &check.endpoints {
-            let endpoint = template::render_url(endpoint, &vars)?;
-            let url = crate::proxy::add_query(
-                &crate::proxy::join_url(&base, &endpoint)?,
-                &crate::proxy::provider_query(provider, &vars)?,
-            )?;
-            crate::proxy::check_upstream(&url, None, false, &self.inner.config.proxy)?;
-            let mut req = HttpRequest::new(&check.method, url);
-            req.headers.clone_from(&headers);
-            if let Some(b) = &body {
-                req = req
-                    .header("content-type", "application/json")
-                    .body(b.clone());
-            }
-            match self.inner.transport.send(req).await {
-                Ok(r) if (200..300).contains(&r.status) => return Ok(()),
-                Ok(r) => last = Some(r.status),
-                Err(_) => last = None,
-            }
-        }
-        Err(Error::Provider {
-            code: "connection_test_failed",
-            status: last,
-            message: "the provider did not accept the credentials".to_owned(),
-        })
     }
 
     /// Fills an empty credential field from the catalog: its default, or
@@ -1693,6 +1670,14 @@ impl SanMateo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_field(name: &str, schema: &crate::provider::FieldSchema, value: &str) -> Result<()> {
+        super::check_field(&Catalog::default(), name, schema, value)
+    }
+
+    fn pattern_fixes_domain(pattern: &str, value: &str) -> bool {
+        super::pattern_fixes_domain(&Catalog::default(), pattern, value)
+    }
 
     #[test]
     fn a_refused_config_value_shows_what_is_right() {

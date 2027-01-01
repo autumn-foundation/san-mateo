@@ -24,6 +24,7 @@ const SIZE_VARIABLE: &str = "SAN_MATEO_BENCH_SIZE";
 /// The workloads, with the package that holds each one.
 const WORKLOADS: &[(&str, &str)] = &[
     ("audit_export", "san-mateo"),
+    ("connect_flow", "san-mateo"),
     ("connections_list", "san-mateo"),
     ("providers_list", "san-mateo"),
     ("proxy_load", "san-mateo"),
@@ -136,11 +137,19 @@ pub fn executable(json_lines: &str, workload: &str) -> Option<PathBuf> {
     })
 }
 
+/// Refuses the counters of a run that failed. Valgrind gives the exit code of
+/// the workload, and it writes a profile also when the workload stops at the
+/// first call: such counters look like a very fast workload.
+fn workload_passed(calls: u64, success: bool, stderr: &str) -> Result<()> {
+    ensure!(success, "the run with {calls} calls failed:\n{stderr}");
+    Ok(())
+}
+
 /// Runs the workload with `calls` calls under callgrind and DHAT.
 fn measure(exe: &Path, dir: &Path, calls: u64, size: Option<u64>) -> Result<Counters> {
     let size = size.map(|n| n.to_string()).unwrap_or_default();
     let cg = dir.join(format!("callgrind.{calls}.out"));
-    sh::cmd("valgrind")
+    let log = sh::cmd("valgrind")
         .arg("--tool=callgrind")
         .arg(format!("--callgrind-out-file={}", cg.display()))
         .arg(exe)
@@ -148,6 +157,7 @@ fn measure(exe: &Path, dir: &Path, calls: u64, size: Option<u64>) -> Result<Coun
         .env(SIZE_VARIABLE, &size)
         .quiet()
         .capture()?;
+    workload_passed(calls, log.success(), log.stderr())?;
     let instructions = callgrind_total(&fs::read_string(&cg)?)
         .ok_or_else(|| anyhow!("no total in {}", cg.display()))?;
     let dh = dir.join(format!("dhat.{calls}.json"));
@@ -159,6 +169,7 @@ fn measure(exe: &Path, dir: &Path, calls: u64, size: Option<u64>) -> Result<Coun
         .env(SIZE_VARIABLE, &size)
         .quiet()
         .capture()?;
+    workload_passed(calls, log.success(), log.stderr())?;
     let (bytes, blocks) =
         dhat_total(log.stderr()).ok_or_else(|| anyhow!("no DHAT total for {calls} calls"))?;
     Ok(Counters {
@@ -220,6 +231,13 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_run_gives_no_counters() {
+        assert!(workload_passed(5, true, "").is_ok());
+        let e = workload_passed(5, false, "a step of the flow failed").unwrap_err();
+        assert!(e.to_string().contains("a step of the flow failed"), "{e}");
+    }
+
+    #[test]
     fn the_cost_of_one_call_removes_the_setup() {
         let base = Counters {
             instructions: 1_000,
@@ -257,6 +275,19 @@ mod tests {
             Some(PathBuf::from("/t/proxy_load-1"))
         );
         assert_eq!(executable(lines, "other"), None);
+    }
+
+    /// Each new workload changed one long table row, so parallel branches
+    /// had a conflict there. The row names the default workload only.
+    #[test]
+    fn the_xtask_doc_does_not_list_the_workloads() {
+        let doc = fs::read_string(crate::repo_root().join("docs/xtask.md")).unwrap();
+        for (name, _) in WORKLOADS.iter().filter(|(n, _)| *n != "proxy_load") {
+            assert!(
+                !doc.contains(&format!("`{name}`")),
+                "docs/xtask.md names {name}: describe it in its bench source"
+            );
+        }
     }
 
     #[test]

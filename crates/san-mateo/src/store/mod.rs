@@ -1156,6 +1156,19 @@ pub trait Store: Send + Sync + 'static {
     /// field. When no state is stored, it adds `row`. The errors are as for
     /// [`Store::put_sync_state`].
     async fn set_sync_paused(&self, row: SyncStateRow) -> Result<()>;
+    /// Sets `paused` of many sync states: [`Store::set_sync_paused`] for
+    /// each row, in order. On an error, some of the rows can be changed.
+    ///
+    /// A pause of an integration uses it for all its connections. The
+    /// caller limits the count of the rows. The default calls
+    /// [`Store::set_sync_paused`] for each row. A store overrides it with
+    /// one statement for many rows.
+    async fn set_syncs_paused(&self, rows: Vec<SyncStateRow>) -> Result<()> {
+        for row in rows {
+            self.set_sync_paused(row).await?;
+        }
+        Ok(())
+    }
     /// Sets `frequency_override_ms` of a sync state to the value of `row`.
     /// It changes no other field. When no state is stored, it adds `row`.
     /// The errors are as for [`Store::put_sync_state`].

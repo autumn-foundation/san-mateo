@@ -137,6 +137,8 @@ impl HttpTransport for Net {
 struct Flaky {
     inner: Arc<MemoryStore>,
     fail_updates: AtomicUsize,
+    /// The reads of one connection by its key.
+    connection_reads: AtomicUsize,
     /// The number of the next approval lookups to hold after their read.
     hold_lookups: AtomicUsize,
     /// Hold each new call log entry before its write.
@@ -155,6 +157,7 @@ impl Flaky {
         Self {
             inner,
             fail_updates: AtomicUsize::new(0),
+            connection_reads: AtomicUsize::new(0),
             hold_lookups: AtomicUsize::new(0),
             hold_entries: AtomicBool::new(false),
             hold_charges: AtomicBool::new(false),
@@ -204,6 +207,7 @@ impl Store for Flaky {
         key: &str,
         connection_id: &str,
     ) -> Result<Option<ConnectionRow>> {
+        self.connection_reads.fetch_add(1, Ordering::SeqCst);
         let mut row = self.inner.get_connection(env, key, connection_id).await?;
         if let Some(row) = row.as_mut().filter(|_| self.old_nul.load(Ordering::SeqCst)) {
             row.metadata = json!({"note": "a\u{0}"});
@@ -758,6 +762,62 @@ async fn a_failed_refresh_after_a_reconnect_records_no_failure() {
     assert_eq!(failed_refresh_hooks(&h), 0);
 }
 
+/// The write of the new token compares the version that the refresh read
+/// before the token call. A change of another field during the call must
+/// stay, and the new token must not get lost.
+#[tokio::test]
+async fn a_metadata_change_during_a_refresh_keeps_both_writes() {
+    let (h, net) = net_harness().await;
+    let conn = connect_crm(&h, "at-1", Some("rt-1"), Some(60)).await;
+    h.clock.advance(chrono::Duration::minutes(5));
+    new_token(&h);
+    net.hold_refreshes();
+    let a = {
+        let san = h.san.clone();
+        let key = conn.key();
+        tokio::spawn(async move { san.get_connection("dev", &key, GetOptions::default()).await })
+    };
+    net.entered().await;
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("plan".to_owned(), json!("pro"));
+    h.san
+        .set_metadata("dev", &conn.key(), metadata, true)
+        .await
+        .unwrap();
+    net.let_go(1);
+    let got = a.await.unwrap().unwrap();
+    assert_eq!(got.credentials.refresh_token(), Some("rt-2"));
+    let (row, creds) = stored(&h, &conn.connection_id).await;
+    assert_eq!(creds.refresh_token(), Some("rt-2"));
+    assert_eq!(row.metadata["plan"], "pro");
+    assert_eq!(net.refresh_calls(), 1);
+}
+
+#[tokio::test]
+async fn a_delete_during_a_refresh_stays_deleted() {
+    let (h, net) = net_harness().await;
+    let conn = connect_crm(&h, "at-1", Some("rt-1"), Some(60)).await;
+    h.clock.advance(chrono::Duration::minutes(5));
+    new_token(&h);
+    net.hold_refreshes();
+    let a = {
+        let san = h.san.clone();
+        let key = conn.key();
+        tokio::spawn(async move { san.get_connection("dev", &key, GetOptions::default()).await })
+    };
+    net.entered().await;
+    h.san.delete_connection("dev", &conn.key()).await.unwrap();
+    net.let_go(1);
+    let got = a.await.unwrap();
+    assert!(matches!(got, Err(Error::UnknownConnection(_))));
+    let row = h
+        .store
+        .get_connection("dev", "crm", &conn.connection_id)
+        .await
+        .unwrap();
+    assert!(row.is_none());
+}
+
 // ------------------------------------------- H3: lost callers, writes, reads
 
 #[tokio::test]
@@ -851,6 +911,44 @@ async fn a_refresh_write_survives_store_errors() {
     assert_eq!(got.credentials.refresh_token(), Some("rt-2"));
     let (_, creds) = stored(&h, &conn.connection_id).await;
     assert_eq!(creds.refresh_token(), Some("rt-2"));
+}
+
+/// A refresh reads the row before the lease and again under the lease. The
+/// write uses the second read, on a success and on a failure.
+#[tokio::test]
+async fn a_refresh_reads_the_connection_two_times() {
+    let mut flaky = None;
+    let h = harness_on(
+        Registry::new(),
+        |http| Arc::new(http) as Arc<dyn HttpTransport>,
+        |memory| {
+            let f = Arc::new(Flaky::new(memory));
+            flaky = Some(f.clone());
+            f as Arc<dyn Store>
+        },
+    );
+    let flaky = flaky.unwrap();
+    add_integrations(&h).await;
+    connect_crm(&h, "at-1", Some("rt-1"), Some(60)).await;
+    h.clock.advance(chrono::Duration::minutes(5));
+    let within = Duration::from_secs(60);
+
+    h.http.reply(
+        "POST",
+        TOKEN_URL,
+        HttpResponse::json(400, &json!({"error": "invalid_grant"})),
+    );
+    flaky.connection_reads.store(0, Ordering::SeqCst);
+    let report = h.san.refresh_due(within, 10).await.unwrap();
+    assert_eq!((report.failed, report.refreshed), (1, 0));
+    assert_eq!(flaky.connection_reads.load(Ordering::SeqCst), 2, "failure");
+
+    h.clock.advance(chrono::Duration::minutes(5));
+    new_token(&h);
+    flaky.connection_reads.store(0, Ordering::SeqCst);
+    let report = h.san.refresh_due(within, 10).await.unwrap();
+    assert_eq!((report.failed, report.refreshed), (0, 1));
+    assert_eq!(flaky.connection_reads.load(Ordering::SeqCst), 2, "success");
 }
 
 /// `SqliteStore` took U+0000 before issue 222. The provider has used the
