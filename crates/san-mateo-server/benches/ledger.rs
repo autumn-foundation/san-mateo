@@ -30,6 +30,8 @@
 //!   `sm_connections` indexes.
 //! - The reads with a `(time, id)` cursor: record pages, record prunes and
 //!   the audit export. See `ledger/cursor_reads.rs`.
+//! - `grants`: grant calls, `GET /grant`, `POST /grant/check` and the
+//!   connection list of an end user.
 //! - `grant reads` and `security events`: the reads of the grants of an end
 //!   user (`ledger/grant_reads.rs`).
 //! - `refresh sweep`: one hour of refresh ticks, with expired tokens that
@@ -40,6 +42,8 @@
 //!   records of up to 100 KB (`ledger/key_rotation.rs`).
 //! - `agent sessions`: the MCP messages of an agent with a grant, from the
 //!   session start to three provider calls (`ledger/agent_sessions.rs`).
+//! - `sync pause` and `sync start`: an operator pauses the syncs of the
+//!   largest integration and starts them again (`ledger/sync_pause.rs`).
 //!
 //! The counters do not use the clock:
 //!
@@ -109,6 +113,8 @@ mod grant_reads;
 mod key_rotation;
 #[path = "ledger/refresh_sweep.rs"]
 mod refresh_sweep;
+#[path = "ledger/sync_pause.rs"]
+mod sync_pause;
 
 const PROD: &str = "prod";
 const DEV: &str = "dev";
@@ -1724,6 +1730,9 @@ struct Counts {
     grant_cost: u64,
     /// The pages of the refresh sweep: statements and cost.
     sweep_pages: (u64, u64),
+    /// The refresh sweep: reads of one connection, their cost, and the
+    /// writes of new tokens.
+    sweep_rows: (u64, u64, u64),
     /// The lists of the `approval inbox` workload: statements and cost.
     inbox_lists: (u64, u64),
     /// The record counts of `san-mateo keys`: statements and cost.
@@ -1732,6 +1741,11 @@ struct Counts {
     sealed_records: u64,
     /// The connection lists of the `agent sessions` workload.
     session_lists: u64,
+    /// The writes of a pause and a start of the syncs of an integration:
+    /// statements and cost.
+    pause_writes: (u64, u64),
+    /// The sync states that each of the two changes.
+    pause_states: usize,
 }
 
 async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
@@ -1800,12 +1814,14 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     let sweep_m = measure(probe, &san, || refresh_sweep::sweep(&san, &clock)).await;
     let sweep_state = refresh_sweep::state(&san).await;
     let sweep_pages = refresh_sweep::pages(&sweep_m.profile);
+    let sweep_rows = refresh_sweep::row_reads(&sweep_m.profile);
     let sweep_plan = refresh_sweep::plan(probe, &sweep_m.profile).await;
     let cursor = cursor_reads::run(probe, &san, &clock, total, unit).await;
     let approvals = approvals::run(probe, &san, &clock, total, unit).await;
     let agents = agent_sessions::run(probe, &san, &clock, unit).await;
     let rotated = service(store, clock.clone(), &idp, true);
     let rotation = key_rotation::run(probe, &san, &rotated, &clock, total, unit).await;
+    let pause = sync_pause::run(probe, &san, unit).await;
     let all = [
         ("tick", &tick_m),
         ("sync status", &status_m),
@@ -1958,9 +1974,10 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         out,
         "\nsweep fixture: {sweep_note}\n\
          connection state digest after the workload: {sweep_state}\n\
-         sweep pages: {} statements, {} {unit}\n\n\
+         sweep pages: {} statements, {} {unit}\n\
+         connection reads by key: {} statements, {} {unit}, for {} refreshes\n\n\
          ## plan of a sweep page with a cursor\n{sweep_plan}",
-        sweep_pages.0, sweep_pages.1
+        sweep_pages.0, sweep_pages.1, sweep_rows.0, sweep_rows.1, sweep_rows.2
     )
     .unwrap();
     out.push_str(&cursor.report);
@@ -1969,6 +1986,7 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
     out.push_str(&agents.report);
     out.push('\n');
     out.push_str(&rotation.report);
+    out.push_str(&pause.report);
     writeln!(
         out,
         "\n## webhook signing key reads (no webhook URL set)\n{key_line}; all workloads {key_reads}"
@@ -1991,10 +2009,13 @@ async fn run_one(probe: &Probe, total: usize) -> (String, Counts) {
         grant_lists,
         grant_cost: grant_reads_m.profile.values().map(|s| s.cost).sum(),
         sweep_pages,
+        sweep_rows,
         inbox_lists: approvals.inbox,
         rotation_reads: rotation.counts,
         sealed_records: rotation.records,
         session_lists: agents.lists,
+        pause_writes: pause.writes,
+        pause_states: pause.states,
     };
     (out, counts)
 }
@@ -2082,10 +2103,13 @@ async fn main() {
                 grant_lists,
                 grant_cost,
                 sweep_pages,
+                sweep_rows,
                 inbox_lists,
                 rotation_reads,
                 sealed_records,
                 session_lists,
+                pause_writes,
+                pause_states,
             } = counts;
             // Write the profile before the checks: a failed check also shows
             // the profile.
@@ -2212,6 +2236,15 @@ async fn main() {
                 sweep_pages.0,
                 sweep_pages.1
             );
+            // A refresh reads the connection before the lease and under the
+            // lease. The write of the new token uses the second read.
+            assert!(
+                sweep_rows.2 > 0 && sweep_rows.0 <= sweep_rows.2 * 2,
+                "{}: {} connection reads for {} refreshes",
+                probe.name(),
+                sweep_rows.0,
+                sweep_rows.2
+            );
             // A poll of the pending approval requests reads the requests
             // that can still be pending, not all requests of the year.
             let poll_limit = match probe {
@@ -2224,6 +2257,16 @@ async fn main() {
                 probe.name(),
                 inbox_lists.0,
                 inbox_lists.1
+            );
+            // A pause of the syncs of an integration writes its states in
+            // batches: not one statement for each connection and sync.
+            let batches = 2 * (pause_states as u64).div_ceil(50);
+            assert!(
+                pause_writes.0 <= batches,
+                "{} sent {} statements to pause and start {pause_states} syncs, \
+                 the limit is {batches}",
+                probe.name(),
+                pause_writes.0
             );
             if matches!(probe, Probe::Postgres { .. }) {
                 assert!(

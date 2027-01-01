@@ -31,6 +31,10 @@ use crate::webhook::{ErrorPayload, SyncEvent, WebhookEvent};
 
 /// The life of a sync lease.
 const SYNC_LEASE_TTL_MS: u64 = 60_000;
+/// The most sync states that a pause or a start writes in one store
+/// operation. The limit keeps the statement and the write lock of SQLite
+/// small.
+const PAUSE_BATCH: usize = 1_000;
 /// The time between renewals of a sync lease.
 const SYNC_LEASE_RENEW: Duration = Duration::from_secs(20);
 /// The longest wait of [`Background::stop`] for the loop task.
@@ -649,16 +653,21 @@ impl SanMateo {
         paused: bool,
     ) -> Result<()> {
         let picked = self.pick_syncs(integration, syncs)?;
-        for (conn, _) in self
+        let conns = self
             .pick_connection_keys(env, integration, connection_id)
-            .await?
-        {
-            for sync in &picked {
-                let mut state = Self::default_state(conn, sync.as_ref());
-                state.paused = paused;
-                // This write changes only `paused` of a stored state.
-                self.inner.store.set_sync_paused(state).await?;
-            }
+            .await?;
+        let states: Vec<SyncStateRow> = conns
+            .iter()
+            .flat_map(|(conn, _)| {
+                picked.iter().map(|sync| SyncStateRow {
+                    paused,
+                    ..Self::default_state(*conn, sync.as_ref())
+                })
+            })
+            .collect();
+        for batch in states.chunks(PAUSE_BATCH) {
+            // This write changes only `paused` of a stored state.
+            self.inner.store.set_syncs_paused(batch.to_vec()).await?;
         }
         Ok(())
     }
