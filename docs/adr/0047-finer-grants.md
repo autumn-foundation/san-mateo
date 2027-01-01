@@ -51,6 +51,15 @@ verdicts: `GRANT_METHOD` (403 `grant_method`), `GRANT_PATH` (403
   `#`, a control character or an empty segment before the last one
   matches no pattern. A URL parser can turn each of these into a path
   that no pattern allowed, for example `/repos/acme/%2e%2e/admin`.
+- A servlet server such as Apache Tomcat cuts the path parameters
+  (`;name=value`) of each segment before it resolves the dot segments. It
+  serves `/repos/acme/..;/admin` as `/repos/admin`, and `/repos/;/acme` as
+  `/repos/acme`. A URL parser changes neither. So a dot segment or an empty
+  segment with path parameters matches no pattern. The proxy refuses the
+  dot segment with `GRANT_PATH` also with no path list, because the policy
+  hook, the approval request and the call log would see another path than
+  the provider serves. Path parameters on a segment with a name
+  (`/repos;v=1`) stay permitted.
 - Some providers run the method that the call names in a header or a
   query parameter, not the method of the request: `X-HTTP-Method-Override`
   (Google APIs), `X-HTTP-Method` (OData), `_HttpMethod` (Salesforce) and

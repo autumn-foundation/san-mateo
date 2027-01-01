@@ -4080,7 +4080,9 @@ components:
             segment, a last `**` is the rest of the path. A path with a dot
             segment, an encoded dot, slash or backslash, a backslash, a `#`,
             a control character or an empty segment before its last matches
-            no pattern.
+            no pattern. The same is true of a dot segment or an empty segment
+            with path parameters (`..;`, `;a=1`): a servlet server cuts the
+            parameters first.
         tools:
           type: array
           maxItems: 32

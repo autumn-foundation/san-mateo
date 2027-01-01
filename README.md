@@ -1418,8 +1418,8 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   call; no list, no tool) and `rate` (`{"calls": 10, "window_ms": 60000}`).
   Each rule only takes calls away: refusals are `grant_method`,
   `grant_path`, `grant_tool` (403) and `grant_rate_limited` (429). A path
-  with a dot segment or an encoded dot, slash or backslash matches no
-  pattern. A call that asks the provider for another method, for example
+  with a dot segment (also `..;`) or an encoded dot, slash or backslash
+  matches no pattern. A call that asks the provider for another method, for example
   with `X-HTTP-Method-Override` or `?_method=`, gets `grant_method`, also
   with no method list. So does a `GET` with an AWS `Action` that is not a
   read, such as `?Action=DeleteUser`: send it as a `POST`. A narrowing keeps the rule of the parent where the
@@ -1659,8 +1659,9 @@ entry. The query string, the headers and the body never go to the engine.
 
 The path is the path that goes upstream, below the base URL of the
 provider. A grant call whose path the URL parser changes (a dot segment
-such as `..` or `%2e%2e`, a `\`, a `#`) gets `grant_path` (403) before the
-engine is asked, with or without an engine. The path is not
+such as `..` or `%2e%2e`, a `\`, a `#`), or that a servlet server changes
+(`..;`), gets `grant_path` (403) before the engine is asked, with or without
+an engine. The path is not
 percent-decoded: `/%61dmin` goes to the engine as it is. Decode it in your
 path rules.
 
