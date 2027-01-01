@@ -1421,7 +1421,8 @@ curl -s -X POST "$SM/grants/narrow" -H "Authorization: Bearer $GRANT_TOKEN" \
   with a dot segment or an encoded dot, slash or backslash matches no
   pattern. A call that asks the provider for another method, for example
   with `X-HTTP-Method-Override` or `?_method=`, gets `grant_method`, also
-  with no method list. A narrowing keeps the rule of the parent where the
+  with no method list. So does a `GET` with an AWS `Action` that is not a
+  read, such as `?Action=DeleteUser`: send it as a `POST`. A narrowing keeps the rule of the parent where the
   request omits it. `POST /grants` also takes the integrations as RFC 9396
   `authorization_details`, and each grant reply has both. Verus proves
   that a narrowed rule never widens and that a rate window never holds

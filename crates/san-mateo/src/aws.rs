@@ -258,6 +258,25 @@ pub(crate) fn from_header_template(template: &str) -> Option<AwsSigning> {
     })
 }
 
+/// The first words of the actions that change nothing.
+const READ_WORDS: [&str; 3] = ["Get", "List", "Describe"];
+
+/// Parts of the names of `Get` actions that give new credentials, for
+/// example `GetSessionToken` and `GetClusterCredentials`. The holder of such
+/// credentials can write, with no San Mateo between.
+const CREDENTIAL_PARTS: [&str; 2] = ["Token", "ClusterCredentials"];
+
+/// `true` for the name of a Query API action that changes nothing and gives
+/// no credentials. A name that San Mateo does not know is not a read.
+#[must_use]
+pub fn is_read_action(action: &str) -> bool {
+    READ_WORDS.iter().any(|word| {
+        action
+            .strip_prefix(word)
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase()))
+    }) && !CREDENTIAL_PARTS.iter().any(|part| action.contains(part))
+}
+
 /// `true` for a host of AWS. An S3-compatible store has another host, and
 /// STS does not know its keys.
 #[must_use]
@@ -429,6 +448,27 @@ mod tests {
 
     fn signature(auth: &str) -> &str {
         auth.rsplit_once("Signature=").unwrap().1
+    }
+
+    #[test]
+    fn a_read_action_has_a_read_word_and_gives_no_credentials() {
+        for read in ["GetUser", "ListUsers", "DescribeInstances"] {
+            assert!(is_read_action(read), "{read}");
+        }
+        for other in [
+            "",
+            "Get",
+            "Getaway",
+            "getUser",
+            " GetUser",
+            "DeleteUser",
+            "ReceiveMessage",
+            "GetSessionToken",
+            "GetFederationToken",
+            "GetClusterCredentialsWithIAM",
+        ] {
+            assert!(!is_read_action(other), "{other}");
+        }
     }
 
     #[test]
