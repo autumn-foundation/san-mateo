@@ -389,6 +389,15 @@ version change can break the API.
   call whose grant expires before the first send gets `grant_expired`. A
   grant with transaction tokens (ADR 0045) had the expiry check, but not
   the check for a revocation.
+- **An end user cannot read a secret of the session defaults.** The connect
+  link has the token of the connect session, and `GET /connect/session` gave
+  the holder of that token each value of `integrations_config_defaults`.
+  Some fields of a Nango catalog are a secret of the developer that only
+  the session defaults can set, such as `developer_token` of `google-ads`.
+  Thus an end user could read it. Now a `connection_config` value is
+  `REDACTED` when the catalog marks its field `secret` or `automated`, or
+  does not have the field. The connect flow and the proxy use the real
+  value. The built-in catalog has no such secret field.
 - **An import cannot send the client secret to a host of the caller.**
   `POST /connections` and `SanMateo::import_connection` now check the
   connection config as the connect flow does. Each value must fit its
@@ -495,6 +504,10 @@ version change can break the API.
   the provider. While the shared URL stays registered there, the attack
   still works. `PATCH /integrations/{key}` replaces all of `custom`: send
   the other keys too.
+- A frontend that reads `integrations_config_defaults` from
+  `GET /connect/session` gets `REDACTED` for the values above. The keys do
+  not change. If an end user had a connect link with a secret in its
+  defaults, replace that secret at the provider.
 - A URL host that comes from a path with dots now needs what each other
   host value needs: an `allowed` list or a pattern that fixes the domain in
   the catalog, a value in the session defaults, or a host in the allowed

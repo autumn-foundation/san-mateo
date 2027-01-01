@@ -1460,7 +1460,7 @@ async fn get_session(
     State(san): State<SanMateo>,
     SessionToken(token): SessionToken,
 ) -> ApiResult<axum::Json<Value>> {
-    let s = san.connect_session(&token).await?;
+    let s = san.connect_session_for_holder(&token).await?;
     let mut data = session_json(&s);
     if let Some(id) = san.shown_external_id(&s).await? {
         data["aws_external_id"] = json!(id);
