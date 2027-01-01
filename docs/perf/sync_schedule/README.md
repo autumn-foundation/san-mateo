@@ -50,8 +50,9 @@ go into the reply with no `String`. The fields are in the order of their
 names, as in a `Value`, so the bytes of the reply do not change. The test
 `the_sync_status_has_exact_bytes` is from before the change.
 
-The scheduler and the status read call `SyncFunction::spec` a fixed number
-of times for each sync, not one or more times for each connection. The test
+The search for due syncs and the status read call `SyncFunction::spec` a
+fixed number of times for each sync, not one or more times for each
+connection. A sync run still makes its own calls. The test
 `the_schedule_asks_a_sync_for_its_description_a_fixed_number_of_times`
 checks this.
 
