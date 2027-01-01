@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use smop::prelude::*;
 use smop::serde_json::Value;
 
+use crate::changelog;
+
 /// The crate whose tag names the GitHub release.
 const CORE: &str = "san-mateo";
 
@@ -318,6 +320,10 @@ pub fn run(root: &Path, args: &Args) -> Result<()> {
         (lead.tag(), title)
     });
     print_plan(&sha, &order, &done, release.as_ref());
+    let entries = changelog::entries(tree.path())?.len();
+    if entries > 0 {
+        println!("warning: {entries} entries are not in CHANGELOG.md: run cargo xtask changelog");
+    }
     if !args.execute {
         println!("dry run: add --execute to release");
         return Ok(());

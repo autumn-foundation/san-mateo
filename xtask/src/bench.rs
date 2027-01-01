@@ -276,6 +276,19 @@ mod tests {
         assert_eq!(executable(lines, "other"), None);
     }
 
+    /// Each new workload changed one long table row, so parallel branches
+    /// had a conflict there. The row names the default workload only.
+    #[test]
+    fn the_xtask_doc_does_not_list_the_workloads() {
+        let doc = fs::read_string(crate::repo_root().join("docs/xtask.md")).unwrap();
+        for (name, _) in WORKLOADS.iter().filter(|(n, _)| *n != "proxy_load") {
+            assert!(
+                !doc.contains(&format!("`{name}`")),
+                "docs/xtask.md names {name}: describe it in its bench source"
+            );
+        }
+    }
+
     #[test]
     fn each_workload_is_a_bench_target() {
         for (name, package) in WORKLOADS {
