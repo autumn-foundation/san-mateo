@@ -8,6 +8,14 @@ version change can break the API.
 
 ### Added
 
+- **Check a stored connection.** `POST /connections/{id}/check` (scope
+  `environment:proxy`, MCP tool `connections_check`,
+  `SanMateo::check_connection`) asks the provider if it still accepts the
+  credentials, with the `proxy.verification` call of the catalog. It finds
+  a revoked API key, which `GET /health/connections` cannot see. The
+  verdict is `accepted`, `rejected`, `forbidden`, `unknown` or
+  `unsupported`. New `policy::check_verdict`: the Verus spec proves that an
+  outage or a rate limit never gives `rejected`. ADR 0062.
 - **Webhooks from Notion, Linear, Sentry, Zendesk, Stripe, Telegram,
   Discord and Microsoft Graph.** The built-in providers check the webhook
   signature, answer the URL check, and find the connection and the event
