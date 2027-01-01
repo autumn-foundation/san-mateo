@@ -118,6 +118,11 @@ harness = false
 name = "connection_read"
 harness = false
 
+# A workload for a profiler, not a clock benchmark. `cargo xtask bench connect_flow`.
+[[bench]]
+name = "connect_flow"
+harness = false
+
 # A workload for a profiler, not a clock benchmark. `cargo xtask bench connections_list`.
 [[bench]]
 name = "connections_list"

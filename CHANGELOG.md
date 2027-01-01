@@ -807,13 +807,17 @@ version change can break the API.
 
 ### Changed
 
-- **A connection read makes no JSON value for the full connection.** `GET
-  /connections/{connection_id}`, the call that gives an app its token, and
-  `POST /connections` copied each field into a JSON value, then wrote the
-  value and dropped it. Now they write the reply from the connection. The
-  replies keep their bytes, and refresh tokens stay hidden as before.
-  `cargo xtask bench connection_read`: instructions -33.6 %, heap blocks
-  -49.1 %, heap bytes -37.4 % (`docs/perf/connection_read/README.md`).
+- **A token refresh reads the connection two times, not three.** The first
+  write of a new token uses the row that the refresh read under the lease.
+  The version check finds a change during the token call, and then the
+  refresh reads the row again. Statements of one hour of refresh sweeps:
+  -14 % on Postgres and on SQLite.
+- **A connect compiles the pattern of a catalog field one time.** Each check
+  of a value of the end user compiled its pattern again, two times for a
+  value that can set a host. Now the catalog keeps each compiled pattern.
+  The checks do not change. `cargo xtask bench connect_flow` (one Zendesk sign-in, from the
+  session to the callback): instructions -21.2 %, heap blocks -20.2 %, heap
+  bytes -22.7 % (`docs/perf/connect_flow/README.md`).
 - **One body for the two SQLite stores.** `SqliteStore` and `DoStore`
   compile the same file, `crates/san-mateo-sqlite/src/store.rs`, so a
   store change is one edit. `san-mateo-sqlite` has a new feature `exec`
@@ -970,6 +974,13 @@ version change can break the API.
   connections (one hour of ticks), the pages go from 502,084 to 94,790
   buffers (-81 %), with the same results. No schema change. See
   `docs/perf/ledger/refresh-sweep-*`.
+- **A connection read makes no JSON value for the full connection.** `GET
+  /connections/{connection_id}`, the call that gives an app its token, and
+  `POST /connections` copied each field into a JSON value, then wrote the
+  value and dropped it. Now they write the reply from the connection. The
+  replies keep their bytes, and refresh tokens stay hidden as before.
+  `cargo xtask bench connection_read`: instructions -33.6 %, heap blocks
+  -49.1 %, heap bytes -37.4 % (`docs/perf/connection_read/README.md`).
 - **The connection list and the provider list make no copy of the rows for
   the reply.** `GET /connections` and `GET /providers` write each item from
   its row, not from a `serde_json::Value` tree. The bytes do not change.
