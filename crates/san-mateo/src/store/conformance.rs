@@ -71,6 +71,7 @@ where
     sync_states(make().await).await;
     integration_sync_states(make().await).await;
     sync_pause_is_its_own_write(make().await).await;
+    sync_pause_of_many_states(make().await).await;
     sync_frequency_and_checkpoint_are_their_own_writes(make().await).await;
     record_prune_keeps_metadata_and_a_save_restores_data(make().await).await;
     record_prune_tells_if_more_remain(make().await).await;
@@ -1835,6 +1836,7 @@ pub async fn writes_for_an_unknown_connection_fail(s: Arc<dyn Store>) {
         );
         unknown(s.put_sync_state(sync_state(conn, "s")).await);
         unknown(s.set_sync_paused(sync_state(conn, "s")).await);
+        unknown(s.set_syncs_paused(vec![sync_state(conn, "s")]).await);
         unknown(s.set_sync_frequency(sync_state(conn, "s")).await);
         unknown(s.set_sync_checkpoint(sync_state(conn, "s")).await);
         let q = RecordQuery {
@@ -1999,6 +2001,80 @@ pub async fn sync_pause_is_its_own_write(s: Arc<dyn Store>) {
     b.paused = true;
     s.put_sync_state(b.clone()).await.unwrap();
     assert_eq!(s.get_sync_state(conn, "b").await.unwrap(), Some(b));
+}
+
+/// `set_syncs_paused` gives the states of one `set_sync_paused` for each
+/// row, in order.
+pub async fn sync_pause_of_many_states(s: Arc<dyn Store>) {
+    let (a, b, other) = (
+        new_connection(&s).await,
+        new_connection(&s).await,
+        new_connection(&s).await,
+    );
+    let pause = |conn, name: &str, paused| SyncStateRow {
+        paused,
+        status: SyncStatus::Stopped,
+        last_started_at: None,
+        last_error: None,
+        ..sync_state(conn, name)
+    };
+    // Each field of a stored state stays, and only `paused` changes. `a`
+    // has a state with all fields set. `other` is not in the batch.
+    let mut full = sync_state(a, "x");
+    full.status = SyncStatus::Error;
+    full.last_error = Some("it's \"quoted\" \u{e9}\n".to_owned());
+    full.frequency_override_ms = Some(90_000);
+    full.checkpoint = Some("sm1.k.cp".to_owned());
+    for row in [&full, &sync_state(b, "x"), &sync_state(other, "x")] {
+        s.put_sync_state(row.clone()).await.unwrap();
+    }
+    s.set_syncs_paused(Vec::new()).await.unwrap();
+    // `b` has no state for `it's "y"`: the pause adds the row. The
+    // repeated state keeps its first row with the last `paused`.
+    let odd = "it's \"y\"";
+    let mut first = pause(b, "twice", false);
+    first.frequency_ms = 7;
+    s.set_syncs_paused(vec![
+        pause(b, "x", true),
+        pause(a, "x", true),
+        pause(b, odd, true),
+        first.clone(),
+        pause(b, "twice", true),
+    ])
+    .await
+    .unwrap();
+    full.paused = true;
+    first.paused = true;
+    let mut plain = sync_state(b, "x");
+    plain.paused = true;
+    let want = vec![pause(b, odd, true), first, plain];
+    assert_eq!(s.list_sync_states(a).await.unwrap(), vec![full.clone()]);
+    assert_eq!(s.list_sync_states(b).await.unwrap(), want);
+    assert_eq!(
+        s.list_sync_states(other).await.unwrap(),
+        vec![sync_state(other, "x")]
+    );
+    // An unknown connection stops the batch, and the error names it.
+    let gone = Uuid::new_v4();
+    let r = s
+        .set_syncs_paused(vec![
+            pause(gone, "x", false),
+            pause(a, "x", false),
+            pause(b, "new", false),
+        ])
+        .await;
+    assert!(
+        matches!(&r, Err(Error::UnknownConnection(id)) if *id == gone.to_string()),
+        "{r:?}"
+    );
+    assert_eq!(s.list_sync_states(a).await.unwrap(), vec![full.clone()]);
+    assert_eq!(s.list_sync_states(b).await.unwrap(), want);
+    // A start is the reverse.
+    s.set_syncs_paused(vec![pause(a, "x", false)])
+        .await
+        .unwrap();
+    full.paused = false;
+    assert_eq!(s.list_sync_states(a).await.unwrap(), vec![full]);
 }
 
 pub async fn sync_frequency_and_checkpoint_are_their_own_writes(s: Arc<dyn Store>) {
@@ -4032,6 +4108,8 @@ pub async fn writes_refuse_nul_text(s: Arc<dyn Store>) {
     state.last_error = Some(nul());
     refused("put_sync_state", s.put_sync_state(state.clone()).await);
     refused("set_sync_paused", s.set_sync_paused(state.clone()).await);
+    let batch = vec![state.clone(), sync_state(conn.id, "good")];
+    refused("set_syncs_paused", s.set_syncs_paused(batch).await);
     refused(
         "set_sync_frequency",
         s.set_sync_frequency(state.clone()).await,
