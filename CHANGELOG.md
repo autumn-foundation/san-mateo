@@ -21,6 +21,14 @@ version change can break the API.
   `grant_tool`, because the body can name any tool. New
   `policy::tool_server_check`, proved with Verus. New error code
   `mcp_request_failed`. ADR 0067.
+- **Check a stored connection.** `POST /connections/{id}/check` (scope
+  `environment:proxy`, MCP tool `connections_check`,
+  `SanMateo::check_connection`) asks the provider if it still accepts the
+  credentials, with the `proxy.verification` call of the catalog. It finds
+  a revoked API key, which `GET /health/connections` cannot see. The
+  verdict is `accepted`, `rejected`, `forbidden`, `unknown` or
+  `unsupported`. New `policy::check_verdict`: the Verus spec proves that an
+  outage or a rate limit never gives `rejected`. ADR 0062.
 - **Webhooks from Notion, Linear, Sentry, Zendesk, Stripe, Telegram,
   Discord and Microsoft Graph.** The built-in providers check the webhook
   signature, answer the URL check, and find the connection and the event
@@ -190,6 +198,13 @@ version change can break the API.
 
 ### Fixed
 
+- **An empty refresh token is no refresh token for the proxy too.** An
+  import can store an `OAUTH2`, `MCP_OAUTH2` or `ATPROTO_OAUTH2` connection
+  whose `refresh_token` is the empty text. After a 401 of the provider, the proxy sent that empty token
+  to the token URL, stored a refresh failure and sent a failed `refresh`
+  webhook. `refresh_on_401` of the proxy explain was `true`. Now the proxy
+  uses the rule of the refresh sweep (ADR 0059): it starts no refresh and
+  gives the 401 back.
 - **A catalog pattern with a look-ahead checks its values.** Each
   connection with a value for such a field got 500 `server_error`. In the
   Nango catalog these are the hostnames of `salesforce`,
@@ -387,6 +402,15 @@ version change can break the API.
   call whose grant expires before the first send gets `grant_expired`. A
   grant with transaction tokens (ADR 0045) had the expiry check, but not
   the check for a revocation.
+- **An end user cannot read a secret of the session defaults.** The connect
+  link has the token of the connect session, and `GET /connect/session` gave
+  the holder of that token each value of `integrations_config_defaults`.
+  Some fields of a Nango catalog are a secret of the developer that only
+  the session defaults can set, such as `developer_token` of `google-ads`.
+  Thus an end user could read it. Now a `connection_config` value is
+  `REDACTED` when the catalog marks its field `secret` or `automated`, or
+  does not have the field. The connect flow and the proxy use the real
+  value. The built-in catalog has no such secret field.
 - **An import cannot send the client secret to a host of the caller.**
   `POST /connections` and `SanMateo::import_connection` now check the
   connection config as the connect flow does. Each value must fit its
@@ -459,9 +483,22 @@ version change can break the API.
   finds the value where the template reads it. This needs a custom catalog
   entry: the built-in catalog has no such URL, and the Nango catalog has one
   only as a proxy base URL (`teamwork`).
+- **An MCP client cannot run a script in the login page of the app.** Any
+  person can be an MCP client: the client is a URL with a metadata
+  document. San Mateo took each redirect URI in that document, also a
+  `javascript:` URI, and gave it to the app as `redirect_to` after an
+  approval or a denial. An app that opens `redirect_to` from a script or a
+  link then ran the script of the client in its own page, with the session
+  of the person. An app that sends an HTTP redirect was safe: browsers do
+  not run a script from a `Location` header. Now a redirect URI must be an
+  `https` URL, or an `http` URL of `localhost` or a loopback address, as
+  MCP 2026-07-28 says. ADR 0018.
 
 ### Upgrade
 
+- An MCP client with a redirect URI of its own scheme (`agent://...`), or
+  of `http` on another host, now gets 400 at `/oauth2/{env}/authorize`. The
+  client must list an `https` or a loopback URI in its metadata document.
 - The built-in `notion`, `linear`, `zendesk`, `stripe` and `discord`
   providers now check the signature of the provider. They no longer take the
   `webhookSecret` of the connection in `X-Nango-Webhook-Secret`, in
@@ -480,6 +517,10 @@ version change can break the API.
   the provider. While the shared URL stays registered there, the attack
   still works. `PATCH /integrations/{key}` replaces all of `custom`: send
   the other keys too.
+- A frontend that reads `integrations_config_defaults` from
+  `GET /connect/session` gets `REDACTED` for the values above. The keys do
+  not change. If an end user had a connect link with a secret in its
+  defaults, replace that secret at the provider.
 - A URL host that comes from a path with dots now needs what each other
   host value needs: an `allowed` list or a pattern that fixes the domain in
   the catalog, a value in the session defaults, or a host in the allowed
@@ -800,6 +841,22 @@ version change can break the API.
 
 ### Changed
 
+- **A token refresh reads the connection two times, not three.** The first
+  write of a new token uses the row that the refresh read under the lease.
+  The version check finds a change during the token call, and then the
+  refresh reads the row again. Statements of one hour of refresh sweeps:
+  -14 % on Postgres and on SQLite.
+- **A connect compiles the pattern of a catalog field one time.** Each check
+  of a value of the end user compiled its pattern again, two times for a
+  value that can set a host. Now the catalog keeps each compiled pattern.
+  The checks do not change. `cargo xtask bench connect_flow` (one Zendesk sign-in, from the
+  session to the callback): instructions -21.2 %, heap blocks -20.2 %, heap
+  bytes -22.7 % (`docs/perf/connect_flow/README.md`).
+- **One body for the two SQLite stores.** `SqliteStore` and `DoStore`
+  compile the same file, `crates/san-mateo-sqlite/src/store.rs`, so a
+  store change is one edit. `san-mateo-sqlite` has a new feature `exec`
+  with `DoStore` and its statement API. `san-mateo-workers` exports them
+  again: its public paths and its behaviour do not change. ADR 0036.
 - **The grant list, the grant tree and the call log make no JSON value for
   each item.** `GET /grants`, `GET /grants/{id}/tree`, `GET /grant/tree`,
   `GET /grants/access` and `GET /grants/{id}/calls` write each item from
@@ -867,6 +924,13 @@ version change can break the API.
   `proxy` tool call with a 4 KiB reply uses 37.1 % fewer instructions and
   52.0 % fewer heap blocks. The replies do not change. See
   `docs/perf/grant_mcp/`.
+- **`tools/list` of the two MCP servers builds no JSON tree.** The names,
+  descriptions and schemas of the tools are constants, but each request of
+  `POST /mcp` and `POST /grant/mcp` built them again. Now each server makes
+  the JSON text of its tools one time. `POST /mcp` still shows only the
+  tools that the key can call. The start of an MCP session on both servers
+  uses 54.3 % fewer instructions and 72.1 % fewer heap blocks. The replies
+  do not change. See `docs/perf/mcp_session/`.
 - **The connect pages tell the person what to do next.** Each error page
   and each form error has a next step, such as "Go back to the app to get
   a new link". A provider error shows no developer text, and the code has

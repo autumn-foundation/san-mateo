@@ -153,6 +153,28 @@ fn is_page(sql: &str) -> bool {
     t.starts_with("select") && t.contains("credentials_expires_at < ") && t.contains("limit")
 }
 
+/// The reads of one connection by its key, their cost, and the writes of the
+/// new tokens (one for each refresh), in the SQL text of both stores.
+pub fn row_reads(profile: &Profile) -> (u64, u64, u64) {
+    let (mut reads, mut cost, mut writes) = (0, 0, 0);
+    for (sql, s) in profile {
+        let t = sql.replace('"', "").to_lowercase();
+        if t.starts_with("select")
+            && t.contains("from sm_connections where")
+            && t.rsplit(" where ")
+                .next()
+                .unwrap()
+                .contains("connection_id = ")
+        {
+            reads += s.calls;
+            cost += s.cost;
+        } else if t.starts_with("update sm_connections set") {
+            writes += s.calls;
+        }
+    }
+    (reads, cost, writes)
+}
+
 /// The plan of the page statement with a cursor, as the profile has its
 /// text. On Postgres it runs with the cursor in the middle of the expired
 /// tokens, with the plan that Postgres makes for these values.

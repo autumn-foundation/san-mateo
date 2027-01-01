@@ -149,6 +149,7 @@ pub const ROUTES: &[RouteSpec] = &[
     r("GET", "/connections/{id}", CONNECTIONS_READ_CREDENTIALS),
     r("PATCH", "/connections/{id}", CONNECTIONS_UPDATE),
     r("DELETE", "/connections/{id}", CONNECTIONS_DELETE),
+    r("POST", "/connections/{id}/check", "environment:proxy"),
     r("GET", "/connection", CONNECTIONS_LIST),
     r("GET", "/connection/{id}", CONNECTIONS_READ_CREDENTIALS),
     r("DELETE", "/connection/{id}", CONNECTIONS_DELETE),
@@ -296,11 +297,13 @@ fn integration_routes() -> Router<SanMateo> {
         )
 }
 
-/// The health routes: the server and its connections.
+/// The health routes: the server, its connections and the check of one
+/// connection.
 fn health_routes() -> Router<SanMateo> {
     Router::new()
         .route("/health", get(health))
         .route("/health/connections", get(connection_health))
+        .route("/connections/{id}/check", post(check_connection))
 }
 
 /// The proxy routes: the call and its explain (ADR 0034). `{*path}` does
@@ -1218,6 +1221,27 @@ async fn integration_delete_impact(
     } })))
 }
 
+/// `POST /connections/{id}/check`: does the provider still accept the
+/// credentials? ADR 0062.
+async fn check_connection(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    Path(id): Path<String>,
+    RawQuery(q): RawQuery,
+) -> ApiResult<axum::Json<Value>> {
+    let (key, _) = key_from_query(id, q.as_deref())?;
+    let c = san.check_connection(&env, &key).await?;
+    Ok(axum::Json(json!({ "data": {
+        "connection_id": key.connection_id,
+        "provider_config_key": key.provider_config_key,
+        "provider": c.provider,
+        "checked_at": c.checked_at,
+        "verdict": c.verdict,
+        "next_step": c.verdict.next_step(),
+        "calls": c.calls,
+    } })))
+}
+
 /// `GET /health/connections`: the connections that need a reconnect, a
 /// refresh or a review, worst first. ADR 0033.
 async fn connection_health(
@@ -1447,7 +1471,7 @@ async fn get_session(
     State(san): State<SanMateo>,
     SessionToken(token): SessionToken,
 ) -> ApiResult<axum::Json<Value>> {
-    let s = san.connect_session(&token).await?;
+    let s = san.connect_session_for_holder(&token).await?;
     let mut data = session_json(&s);
     if let Some(id) = san.shown_external_id(&s).await? {
         data["aws_external_id"] = json!(id);

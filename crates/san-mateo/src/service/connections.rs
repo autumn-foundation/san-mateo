@@ -590,7 +590,7 @@ impl SanMateo {
                 )?;
                 let expires_at = fresh.expires_at();
                 let stored = self
-                    .write_refresh(env, key, &row.credentials, |r| {
+                    .write_refresh(env, key, &row, |r| {
                         r.credentials.clone_from(&sealed);
                         r.credentials_expires_at = expires_at;
                         r.refreshable = refreshable(&fresh);
@@ -618,7 +618,7 @@ impl SanMateo {
                 let now = self.now();
                 let today = self.now_ms() / policy::MS_PER_DAY;
                 let stored = self
-                    .write_refresh(env, key, &row.credentials, |r| {
+                    .write_refresh(env, key, &row, |r| {
                         let last_day = r
                             .last_refresh_failure
                             .map(|t| crate::clock::to_ms(t) / policy::MS_PER_DAY);
@@ -648,19 +648,30 @@ impl SanMateo {
         }
     }
 
-    /// Writes the result of a refresh with compare and set. Returns `None`
-    /// when the stored credentials are not `from`: a reconnect or an import
+    /// Writes the result of a refresh with compare and set. `read` is the
+    /// row that the refresh read under the lease. Returns `None` when the
+    /// stored credentials are not those of `read`: a reconnect or an import
     /// wrote newer credentials. A store error gives a wait and a new try.
+    ///
+    /// The first try changes `read` itself. When the row changed during the
+    /// token call, its version is not that of `read`, so nothing is written
+    /// and the next try reads the row again.
     async fn write_refresh(
         &self,
         env: &str,
         key: &ConnectionKey,
-        from: &str,
+        read: &ConnectionRow,
         change: impl Fn(&mut ConnectionRow) + Sync,
     ) -> Result<Option<ConnectionRow>> {
         let mut wait = WRITE_BACKOFF;
         for attempt in 1..=WRITE_TRIES {
-            match self.try_write_refresh(env, key, from, &change).await {
+            let tried = if attempt == 1 {
+                self.store_refresh(read.clone(), &change).await
+            } else {
+                self.try_write_refresh(env, key, &read.credentials, &change)
+                    .await
+            };
+            match tried {
                 Ok(Write::Stored(row)) => return Ok(Some(*row)),
                 Ok(Write::Superseded) => return Ok(None),
                 Ok(Write::Lost) => {}
@@ -678,6 +689,7 @@ impl SanMateo {
         ))
     }
 
+    /// Reads the row, then writes the result of a refresh to it.
     async fn try_write_refresh(
         &self,
         env: &str,
@@ -685,10 +697,20 @@ impl SanMateo {
         from: &str,
         change: &(impl Fn(&mut ConnectionRow) + Sync),
     ) -> Result<Write> {
-        let mut row = self.connection_row(env, key).await?;
+        let row = self.connection_row(env, key).await?;
         if row.credentials != from {
             return Ok(Write::Superseded);
         }
+        self.store_refresh(row, change).await
+    }
+
+    /// Writes the result of a refresh to `row`, when its version is the
+    /// stored version.
+    async fn store_refresh(
+        &self,
+        mut row: ConnectionRow,
+        change: &(impl Fn(&mut ConnectionRow) + Sync),
+    ) -> Result<Write> {
         change(&mut row);
         let stored = self
             .inner

@@ -108,6 +108,8 @@ pub use health::{
     ConnectionHealth, ConnectionHealthItem, DEFAULT_IDLE_DAYS, HealthCounts, HealthQuery,
     HealthState, MAX_IDLE_DAYS,
 };
+mod connection_check;
+pub use connection_check::{CheckCall, ConnectionCheck, CredentialVerdict};
 mod explain;
 pub use explain::{ExplainRefusal, ExplainedHeader, HeaderSource, ProxyExplain, REDACTED};
 mod proxying;

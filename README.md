@@ -378,7 +378,7 @@ the three parts that the portable core (ADR 0028) needs there:
 
 | Part | What it does |
 |---|---|
-| `DoStore` | The store, on the SQLite of a Durable Object. It runs the SQL and the migrations of `SqliteStore`, and each write in `transactionSync`. |
+| `DoStore` | The store, on the SQLite of a Durable Object. It has the same code and the same migrations as `SqliteStore`, and it runs each write in `transactionSync`. |
 | `FetchTransport` | Outbound calls with `fetch`. It never follows a redirect. It has a time limit and a body size limit. |
 | `WorkerRuntime` | Tasks with `spawn_local`, and Worker timers. |
 
@@ -834,6 +834,34 @@ token: send a reconnect link), `failing` (a refresh failed:
 ```
 
 See [ADR 0033](docs/adr/0033-connection-health.md).
+
+That report cannot see an API key that the end user revoked: a key has no
+refresh that fails. `POST /connections/{id}/check` (scope
+`environment:proxy`, MCP tool `connections_check`, or
+`SanMateo::check_connection`) asks the provider. It sends the
+`proxy.verification` call of the catalog, the same call that checks a new
+key on the connect page:
+
+```bash
+curl -s -X POST "$SM/connections/u-9/check?provider_config_key=stripe" \
+  -H "Authorization: Bearer $KEY"
+```
+
+```json
+{ "data": {
+  "connection_id": "u-9", "provider_config_key": "stripe", "provider": "stripe",
+  "checked_at": "2026-12-29T09:00:00Z",
+  "verdict": "rejected", "next_step": "reconnect",
+  "calls": [{ "method": "GET", "endpoint": "/v1/balance", "status": 401 }]
+} }
+```
+
+`rejected` comes only when each call got 401, so an outage of the provider
+never tells you to send a reconnect link. A 403 gives `forbidden` (look at
+the key), another status or no reply gives `unknown` (check again later),
+and a provider with no check in the catalog gives `unsupported`. The check
+does not count as a read of the connection. See
+[ADR 0062](docs/adr/0062-connection-check.md).
 
 Why does a proxy call go to the wrong place, or fail the host check? Put
 `/explain` in front of the proxy path: `GET /explain/proxy/v3/contacts`
@@ -1761,7 +1789,9 @@ so the app signs in the person and approves each request.
 3. The client sends the browser to `/oauth2/<env>/authorize`. Its
    `client_id` is the https URL of its Client ID Metadata Document. San
    Mateo fetches the document with the SSRF checks of the proxy and no
-   redirect, and checks `client_id` and `redirect_uri`. PKCE S256 and
+   redirect, and checks `client_id` and `redirect_uri`. The redirect URI
+   must be an `https` URL, or an `http` URL of this computer (`localhost`,
+   `127.0.0.1` or `[::1]`). PKCE S256 and
    `resource` are required. San Mateo sends the browser to the login page
    with `request_id` only.
 4. The login page signs in the person and reads the request with
@@ -2019,6 +2049,11 @@ See [ADR 0022](docs/adr/0022-ocsf-audit-export.md).
   catalog `pattern` that fixes the domain, or a host in
   `SAN_MATEO_ALLOWED_HOSTS`. Values in the session defaults come from you
   and need no check.
+- **Session defaults.** The end user holds the connect session token, so
+  `GET /connect/session` shows `REDACTED` for a `connection_config` default
+  that the catalog marks `secret` or `automated`, or does not have. Do not
+  put a secret in `authorization_params`: these values go in the provider
+  URL in the browser.
 - **OAuth parameters.** An end user cannot set `client_id`,
   `client_secret`, `redirect_uri`, `state`, `scope`, `response_type` or the
   PKCE parameters. Session defaults can set them.

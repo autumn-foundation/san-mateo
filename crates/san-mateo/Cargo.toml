@@ -113,6 +113,11 @@ workspace = true
 name = "audit_export"
 harness = false
 
+# A workload for a profiler, not a clock benchmark. `cargo xtask bench connect_flow`.
+[[bench]]
+name = "connect_flow"
+harness = false
+
 # A workload for a profiler, not a clock benchmark. `cargo xtask bench connections_list`.
 [[bench]]
 name = "connections_list"
@@ -153,6 +158,11 @@ harness = false
 
 [[bench]]
 name = "grant_mcp"
+harness = false
+
+# A workload for a profiler, not a clock benchmark. `cargo xtask bench mcp_session`.
+[[bench]]
+name = "mcp_session"
 harness = false
 
 # A workload for a profiler, not a clock benchmark. `cargo xtask bench sync_run`.

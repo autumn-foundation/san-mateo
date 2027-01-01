@@ -50,16 +50,22 @@
 //!
 //! # Features
 //!
-//! The default feature `store` holds [`SqliteStore`] on `rusqlite`. Without
-//! it, the crate holds only the schema ([`MIGRATIONS`]), for a store on
-//! another SQLite, such as a Durable Object (ADR 0028).
+//! The default feature `store` holds [`SqliteStore`] on `rusqlite`. The
+//! feature `exec` holds `DoStore`, the same store on another SQLite, such as
+//! a Durable Object. It has no `rusqlite` and no Tokio. Without the two, the
+//! crate holds only the schema ([`MIGRATIONS`]). ADR 0028 and ADR 0036.
 
 pub mod schema;
 pub use schema::{MIGRATIONS, full_migrations_sql};
 
+#[cfg(feature = "exec")]
+mod do_store;
+#[cfg(feature = "exec")]
+pub mod exec;
+#[cfg(feature = "exec")]
+pub use do_store::DoStore;
+
 #[cfg(feature = "store")]
-mod rows;
+mod sqlite_store;
 #[cfg(feature = "store")]
-mod store;
-#[cfg(feature = "store")]
-pub use store::*;
+pub use sqlite_store::*;
