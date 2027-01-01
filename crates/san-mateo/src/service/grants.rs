@@ -659,23 +659,24 @@ impl SanMateo {
             .all(|g| g.revoked_at.is_none() && g.expires_at > now);
         let env = row.environment.clone();
         let page = self.environment(&env)?.grant_connect_url.clone();
+        // One read for all integrations of the grant. An end user has few
+        // connections.
+        let filter = ConnectionFilter {
+            provider_config_key: match row.integrations.as_slice() {
+                [only] => Some(only.key.clone()),
+                _ => None,
+            },
+            end_user_id: Some(row.end_user_id.clone()),
+            ..ConnectionFilter::default()
+        };
+        let connections = self.inner.store.list_connections(&env, &filter).await?;
         let mut integrations = Vec::with_capacity(row.integrations.len());
         for i in &row.integrations {
-            let filter = ConnectionFilter {
-                provider_config_key: Some(i.key.clone()),
-                end_user_id: Some(row.end_user_id.clone()),
-                ..ConnectionFilter::default()
-            };
-            let connected = self
-                .inner
-                .store
-                .list_connections(&env, &filter)
-                .await?
-                .iter()
-                .any(|c| {
-                    !c.refresh_exhausted
-                        && c.end_user.as_ref().is_some_and(|u| u.id == row.end_user_id)
-                });
+            let connected = connections.iter().any(|c| {
+                c.provider_config_key == i.key
+                    && !c.refresh_exhausted
+                    && c.end_user.as_ref().is_some_and(|u| u.id == row.end_user_id)
+            });
             let connect_url = match &page {
                 Some(page) if active && !connected => Some(crate::proxy::add_query(
                     page,
