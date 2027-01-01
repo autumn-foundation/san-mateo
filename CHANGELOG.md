@@ -2,12 +2,20 @@
 
 All notable changes to the San Mateo crates are in this file. The crates
 use [Semantic Versioning](https://semver.org/). Before 1.0, a minor
-version change can break the API.
+version change can break the API. New entries go in `changelog.d/`.
 
 ## Unreleased
 
 ### Added
 
+- **Check a stored connection.** `POST /connections/{id}/check` (scope
+  `environment:proxy`, MCP tool `connections_check`,
+  `SanMateo::check_connection`) asks the provider if it still accepts the
+  credentials, with the `proxy.verification` call of the catalog. It finds
+  a revoked API key, which `GET /health/connections` cannot see. The
+  verdict is `accepted`, `rejected`, `forbidden`, `unknown` or
+  `unsupported`. New `policy::check_verdict`: the Verus spec proves that an
+  outage or a rate limit never gives `rejected`. ADR 0062.
 - **Webhooks from Notion, Linear, Sentry, Zendesk, Stripe, Telegram,
   Discord and Microsoft Graph.** The built-in providers check the webhook
   signature, answer the URL check, and find the connection and the event
@@ -65,7 +73,9 @@ version change can break the API.
   `azure-user`, `azure-certificate`, `azure-blob-storage` and
   `azure-blob-storage-cc`. The Nango header template `awsSigV4(...)` works
   too. A grant with a path list refuses a copy source header, such as
-  `x-amz-copy-source`. `AuthMode`, `Credentials` and `Provider` have a new
+  `x-amz-copy-source`. AWS runs a `GET` for each `Action`, so a grant and a
+  sync rehearsal refuse a `GET` with an `Action` that is not a read, such as
+  `DeleteUser`: send it as a `POST`. `AuthMode`, `Credentials` and `Provider` have a new
   variant or field. ADR 0065.
 - **24 providers in the built-in catalog.** OAuth: `gmail`,
   `google-drive`, `google-docs`, `google-sheets`, `outlook`, `sharepoint`,
@@ -381,6 +391,15 @@ version change can break the API.
   call whose grant expires before the first send gets `grant_expired`. A
   grant with transaction tokens (ADR 0045) had the expiry check, but not
   the check for a revocation.
+- **An end user cannot read a secret of the session defaults.** The connect
+  link has the token of the connect session, and `GET /connect/session` gave
+  the holder of that token each value of `integrations_config_defaults`.
+  Some fields of a Nango catalog are a secret of the developer that only
+  the session defaults can set, such as `developer_token` of `google-ads`.
+  Thus an end user could read it. Now a `connection_config` value is
+  `REDACTED` when the catalog marks its field `secret` or `automated`, or
+  does not have the field. The connect flow and the proxy use the real
+  value. The built-in catalog has no such secret field.
 - **An import cannot send the client secret to a host of the caller.**
   `POST /connections` and `SanMateo::import_connection` now check the
   connection config as the connect flow does. Each value must fit its
@@ -487,6 +506,10 @@ version change can break the API.
   the provider. While the shared URL stays registered there, the attack
   still works. `PATCH /integrations/{key}` replaces all of `custom`: send
   the other keys too.
+- A frontend that reads `integrations_config_defaults` from
+  `GET /connect/session` gets `REDACTED` for the values above. The keys do
+  not change. If an end user had a connect link with a secret in its
+  defaults, replace that secret at the provider.
 - A URL host that comes from a path with dots now needs what each other
   host value needs: an `allowed` list or a pattern that fixes the domain in
   the catalog, a value in the session defaults, or a host in the allowed
@@ -823,6 +846,16 @@ version change can break the API.
   store change is one edit. `san-mateo-sqlite` has a new feature `exec`
   with `DoStore` and its statement API. `san-mateo-workers` exports them
   again: its public paths and its behaviour do not change. ADR 0036.
+- **A pause of all syncs of an integration writes in batches.** `POST
+  /sync/pause` and `POST /sync/start` with no `connection_id` sent one
+  write and one commit for each connection and sync. Now a store changes
+  many states with one statement: up to 1,000 on SQLite and 50 on Postgres.
+  The states do not change. With 8,814 sync states: Postgres 8,814 to 177
+  statements, SQLite 8,814 to 9 statements and 8,814 to 1,332 page writes
+  (`docs/perf/ledger/README.md`). `Store` has the new method
+  `set_syncs_paused`, with a default. When a connection goes away during the
+  request, the error is the same, but other states can be changed than
+  before.
 - **The grant list, the grant tree and the call log make no JSON value for
   each item.** `GET /grants`, `GET /grants/{id}/tree`, `GET /grant/tree`,
   `GET /grants/access` and `GET /grants/{id}/calls` write each item from
@@ -974,13 +1007,6 @@ version change can break the API.
   connections (one hour of ticks), the pages go from 502,084 to 94,790
   buffers (-81 %), with the same results. No schema change. See
   `docs/perf/ledger/refresh-sweep-*`.
-- **A connection read makes no JSON value for the full connection.** `GET
-  /connections/{connection_id}`, the call that gives an app its token, and
-  `POST /connections` copied each field into a JSON value, then wrote the
-  value and dropped it. Now they write the reply from the connection. The
-  replies keep their bytes, and refresh tokens stay hidden as before.
-  `cargo xtask bench connection_read`: instructions -33.6 %, heap blocks
-  -49.1 %, heap bytes -37.4 % (`docs/perf/connection_read/README.md`).
 - **The connection list and the provider list make no copy of the rows for
   the reply.** `GET /connections` and `GET /providers` write each item from
   its row, not from a `serde_json::Value` tree. The bytes do not change.

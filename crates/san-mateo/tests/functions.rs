@@ -385,6 +385,39 @@ async fn the_scheduler_runs_due_auto_start_syncs() {
     ));
 }
 
+/// A pause of an integration writes its states in batches of 1,000. Each
+/// state changes, also the ones after the first batch, and a repeated sync
+/// name is not an error.
+#[tokio::test]
+async fn a_pause_of_an_integration_reaches_each_connection() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let h = ready_with(registry(&runs, None)).await;
+    let conns = 501;
+    for n in 0..conns {
+        connect_crm(&h, &format!("at-{n}"), None, None).await;
+    }
+    let paused = async || {
+        let status = h.san.sync_status("dev", "crm", None, &[]).await.unwrap();
+        assert_eq!(status.len(), conns * 2, "contacts and broken");
+        status
+            .iter()
+            .filter(|s| s.status == SyncStatus::Paused)
+            .count()
+    };
+    assert_eq!(paused().await, 0);
+    h.san
+        .set_sync_paused("dev", "crm", None, &[], true)
+        .await
+        .unwrap();
+    assert_eq!(paused().await, conns * 2);
+    let twice = ["contacts".to_owned(), "contacts".to_owned()];
+    h.san
+        .set_sync_paused("dev", "crm", None, &twice, false)
+        .await
+        .unwrap();
+    assert_eq!(paused().await, conns, "only contacts started again");
+}
+
 #[tokio::test]
 async fn trigger_runs_in_the_background() {
     let runs = Arc::new(AtomicUsize::new(0));

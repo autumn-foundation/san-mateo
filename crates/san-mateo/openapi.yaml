@@ -1021,6 +1021,59 @@ paths:
         "200": { $ref: "#/components/responses/Success" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /connections/{id}/check:
+    parameters:
+      - $ref: "#/components/parameters/ConnectionIdPath"
+    post:
+      tags: [Connections]
+      operationId: checkConnection
+      x-scope: "environment:proxy"
+      summary: Asks the provider if it still accepts the credentials of a connection.
+      description: >-
+        Sends the `proxy.verification` call of the catalog with the stored
+        credentials, up to the first 2xx reply. `accepted`: a call got 2xx.
+        `rejected`: each call got 401. `forbidden`: each call got 401 or
+        403, and at least one got 403. `unknown`: a call got another status
+        or no reply. `unsupported`: the catalog has no check for this
+        connection, and no call went out. A token that expired or got 401 is
+        refreshed one time, as for a proxy call; a refresh that fails gives
+        the error of the refresh. The check does not count as a read of the
+        connection. The reply holds no credential value. ADR 0062.
+      parameters:
+        - $ref: "#/components/parameters/ProviderConfigKeyQuery"
+      responses:
+        "200":
+          description: What the provider says. A refused credential is not an error.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [connection_id, provider_config_key, provider, checked_at, verdict, next_step, calls]
+                    properties:
+                      connection_id: { type: string }
+                      provider_config_key: { type: string }
+                      provider: { type: string }
+                      checked_at: { type: string, format: date-time }
+                      verdict: { type: string, enum: [accepted, rejected, forbidden, unknown, unsupported] }
+                      next_step: { type: string, enum: [none, reconnect, review, retry] }
+                      calls:
+                        type: array
+                        items:
+                          type: object
+                          required: [method, endpoint, status]
+                          properties:
+                            method: { type: string }
+                            endpoint: { type: string, description: "The endpoint as the catalog has it, with its placeholders." }
+                            status: { type: [integer, "null"], description: "The HTTP status. null when the provider gave no reply." }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "424": { $ref: "#/components/responses/Error" }
   /connection:
     get:
       tags: [Connections]
@@ -3044,7 +3097,8 @@ paths:
         it: 403 `approval_pending` with `error.approval` (ADR 0050).
         A header or a query parameter that asks the provider for another
         method, for example `X-HTTP-Method-Override` or `_method`, gives 403
-        `grant_method` (ADR 0047).
+        `grant_method` (ADR 0047). So does a read method with an AWS `Action`
+        that is not a read (ADR 0065).
       responses:
         default:
           description: The upstream reply, with the hop-by-hop headers removed.
@@ -3071,7 +3125,8 @@ paths:
         it: 403 `approval_pending` with `error.approval` (ADR 0050).
         A header or a query parameter that asks the provider for another
         method, for example `X-HTTP-Method-Override` or `_method`, gives 403
-        `grant_method` (ADR 0047).
+        `grant_method` (ADR 0047). So does a read method with an AWS `Action`
+        that is not a read (ADR 0065).
       responses:
         default:
           description: The upstream reply, with the hop-by-hop headers removed.
@@ -3098,7 +3153,8 @@ paths:
         it: 403 `approval_pending` with `error.approval` (ADR 0050).
         A header or a query parameter that asks the provider for another
         method, for example `X-HTTP-Method-Override` or `_method`, gives 403
-        `grant_method` (ADR 0047).
+        `grant_method` (ADR 0047). So does a read method with an AWS `Action`
+        that is not a read (ADR 0065).
       responses:
         default:
           description: The upstream reply, with the hop-by-hop headers removed.
@@ -3125,7 +3181,8 @@ paths:
         it: 403 `approval_pending` with `error.approval` (ADR 0050).
         A header or a query parameter that asks the provider for another
         method, for example `X-HTTP-Method-Override` or `_method`, gives 403
-        `grant_method` (ADR 0047).
+        `grant_method` (ADR 0047). So does a read method with an AWS `Action`
+        that is not a read (ADR 0065).
       responses:
         default:
           description: The upstream reply, with the hop-by-hop headers removed.
@@ -3152,7 +3209,8 @@ paths:
         it: 403 `approval_pending` with `error.approval` (ADR 0050).
         A header or a query parameter that asks the provider for another
         method, for example `X-HTTP-Method-Override` or `_method`, gives 403
-        `grant_method` (ADR 0047).
+        `grant_method` (ADR 0047). So does a read method with an AWS `Action`
+        that is not a read (ADR 0065).
       responses:
         default:
           description: The upstream reply, with the hop-by-hop headers removed.
@@ -4268,7 +4326,13 @@ components:
       type: object
       properties:
         allowed_integrations: { type: array, items: { type: string } }
-        integrations_config_defaults: { type: object }
+        integrations_config_defaults:
+          type: object
+          description: >-
+            The defaults that the developer set. A `connection_config` value
+            is `REDACTED` when the catalog marks its field `secret` or
+            `automated`, or does not have the field. The connect flow uses
+            the real value.
         endUser: { oneOf: [{ $ref: "#/components/schemas/EndUser" }, { type: "null" }] }
         isReconnecting: { type: boolean }
         tags: { $ref: "#/components/schemas/Tags" }

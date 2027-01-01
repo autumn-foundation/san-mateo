@@ -248,7 +248,8 @@ San Mateo adds `/environments/:env/api-keys/reach` and
 `/environments/:env/api-keys/:id/reach` (the reach of key scopes, ADR 0025),
 `/integrations/:key/scope-gaps` (the connections that lack a scope of
 the integration, ADR 0031), `/integrations/:key/delete-impact` (what a delete of
-the integration ends, ADR 0051), `/health/connections` (the connections
+the integration ends, ADR 0051), `/connections/:id/check` (does the provider
+still accept the credentials, ADR 0062), `/health/connections` (the connections
 that need a reconnect, a refresh or a review, ADR 0033),
 `/explain/proxy/:path` (what a proxy call would send, with no send, ADR
 0034), `/explain/webhook/:key` (what San Mateo would do with a provider
