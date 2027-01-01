@@ -1211,6 +1211,8 @@ pub const GRANT_APPROVAL_DENIED: u8 = 15;
 /// The verdict of a call that San Mateo refuses before the grant check: a
 /// goal, an intent, a header or a body that it cannot take (ADR 0023).
 pub const GRANT_INVALID_REQUEST: u8 = 16;
+/// The verdict of each use of a decoy grant (ADR 0069).
+pub const GRANT_DECOY: u8 = 17;
 
 /// Returns `true` when a grant with approval mode `mode` holds a call until
 /// a person approves it (ADR 0050).
@@ -1404,6 +1406,32 @@ pub const fn agent_access(so_far: u8, standing: u8, may_write: bool) -> u8 {
         FIT_WRITE
     } else {
         FIT_READ
+    }
+}
+
+// ------------------------------------------------------------ decoy grants
+
+/// The grant is a real grant.
+pub const DECOY_NONE: u8 = 0;
+/// The grant is a decoy that the owner revoked, or that is past its expiry.
+pub const DECOY_ENDED: u8 = 1;
+/// The grant is a decoy, and its use alerts the owner.
+pub const DECOY_ALERT: u8 = 2;
+
+/// Tells what one use of a grant token means for a decoy (ADR 0069).
+/// `integrations` is the number of integrations that the grant lists. A
+/// decoy lists none.
+///
+/// The Verus spec proves that a decoy refuses each call, and that a grant
+/// that can allow a call is never a decoy.
+#[must_use]
+pub const fn decoy_use(integrations: usize, revoked: bool, now_ms: u64, expires_at_ms: u64) -> u8 {
+    if integrations > 0 {
+        DECOY_NONE
+    } else if revoked || now_ms >= expires_at_ms {
+        DECOY_ENDED
+    } else {
+        DECOY_ALERT
     }
 }
 
@@ -2673,6 +2701,7 @@ mod tests {
             "integration_loss",
             "delete_impact",
             "agent_access",
+            "decoy_use",
             "rehearsal_call",
             "key_state",
             "iss_accepted",
@@ -2724,6 +2753,15 @@ mod tests {
         assert_eq!(agent_access(FIT_READ, GRANT_ALLOW, true), FIT_WRITE);
         assert_eq!(agent_access(FIT_READ, GRANT_EXPIRED, true), FIT_READ);
         assert_eq!(agent_access(FIT_WRITE, GRANT_ALLOW, false), FIT_WRITE);
+    }
+
+    #[test]
+    fn only_a_live_grant_with_no_integration_alerts() {
+        assert_eq!(decoy_use(0, false, 9, 10), DECOY_ALERT);
+        assert_eq!(decoy_use(0, false, 10, 10), DECOY_ENDED);
+        assert_eq!(decoy_use(0, true, 9, 10), DECOY_ENDED);
+        assert_eq!(decoy_use(1, false, 9, 10), DECOY_NONE);
+        assert_eq!(decoy_use(1, true, 10, 10), DECOY_NONE);
     }
 
     #[test]

@@ -1570,6 +1570,56 @@ curl -s -X POST "$SM/grant/proxy/stripe/v1/refunds" \
 
 See [ADR 0050](docs/adr/0050-approval-gated-grants.md).
 
+### Decoy grants
+
+A decoy is a grant token that opens nothing. Put it where only a thief
+looks: an environment file, a repository, the memory of an agent. When
+somebody uses it, San Mateo sends you a webhook. Then you know that
+somebody read that place, and whose agent it is.
+
+```bash
+curl -s -X POST "$SM/grants/decoy" -H "Authorization: Bearer $SECRET_KEY" \
+  -H 'Content-Type: application/json' -d '{
+    "display_name": "triage-agent .env",
+    "end_user_id": "user-1",
+    "expires_in_ms": 2592000000
+  }'
+```
+
+The webhook, signed as each other webhook:
+
+```json
+{
+  "from": "san-mateo",
+  "type": "grant_decoy",
+  "environment": "prod",
+  "grantId": "6f1c...",
+  "displayName": "triage-agent .env",
+  "endUserId": "user-1",
+  "method": "GET",
+  "path": "/grant/proxy/github/user",
+  "usedAt": "2027-01-01T09:30:00Z"
+}
+```
+
+- **It looks real.** The token has the form of each grant token. Each route
+  answers it as an unknown token, with 401 `unauthorized`. The secret key
+  routes and the token exchange see a decoy too.
+- **The alert.** The first use sends it. A loop sends at most one alert in
+  5 minutes for each decoy. `GET /grants/{id}/calls` has each use, with the
+  verdict `decoy`, and so has the [audit export](#audit-export). With no
+  webhook URL, read one of these.
+- **The answer.** `POST /grants/revoke` with the `endUserId` stops each
+  agent of that person. The decoy stays armed. `DELETE /grants/{id}` ends
+  it.
+- **Use it with care.** The `path` is text of the thief. An agent that
+  tries each token that it finds causes an alert too.
+
+The key needs the scope `environment:grants:create`. In Rust:
+`SanMateo::create_decoy_grant`. `verus/policy.rs` proves that a grant that
+can allow a call is never a decoy. See
+[ADR 0069](docs/adr/0069-decoy-grants.md).
+
 ### DPoP-bound grants
 
 A grant token is a bearer token: whoever holds it can use it. A grant

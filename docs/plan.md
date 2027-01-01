@@ -260,7 +260,9 @@ calls, ADR 0055), `/grants/:id/rehearse` (what a narrower grant would do
 with the past calls, ADR 0057), `/grant-approvals/:id/history` (how a person decided
 the earlier calls that are like a held call, ADR 0056), and
 `/grants/access` (what the agents of one person can reach now) and
-`/grants/revoke` (one call that stops all of them, ADR 0060), and
+`/grants/revoke` (one call that stops all of them, ADR 0060),
+`/grants/decoy` (a token that opens nothing and alerts the owner when
+somebody uses it, ADR 0069), and
 `/grants/:id/tree` (the delegation tree of a grant, with the standing
 and the shared calls of each grant in its chain, ADR 0039), and
 `/grant/release` (the holder of a grant token ends its grant or a grant

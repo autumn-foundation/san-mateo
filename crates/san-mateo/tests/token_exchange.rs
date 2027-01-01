@@ -718,6 +718,34 @@ async fn an_exchange_with_no_actor_narrows_for_the_same_holder() {
 }
 
 #[tokio::test]
+async fn a_decoy_subject_looks_unknown_and_alerts() {
+    let f = fixture().await;
+    let spec = san_mateo::DecoySpec {
+        display_name: "decoy".to_owned(),
+        end_user_id: "user-1".to_owned(),
+        expires_in_ms: DAY_MS,
+    };
+    let d = f.h.san.create_decoy_grant("dev", spec).await.unwrap();
+    let unknown = format!("smg_{}", "0".repeat(64));
+    // The token endpoint of another environment alerts too.
+    for env in ["dev", "wl"] {
+        let real = exchange(&f, env, d.token.expose(), None, &[]).await;
+        let fake = exchange(&f, env, &unknown, None, &[]).await;
+        assert_eq!(real, fake, "{env}");
+        assert_eq!(
+            error_of(&real),
+            ("invalid_request", "subject_token is not valid")
+        );
+    }
+    f.h.san.flush().await;
+    assert_eq!(webhooks_sent(&f.h).len(), 1);
+    let log = f.h.san.grant_calls("dev", d.grant.id, 10).await.unwrap();
+    let mut paths: Vec<&str> = log.iter().map(|c| c.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["/oauth2/dev/token", "/oauth2/wl/token"]);
+}
+
+#[tokio::test]
 async fn bad_exchange_requests_are_refused() {
     let f = fixture().await;
     let (_, parent) = parent_grant(&f).await;

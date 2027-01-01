@@ -27,7 +27,7 @@ use super::id_jag::{asked_integrations, grant_error, integration_scopes, key_sou
 use super::mcp_auth::{MCP_SCOPE, token_error};
 use super::{
     GRANT_TOKEN_PREFIX, McpApproval, McpEndpoint, McpToken, McpTokenError, McpTokenRequest,
-    NarrowSpec, SanMateo,
+    NarrowSpec, SanMateo, TokenUse,
 };
 use crate::error::{Error, Result};
 use crate::jwt::Jwt;
@@ -783,7 +783,14 @@ impl SanMateo {
             .store
             .get_grant_by_hash(&self.inner.keys.lookup_hash(subject))
             .await?
-            .filter(|g| g.environment == env);
+            .filter(|g| {
+                let path = format!("/oauth2/{env}/token");
+                let used = TokenUse {
+                    method: "POST",
+                    path: &path,
+                };
+                !self.trips_decoy(g, used) && g.environment == env
+            });
         let Some(parent) = parent else {
             return Ok(Err(request_error("subject_token is not valid")));
         };

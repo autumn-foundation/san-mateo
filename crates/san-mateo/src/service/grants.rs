@@ -35,6 +35,7 @@ use futures::channel::oneshot;
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::decoy::TokenUse;
 use super::grant_rules::{
     GrantCall, call_path, checked_rules, narrow_rules, overrides_method, reads_other_path,
     rules_verdict,
@@ -265,11 +266,11 @@ pub fn method_needs_write(method: &str) -> bool {
     )
 }
 
-fn ms(t: DateTime<Utc>) -> u64 {
+pub(super) fn ms(t: DateTime<Utc>) -> u64 {
     u64::try_from(t.timestamp_millis()).unwrap_or(0)
 }
 
-fn from_ms(ms: u64) -> DateTime<Utc> {
+pub(super) fn from_ms(ms: u64) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(i64::try_from(ms).unwrap_or(i64::MAX))
         .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
@@ -394,12 +395,7 @@ impl SanMateo {
         spec: GrantSpec,
         actor: Option<GrantActor>,
     ) -> Result<GrantCreated> {
-        self.environment(env)?;
-        check_name(&spec.display_name)?;
-        if spec.end_user_id.is_empty() {
-            return Err(invalid("end_user_id must not be empty"));
-        }
-        check_ttl(spec.expires_in_ms)?;
+        self.check_root(env, &spec)?;
         let integrations = check_integrations(spec.integrations)?;
         if let Some(jkt) = &spec.dpop_jkt {
             check_jkt(jkt)?;
@@ -411,6 +407,32 @@ impl SanMateo {
                 .await?
                 .ok_or_else(|| Error::UnknownIntegration(i.key.clone()))?;
         }
+        let spec = GrantSpec {
+            integrations,
+            ..spec
+        };
+        self.insert_root_grant(env, spec, actor).await
+    }
+
+    /// Checks the environment, the name, the end user and the life of a
+    /// root grant.
+    pub(super) fn check_root(&self, env: &str, spec: &GrantSpec) -> Result<()> {
+        self.environment(env)?;
+        check_name(&spec.display_name)?;
+        if spec.end_user_id.is_empty() {
+            return Err(invalid("end_user_id must not be empty"));
+        }
+        check_ttl(spec.expires_in_ms)
+    }
+
+    /// Adds the root grant of a checked `spec`. An empty integration list
+    /// makes a decoy (ADR 0069).
+    pub(super) async fn insert_root_grant(
+        &self,
+        env: &str,
+        spec: GrantSpec,
+        actor: Option<GrantActor>,
+    ) -> Result<GrantCreated> {
         let now = self.now();
         let expires_at = from_ms(ms(now).saturating_add(spec.expires_in_ms));
         self.insert_new_grant(GrantRow {
@@ -420,7 +442,7 @@ impl SanMateo {
             display_name: spec.display_name,
             end_user_id: spec.end_user_id,
             token_hash: String::new(),
-            integrations,
+            integrations: spec.integrations,
             expires_at,
             require_purpose: spec.require_purpose,
             approval: spec.approval,
@@ -598,7 +620,9 @@ impl SanMateo {
     pub async fn revoke_grant(&self, env: &str, id: Uuid) -> Result<()> {
         self.environment(env)?;
         let events = match self.inner.store.get_grant(env, id).await? {
-            Some(g) if g.revoked_at.is_none() => {
+            // A decoy gave no access. Its event would name the person, and a
+            // receiver would end the real grants of that person.
+            Some(g) if g.revoked_at.is_none() && !g.is_decoy() => {
                 self.grant_end_events(env, id, GrantEnd::Owner).await?
             }
             _ => Vec::new(),
@@ -629,8 +653,18 @@ impl SanMateo {
     /// # Errors
     ///
     /// [`Error::Unauthorized`] when no grant matches, or its environment is
-    /// no longer in the configuration.
+    /// no longer in the configuration. The token of a decoy gives the same
+    /// error, and alerts the owner (ADR 0069).
     pub async fn grant_by_token(&self, token: &str) -> Result<GrantRow> {
+        self.grant_by_token_at(token, TokenUse::IN_PROCESS).await
+    }
+
+    /// Does [`Self::grant_by_token`] for the request `used`.
+    pub(super) async fn grant_by_token_at(
+        &self,
+        token: &str,
+        used: TokenUse<'_>,
+    ) -> Result<GrantRow> {
         let deny = || Error::Unauthorized("the grant token is not valid".to_owned());
         if !token.starts_with(GRANT_TOKEN_PREFIX) {
             return Err(deny());
@@ -643,6 +677,9 @@ impl SanMateo {
             .await?
             .ok_or_else(deny)?;
         self.environment(&row.environment).map_err(|_| deny())?;
+        if self.trips_decoy(&row, used) {
+            return Err(deny());
+        }
         Ok(row)
     }
 
@@ -1037,7 +1074,7 @@ impl SanMateo {
 
     /// A new call log entry of `call`, with no connection, no status and
     /// the verdict [`GRANT_ALLOW`].
-    fn call_entry(
+    pub(super) fn call_entry(
         &self,
         grant: &GrantRow,
         integration: &str,
@@ -1508,7 +1545,7 @@ impl SanMateo {
         policy_hook_verdict(outcome)
     }
 
-    async fn log_grant_call(&self, mut row: GrantCallRow) {
+    pub(super) async fn log_grant_call(&self, mut row: GrantCallRow) {
         // The agent selects these texts. A refused call must be in the log
         // too, so U+0000 does not stop the write.
         row.integration = replace_nul(row.integration);

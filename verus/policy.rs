@@ -3312,6 +3312,8 @@ pub const GRANT_APPROVAL_DENIED: u8 = 15;
 /// The verdict of a call that San Mateo refuses before the grant check: a
 /// goal, an intent, a header or a body that it cannot take (ADR 0023).
 pub const GRANT_INVALID_REQUEST: u8 = 16;
+/// The verdict of each use of a decoy grant.
+pub const GRANT_DECOY: u8 = 17;
 
 /// Spec: a grant with approval mode `mode` holds the call.
 pub open spec fn spec_approval_needed(mode: u8, needs_write: bool) -> bool {
@@ -3804,6 +3806,99 @@ proof fn lemma_exchange_access_is_the_model(
     ensures
         spec_exchange_access(spec_class_of(p, k), spec_class_of(a, k), spec_class_of(q, k))
             == spec_class_of(spec_narrow_integrations(spec_narrow_integrations(p, a), q), k),
+{
+}
+
+// ------------------------------------------------------------ decoy grants
+
+/// The grant is a real grant.
+pub const DECOY_NONE: u8 = 0;
+/// The grant is a decoy that the owner revoked, or that is past its expiry.
+pub const DECOY_ENDED: u8 = 1;
+/// The grant is a decoy, and its use alerts the owner.
+pub const DECOY_ALERT: u8 = 2;
+
+/// Spec: what one use of a grant token means for a decoy. A decoy lists no
+/// integration.
+pub open spec fn spec_decoy_use(integrations: int, revoked: bool, now: int, expires_at: int) -> u8 {
+    if integrations > 0 {
+        DECOY_NONE
+    } else if revoked || now >= expires_at {
+        DECOY_ENDED
+    } else {
+        DECOY_ALERT
+    }
+}
+
+/// Tells what one use of a grant token means for a decoy (ADR 0069).
+pub fn decoy_use(integrations: usize, revoked: bool, now_ms: u64, expires_at_ms: u64) -> (r: u8)
+    ensures
+        r == spec_decoy_use(integrations as int, revoked, now_ms as int, expires_at_ms as int),
+{
+    if integrations > 0 {
+        DECOY_NONE
+    } else if revoked || now_ms >= expires_at_ms {
+        DECOY_ENDED
+    } else {
+        DECOY_ALERT
+    }
+}
+
+/// A decoy refuses each call. So a grant that can allow a call is never a
+/// decoy, and no agent with a real grant causes an alert.
+/// `has_integration` is true only when the grant lists an integration.
+proof fn lemma_a_decoy_refuses_each_call(
+    integrations: int,
+    revoked: bool,
+    now: int,
+    expires_at: int,
+    uses: int,
+    max_uses: int,
+    same_end_user: bool,
+    has_integration: bool,
+    may_write: bool,
+    needs_write: bool,
+)
+    requires
+        has_integration ==> integrations > 0,
+        spec_decoy_use(integrations, revoked, now, expires_at) != DECOY_NONE,
+    ensures
+        !spec_grant_allows(
+            revoked,
+            now,
+            expires_at,
+            uses,
+            max_uses,
+            same_end_user,
+            has_integration,
+            may_write,
+            needs_write,
+        ),
+{
+}
+
+/// A decoy that the owner ended never alerts again, and no time brings it
+/// back.
+proof fn lemma_an_ended_decoy_stays_silent(
+    revoked: bool,
+    now: int,
+    later: int,
+    expires_at: int,
+    later_revoked: bool,
+)
+    requires
+        now <= later,
+        revoked ==> later_revoked,
+        spec_decoy_use(0, revoked, now, expires_at) == DECOY_ENDED,
+    ensures
+        spec_decoy_use(0, later_revoked, later, expires_at) == DECOY_ENDED,
+{
+}
+
+/// The use of a decoy is never an OCSF Success.
+proof fn lemma_a_decoy_use_is_never_a_success(has_status: bool, status: int)
+    ensures
+        !spec_ocsf_success(GRANT_DECOY == GRANT_ALLOW, has_status, status),
 {
 }
 

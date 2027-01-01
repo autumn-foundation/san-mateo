@@ -21,8 +21,8 @@ use super::ocsf::OcsfEvent;
 use super::{SanMateo, invalid};
 use crate::error::Result;
 use crate::policy::{
-    GRANT_ALLOW, GRANT_APPROVAL_DENIED, GRANT_APPROVAL_PENDING, GRANT_EXHAUSTED, GRANT_EXPIRED,
-    GRANT_INVALID_REQUEST, GRANT_METHOD, GRANT_NO_INTEGRATION, GRANT_NO_PURPOSE,
+    GRANT_ALLOW, GRANT_APPROVAL_DENIED, GRANT_APPROVAL_PENDING, GRANT_DECOY, GRANT_EXHAUSTED,
+    GRANT_EXPIRED, GRANT_INVALID_REQUEST, GRANT_METHOD, GRANT_NO_INTEGRATION, GRANT_NO_PURPOSE,
     GRANT_OTHER_END_USER, GRANT_PATH, GRANT_POLICY_DENIED, GRANT_POLICY_UNAVAILABLE,
     GRANT_RATE_LIMITED, GRANT_READ_ONLY, GRANT_REVOKED, GRANT_TOOL, OCSF_INFORMATIONAL, OCSF_LOW,
     OCSF_MEDIUM,
@@ -66,6 +66,7 @@ pub const fn verdict_name(verdict: u8) -> &'static str {
         GRANT_APPROVAL_PENDING => "approval_pending",
         GRANT_APPROVAL_DENIED => "approval_denied",
         GRANT_INVALID_REQUEST => "invalid_request",
+        GRANT_DECOY => "decoy",
         _ => "unknown",
     }
 }
@@ -419,7 +420,7 @@ mod tests {
 
     #[test]
     fn each_verdict_has_a_name() {
-        for v in 0..=GRANT_INVALID_REQUEST {
+        for v in 0..=GRANT_DECOY {
             assert_ne!(verdict_name(v), "unknown");
         }
         assert_eq!(verdict_name(200), "unknown");

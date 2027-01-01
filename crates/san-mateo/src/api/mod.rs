@@ -187,6 +187,7 @@ pub const ROUTES: &[RouteSpec] = &[
     r("GET", "/environments/{env}/api-keys/{id}/reach", FULL),
     r("GET", "/grants", "environment:grants:list"),
     r("POST", "/grants", "environment:grants:create"),
+    r("POST", "/grants/decoy", "environment:grants:create"),
     r("GET", "/grants/access", "environment:grants:list"),
     r("POST", "/grants/revoke", "environment:grants:delete"),
     r("GET", "/grants/{id}", "environment:grants:read"),
@@ -323,6 +324,7 @@ fn grant_owner_routes() -> Router<SanMateo> {
             get(grants::list_grants).post(grants::create_grant),
         )
         .route("/grants/narrow", post(grants::narrow_grant))
+        .route("/grants/decoy", post(grants::create_decoy_grant))
         .route("/grants/access", get(grants::agent_access))
         .route("/grants/revoke", post(grants::revoke_agent_access))
         .route(
@@ -624,13 +626,16 @@ async fn principal(parts: &mut Parts, san: &SanMateo) -> ApiResult<Principal> {
     let proof = dpop::one_proof(&parts.headers)?;
     let urls = dpop::request_urls(san, parts, proof.filter(|_| dpop_scheme));
     let p = san
-        .authorize_sender(&crate::service::TokenPresentation {
-            token: key,
-            dpop_scheme,
-            proof,
-            method: parts.method.as_str(),
-            urls: &urls,
-        })
+        .authorize_sender_at(
+            &crate::service::TokenPresentation {
+                token: key,
+                dpop_scheme,
+                proof,
+                method: parts.method.as_str(),
+                urls: &urls,
+            },
+            parts.uri.path(),
+        )
         .await?;
     parts.extensions.insert(p.clone());
     Ok(p)
