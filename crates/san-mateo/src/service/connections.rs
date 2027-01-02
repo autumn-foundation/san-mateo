@@ -74,6 +74,12 @@ impl RefreshMode {
     }
 }
 
+/// Credentials that are open, with the sealed text that they came from.
+struct Opened {
+    sealed: String,
+    creds: Credentials,
+}
+
 /// The result of one try to write the result of a refresh.
 enum Write {
     /// The row is stored.
@@ -407,13 +413,25 @@ impl SanMateo {
         key: &ConnectionKey,
         mode: RefreshMode,
     ) -> Result<(ConnectionRow, Credentials)> {
+        self.refresh_opened(env, key, mode, None).await
+    }
+
+    /// Does [`Self::refresh`] for a caller that can have opened the
+    /// credentials of the connection already.
+    async fn refresh_opened(
+        &self,
+        env: &str,
+        key: &ConnectionKey,
+        mode: RefreshMode,
+        opened: Option<Opened>,
+    ) -> Result<(ConnectionRow, Credentials)> {
         // Take the time before the lock, so that waiters can coalesce.
         let started = self.now();
         let san = self.clone();
         let (env, key) = (env.to_owned(), key.clone());
-        self.spawn_tracked_with_result(
-            async move { san.refresh_task(&env, &key, mode, started).await },
-        )
+        self.spawn_tracked_with_result(async move {
+            san.refresh_task(&env, &key, mode, started, opened).await
+        })
         .await
         .map_err(|_| Error::Internal("the refresh task stopped".to_owned()))?
     }
@@ -424,13 +442,13 @@ impl SanMateo {
         key: &ConnectionKey,
         mode: RefreshMode,
         started: DateTime<Utc>,
+        opened: Option<Opened>,
     ) -> Result<(ConnectionRow, Credentials)> {
         let name = refresh_name(env, key);
         let flight = self.flight(&name);
         let _local = flight.lock().await;
         // Another task can have refreshed while this task waited.
-        let row = self.connection_row(env, key).await?;
-        let creds = self.open_credentials(&row)?;
+        let (row, creds) = self.current(env, key, opened).await?;
         if self.refresh_done(&row, &creds, mode, started)? {
             return Ok((row, creds));
         }
@@ -446,7 +464,11 @@ impl SanMateo {
                 .wait_for_other(env, key, mode, started, &row.credentials)
                 .await;
         }
-        let result = self.refresh_locked(env, key, mode, started).await;
+        let opened = Opened {
+            sealed: row.credentials,
+            creds,
+        };
+        let result = self.refresh_locked(env, key, mode, started, opened).await;
         if let Err(e) = self
             .inner
             .store
@@ -515,13 +537,20 @@ impl SanMateo {
         u64::try_from(self.inner.config.refresh_lease_ttl.as_millis()).unwrap_or(u64::MAX)
     }
 
+    /// Reads the row and its credentials. It uses the credentials of
+    /// `opened` while the row still holds the sealed text that they came
+    /// from. `opened` must be of the same connection.
     async fn current(
         &self,
         env: &str,
         key: &ConnectionKey,
+        opened: Option<Opened>,
     ) -> Result<(ConnectionRow, Credentials)> {
         let row = self.connection_row(env, key).await?;
-        let creds = self.open_credentials(&row)?;
+        let creds = match opened {
+            Some(o) if o.sealed == row.credentials => o.creds,
+            _ => self.open_credentials(&row)?,
+        };
         Ok((row, creds))
     }
 
@@ -561,9 +590,10 @@ impl SanMateo {
         key: &ConnectionKey,
         mode: RefreshMode,
         started: DateTime<Utc>,
+        opened: Opened,
     ) -> Result<(ConnectionRow, Credentials)> {
         // Read again: another process can have refreshed before the lease.
-        let (row, creds) = self.current(env, key).await?;
+        let (row, creds) = self.current(env, key, Some(opened)).await?;
         if self.refresh_done(&row, &creds, mode, started)? {
             return Ok((row, creds));
         }
@@ -611,7 +641,7 @@ impl SanMateo {
                         }
                         Ok((stored, fresh))
                     }
-                    None => self.current(env, key).await,
+                    None => self.current(env, key, None).await,
                 }
             }
             Err(e) => {
@@ -636,7 +666,7 @@ impl SanMateo {
                 let stored = match stored {
                     Ok(Some(stored)) => stored,
                     // New credentials are stored. This is not their failure.
-                    Ok(None) => return self.current(env, key).await,
+                    Ok(None) => return self.current(env, key, None).await,
                     Err(w) => {
                         tracing::warn!(code = w.code(), "a refresh failure was not stored");
                         return Err(e);
@@ -994,12 +1024,18 @@ impl SanMateo {
                     return Ok(report);
                 }
                 after = Some(at);
-                if marks < SWEEP_MARKS && self.mark_not_refreshable(&row).await {
+                // Credentials that do not open can open later, with an old key.
+                let Ok(creds) = self.open_credentials(&row) else {
+                    report.skipped += 1;
+                    continue;
+                };
+                if marks < SWEEP_MARKS && !refreshable(&creds) {
+                    self.mark_not_refreshable(row).await;
                     marks += 1;
                     report.skipped += 1;
                     continue;
                 }
-                if self.sweep_one(&row, before, &mut report).await {
+                if self.sweep_one(row, creds, before, &mut report).await {
                     tries += 1;
                     if tries >= limit {
                         *self.sweep_after() = after;
@@ -1020,43 +1056,44 @@ impl SanMateo {
     }
 
     /// Takes a row that no refresh can renew out of the range of the sweep.
-    /// Returns `true` when it tried the write.
     ///
     /// Only a row from before the `refreshable` column comes here: each
     /// write of credentials sets the column. The write compares the version,
     /// so a reconnect at the same time wins. After a store error, the next
     /// sweep tries again.
-    async fn mark_not_refreshable(&self, row: &ConnectionRow) -> bool {
-        // Credentials that do not open can open later, with an old key.
-        if self.open_credentials(row).map_or(true, |c| refreshable(&c)) {
-            return false;
-        }
+    async fn mark_not_refreshable(&self, row: ConnectionRow) {
         let marked = ConnectionRow {
             refreshable: false,
-            ..row.clone().without_nul()
+            ..row.without_nul()
         };
         if let Err(e) = self.inner.store.update_connection(&marked).await {
             tracing::warn!(code = e.code(), "the sweep did not mark a connection");
         }
-        true
     }
 
-    /// Refreshes one row of the sweep. Returns `true` when it tried a refresh.
+    /// Refreshes one row of the sweep. `creds` are its open credentials.
+    /// Returns `true` when it tried a refresh.
     async fn sweep_one(
         &self,
-        row: &ConnectionRow,
+        row: ConnectionRow,
+        creds: Credentials,
         before: DateTime<Utc>,
         report: &mut RefreshReport,
     ) -> bool {
         let mode = RefreshMode::Before(before);
-        let due = self
-            .open_credentials(row)
-            .is_ok_and(|c| self.needs_refresh(row, &c, mode).unwrap_or(false));
-        if !due {
+        if !self.needs_refresh(&row, &creds, mode).unwrap_or(false) {
             report.skipped += 1;
             return false;
         }
-        match self.refresh(&row.environment, &row.key(), mode).await {
+        let key = row.key();
+        let opened = Opened {
+            sealed: row.credentials,
+            creds,
+        };
+        let result = self
+            .refresh_opened(&row.environment, &key, mode, Some(opened))
+            .await;
+        match result {
             Ok(_) => {
                 report.refreshed += 1;
                 true

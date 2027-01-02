@@ -33,3 +33,23 @@ Four functions open the credentials of one connection: `mark_not_refreshable`
 and `sweep_one` for the row of the sweep, then `refresh_task` and
 `refresh_locked`, which each read the row again. The sealed text is the same
 each time, unless another writer changed the row.
+
+## After: a refresh opens its credentials one time
+
+The sweep opens the credentials of a row one time and gives them to the
+refresh, with the sealed text that they came from. The refresh still reads the
+row two times: before the lease and under the lease. It opens the credentials
+again only when the sealed text of the row is a different one. A reconnect, an
+import, another refresh and a key rotation each write a new sealed text.
+
+`cargo xtask bench token_refresh --calls 10`, same machine and session:
+
+| Counter | Before | After | Change |
+|---|---|---|---|
+| Instructions | 51,444,867 | 31,623,050 | -38.5 % |
+| Heap blocks | 24,515 | 19,413 | -20.8 % |
+| Heap bytes | 9,510,651 | 7,590,391 | -20.2 % |
+| Calls of `open_credentials` | 400 | 100 | -75 % |
+
+A refresh that starts in a read (`GET /connections/{id}` or the proxy) opens
+the credentials two times, not three: in the read and in the refresh.
