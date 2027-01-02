@@ -2490,6 +2490,24 @@ impl Store for PgStore {
         Ok(rows.into_iter().map(rows::GrantCallDb::into_row).collect())
     }
 
+    async fn list_newest_environment_grant_calls(
+        &self,
+        env: &str,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>> {
+        use schema::sm_grant_calls::dsl as k;
+        let mut c = self.conn().await?;
+        let rows: Vec<rows::GrantCallDb> = k::sm_grant_calls
+            .filter(k::environment.eq(env))
+            .order(k::seq.desc())
+            .limit(i64::from(limit))
+            .select(rows::GrantCallDb::as_select())
+            .load(&mut c)
+            .await
+            .map_err(db)?;
+        Ok(rows.into_iter().map(rows::GrantCallDb::into_row).collect())
+    }
+
     async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {
         use schema::sm_environment_states::dsl as e;
         let mut c = self.conn().await?;

@@ -251,6 +251,8 @@ the integration, ADR 0031), `/integrations/:key/delete-impact` (what a delete of
 the integration ends, ADR 0051), `/connections/:id/check` (does the provider
 still accept the credentials, ADR 0062), `/health/connections` (the connections
 that need a reconnect, a refresh or a review, ADR 0033),
+`/health/integrations` (does a failure come from one connection, or from the
+provider or the app, ADR 0070),
 `/explain/proxy/:path` (what a proxy call would send, with no send, ADR
 0034), `/explain/webhook/:key` (what San Mateo would do with a provider
 webhook, with no forward, ADR 0035), `/grants/:id/fit` (the

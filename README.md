@@ -798,6 +798,30 @@ token: send a reconnect link), `failing` (a refresh failed:
 
 See [ADR 0033](docs/adr/0033-connection-health.md).
 
+Calls fail: is it the user, your app or the provider? `GET
+/health/integrations` (scope `environment:audit:read`, or
+`SanMateo::integration_health`) compares the connections of each integration
+in the grant call log of the last hour (`window_ms`). It opens no credentials
+and calls no provider:
+
+```json
+{ "data": {
+  "checked_at": "2027-01-02T09:00:00Z", "window_ms": 3600000, "complete": true,
+  "integrations": [
+    { "provider_config_key": "github", "connections": 41, "replies": 530, "no_reply": 2,
+      "faults": [{ "fault": "unauthorized", "scope": "some", "next_step": "reconnect", "count": 1,
+        "connections": [{ "connection_id": "u-9", "status": 401, "at": "2027-01-02T08:58:10Z" }] }] }
+  ]
+} }
+```
+
+The newest reply of a connection counts. The `scope` is `some` (at least as
+many connections do not have the fault), `most`, or `unsure` (only one
+connection made calls). A 401 of `some` connections asks for a `reconnect`. A
+401 of `most` gives `check_integration`: look at your app at the provider, and
+do not send links. A 5xx of `most` gives `wait`. Only calls through a grant are
+in the log. See [ADR 0070](docs/adr/0070-integration-health.md).
+
 That report cannot see an API key that the end user revoked: a key has no
 refresh that fails. `POST /connections/{id}/check` (scope
 `environment:proxy`, MCP tool `connections_check`, or

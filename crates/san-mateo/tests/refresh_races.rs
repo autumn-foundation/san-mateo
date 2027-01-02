@@ -361,6 +361,15 @@ impl Store for Flaky {
             .list_environment_grant_calls(env, after, limit)
             .await
     }
+    async fn list_newest_environment_grant_calls(
+        &self,
+        env: &str,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>> {
+        self.inner
+            .list_newest_environment_grant_calls(env, limit)
+            .await
+    }
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64> {
         self.inner.purge_expired(now).await
     }

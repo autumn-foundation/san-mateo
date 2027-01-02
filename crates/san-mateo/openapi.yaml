@@ -122,6 +122,78 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
+  /health/integrations:
+    get:
+      tags: [Integrations]
+      operationId: getIntegrationHealth
+      x-scope: "environment:audit:read"
+      summary: Tells if a failure comes from one connection, or from the provider or the app.
+      description: >-
+        Reads the newest 5,000 entries of the grant call log and compares the
+        connections of each integration. The newest reply of a connection
+        tells its state: an answer, `unauthorized` (401), `rate_limited`
+        (429) or `server_error` (5xx). The `scope` of a fault is `most` (most
+        of two or more connections have it), `some` (at least as many
+        connections do not have it) or `unsure` (only one connection made
+        calls). The widest fault comes first. Only calls through a grant are
+        in the log. The report opens no credentials, calls no provider and
+        writes nothing. ADR 0070.
+      parameters:
+        - name: window_ms
+          in: query
+          required: false
+          description: The time that the report looks back, in milliseconds. Default one hour.
+          schema: { type: integer, minimum: 60000, maximum: 604800000, default: 3600000 }
+      responses:
+        "200":
+          description: The health report.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [checked_at, window_ms, complete, integrations]
+                    properties:
+                      checked_at: { type: string, format: date-time }
+                      window_ms: { type: integer }
+                      complete:
+                        type: boolean
+                        description: False when the window holds more entries than the report reads.
+                      integrations:
+                        type: array
+                        items:
+                          type: object
+                          required: [provider_config_key, connections, replies, no_reply, faults]
+                          properties:
+                            provider_config_key: { type: string }
+                            connections: { type: integer, description: The connections with a reply in the window. }
+                            replies: { type: integer }
+                            no_reply: { type: integer, description: "The calls with no final reply: a network failure, or a caller that went away." }
+                            faults:
+                              type: array
+                              items:
+                                type: object
+                                required: [fault, scope, next_step, count, connections]
+                                properties:
+                                  fault: { type: string, enum: [unauthorized, rate_limited, server_error] }
+                                  scope: { type: string, enum: [unsure, some, most] }
+                                  next_step: { type: string, enum: [reconnect, check_integration, check_connection, slow_down, wait, review_calls] }
+                                  count: { type: integer, description: The connections with the fault. }
+                                  connections:
+                                    type: array
+                                    maxItems: 20
+                                    items:
+                                      type: object
+                                      required: [connection_id, status, at]
+                                      properties:
+                                        connection_id: { type: string }
+                                        status: { type: integer }
+                                        at: { type: string, format: date-time }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
   /openapi.yaml:
     get:
       tags: [Health]

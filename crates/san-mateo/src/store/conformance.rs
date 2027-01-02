@@ -3205,8 +3205,16 @@ pub async fn environment_grant_calls_page_in_order(s: Arc<dyn Store>) {
     s.insert_grant_call(late.clone()).await.unwrap();
     assert_eq!(
         s.list_environment_grant_calls(&e, end, 2).await.unwrap(),
-        vec![late]
+        vec![late.clone()]
     );
+    // From the end: the newest insert first, not the newest time.
+    assert_eq!(
+        s.list_newest_environment_grant_calls(&e, 2).await.unwrap(),
+        [late.clone(), rows[3].clone()]
+    );
+    let all = s.list_newest_environment_grant_calls(&e, 10).await.unwrap();
+    let in_order: Vec<GrantCallRow> = rows.iter().cloned().chain([late]).collect();
+    assert_eq!(all.into_iter().rev().collect::<Vec<_>>(), in_order);
     // A cursor that names no call of the environment is an error, not an
     // empty page.
     for (env, id) in [(&e, Uuid::new_v4()), (&other, rows[0].id)] {

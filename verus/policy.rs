@@ -4938,4 +4938,135 @@ proof fn lemma_atproto_account_is_stable(dpop: bool, scope: bool, own_server: bo
 {
 }
 
+// ------------------------------------------------------- integration health
+
+/// Reply class: the provider answered the call. A 4xx that is not 401 or
+/// 429 is an answer too: it tells about the request, not about the access.
+pub const REPLY_ANSWERED: u8 = 0;
+/// Reply class: the provider refused the credentials (401).
+pub const REPLY_UNAUTHORIZED: u8 = 1;
+/// Reply class: the provider asked for fewer calls (429).
+pub const REPLY_RATE_LIMITED: u8 = 2;
+/// Reply class: the provider failed (5xx).
+pub const REPLY_SERVER_ERROR: u8 = 3;
+
+/// Spec: the class of a reply.
+pub open spec fn spec_reply_class(status: u16) -> u8 {
+    if status == 401 {
+        REPLY_UNAUTHORIZED
+    } else if status == 429 {
+        REPLY_RATE_LIMITED
+    } else if status >= 500 {
+        REPLY_SERVER_ERROR
+    } else {
+        REPLY_ANSWERED
+    }
+}
+
+/// Returns the `REPLY_*` class of the HTTP status of a provider reply (ADR
+/// 0070).
+pub fn reply_class(status: u16) -> (r: u8)
+    ensures
+        r == spec_reply_class(status),
+{
+    if status == 401 {
+        REPLY_UNAUTHORIZED
+    } else if status == 429 {
+        REPLY_RATE_LIMITED
+    } else if status >= 500 {
+        REPLY_SERVER_ERROR
+    } else {
+        REPLY_ANSWERED
+    }
+}
+
+/// Fault scope: no connection has the fault.
+pub const FAULT_NONE: u8 = 0;
+/// Fault scope: one connection made calls, and it has the fault. There is no
+/// other connection to compare it with.
+pub const FAULT_UNSURE: u8 = 1;
+/// Fault scope: some connections have the fault, and at least as many do not.
+pub const FAULT_SOME: u8 = 2;
+/// Fault scope: most connections have the fault.
+pub const FAULT_MOST: u8 = 3;
+
+/// Spec: the scope of a fault, over integers with no overflow.
+pub open spec fn spec_fault_scope(seen: u64, hit: u64) -> u8 {
+    if hit == 0 {
+        FAULT_NONE
+    } else if seen < 2 {
+        FAULT_UNSURE
+    } else if 2 * hit > seen {
+        FAULT_MOST
+    } else {
+        FAULT_SOME
+    }
+}
+
+/// Returns the `FAULT_*` scope of a fault of an integration (ADR 0070):
+/// `hit` of the `seen` connections have it.
+///
+/// The Verus spec proves that one connection never makes `FAULT_MOST`, that
+/// one more connection with the fault never lowers the scope, and that two
+/// faults of one integration are never both `FAULT_MOST`.
+pub fn fault_scope(seen: u64, hit: u64) -> (r: u8)
+    ensures
+        r == spec_fault_scope(seen, hit),
+{
+    if hit == 0 {
+        FAULT_NONE
+    } else if seen < 2 {
+        FAULT_UNSURE
+    } else if hit >= seen || hit > seen - hit {
+        FAULT_MOST
+    } else {
+        FAULT_SOME
+    }
+}
+
+/// A wide fault needs two or more connections with it, and more with it than
+/// without it. So one person who revoked the access never looks like an
+/// outage.
+proof fn lemma_one_connection_is_never_a_wide_fault(seen: u64, hit: u64)
+    requires
+        hit <= seen,
+        spec_fault_scope(seen, hit) == FAULT_MOST,
+    ensures
+        hit >= 2,
+        hit > seen - hit,
+{
+}
+
+/// The scope `FAULT_SOME` always has a witness: a connection of the same
+/// integration without the fault.
+proof fn lemma_some_has_a_connection_without_the_fault(seen: u64, hit: u64)
+    requires
+        hit <= seen,
+        spec_fault_scope(seen, hit) == FAULT_SOME,
+    ensures
+        seen - hit >= 1,
+        seen - hit >= hit,
+{
+}
+
+/// One more connection with the fault never lowers the scope.
+proof fn lemma_fault_scope_is_monotone(seen: u64, a: u64, b: u64)
+    requires
+        a <= b,
+    ensures
+        spec_fault_scope(seen, a) <= spec_fault_scope(seen, b),
+{
+}
+
+/// Each connection counts for at most one fault. So two faults of one
+/// integration are never both wide, and the report names at most one cause
+/// for most connections.
+proof fn lemma_at_most_one_wide_fault(seen: u64, a: u64, b: u64)
+    requires
+        a + b <= seen,
+    ensures
+        !(spec_fault_scope(seen, a) == FAULT_MOST && spec_fault_scope(seen, b) == FAULT_MOST),
+{
+}
+
 } // verus!

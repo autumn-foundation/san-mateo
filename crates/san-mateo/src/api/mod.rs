@@ -29,8 +29,8 @@ use crate::secret::Secret;
 use crate::service::{
     APP_LINK, ApiKey, CONNECT_TOKEN_PREFIX, ConnectOptions, ConnectSession, ConnectSessionCreated,
     ConnectSessionInput, Connection, ConnectionPatch, GetOptions, HealthQuery, ImportConnection,
-    InboundReply, Integration, IntegrationPatch, NewIntegration, Principal, RecordsRequest,
-    SanMateo, SyncRehearsalOptions, SyncStatusEntry, TriggerOptions,
+    InboundReply, Integration, IntegrationHealthItem, IntegrationPatch, NewIntegration, Principal,
+    RecordsRequest, SanMateo, SyncRehearsalOptions, SyncStatusEntry, TriggerOptions,
 };
 use crate::store::ConnectionFilter;
 
@@ -143,6 +143,7 @@ pub const ROUTES: &[RouteSpec] = &[
     open("POST", "/auth/jwt/{key}"),
     r("GET", "/connections", CONNECTIONS_LIST),
     r("GET", "/health/connections", CONNECTIONS_LIST),
+    r("GET", "/health/integrations", "environment:audit:read"),
     r("POST", "/connections", "environment:connections:create"),
     r("POST", "/connections/metadata", CONNECTIONS_UPDATE),
     r("PATCH", "/connections/metadata", CONNECTIONS_UPDATE),
@@ -295,12 +296,13 @@ fn integration_routes() -> Router<SanMateo> {
         )
 }
 
-/// The health routes: the server, its connections and the check of one
-/// connection.
+/// The health routes: the server, its connections and integrations, and the
+/// check of one connection.
 fn health_routes() -> Router<SanMateo> {
     Router::new()
         .route("/health", get(health))
         .route("/health/connections", get(connection_health))
+        .route("/health/integrations", get(integration_health))
         .route("/connections/{id}/check", post(check_connection))
 }
 
@@ -1293,6 +1295,55 @@ async fn connection_health(
         },
         "attention": attention,
     } })))
+}
+
+/// `GET /health/integrations`: does a failure come from one connection, or
+/// from the provider or the app? ADR 0070.
+async fn integration_health(
+    Env(env): Env,
+    State(san): State<SanMateo>,
+    RawQuery(q): RawQuery,
+) -> ApiResult<axum::Json<Value>> {
+    let (_, window) = grants::runway_query(q.as_deref(), &["window_ms"])?;
+    let report = san.integration_health(&env, window).await?;
+    let integrations: Vec<Value> = report.integrations.iter().map(integration_item).collect();
+    Ok(axum::Json(json!({ "data": {
+        "checked_at": report.checked_at,
+        "window_ms": report.window_ms,
+        "complete": report.complete,
+        "integrations": integrations,
+    } })))
+}
+
+/// One integration of `GET /health/integrations`.
+fn integration_item(i: &IntegrationHealthItem) -> Value {
+    let faults: Vec<Value> = i
+        .faults
+        .iter()
+        .map(|f| {
+            let connections: Vec<Value> = f
+                .connections
+                .iter()
+                .map(
+                    |c| json!({ "connection_id": c.connection_id, "status": c.status, "at": c.at }),
+                )
+                .collect();
+            json!({
+                "fault": f.kind.as_str(),
+                "scope": f.scope.as_str(),
+                "next_step": f.next_step(),
+                "count": f.count,
+                "connections": connections,
+            })
+        })
+        .collect();
+    json!({
+        "provider_config_key": i.provider_config_key,
+        "connections": i.connections,
+        "replies": i.replies,
+        "no_reply": i.no_reply,
+        "faults": faults,
+    })
 }
 
 #[derive(Deserialize)]

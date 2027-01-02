@@ -1313,6 +1313,14 @@ pub trait Store: Send + Sync + 'static {
         after: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<GrantCallRow>>;
+    /// Lists the newest entries of the call log of an environment, at most
+    /// `limit` rows: the order of [`Store::list_environment_grant_calls`],
+    /// from its end.
+    async fn list_newest_environment_grant_calls(
+        &self,
+        env: &str,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>>;
     /// Finds the live approval request of the call of `row`, or adds `row`,
     /// in one atomic step. Returns the request that the call has now.
     ///

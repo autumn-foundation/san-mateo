@@ -2293,6 +2293,23 @@ impl Store for Db {
         .await
     }
 
+    async fn list_newest_environment_grant_calls(
+        &self,
+        env: &str,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>> {
+        let env = env.to_owned();
+        self.read(move |c| {
+            c.prepare(&format!(
+                "SELECT {GRANT_CALL_COLUMNS} FROM sm_grant_calls \
+                 WHERE environment = ?1 ORDER BY seq DESC LIMIT ?2"
+            ))?
+            .query_map(params![env, limit], read_grant_call)?
+            .collect()
+        })
+        .await
+    }
+
     async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {
         let env = env.to_owned();
         self.read(move |c| {
