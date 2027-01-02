@@ -169,3 +169,8 @@ harness = false
 [[bench]]
 name = "sync_run"
 harness = false
+
+# A workload for a profiler, not a clock benchmark. `cargo xtask bench token_refresh`.
+[[bench]]
+name = "token_refresh"
+harness = false

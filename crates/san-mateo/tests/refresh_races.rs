@@ -139,6 +139,8 @@ struct Flaky {
     fail_updates: AtomicUsize,
     /// The reads of one connection by its key.
     connection_reads: AtomicUsize,
+    /// Another writer stores this row just before the next lease.
+    write_at_lease: Mutex<Option<ConnectionRow>>,
     /// The number of the next approval lookups to hold after their read.
     hold_lookups: AtomicUsize,
     /// Hold each new call log entry before its write.
@@ -158,6 +160,7 @@ impl Flaky {
             inner,
             fail_updates: AtomicUsize::new(0),
             connection_reads: AtomicUsize::new(0),
+            write_at_lease: Mutex::new(None),
             hold_lookups: AtomicUsize::new(0),
             hold_entries: AtomicBool::new(false),
             hold_charges: AtomicBool::new(false),
@@ -257,6 +260,10 @@ impl Store for Flaky {
         now: DateTime<Utc>,
         ttl_ms: u64,
     ) -> Result<bool> {
+        let row = self.write_at_lease.lock().unwrap().take();
+        if let Some(row) = row {
+            self.inner.upsert_connection(row).await?;
+        }
         self.inner.try_lease(name, owner, now, ttl_ms).await
     }
     async fn release_lease(&self, name: &str, owner: &str) -> Result<()> {
@@ -949,6 +956,81 @@ async fn a_refresh_reads_the_connection_two_times() {
     let report = h.san.refresh_due(within, 10).await.unwrap();
     assert_eq!((report.failed, report.refreshed), (0, 1));
     assert_eq!(flaky.connection_reads.load(Ordering::SeqCst), 2, "success");
+}
+
+/// The refresh tokens that the token URL got.
+fn refresh_tokens_sent(h: &Harness) -> Vec<String> {
+    h.http
+        .requests()
+        .into_iter()
+        .filter(|r| r.url == TOKEN_URL)
+        .filter_map(|r| {
+            url::form_urlencoded::parse(&r.body)
+                .find(|(k, _)| k == "refresh_token")
+                .map(|(_, v)| v.into_owned())
+        })
+        .collect()
+}
+
+/// The sweep opens the credentials of a page of rows. A reconnect can write
+/// new ones before the turn of a row. The refresh must send the new token.
+#[tokio::test]
+async fn a_reconnect_after_the_sweep_read_gives_its_token_to_the_refresh() {
+    let (h, net) = net_harness().await;
+    connect_crm(&h, "at-a", Some("rt-a"), Some(60)).await;
+    let b = connect_crm(&h, "at-b", Some("rt-b"), Some(120)).await;
+    h.clock.advance(chrono::Duration::minutes(5));
+    new_token(&h);
+    net.hold_refreshes();
+    let sweep = {
+        let san = h.san.clone();
+        tokio::spawn(async move { san.refresh_due(Duration::from_secs(60), 10).await })
+    };
+    net.entered().await;
+    let mut input = import(&h, &b.connection_id);
+    if let Credentials::OAuth2(c) = &mut input.credentials {
+        c.expires_at = Some(now(&h) - chrono::Duration::minutes(1));
+    }
+    h.san.import_connection("dev", input).await.unwrap();
+    net.let_go(2);
+    let report = sweep.await.unwrap().unwrap();
+    assert_eq!((report.refreshed, report.failed), (2, 0), "{report:?}");
+    assert_eq!(refresh_tokens_sent(&h), ["rt-a", "rt-new"]);
+}
+
+/// The refresh reads the row, takes the lease and reads the row again. It
+/// must not use the credentials of the first read for a new sealed text.
+#[tokio::test]
+async fn a_write_before_the_lease_gives_its_token_to_the_refresh() {
+    let mut flaky = None;
+    let h = harness_on(
+        Registry::new(),
+        |http| Arc::new(http) as Arc<dyn HttpTransport>,
+        |memory| {
+            let f = Arc::new(Flaky::new(memory));
+            flaky = Some(f.clone());
+            f as Arc<dyn Store>
+        },
+    );
+    let flaky = flaky.unwrap();
+    add_integrations(&h).await;
+    let conn = connect_crm(&h, "at-1", Some("rt-1"), Some(60)).await;
+    h.clock.advance(chrono::Duration::minutes(5));
+    new_token(&h);
+    let (mut row, mut creds) = stored(&h, &conn.connection_id).await;
+    if let Credentials::OAuth2(c) = &mut creds {
+        c.refresh_token = Some("rt-new".into());
+    }
+    let aad = san_mateo::crypto::aad(&["connection", "dev", "crm", &conn.connection_id]);
+    row.credentials = h.keys.seal_json(&creds, &aad).unwrap();
+    *flaky.write_at_lease.lock().unwrap() = Some(row);
+    let report = h
+        .san
+        .refresh_due(Duration::from_secs(60), 10)
+        .await
+        .unwrap();
+    assert_eq!((report.refreshed, report.failed), (1, 0), "{report:?}");
+    assert_eq!(refresh_tokens_sent(&h), ["rt-new"]);
 }
 
 /// `SqliteStore` took U+0000 before issue 222. The provider has used the
