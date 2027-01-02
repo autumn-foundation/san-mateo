@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use san_mateo::transport::{
     HttpRequest, HttpTransport, ReqwestTransport, TransportConfig, TransportError,
 };
@@ -33,6 +33,16 @@ async fn serve() -> String {
                     [("location", "http://127.0.0.1:1/stolen")],
                 )
                     .into_response()
+            }),
+        )
+        .route(
+            "/length",
+            any(|headers: HeaderMap| async move {
+                headers
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("none")
+                    .to_owned()
             }),
         )
         .route("/big", get(|| async { "x".repeat(10_000) }))
@@ -77,6 +87,27 @@ async fn sends_method_headers_and_body() {
 
 /// `http` 1.6 refuses text that is not ASCII in `HeaderValue::from_str`.
 /// RFC 9110, section 5.5 permits these bytes, and `http` 1.5 sent them.
+/// Google and others answer 411 to a write with no `Content-Length`.
+/// RFC 9110, section 8.6.
+#[tokio::test]
+async fn a_write_with_no_body_has_a_content_length() {
+    let base = serve().await;
+    let t = transport(1024);
+    for (method, length) in [
+        ("POST", "0"),
+        ("PUT", "0"),
+        ("PATCH", "0"),
+        ("GET", "none"),
+        ("DELETE", "none"),
+    ] {
+        let res = t
+            .send(HttpRequest::new(method, format!("{base}/length")))
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&res.body), length, "{method}");
+    }
+}
+
 #[tokio::test]
 async fn sends_a_header_value_that_is_not_ascii() {
     let app = Router::new().route(

@@ -150,7 +150,10 @@ impl SanMateo {
         if let Some(data) = &check.data {
             let body = serde_json::to_vec(data)
                 .map_err(|e| Error::Internal(format!("verification data: {e}")))?;
-            req = req.header("content-type", "application/json").body(body);
+            if req.header_value("content-type").is_none() {
+                req = req.header("content-type", "application/json");
+            }
+            req = req.body(body);
         }
         Ok(req)
     }

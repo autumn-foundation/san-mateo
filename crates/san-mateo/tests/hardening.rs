@@ -521,6 +521,7 @@ async fn verification_endpoints_are_templates_and_send_data() {
         serde_json::from_slice::<Value>(&req.body).unwrap(),
         json!({"query": "me"})
     );
+    assert_eq!(req.header_value("content-type"), Some("application/json"));
 
     h.http.reply(
         "POST",

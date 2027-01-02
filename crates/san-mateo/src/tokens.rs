@@ -96,9 +96,8 @@ pub fn two_step_call_request(
                 .body(Value::Object(obj).to_string().into_bytes())
         };
     }
-    for (k, v) in provider.render_params(&call.token_headers, vars)? {
-        req = req.header(&k, v);
-    }
+    let own = provider.render_params(&call.token_headers, vars)?;
+    req.headers = crate::proxy::merge_headers(req.headers, own.into_iter().collect());
     Ok(req)
 }
 
@@ -670,6 +669,16 @@ jwt-rsa:
         });
         let (_, exp) = two_step_token(&p2, &json!({"token": "a", "ttl": "60"}), now()).unwrap();
         assert_eq!(exp, Some(now() + chrono::Duration::seconds(60)));
+        // A catalog header replaces the default one.
+        p2.token_headers = [("Content-Type".to_owned(), "application/xml".to_owned())].into();
+        let r = two_step_request(&p2, &vars).unwrap();
+        let types: Vec<_> = r
+            .headers
+            .iter()
+            .filter(|(name, _)| name == "content-type")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(types, ["application/xml"]);
         // A missing value in a template fails.
         assert!(two_step_request(&p, &json!({"connectionConfig": {}})).is_err());
     }

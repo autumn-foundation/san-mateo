@@ -95,6 +95,10 @@ impl HttpTransport for ReqwestTransport {
                 .map_err(|_| TransportError::Invalid("bad header value".to_owned()))?;
             builder = builder.header(name, value);
         }
+        // hyper sends no length for an empty body, and some servers answer 411.
+        if request.body.is_empty() && matches!(request.method.as_str(), "POST" | "PUT" | "PATCH") {
+            builder = builder.header(reqwest::header::CONTENT_LENGTH, 0);
+        }
         let mut response = builder
             .body(request.body)
             .send()
