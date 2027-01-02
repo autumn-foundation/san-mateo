@@ -26,7 +26,7 @@ const NOTES: &str = "https://api.notes.example.com/me";
 const NOTES_TOKEN: &str = "https://auth.notes.example.com/token";
 
 /// `notes` has tokens to refresh. `path` has a key in the endpoint and two
-/// endpoints. `signed` signs each call. `client` sends the client secret of
+/// endpoints. `typed` names the type of its body. `signed` signs each call. `client` sends the client secret of
 /// the integration.
 const EXTRA: &str = r"
 notes:
@@ -45,6 +45,17 @@ path:
         base_url: https://api.path.example.com
         verification:
             endpoints: ['/a/${apiKey}', /b]
+typed:
+    display_name: Typed
+    auth_mode: API_KEY
+    proxy:
+        base_url: https://api.typed.example.com
+        verification:
+            method: POST
+            endpoints: [/me]
+            headers:
+                content-type: application/vnd.api+json
+            data: { page: 1 }
 signed:
     display_name: Signed
     auth_mode: OAUTH1
@@ -86,7 +97,7 @@ proto:
 async fn setup() -> Harness {
     let h = harness_with_catalog(Registry::new(), &format!("{CATALOG}{EXTRA}"));
     add_integrations(&h).await;
-    for key in ["notes", "path", "signed", "client"] {
+    for key in ["notes", "path", "typed", "signed", "client"] {
         h.san
             .create_integration(
                 "dev",
@@ -237,6 +248,25 @@ async fn one_accepted_endpoint_is_enough_and_ends_the_check() {
     let c = h.san.check_connection("dev", &key).await.unwrap();
     assert_eq!(statuses(&c), [Some(200)]);
     assert!(h.http.requests_to(b).is_empty());
+}
+
+/// Seven providers of the Nango catalog have a check with a body and a
+/// `content-type` header. RFC 9110, section 5.3, permits only one.
+#[tokio::test]
+async fn a_check_with_a_body_has_one_content_type() {
+    let me = "https://api.typed.example.com/me";
+    let h = setup().await;
+    let key = import(&h, "typed", api_key("k-9")).await;
+    h.http.reply("POST", me, HttpResponse::new(200, ""));
+    h.san.check_connection("dev", &key).await.unwrap();
+    let sent = &h.http.requests_to(me)[0];
+    let types: Vec<_> = sent
+        .headers
+        .iter()
+        .filter(|(name, _)| name == "content-type")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(types, ["application/vnd.api+json"]);
 }
 
 #[tokio::test]
