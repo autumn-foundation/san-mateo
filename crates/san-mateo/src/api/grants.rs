@@ -489,7 +489,7 @@ pub(super) async fn holder_runway(
 
 /// The `grant_id` and the `window_ms` of a runway query. Only the names in
 /// `known` are allowed.
-fn runway_query(q: Option<&str>, known: &[&str]) -> ApiResult<(Option<Uuid>, u64)> {
+pub(super) fn runway_query(q: Option<&str>, known: &[&str]) -> ApiResult<(Option<Uuid>, u64)> {
     let pairs = query_pairs(q);
     if let Some((name, _)) = pairs.iter().find(|(k, _)| !known.contains(&k.as_str())) {
         return Err(invalid(format!("unknown query parameter {name}")));

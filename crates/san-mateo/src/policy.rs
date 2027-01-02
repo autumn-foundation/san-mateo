@@ -1407,6 +1407,62 @@ pub const fn agent_access(so_far: u8, standing: u8, may_write: bool) -> u8 {
     }
 }
 
+// ------------------------------------------------------- integration health
+
+/// Reply class: the provider answered the call. A 4xx that is not 401 or
+/// 429 is an answer too: it tells about the request, not about the access.
+pub const REPLY_ANSWERED: u8 = 0;
+/// Reply class: the provider refused the credentials (401).
+pub const REPLY_UNAUTHORIZED: u8 = 1;
+/// Reply class: the provider asked for fewer calls (429).
+pub const REPLY_RATE_LIMITED: u8 = 2;
+/// Reply class: the provider failed (5xx).
+pub const REPLY_SERVER_ERROR: u8 = 3;
+
+/// Returns the `REPLY_*` class of the HTTP status of a provider reply (ADR
+/// 0070).
+#[must_use]
+pub const fn reply_class(status: u16) -> u8 {
+    if status == 401 {
+        REPLY_UNAUTHORIZED
+    } else if status == 429 {
+        REPLY_RATE_LIMITED
+    } else if status >= 500 {
+        REPLY_SERVER_ERROR
+    } else {
+        REPLY_ANSWERED
+    }
+}
+
+/// Fault scope: no connection has the fault.
+pub const FAULT_NONE: u8 = 0;
+/// Fault scope: one connection made calls, and it has the fault. There is no
+/// other connection to compare it with.
+pub const FAULT_UNSURE: u8 = 1;
+/// Fault scope: some connections have the fault, and at least as many do not.
+pub const FAULT_SOME: u8 = 2;
+/// Fault scope: most connections have the fault.
+pub const FAULT_MOST: u8 = 3;
+
+/// Returns the `FAULT_*` scope of a fault of an integration (ADR 0070):
+/// `hit` of the `seen` connections have it.
+///
+/// The Verus spec proves that one connection never makes `FAULT_MOST`, that
+/// one more connection with the fault never lowers the scope, and that two
+/// faults of one integration are never both `FAULT_MOST`.
+#[must_use]
+pub const fn fault_scope(seen: u64, hit: u64) -> u8 {
+    if hit == 0 {
+        FAULT_NONE
+    } else if seen < 2 {
+        FAULT_UNSURE
+    } else if hit >= seen || hit > seen - hit {
+        FAULT_MOST
+    } else {
+        FAULT_SOME
+    }
+}
+
 // ----------------------------------------------------------- sync rehearsal
 
 /// The rehearsal sends the call.
@@ -2680,6 +2736,8 @@ mod tests {
             "atproto_session_check",
             "catalog_change",
             "catalog_blocks",
+            "reply_class",
+            "fault_scope",
         ] {
             assert_eq!(body(spec, name, true), body(code, name, false), "{name}");
         }
@@ -2724,6 +2782,43 @@ mod tests {
         assert_eq!(agent_access(FIT_READ, GRANT_ALLOW, true), FIT_WRITE);
         assert_eq!(agent_access(FIT_READ, GRANT_EXPIRED, true), FIT_READ);
         assert_eq!(agent_access(FIT_WRITE, GRANT_ALLOW, false), FIT_WRITE);
+    }
+
+    #[test]
+    fn a_fault_needs_most_of_two_or_more_connections_to_be_wide() {
+        for (seen, hit, want) in [
+            (0, 0, FAULT_NONE),
+            (9, 0, FAULT_NONE),
+            (1, 1, FAULT_UNSURE),
+            (2, 1, FAULT_SOME),
+            (2, 2, FAULT_MOST),
+            (3, 1, FAULT_SOME),
+            (3, 2, FAULT_MOST),
+            (10, 5, FAULT_SOME),
+            (10, 6, FAULT_MOST),
+            (u64::MAX, u64::MAX, FAULT_MOST),
+            (u64::MAX, 1, FAULT_SOME),
+        ] {
+            assert_eq!(fault_scope(seen, hit), want, "{hit} of {seen}");
+        }
+    }
+
+    #[test]
+    fn a_reply_class_names_who_refused() {
+        for (status, want) in [
+            (200, REPLY_ANSWERED),
+            (302, REPLY_ANSWERED),
+            (400, REPLY_ANSWERED),
+            (401, REPLY_UNAUTHORIZED),
+            (403, REPLY_ANSWERED),
+            (404, REPLY_ANSWERED),
+            (429, REPLY_RATE_LIMITED),
+            (499, REPLY_ANSWERED),
+            (500, REPLY_SERVER_ERROR),
+            (503, REPLY_SERVER_ERROR),
+        ] {
+            assert_eq!(reply_class(status), want, "{status}");
+        }
     }
 
     #[test]

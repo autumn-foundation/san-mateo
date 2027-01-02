@@ -107,6 +107,11 @@ pub use health::{
     ConnectionHealth, ConnectionHealthItem, DEFAULT_IDLE_DAYS, HealthCounts, HealthQuery,
     HealthState, MAX_IDLE_DAYS,
 };
+mod integration_health;
+pub use integration_health::{
+    FaultScope, FaultyConnection, IntegrationFault, IntegrationFaultKind, IntegrationHealth,
+    IntegrationHealthItem, MAX_FAULT_CONNECTIONS, MAX_HEALTH_CALLS,
+};
 mod connection_check;
 pub use connection_check::{CheckCall, ConnectionCheck, CredentialVerdict};
 mod explain;

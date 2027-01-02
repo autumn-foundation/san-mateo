@@ -1204,6 +1204,23 @@ impl Store for MemoryStore {
         Ok(rows.take(limit).cloned().collect())
     }
 
+    async fn list_newest_environment_grant_calls(
+        &self,
+        env: &str,
+        limit: u32,
+    ) -> Result<Vec<GrantCallRow>> {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(self
+            .lock()
+            .grant_calls
+            .iter()
+            .rev()
+            .filter(|c| c.environment == env)
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
     async fn get_environment_state(&self, env: &str) -> Result<Option<EnvironmentStateRow>> {
         Ok(self.lock().environment_states.get(env).cloned())
     }
